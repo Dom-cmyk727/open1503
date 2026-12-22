@@ -193,7 +193,8 @@ enum : std::uint32_t {
 
     kTypeSmallFortress = 2220,
     kTypeMedFortress = 2221,
-    kTypeCannonTower = 2230,
+    kTypeCannonTower = 2229,
+    kTypeGuardTower = 2230,
     kTypeWatchtower = 2246,
 
     kTypeCobbleRoad = 2500,
@@ -208,6 +209,7 @@ enum : std::uint32_t {
     kFigMedWarship = 1506,
     kFigPirate1 = 1507,
     kFigPirate2 = 1508,
+    kFigPikeman = 700,
     kFigArcher = 701,
     kFigScout = 717,
 

@@ -281,8 +281,14 @@ std::vector<ui::CityGoodRow> build_city_goods_rows(const sim::World& w, const si
     return rows;
 }
 
-std::string runtime_class_label(sim::RuntimeClass cls) {
-    switch (cls) {
+std::string runtime_class_label(const sim::BuildingType& bt) {
+    if (sim::is_fortress_building(bt)) {
+        return "Military";
+    }
+    if (sim::is_siege_works_building(bt)) {
+        return "Craft / Workshop";
+    }
+    switch (bt.cls) {
     case sim::RuntimeClass::House:
         return "Residence";
     case sim::RuntimeClass::Market:
@@ -295,6 +301,7 @@ std::string runtime_class_label(sim::RuntimeClass cls) {
     case sim::RuntimeClass::PublicService:
     case sim::RuntimeClass::Doctor:
     case sim::RuntimeClass::School:
+    case sim::RuntimeClass::Castle:
     case sim::RuntimeClass::FireBrigade:
         return "Public Service";
     case sim::RuntimeClass::Farm:
@@ -313,7 +320,6 @@ std::string runtime_class_label(sim::RuntimeClass cls) {
     case sim::RuntimeClass::Shipyard:
     case sim::RuntimeClass::Whaler:
         return "Harbor / Coastal";
-    case sim::RuntimeClass::Castle:
     case sim::RuntimeClass::Tower:
     case sim::RuntimeClass::CannonTower:
         return "Military";
@@ -6301,7 +6307,7 @@ ui::GameHudView GameSessionDriver::build_game_hud_view(
                     } else if (bs->type.v == 1021u) {
                         ci.has_large_shipyard = true;
                     } else if (bs->type.v == 2220u || bs->type.v == 2221u || bs->type.v == 2223u ||
-                               (bbt != nullptr && bbt->cls == sim::RuntimeClass::Castle)) {
+                               (bbt != nullptr && sim::is_fortress_building(*bbt))) {
                         ci.has_fortress = true;
                     } else if ((bbt != nullptr && bbt->prodtype == 72u) || bs->type.v == 1346u) {
                         v.has_school = true;
@@ -6504,30 +6510,34 @@ ui::GameHudView GameSessionDriver::build_game_hud_view(
                 ui_u.kind = uf.kind;
                 ui_u.colour = player_colour_slot(uf.owner);
                 ui_u.is_own = (uf.owner == local_player_);
-                if (const sim::Player* upl = w.players().find(uf.owner); upl != nullptr) {
+                const sim::Player* upl = w.players().find(uf.owner);
+                if (upl != nullptr) {
                     ui_u.owner_name = player_display_name(*upl);
                     ui_u.owner_is_human = (upl->kind == 8u || upl->kind == 11u);
                 }
                 ui_u.is_scout = (uf.kind == 717u || uf.job == sim::kJobScoutPatrol);
-                ui_u.hp = uf.hp > 0u ? uf.hp : 100u;
-                ui_u.max_hp = std::max<std::uint32_t>(100u, ui_u.hp);
+                const std::uint32_t umax = sim::land_unit_max_hp(uf.kind, upl);
+                ui_u.hp = uf.hp > 0u ? uf.hp : umax;
+                ui_u.max_hp = std::max<std::uint32_t>(umax, ui_u.hp);
                 ui_u.tile_x = uf.pos.x / 256;
                 ui_u.tile_y = uf.pos.y / 256;
                 switch (uf.kind) {
-                case 717u: ui_u.name = "Scout"; break;
-                case 718u: ui_u.name = "Pack Mule"; break;
+                case 700u: ui_u.name = "Pikeman"; break;
                 case 701u: ui_u.name = "Archer"; break;
-                case 702u: ui_u.name = "Pikeman"; break;
-                case 703u: ui_u.name = "Swordsman"; break;
-                case 704u: ui_u.name = "Crossbowman"; break;
-                case 705u: ui_u.name = "Musketeer"; break;
-                case 706u: ui_u.name = "Lancer"; break;
-                case 707u: ui_u.name = "Cavalry"; break;
-                case 708u: ui_u.name = "Catapult"; break;
+                case 702u: ui_u.name = "Lancer"; break;
+                case 703u: ui_u.name = "Musketeer"; break;
+                case 704u: ui_u.name = "Swordsman"; break;
+                case 705u: ui_u.name = "Cavalry"; break;
+                case 706u: ui_u.name = "Catapult"; break;
+                case 708u: ui_u.name = "Marksman"; break;
+                case 709u: ui_u.name = "Crossbowman"; break;
                 case 710u: ui_u.name = "Field Cannon"; break;
                 case 711u: ui_u.name = "Mortar"; break;
                 case 712u: ui_u.name = "Siege Tower"; break;
+                case 713u: ui_u.name = "Crew"; break;
                 case 716u: ui_u.name = "Medic"; break;
+                case 717u: ui_u.name = "Scout"; break;
+                case 718u: ui_u.name = "Pack Mule"; break;
                 default: ui_u.name = "Unit"; break;
                 }
                 const sim::Figure* mule_ptr = nullptr;
@@ -6603,7 +6613,7 @@ ui::GameHudView GameSessionDriver::build_game_hud_view(
             bi.id = b->id;
             bi.type = b->type;
             bi.name = lookup_building_name(b->type);
-            bi.category_label = bt != nullptr ? runtime_class_label(bt->cls) : "Structure";
+            bi.category_label = bt != nullptr ? runtime_class_label(*bt) : "Structure";
             bi.tile_x = b->x;
             bi.tile_y = b->y;
             bi.rotation = static_cast<std::uint8_t>(b->rotation & 3u);
@@ -6685,7 +6695,7 @@ ui::GameHudView GameSessionDriver::build_game_hud_view(
                     bi.auto_plant_pending = ap.pending_command;
                 }
                 bi.is_shipyard = (bt->cls == sim::RuntimeClass::Shipyard);
-                bi.is_castle = (bt->cls == sim::RuntimeClass::Castle);
+                bi.is_castle = sim::is_fortress_building(*bt);
                 bi.is_school_or_university = (bt->cls == sim::RuntimeClass::School);
                 if (bi.is_school_or_university && building_city != nullptr) {
                     bi.city_knowledge = static_cast<std::int64_t>(building_city->knowledge_q8 >> 8);
@@ -7456,7 +7466,7 @@ ui::GameHudView GameSessionDriver::build_game_hud_view(
                 bi.output_goods_tons.emplace_back(og, blubber_t);
                 bi.output_goods_names.push_back(gname);
                 bi.output_summary = gname + " (" + std::to_string(blubber_t) + " t)";
-            } else if (bt != nullptr && bt->cls == sim::RuntimeClass::Cannonworks) {
+            } else if (bt != nullptr && sim::is_siege_works_building(*bt)) {
                 bi.has_production = true;
                 bi.can_toggle_pause = enhanced_rules_;
                 const auto* inert = std::get_if<sim::Inert>(&b->payload);

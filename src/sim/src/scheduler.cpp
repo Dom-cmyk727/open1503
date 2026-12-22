@@ -10,14 +10,18 @@
 #include <vector>
 
 #include <anno/sim/apply.hpp>
+#include <anno/sim/city_booking.hpp>
 #include <anno/sim/clock.hpp>
+#include <anno/sim/create.hpp>
 #include <anno/sim/draw.hpp>
 #include <anno/sim/driver.hpp>
+#include <anno/sim/enhanced_gameplay.hpp>
 #include <anno/sim/freight.hpp>
 #include <anno/sim/harvest.hpp>
 #include <anno/sim/house_tick.hpp>
 #include <anno/sim/inn.hpp>
 #include <anno/sim/island_tick.hpp>
+#include <anno/sim/market_storage.hpp>
 #include <anno/sim/mason.hpp>
 #include <anno/sim/player.hpp>
 #include <anno/sim/resident_job.hpp>
@@ -951,22 +955,228 @@ void Scheduler::merge(World& w, Effects& fx, std::uint64_t tick, std::uint32_t t
         record_fault(w, f);
     }
     // 7c. A7 per-killer war ship losses (bits 11..15 of victim's Relation::credit toward killer).
-    for (const WarShipLoss& wl : fx.war_ship_losses) {
-        Player* vp = w.players_.find(wl.victim);
-        if (vp == nullptr || !wl.killer.valid() || wl.killer == wl.victim) {
-            continue;
+    auto record_war_ship_loss = [&](PlayerId victim, PlayerId killer) {
+        Player* vp = w.players_.find(victim);
+        if (vp == nullptr || !killer.valid() || killer == victim) {
+            return;
         }
-        auto it = std::lower_bound(vp->relations.begin(), vp->relations.end(), wl.killer,
+        auto it = std::lower_bound(vp->relations.begin(), vp->relations.end(), killer,
                                    [](const Relation& r, PlayerId id) { return r.other < id; });
-        if (it == vp->relations.end() || it->other != wl.killer) {
+        if (it == vp->relations.end() || it->other != killer) {
             Relation fresh;
-            fresh.other = wl.killer;
+            fresh.other = killer;
             it = vp->relations.insert(it, fresh);
         }
         const std::uint8_t cur = static_cast<std::uint8_t>((it->credit >> 11) & 0x1Fu);
         if (cur < 0x1Fu) {
             it->credit = static_cast<std::uint16_t>((it->credit & 0x07FFu) |
                                                     (static_cast<std::uint16_t>(cur + 1u) << 11));
+        }
+    };
+    for (const WarShipLoss& wl : fx.war_ship_losses) {
+        record_war_ship_loss(wl.victim, wl.killer);
+    }
+    // 7d. Land, siege, and defensive tower combat effects.
+    for (const CombatEffect& ce : fx.combat_effects) {
+        if (ce.kind == CombatEffect::Kind::DamageFigure) {
+            Figure* tf = find_figure(w.figures_, ce.target_figure);
+            if (tf == nullptr || tf->expiry_stamp.has_value() || tf->nav.has_value() ||
+                tf->parent.valid() || ce.amount == 0u) {
+                continue;
+            }
+            if (tf->hp <= ce.amount) {
+                const FigureId dead_id = tf->id;
+                const bool was_scout = (tf->kind == 717u);
+                tf->hp = 0u;
+                tf->stamp = static_cast<std::uint16_t>(t);
+                Effects end_fx;
+                end_figure(w.figures_, *tf, t, end_fx);
+                if (was_scout) {
+                    for (auto& mslot : w.figures_.list.slots) {
+                        if (!mslot.has_value() || mslot->expiry_stamp.has_value() ||
+                            mslot->kind != 718u || mslot->job != kJobScoutMule) {
+                            continue;
+                        }
+                        const std::uint64_t linked =
+                            static_cast<std::uint64_t>(mslot->home_counter) |
+                            (static_cast<std::uint64_t>(mslot->cargo_88) << 32);
+                        if (linked == dead_id.v) {
+                            mslot->hp = 0u;
+                            mslot->stamp = static_cast<std::uint16_t>(t);
+                            end_figure(w.figures_, *mslot, t, end_fx);
+                        }
+                    }
+                }
+            } else {
+                tf->hp -= ce.amount;
+            }
+        } else if (ce.kind == CombatEffect::Kind::HealFigure) {
+            Figure* tf = find_figure(w.figures_, ce.target_figure);
+            if (tf == nullptr || tf->expiry_stamp.has_value() || tf->nav.has_value() ||
+                tf->parent.valid() || tf->hp == 0u || ce.amount == 0u) {
+                continue;
+            }
+            const std::uint32_t umax = land_unit_max_hp(tf->kind, w.players_.find(tf->owner));
+            if (tf->hp < umax) {
+                tf->hp = std::min<std::uint32_t>(umax, tf->hp + ce.amount);
+            }
+        } else if (ce.kind == CombatEffect::Kind::DamageShip) {
+            Figure* sf = find_figure(w.figures_, ce.target_figure);
+            if (sf == nullptr || sf->expiry_stamp.has_value() || !sf->nav.has_value() ||
+                sf->parent.valid() || ce.amount == 0u) {
+                continue;
+            }
+            const auto* sft = w.types_->find_figure_type(sf->kind);
+            const std::uint32_t smax =
+                (sft != nullptr && sft->nav.has_value() && sft->nav->max_hp > 0u)
+                    ? sft->nav->max_hp
+                    : 100u;
+            if (!sf->nav->health.has_value()) {
+                sf->nav->health = smax;
+            }
+            if (*sf->nav->health <= ce.amount) {
+                *sf->nav->health = 0u;
+                if (w.ai_improved() && ce.attacker.valid() && ce.attacker != sf->owner) {
+                    record_war_ship_loss(sf->owner, ce.attacker);
+                }
+                SimEvent nev;
+                nev.kind = SimEventKind::Notice;
+                nev.tick = tick;
+                nev.player = sf->owner;
+                nev.code = 0x514Bu;
+                SimEvent sev;
+                sev.kind = SimEventKind::CombatVfx;
+                sev.tick = tick;
+                sev.player = sf->owner;
+                sev.figure = sf->id;
+                sev.combat_vfx = CombatVfxEvent{CombatVfxKind::ShipSink, sf->pos, sf->pos,
+                                                sf->dir16, 4u};
+                if (in_advance) {
+                    w.out_.events.push_back(nev);
+                    w.out_.events.push_back(sev);
+                }
+                w.host_events_.push(nev);
+                w.host_events_.push(sev);
+                Effects end_fx;
+                end_figure(w.figures_, *sf, t, end_fx);
+            } else {
+                *sf->nav->health -= ce.amount;
+            }
+        } else if (ce.kind == CombatEffect::Kind::DamageBuilding) {
+            if (!ce.target_building.valid() || ce.amount == 0u) {
+                continue;
+            }
+            for (auto& iopt : w.islands_) {
+                if (!iopt.has_value()) {
+                    continue;
+                }
+                const auto kit = iopt->cache.by_id.find(ce.target_building);
+                if (kit == iopt->cache.by_id.end()) {
+                    continue;
+                }
+                const BuildingKey key = kit->second;
+                City* c = iopt->city(key.city.city);
+                if (c == nullptr || key.list >= c->index.lists.size() ||
+                    key.slot >= c->index.lists[key.list].slots.size() ||
+                    !c->index.lists[key.list].slots[key.slot].has_value()) {
+                    break;
+                }
+                Building& tb = *c->index.lists[key.list].slots[key.slot];
+                const BuildingType* tbt = w.types_->find(tb.type);
+                if (tbt == nullptr || tbt->max_hp == 0u) {
+                    break;
+                }
+                const std::uint32_t cur_hp = building_current_hp(tb, *w.types_);
+                const PlayerId def_owner = c->owner;
+                if (cur_hp <= ce.amount) {
+                    if (remove_building(w.config_, w.rules_, *w.types_, w.players_, *iopt, key,
+                                        std::nullopt, false) &&
+                        w.extensions_.storage_rules.enabled &&
+                        key.list == w.config_.layout.roles.market_list) {
+                        if (City* c_upd = iopt->city(key.city.city); c_upd != nullptr) {
+                            update_market_storage(*c_upd, w.config_, *w.types_, false);
+                        }
+                    }
+                    SimEvent ev;
+                    ev.kind = SimEventKind::Notice;
+                    ev.tick = tick;
+                    ev.player = def_owner;
+                    ev.code = 0x514Cu;
+                    if (in_advance) {
+                        w.out_.events.push_back(ev);
+                    }
+                    w.host_events_.push(ev);
+                } else {
+                    const std::uint32_t rem = cur_hp - ce.amount;
+                    const std::uint32_t scaled = std::max<std::uint32_t>(
+                        1u, (rem * 127u + tbt->max_hp - 1u) / tbt->max_hp);
+                    tb.byte0e = static_cast<std::uint8_t>(std::min<std::uint32_t>(127u, scaled));
+                }
+                break;
+            }
+        } else if (ce.kind == CombatEffect::Kind::StampBuilding) {
+            if (!ce.target_building.valid()) {
+                continue;
+            }
+            for (auto& iopt : w.islands_) {
+                if (!iopt.has_value()) {
+                    continue;
+                }
+                if (Building* tb = find_building_mut(*iopt, ce.target_building); tb != nullptr) {
+                    if (auto* tin = std::get_if<Inert>(&tb->payload); tin != nullptr) {
+                        tin->last = static_cast<std::uint16_t>(ce.amount);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    // 7e. Reconcile city civil/military upkeep totals after research unlocks (e.g. WeaponsWorkshop).
+    for (const PlayerId pid : fx.reconcile_cost_players) {
+        const Player* pl = w.players_.find(pid);
+        if (pl == nullptr) {
+            continue;
+        }
+        for (auto& iopt : w.islands_) {
+            if (!iopt.has_value()) {
+                continue;
+            }
+            for (auto& copt : iopt->cities) {
+                if (!copt.has_value() || copt->owner != pid) {
+                    continue;
+                }
+                std::uint64_t civil = 0u;
+                std::uint64_t military = 0u;
+                bool ok = true;
+                for (const auto& list : copt->index.lists) {
+                    for (const auto& slot : list.slots) {
+                        if (!slot.has_value()) {
+                            continue;
+                        }
+                        const BuildingType* bt = w.types_->find(slot->type);
+                        if (bt == nullptr) {
+                            continue;
+                        }
+                        const auto bc = building_cost(*w.types_, *bt, *slot, pl);
+                        if (!bc.ok()) {
+                            ok = false;
+                            break;
+                        }
+                        if (bc.value().kind == 1u) {
+                            civil += bc.value().amount;
+                        } else {
+                            military += bc.value().amount;
+                        }
+                    }
+                    if (!ok) {
+                        break;
+                    }
+                }
+                if (ok) {
+                    copt->accounts.civil_cost = civil;
+                    copt->accounts.military_cost = military;
+                }
+            }
         }
     }
     // 8. UI events, and the telemetry of the call (inside an advance only: between two
@@ -1303,7 +1513,8 @@ std::uint64_t Scheduler::advance(World& w, std::uint32_t game_ms) {
                           draw,
                           w.seams_,
                           w.transport_stats_,
-                          w.rules_.house_updates ? &serial : nullptr,
+                          (w.rules_.house_updates || w.rules_.forestry_claim_hygiene) ? &serial
+                                                                                      : nullptr,
                           w.fisher_enabled(),
                           hooks_in != nullptr ? hooks_in->executor : nullptr,
                           w.ai_improved(),

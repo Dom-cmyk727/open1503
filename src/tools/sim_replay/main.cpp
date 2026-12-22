@@ -2647,7 +2647,13 @@ PlayerCensus player_census(const sim::World& w, const sim::Player* pl) {
                         case sim::RuntimeClass::Mine:
                         case sim::RuntimeClass::Quarry: ++mines; break;
                         case sim::RuntimeClass::Shipyard: ++shipyards; break;
-                        case sim::RuntimeClass::Castle:
+                        case sim::RuntimeClass::Cannonworks:
+                            if (sim::is_fortress_building(*bt)) {
+                                ++forts;
+                            } else {
+                                ++work;
+                            }
+                            break;
                         case sim::RuntimeClass::Tower:
                         case sim::RuntimeClass::CannonTower: ++forts; break;
                         default: break;
@@ -3349,7 +3355,8 @@ int cmd_ai_playthrough(const AiPlaythroughOpts& opts) {
                                      h.status == sim::HuntStatus::Searching ? 1u : 0u;
                             }
                         } else if (bt->cls == sim::RuntimeClass::Whaler ||
-                                   bt->cls == sim::RuntimeClass::Quarry || bt->cls == sim::RuntimeClass::Cannonworks) {
+                                   bt->cls == sim::RuntimeClass::Quarry ||
+                                   sim::is_siege_works_building(*bt)) {
                             is_prod = true; act = 1u;
                         }
                         if (!is_prod) continue;

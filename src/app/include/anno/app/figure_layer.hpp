@@ -56,6 +56,8 @@ struct LiveFigureSnapshot {
     std::uint32_t hp = 100;
     std::uint32_t max_hp = 100;
     std::uint32_t job = 0;
+    /// Milliseconds elapsed since a combat figure died (UINT32_MAX = hold final fallen frame).
+    std::uint32_t die_elapsed_ms = 0xFFFFFFFFu;
     /// For a disembarked Pack Mule (718), the paired Scout (717) FigureId.
     std::optional<sim::FigureId> linked_scout;
 };
@@ -68,7 +70,8 @@ interpolated_figure_pos(std::pair<float, float> prev, std::pair<float, float> cu
 /// Returns the visible animation action for a world figure, or nullopt when the figure is still
 /// inside its building (Start / Done / empty-route ToHome) and must not be rendered on the roof.
 [[nodiscard]] std::optional<FigureAction>
-figure_visible_action(const sim::Figure& f, const sim::WildlifeState* wildlife = nullptr);
+figure_visible_action(const sim::Figure& f, const sim::WildlifeState* wildlife = nullptr,
+                      std::optional<std::uint16_t> world_t = std::nullopt);
 
 class FigureLayer {
   public:
@@ -349,7 +352,8 @@ class FigureLayer {
     std::vector<ActiveCombatVfx> combat_vfx_;
     void ensure_combat_vfx_sprites();
     void append_combat_vfx(std::vector<render::UnitSprite>& out, std::uint64_t ambient_ms,
-                           const sim::World* world, std::uint8_t cam_rot);
+                           const render::Scene* scene, const sim::World* world,
+                           std::uint8_t cam_rot);
     struct InterpTrack {
         std::pair<float, float> prev{0.0f, 0.0f};
         std::pair<float, float> curr{0.0f, 0.0f};

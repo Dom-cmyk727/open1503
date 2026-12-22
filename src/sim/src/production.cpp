@@ -672,7 +672,10 @@ StepResult small_farm_step(SmallFarm& f, const ProductionType& type, std::uint32
 }
 
 std::uint32_t deposit_remaining(const Deposit& d, bool deep) {
-    return d.reserve && !deep ? d.remaining - kDepositReserve : d.remaining;
+    if (d.reserve && !deep) {
+        return d.remaining > kDepositReserve ? d.remaining - kDepositReserve : 0u;
+    }
+    return d.remaining;
 }
 
 std::uint32_t deposit_extract(Deposit& d, std::uint32_t rate, bool deep, bool depletes) {
@@ -680,10 +683,9 @@ std::uint32_t deposit_extract(Deposit& d, std::uint32_t rate, bool deep, bool de
         if (deep || !depletes) {
             return rate;
         }
-        // Stop at the reserve: take remaining − reserve when the rate would
-        // reach into it (unsigned compare).
-        const std::uint32_t take =
-            d.remaining - rate < kDepositReserve ? d.remaining - kDepositReserve : rate;
+        // Stop at the reserve without unsigned wrap when remaining <= kDepositReserve.
+        const std::uint32_t avail = deposit_remaining(d, false);
+        const std::uint32_t take = std::min(rate, avail);
         d.remaining -= take;
         return take;
     }

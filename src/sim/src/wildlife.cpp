@@ -1197,12 +1197,16 @@ void tick_hunter_lodge(const TickContext& tc, Island& island, City& city, Buildi
                 reported = Status::MissingInput;
             } else {
                 const std::uint32_t total = (rate * ratio) >> 7u;
-                const std::uint32_t share = (64u * total) >> 7u; // exact 0x40 = 50:50 split
+                // Split ratio in 1/128: 64:64 when both lines enabled, 128:0 or 0:128 when single-line.
+                const std::uint32_t split =
+                    (mode.food && mode.hides) ? 64u : (mode.food ? 128u : 0u);
+                const std::uint32_t food_share = (split * total) >> 7u;
+                const std::uint32_t hides_share = ((128u - split) * total) >> 7u;
                 bool produced = false;
                 if (mode.food) {
                     if (st.out[0] < cap) {
-                        st.out[0] += share;
-                        st.activity[0] += share << 4u;
+                        st.out[0] += food_share;
+                        st.activity[0] += food_share << 4u;
                         produced = true;
                     } else {
                         full_any = true;
@@ -1210,8 +1214,8 @@ void tick_hunter_lodge(const TickContext& tc, Island& island, City& city, Buildi
                 }
                 if (mode.hides) {
                     if (st.out[1] < cap) {
-                        st.out[1] += share;
-                        st.activity[1] += share << 4u;
+                        st.out[1] += hides_share;
+                        st.activity[1] += hides_share << 4u;
                         produced = true;
                     } else {
                         full_any = true;
@@ -1220,10 +1224,9 @@ void tick_hunter_lodge(const TickContext& tc, Island& island, City& city, Buildi
                 if (produced) {
                     st.raw -= std::min(st.raw, (ratio * need) >> 7u);
                 }
-                if (full_any || (mode.food && st.out[0] >= cap) ||
-                    (mode.hides && st.out[1] >= cap)) {
+                if (full_any) {
                     reported = Status::StorageFull;
-                } else {
+                } else if (produced) {
                     inert->status.clear(0x0Eu);
                     inert->blocked = false;
                 }
@@ -1615,7 +1618,14 @@ void tick_hunter_worker(const TickContext& tc, SerialWorld& sw, Figure& fig) {
         const std::int64_t dx = static_cast<std::int64_t>(prey->pos.x) - fig.pos.x;
         const std::int64_t dy = static_cast<std::int64_t>(prey->pos.y) - fig.pos.y;
         if (dx * dx + dy * dy <= bow_sq) {
-            enter_bow_shot(dx, dy);
+            std::vector<TileXY> check_path;
+            if (hunt_bfs_path(*isl, tc.types, tc.cfg, here(),
+                              TileXY{tile_of_q8(prey->pos.x), tile_of_q8(prey->pos.y)}, nullptr,
+                              lodge_rad + 6, check_path)) {
+                enter_bow_shot(dx, dy);
+                return;
+            }
+            start_return_home();
             return;
         }
         if (!rest.has_value()) {

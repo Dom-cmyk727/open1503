@@ -156,8 +156,8 @@ struct CancelShipBuildPayload {
 
 struct RecruitSoldierPayload {
     CityRef city;
-    std::uint32_t figure_kind = 501; // soldier figure type
-    BuildingId fortress{};           // optional explicit Fortress/Academy ID (Review #8)
+    std::uint32_t figure_kind = 700; // soldier figure type (700 = Pikeman)
+    BuildingId fortress{};           // optional explicit Fortress/Academy/Siege Works ID
 };
 
 struct RepairShipPayload {
@@ -281,13 +281,26 @@ inline constexpr std::uint32_t kShipBuildTicksPerGold = 60u;
 
 /// Research-aware land unit combat stats & max HP (used by live combat, recruitment, and tests).
 struct LandUnitCombatStats {
-    std::int32_t range_tiles = 2;
-    std::uint32_t dmg = 5;
+    std::int32_t range_tiles = 1;
+    std::uint32_t dmg = 40;
     bool ranged = false;
+    std::int32_t range_q8 = 192;
+    std::int32_t min_range_q8 = 0;
+    std::uint32_t cooldown_ticks = 750;
+    std::int32_t splash_radius_q8 = 0;
+    std::uint32_t upkeep = 2;
+    bool high_arc = false;
+    bool can_damage_buildings = false;
+    bool can_damage_ships = false;
 };
 [[nodiscard]] LandUnitCombatStats land_unit_combat_stats(std::uint32_t kind, std::uint32_t job,
                                                          const Player* owner);
 [[nodiscard]] std::uint32_t land_unit_max_hp(std::uint32_t kind, const Player* owner);
+[[nodiscard]] std::uint32_t land_unit_upkeep(std::uint32_t kind);
+[[nodiscard]] std::uint32_t land_counter_percent(std::uint32_t attacker_kind,
+                                                 std::uint32_t defender_kind);
+[[nodiscard]] std::uint32_t land_armor_mitigation(std::uint32_t dmg, std::uint32_t defender_kind,
+                                                  const Player* defender_owner);
 
 /// Decodes Anlagen HEAD[0x14..0x17] f32 object_height to terrain height units (1.0 -> 16, int-only).
 [[nodiscard]] std::uint32_t building_object_height_q4(const BuildingType& bt);

@@ -1393,7 +1393,9 @@ std::optional<PlacementWire> find_best_placement(const CityCensus& cc, const Tic
                     if (bt.id.v == kTypeForester || bt.id.v == kTypeHunter ||
                         bt.id.v == kTypeFurTrapper) {
                         const auto trees = count_forest_near(isl, tc.types, wx + 1, wy + 1, 5);
-                        if (tc.ai_improved && bt.id.v == kTypeHunter && trees < kAiHunterMinTrees) {
+                        if (tc.ai_improved &&
+                            (bt.id.v == kTypeHunter || bt.id.v == kTypeFurTrapper) &&
+                            trees < kAiHunterMinTrees) {
                             continue;
                         }
                         sc += static_cast<std::int64_t>(trees) * 28;

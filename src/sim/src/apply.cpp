@@ -168,7 +168,7 @@ Reject set_production_line(World& w, const SimConfig& cfg, const TypeRegistry& t
         prev_inert_active = inert->financial_active;
         inert->financial_active = products->food || products->hides;
         mutated_inert = true;
-    } else if (type->cls == RuntimeClass::Whaler || type->cls == RuntimeClass::Cannonworks) {
+    } else if (type->cls == RuntimeClass::Whaler || is_siege_works_building(*type)) {
         auto* inert = std::get_if<Inert>(&b->payload);
         const auto it = std::find(type->output_goods.begin(), type->output_goods.end(), s.goods);
         if (!w.rules().forestry_claim_hygiene || !inert || it == type->output_goods.end()) {

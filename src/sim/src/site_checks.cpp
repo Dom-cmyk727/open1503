@@ -262,8 +262,13 @@ bool well_irrigated(const Island& is, const TypeRegistry& types, std::int64_t x,
                 if (bt->research_id == 52u) {
                     rad = std::max<std::int64_t>(rad, 12); // TIEFER_BRUNNEN
                 }
-                const std::int64_t dx = x - static_cast<std::int64_t>(slot->x);
-                const std::int64_t dy = y - static_cast<std::int64_t>(slot->y);
+                const auto [fw, fh] = footprint(*bt, slot->rotation);
+                const std::int64_t cx = static_cast<std::int64_t>(slot->x) +
+                                        static_cast<std::int64_t>(fw / 2u);
+                const std::int64_t cy = static_cast<std::int64_t>(slot->y) +
+                                        static_cast<std::int64_t>(fh / 2u);
+                const std::int64_t dx = x - cx;
+                const std::int64_t dy = y - cy;
                 if (dx * dx + dy * dy <= rad * rad) {
                     return true;
                 }
@@ -310,8 +315,8 @@ bool tile_in_drought(const Island& is, std::int64_t x, std::int64_t y, std::uint
 
 bool crop_dry(const Island& is, const TypeRegistry& types, std::int64_t x, std::int64_t y,
               const BuildingType& crop, std::optional<bool> drought_override) {
-    // Healthy cells of (GOG VA; HE AnnoWelt.dll file offset 0xf0dd0) per
-    // level L: bit (ly & 3) * 8 + (lx & 7) set = byte 1 = not dry (32, 29, ..., 0 dry cells).
+    // Healthy cells per soil level L (0..10): bit (ly & 3) * 8 + (lx & 7) set = not dry
+    // (32, 29, ..., 0 dry cells across each 8x4 tile block).
     static constexpr std::array<std::uint32_t, 11> kHealthy = {
         0x00000000u, 0x40000820u, 0x42104820u, 0x42124825u, 0x52926825u, 0x52966a37u,
         0xd6b66a37u, 0xd6b6fa77u, 0xdebffa77u, 0xfebffeffu, 0xffffffffu};

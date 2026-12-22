@@ -385,7 +385,7 @@ const std::unordered_map<std::string_view, std::string_view>& german_table() {
          "WERFT (Kleine Werft - Große für gr. Schiffe nötig):"},
         {"SHIPYARD (Build a Small or Large Shipyard first):",
          "WERFT (Zuerst Kleine oder Große Werft bauen):"},
-        {"Recruit Scout (50g + 2 Tools)", "Kundschafter (50g + 2 Werkz.)"},
+        {"Recruit Scout (50g + 1 Tool)", "Kundschafter (50g + 1 Werkz.)"},
         {"Recruit Guard (250g)", "Wache ausheben (250g)"},
         {"Qty:", "Menge:"},
         {"Price:", "Preis:"},

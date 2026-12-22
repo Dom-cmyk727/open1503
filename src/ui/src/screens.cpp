@@ -1948,8 +1948,8 @@ void render_kontor_panel(UiCanvas& c, UiState& st, const GameHudView& game, cons
         const bool can_train = city.has_fortress || game.free_build;
         const Rect r_scout{x, y, 272, 22};
         const std::string scout_lbl =
-            can_train ? std::string(de ? "Kundschafter (50g + 2t Wkz)"
-                                       : "Train Scout + Donkey (50g+2T)")
+            can_train ? std::string(de ? "Kundschafter (50g + 1t Wkz)"
+                                       : "Train Scout + Donkey (50g+1T)")
                       : std::string(de ? "Kundschafter [Festung]" : "Scout [Needs Fortress]");
         if (c.button(r_scout, scout_lbl, in, can_train,
                      can_train ? theme::kAccentGreen : theme::kButtonNorm)) {
@@ -1957,23 +1957,23 @@ void render_kontor_panel(UiCanvas& c, UiState& st, const GameHudView& game, cons
         }
         c.set_tooltip(r_scout, in,
                       can_train
-                          ? (de ? "Bildet einen Kundschafter samt Packesel (50g + 2t Werkzeuge) in Ihrer Festung aus."
-                                : "Train a Scout + Pack Mule (50g + 2t Tools) at your Fortress.")
+                          ? (de ? "Bildet einen Kundschafter samt Packesel (50g + 1t Werkzeug) in Ihrer Festung aus."
+                                : "Train a Scout + Pack Mule (50g + 1t Tool) at your Fortress.")
                           : (de ? "Gesperrt: Ben\xC3\xB6tigt eine Kleine Festung in dieser Siedlung (Einheiten werden in der Festung ausgebildet)."
                                 : "Locked: Requires a Small Fortress in this settlement (train units at your Fortress)."));
         const Rect r_archer{x + 280, y, 272, 22};
         const std::string archer_lbl =
-            can_train ? std::string(de ? "Bogensch\xC3\xBCtze (250g / Bogen)"
-                                       : "Train Archer (250g / Bow)")
-                      : std::string(de ? "Bogensch\xC3\xBCtze [Festung]" : "Archer [Needs Fortress]");
+            can_train ? std::string(de ? "Spie\xC3\x9Ftr\xC3\xA4ger (90g / Holz)"
+                                       : "Train Pikeman (90g / Wood)")
+                      : std::string(de ? "Spie\xC3\x9Ftr\xC3\xA4ger [Festung]" : "Pikeman [Needs Fortress]");
         if (c.button(r_archer, archer_lbl, in, can_train,
                      can_train ? theme::kAccentBlue : theme::kButtonNorm)) {
-            out.actions.push_back(ActSimCommand{sim::make_recruit_soldier_cmd({city.ref, 701u})});
+            out.actions.push_back(ActSimCommand{sim::make_recruit_soldier_cmd({city.ref, 700u})});
         }
         c.set_tooltip(r_archer, in,
                       can_train
-                          ? (de ? "Bildet einen Bogensch\xC3\xBCtzen (250g, -90g mit 1t Bogen) in Ihrer Festung aus."
-                                : "Train an Archer (250g, -90g discount with 1t Bow in stock) at your Fortress.")
+                          ? (de ? "Bildet einen Spie\xC3\x9Ftr\xC3\xA4ger (110g, 90g mit 1t Holz) in Ihrer Festung aus."
+                                : "Train a Pikeman (110g, 90g with 1t Wood in stock) at your Fortress.")
                           : (de ? "Gesperrt: Ben\xC3\xB6tigt eine Kleine Festung in dieser Siedlung."
                                 : "Locked: Requires a Small Fortress in this settlement."));
         y += 28;
@@ -2694,18 +2694,20 @@ void render_building_inspector(UiCanvas& c, UiState& st, const GameHudView& game
                 std::uint32_t req_res;
             };
             static constexpr UnitBtn kUnits[] = {
-                {717u, "Scout (50g+2T)", 0u},
-                {701u, "Archer (250g)", 0u},
-                {703u, "Swordsman (250g)", 1u},
-                {706u, "Lancer (280g)", 3u},
-                {707u, "Cavalry (350g)", 6u},
-                {704u, "Crossbow (300g)", 9u},
-                {705u, "Musketeer (400g)", 12u},
-                {716u, "Medic (200g)", 54u},
-                {708u, "Catapult (450g)", 2u},
-                {712u, "Siege Twr (500g)", 5u},
-                {710u, "Fld.Cannon (600g)", 21u},
-                {711u, "Mortar (700g)", 24u},
+                {717u, "Scout (50g+1T)", 0u},
+                {700u, "Pikeman (90g)", 0u},
+                {704u, "Swordsman (150g)", 1u},
+                {701u, "Archer (150g)", 4u},
+                {702u, "Lancer (150g)", 3u},
+                {705u, "Cavalry (200g)", 6u},
+                {709u, "Crossbow (200g)", 9u},
+                {708u, "Marksman (220g)", 12u},
+                {703u, "Musketeer (190g)", 12u},
+                {716u, "Medic (350g)", 54u},
+                {706u, "Catapult (300g)", 2u},
+                {712u, "Siege Twr (700g)", 5u},
+                {710u, "Fld.Cannon (350g)", 21u},
+                {711u, "Mortar (400g)", 24u},
             };
             for (std::size_t i = 0; i < std::size(kUnits); ++i) {
                 const int col = static_cast<int>(i % 2);
@@ -2720,7 +2722,7 @@ void render_building_inspector(UiCanvas& c, UiState& st, const GameHudView& game
                         ActSimCommand{sim::make_recruit_soldier_cmd({b.city, ub.kind})});
                 }
             }
-            y += 6 * 26 + 4;
+            y += 7 * 26 + 4;
         }
     } else if (b.is_school_or_university) {
         // H2: School / University Research Tree entry (f_05h57m45s)

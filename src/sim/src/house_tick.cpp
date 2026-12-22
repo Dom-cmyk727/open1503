@@ -440,6 +440,7 @@ void tick_city_research(const TickContext& ctx, City& city, Effects& fx) {
         pl->research.progress[rid] = kResearchDoneProgress;
         pl->research.state[rid] |= 0x03u;
         sync_research_unlocks(*pl);
+        fx.reconcile_cost_players.push_back(city.owner);
         city.active_research_id = 0;
         SimEvent ev;
         ev.kind = SimEventKind::Notice;

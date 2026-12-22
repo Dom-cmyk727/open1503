@@ -436,14 +436,19 @@ bool resource_available_on(const Island& isl, const TickContext& tc, const Build
         return false;
     }
     if (bt.cls == RuntimeClass::FurTrapper) {
-        // shortcut: sim wildlife objects (O-12, island.hpp) are not ported yet; verify buildable
-        // land now and bind to game entities once O-12 spawns wildlife.
         if (isl.terrain == nullptr || isl.terrain->height.empty()) {
             return true;
         }
-        for (const std::uint8_t h : isl.terrain->height) {
-            if (h >= kAiTerrainFlatMinHeight) {
-                return true;
+        // Fur Trapper needs woodland habitat (at least 3 huntable trees) to spawn pelts.
+        std::uint32_t trees = 0u;
+        const std::uint64_t n =
+            static_cast<std::uint64_t>(isl.tiles.width()) * static_cast<std::uint64_t>(isl.tiles.height());
+        for (std::uint64_t i = 0u; i < n; ++i) {
+            const std::uint32_t oid = isl.tiles.object(static_cast<Slot>(i));
+            if (oid != 0u && tc.types.crop_info(TypeId{oid}).is_tree) {
+                if (++trees >= 3u) {
+                    return true;
+                }
             }
         }
         return false;

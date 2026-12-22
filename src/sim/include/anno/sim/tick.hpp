@@ -508,6 +508,22 @@ struct WarShipLoss {
     PlayerId killer;
 };
 
+/// Ephemeral per-tick combat/tower mutation merged right after a serial-phase seam call.
+struct CombatEffect {
+    enum class Kind : std::uint8_t {
+        DamageFigure = 0,
+        HealFigure = 1,
+        DamageBuilding = 2,
+        DamageShip = 3,
+        StampBuilding = 4,
+    };
+    Kind kind = Kind::DamageFigure;
+    FigureId target_figure;
+    BuildingId target_building;
+    PlayerId attacker;
+    std::uint32_t amount = 0;
+};
+
 struct Effects {
     std::optional<HuntAction> hunt;
     std::optional<WhalerAction> whaler;
@@ -546,6 +562,10 @@ struct Effects {
     std::vector<FaultRecord> faults;
     /// A7: per-killer ship losses merged into the victim's Relation::credit bits 11..15.
     std::vector<WarShipLoss> war_ship_losses;
+    /// Land/siege/tower combat damage, healing, building destruction, and tower fire stamps.
+    std::vector<CombatEffect> combat_effects;
+    /// Players whose owned cities must reconcile civil/military upkeep totals after research unlocks.
+    std::vector<PlayerId> reconcile_cost_players;
     /// Diagnostic (TransportStats::forestry.raw_lost_88, never state): the cargo of harvest workers
     /// that the shared end path ended before their delivery (MAP-ECON-1-CLOSE-1).
     std::uint64_t harvest_lost_88 = 0;

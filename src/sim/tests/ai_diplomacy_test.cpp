@@ -357,7 +357,8 @@ TEST_CASE("AI profiles E.1: contrasting profiles diverge on the same seed") {
                 for (const auto& list : copt->index.lists) {
                     for (const auto& b : list.slots) {
                         if (b.has_value() &&
-                            (b->type.v == 2246u || b->type.v == 2230u || b->type.v == 2220u)) {
+                            (b->type.v == 2246u || b->type.v == 2230u || b->type.v == 2229u ||
+                             b->type.v == 2220u)) {
                             ++out.towers_120;
                         }
                     }

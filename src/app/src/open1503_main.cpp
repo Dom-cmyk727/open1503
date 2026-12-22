@@ -4955,6 +4955,15 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
         anno::sim::TileXY forest_end{0, 0};
         anno::sim::TileXY house_tile{0, 0};
         anno::sim::TileXY forester_tile{0, 0};
+        anno::sim::TileXY fortress_tile{0, 0};
+        anno::sim::TileXY palace_tile{0, 0};
+        anno::sim::TileXY battle_tile{0, 0};
+        std::optional<anno::sim::BuildingId> fortress_id;
+        std::optional<anno::sim::BuildingId> palace_id;
+        std::optional<anno::sim::FigureId> inspect_soldier;
+        bool saw_shoot_anim = false;
+        bool saw_die_anim = false;
+        std::size_t combat_vfx_seen = 0;
         std::string pending_shot;
         std::vector<std::string> logs;
         std::vector<std::string> failures;
@@ -11246,10 +11255,10 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
 
             if (smoke.wait_frames > 0) {
                 --smoke.wait_frames;
-            } else if (rot_pending != 0 && smoke.total_frames <= 2400) {
+            } else if (rot_pending != 0 && smoke.total_frames <= 4800) {
                 // Wait for a deferred rotation (request_rotate) before checking cam_rot.
-            } else if (smoke.total_frames > 2400) {
-                smoke.check(false, "timeout exceeded (2400 frames)");
+            } else if (smoke.total_frames > 4800) {
+                smoke.check(false, "timeout exceeded (4800 frames)");
                 running = false;
             } else {
                 switch (smoke.phase) {
@@ -12215,6 +12224,415 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                 }
                 case 4096: {
                     smoke.pending_shot = "live_08_native_village_z0.png";
+                    smoke.wait_frames = 2;
+                    smoke.phase = 40961;
+                    break;
+                }
+                case 40961: { // Place real Fortress (2220), Cannon Tower (2229), Palace (1380), and stage live battle
+                    if (auto* wptr = driver.world_mut()) {
+                        const auto lp = driver.local_player();
+                        anno::sim::sandbox_grant_resources(*wptr, lp, 10000000, 5000u, true);
+                        auto place_near = [&](std::uint32_t tid, anno::sim::TileXY center,
+                                              int max_r) -> std::optional<anno::sim::TileXY> {
+                            for (int r = 3; r <= max_r; ++r) {
+                                for (int dy = -r; dy <= r; ++dy) {
+                                    for (int dx = -r; dx <= r; ++dx) {
+                                        if (std::abs(dx) != r && std::abs(dy) != r) {
+                                            continue;
+                                        }
+                                        const anno::sim::TileXY pt{center.x + dx, center.y + dy};
+                                        for (std::uint8_t rot = 0u; rot < 4u; ++rot) {
+                                            const auto bp = driver.evaluate_build_preview(
+                                                anno::sim::TypeId{tid}, pt, pt, rot);
+                                            if (bp.city && bp.valid_count > 0 &&
+                                                bp.verdict == anno::sim::Reject::None &&
+                                                !bp.records.empty()) {
+                                                anno::sim::BuildCmd bc;
+                                                bc.city = *bp.city;
+                                                bc.placements.push_back(bp.records[0]);
+                                                if (wptr->apply(anno::sim::Command{lp, bc}).ok()) {
+                                                    return pt;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            return std::nullopt;
+                        };
+                        const auto mkt_pt = place_near(1301u, smoke.kontor_tile, 22);
+                        const anno::sim::TileXY hub = mkt_pt.value_or(smoke.kontor_tile);
+                        if (const auto fp = place_near(2220u, hub, 34)) {
+                            smoke.fortress_tile = *fp;
+                            smoke.fortress_id = driver.building_at_tile(*fp);
+                        }
+                        if (const auto pp = place_near(1380u, hub, 34)) {
+                            smoke.palace_tile = *pp;
+                            smoke.palace_id = driver.building_at_tile(*pp);
+                        }
+                        const auto tower_pt = place_near(2229u, hub, 34);
+                        // Pick & clear an open flat 12x10 grass battleground right beside the Cannon Tower
+                        // so every land unit archetype, siege engine, arrow/cannonball VFX, and death
+                        // animation renders cleanly with zero forest/building occlusion.
+                        smoke.battle_tile = tower_pt.value_or(
+                            smoke.fortress_id ? smoke.fortress_tile : hub);
+                        if (auto cref_opt = driver.first_own_city();
+                            cref_opt && cref_opt->island.v < wptr->islands().size() &&
+                            wptr->islands()[cref_opt->island.v].has_value()) {
+                            auto& isl_mut = const_cast<anno::sim::Island&>(
+                                *wptr->islands()[cref_opt->island.v]);
+                            anno::sim::TileXY best_bc = smoke.battle_tile;
+                            int best_score = -1;
+                            const auto ir = isl_mut.rect();
+                            for (int cy = smoke.battle_tile.y - 12; cy <= smoke.battle_tile.y + 12;
+                                 ++cy) {
+                                for (int cx = smoke.battle_tile.x - 12;
+                                     cx <= smoke.battle_tile.x + 12; ++cx) {
+                                    if (cx < ir.x0 + 6 || cy < ir.y0 + 6 ||
+                                        cx + 6 >= ir.x0 + static_cast<int>(ir.w) ||
+                                        cy + 6 >= ir.y0 + static_cast<int>(ir.h)) {
+                                        continue;
+                                    }
+                                    int clear_n = 0;
+                                    bool ok_arena = true;
+                                    for (int dy = -3; dy <= 3 && ok_arena; ++dy) {
+                                        for (int dx = -4; dx <= 4 && ok_arena; ++dx) {
+                                            const auto ti = isl_mut.tile_index(cx + dx, cy + dy);
+                                            if (ti == anno::sim::kNoSlot ||
+                                                !isl_mut.terrain ||
+                                                ti >= isl_mut.terrain->height.size() ||
+                                                isl_mut.terrain->height[ti] < 48u ||
+                                                isl_mut.tiles.walk_code(ti) > 4u) {
+                                                ok_arena = false;
+                                                break;
+                                            }
+                                            const std::uint32_t oid = isl_mut.tiles.object(ti);
+                                            if (oid == 0u) {
+                                                ++clear_n;
+                                            } else if (oid >= 500u &&
+                                                       !(oid >= 700u && oid <= 760u)) {
+                                                ok_arena = false; // avoid buildings
+                                            }
+                                        }
+                                    }
+                                    if (ok_arena && clear_n > best_score) {
+                                        best_score = clear_n;
+                                        best_bc = {cx, cy};
+                                    }
+                                }
+                            }
+                            smoke.battle_tile = best_bc;
+                            for (int dy = -4; dy <= 5; ++dy) {
+                                for (int dx = -6; dx <= 5; ++dx) {
+                                    const auto ti = isl_mut.tile_index(best_bc.x + dx, best_bc.y + dy);
+                                    if (ti != anno::sim::kNoSlot) {
+                                        const std::uint32_t oid = isl_mut.tiles.object(ti);
+                                        if (oid != 0u && (oid < 500u || (oid >= 700u && oid <= 760u))) {
+                                            isl_mut.tiles.set_object(ti, 0u);
+                                            isl_mut.tiles.set_walk_code(ti, 2u);
+                                        }
+                                    }
+                                }
+                            }
+                            (void)place_near(2229u, best_bc, 8);
+                        }
+                        (void)driver.rebuild_scene();
+                        center_camera_on_tile(smoke.fortress_tile.x, smoke.fortress_tile.y);
+                        zoom_target = kZoomNativeTileW;
+                        zoom_now = kZoomNativeTileW;
+                        zoom_group = 0u;
+                        zoom_scale = 1.0;
+                        selected_ship.reset();
+                        selected_units.clear();
+                        selected_building = smoke.fortress_id;
+                        he_hud.sel_state.fortress_page = 0;
+                        he_hud.mark_dirty();
+                        smoke.check(smoke.fortress_id.has_value(),
+                                    "Placed live Fortress (2220) for GPU/SDL 3-page UI audit");
+                        smoke.check(smoke.palace_id.has_value(),
+                                    "Placed live Aristocrat Palace (1380) for separation audit");
+                    }
+                    smoke.wait_frames = 10;
+                    smoke.phase = 40962;
+                    break;
+                }
+                case 40962: { // Verify Fortress Page 1 & capture GPU/SDL screenshot
+                    smoke.check(game_hud.selected_building.has_value() &&
+                                    game_hud.selected_building->is_castle,
+                                "Fortress (2220) opens Fortress recruitment panel (Page 1/3)");
+                    smoke.pending_shot = "live_10_fortress_page1.png";
+                    smoke.wait_frames = 2;
+                    smoke.phase = 40963;
+                    break;
+                }
+                case 40963: { // Click Next Page button -> Page 2/3
+                    const auto [nx, ny] = ref_to_win(980.0, 542.0);
+                    push_click(SDL_BUTTON_LEFT, nx, ny);
+                    smoke.wait_frames = 6;
+                    smoke.phase = 40964;
+                    break;
+                }
+                case 40964: { // Verify Fortress Page 2 & capture
+                    smoke.check(he_hud.sel_state.fortress_page == 1,
+                                "Live HUD click switched Fortress panel to Page 2/3");
+                    smoke.pending_shot = "live_11_fortress_page2.png";
+                    smoke.wait_frames = 2;
+                    smoke.phase = 40965;
+                    break;
+                }
+                case 40965: { // Click Next Page button -> Page 3/3
+                    const auto [nx, ny] = ref_to_win(980.0, 542.0);
+                    push_click(SDL_BUTTON_LEFT, nx, ny);
+                    smoke.wait_frames = 6;
+                    smoke.phase = 40966;
+                    break;
+                }
+                case 40966: { // Verify Fortress Page 3, recruit Field Cannon (710), capture Page 3
+                    smoke.check(he_hud.sel_state.fortress_page == 2,
+                                "Live HUD click switched Fortress panel to Page 3/3");
+                    smoke.pending_shot = "live_12_fortress_page3.png";
+                    smoke.wait_frames = 2;
+                    smoke.phase = 40967;
+                    break;
+                }
+                case 40967: { // Select Aristocrat Palace (1380) & verify NO Fortress recruitment UI
+                    selected_building = smoke.palace_id;
+                    center_camera_on_tile(smoke.palace_tile.x, smoke.palace_tile.y);
+                    he_hud.mark_dirty();
+                    smoke.wait_frames = 6;
+                    smoke.phase = 40968;
+                    break;
+                }
+                case 40968: {
+                    smoke.check(game_hud.selected_building.has_value() &&
+                                    !game_hud.selected_building->is_castle,
+                                "Aristocrat Palace (1380) does NOT open Fortress recruitment panel");
+                    smoke.pending_shot = "live_13_palace_no_recruit.png";
+                    smoke.wait_frames = 2;
+                    smoke.phase = 40969;
+                    break;
+                }
+                case 40969: { // Stage live multi-unit land battle (all HE classes + Cannon Tower + War)
+                    if (auto* wptr = driver.world_mut(); wptr != nullptr && driver.first_own_city()) {
+                        const auto lp = driver.local_player();
+                        const auto cref = *driver.first_own_city();
+                        // Pick any hostile player that already owns a city (prefer AI, fall back to Native tribe)
+                        anno::sim::PlayerId enemy_pid{2u};
+                        std::optional<anno::sim::CityRef> ecity;
+                        for (int pass = 0; pass < 2 && !ecity; ++pass) {
+                            for (const auto& oi : wptr->islands()) {
+                                if (!oi) continue;
+                                for (const auto& oc : oi->cities) {
+                                    if (!oc || oc->owner == lp) continue;
+                                    const auto* epl = wptr->players().find(oc->owner);
+                                    if (epl == nullptr || epl->state != anno::sim::PlayerState::Alive) {
+                                        continue;
+                                    }
+                                    if (pass == 0 && epl->kind != 12u) continue;
+                                    enemy_pid = oc->owner;
+                                    ecity = anno::sim::CityRef{oi->index, oc->number};
+                                    break;
+                                }
+                                if (ecity) break;
+                            }
+                        }
+                        (void)wptr->apply(anno::sim::Command{
+                            lp, anno::sim::make_diplomacy_cmd(
+                                    {enemy_pid, anno::sim::DiplomacyKind::DeclareWar, 0u})});
+                        // Recruit a full mixed company of P1 HE land units at Fortress!
+                        for (const std::uint32_t k :
+                             {700u, 701u, 702u, 703u, 704u, 705u, 706u, 708u, 709u, 710u, 711u,
+                              712u, 716u, 717u}) {
+                            (void)wptr->apply(anno::sim::Command{
+                                lp, anno::sim::make_recruit_soldier_cmd(
+                                        {cref, k, smoke.fortress_id.value_or(anno::sim::BuildingId{})})});
+                        }
+                        // Arrange friendly & hostile forces cleanly spaced across the open meadow!
+                        const anno::sim::TileXY bc = smoke.battle_tile;
+                        const std::array<anno::sim::TileXY, 14> p1_slots = {{
+                            {bc.x - 1, bc.y - 2}, // Pikeman (melee front)
+                            {bc.x - 3, bc.y - 3}, // Archer (ranged back)
+                            {bc.x - 1, bc.y + 0}, // Lancer (melee front)
+                            {bc.x - 1, bc.y + 2}, // Musketeer (inspect_soldier, clear spot)
+                            {bc.x - 1, bc.y - 1}, // Swordsman (melee front)
+                            {bc.x - 1, bc.y + 1}, // Cavalry (melee front)
+                            {bc.x - 5, bc.y - 3}, // Catapult (3t apart from Cannon)
+                            {bc.x - 3, bc.y - 1}, // Marksman (ranged)
+                            {bc.x - 3, bc.y + 1}, // Crossbow (ranged)
+                            {bc.x - 5, bc.y + 0}, // Field Cannon (clear rear slot)
+                            {bc.x - 5, bc.y + 3}, // Mortar (3t apart from Cannon)
+                            {bc.x - 2, bc.y + 4}, // Siege Tower (clear south flank)
+                            {bc.x - 3, bc.y + 3}, // Medic
+                            {bc.x - 4, bc.y + 4}, // Scout + Mule
+                        }};
+                        int p1_idx = 0;
+                        for (auto& sl :
+                             const_cast<std::vector<std::optional<anno::sim::Figure>>&>(
+                                 wptr->figures().list.slots)) {
+                            if (!sl || sl->expiry_stamp || sl->nav || sl->parent.valid() ||
+                                sl->owner != lp || (sl->job != 0x3Bu && sl->job != 0x3Cu)) {
+                                continue;
+                            }
+                            if (sl->kind == 703u || !smoke.inspect_soldier.has_value()) {
+                                smoke.inspect_soldier = sl->id;
+                            }
+                            const auto pt =
+                                p1_slots[static_cast<std::size_t>(p1_idx) % p1_slots.size()];
+                            sl->pos = {pt.x * 256 + 128, pt.y * 256 + 128};
+                            sl->dir16 = 8u; // face east toward enemy line
+                            sl->transport.wait = 0xFFFF0000u;
+                            if (sl->kind == 703u) {
+                                sl->hp = 920u; // pre-wound so HP bar is clearly visible
+                            }
+                            ++p1_idx;
+                        }
+                        const std::array<anno::sim::TileXY, 8> p2_slots = {{
+                            {bc.x + 1, bc.y - 2}, {bc.x + 1, bc.y + 2},
+                            {bc.x + 2, bc.y - 1}, {bc.x + 2, bc.y + 1},
+                            {bc.x + 3, bc.y - 2}, {bc.x + 3, bc.y + 2},
+                            {bc.x + 3, bc.y + 0}, {bc.x + 2, bc.y - 3},
+                        }};
+                        if (ecity) {
+                            anno::sim::sandbox_grant_resources(*wptr, enemy_pid, 1000000, 500u, true);
+                            for (const std::uint32_t ek :
+                                 {700u, 704u, 701u, 705u, 704u, 709u, 701u, 704u}) {
+                                (void)wptr->apply(anno::sim::Command{
+                                    enemy_pid, anno::sim::make_recruit_soldier_cmd({*ecity, ek})});
+                            }
+                            int ei = 0;
+                            for (auto& sl :
+                                 const_cast<std::vector<std::optional<anno::sim::Figure>>&>(
+                                     wptr->figures().list.slots)) {
+                                if (!sl || sl->expiry_stamp || sl->nav || sl->parent.valid() ||
+                                    sl->owner != enemy_pid ||
+                                    (sl->job != 0x3Bu && sl->job != 0x3Cu)) {
+                                    continue;
+                                }
+                                const auto pt =
+                                    p2_slots[static_cast<std::size_t>(ei) % p2_slots.size()];
+                                sl->pos = {pt.x * 256 + 128, pt.y * 256 + 128};
+                                sl->dir16 = 0u; // face west toward friendly line
+                                sl->transport.wait = 0xFFFF0000u;
+                                // Pre-wound first 2 frontline enemies so FigureAction::Die triggers cleanly!
+                                if (ei < 2) {
+                                    sl->hp = 60u;
+                                }
+                                ++ei;
+                            }
+                        }
+                        selected_building.reset();
+                        selected_units.clear();
+                        center_camera_on_tile(bc.x, bc.y);
+                        // Step combat in small bursts while feeding combat_vfx with the sim clock!
+                        std::uint64_t last_vfx_tick = 0u;
+                        for (int burst = 0; burst < 36; ++burst) {
+                            (void)wptr->advance(100u);
+                            std::vector<anno::sim::CombatVfxEvent> b_vfx;
+                            for (const auto& sev : wptr->drain_events()) {
+                                if (sev.kind == anno::sim::SimEventKind::CombatVfx &&
+                                    sev.combat_vfx.has_value()) {
+                                    b_vfx.push_back(*sev.combat_vfx);
+                                }
+                            }
+                            smoke.combat_vfx_seen += b_vfx.size();
+                            if (!b_vfx.empty()) {
+                                last_vfx_tick = wptr->clock().tick();
+                                figures.push_combat_vfx(b_vfx, last_vfx_tick * 2u);
+                            }
+                            for (const auto& sn : driver.figure_snapshots()) {
+                                if (sn.job == 0x3Bu || sn.job == 0x3Cu) {
+                                    if (sn.action == anno::app::FigureAction::Shoot) {
+                                        smoke.saw_shoot_anim = true;
+                                    } else if (sn.action == anno::app::FigureAction::Die) {
+                                        smoke.saw_die_anim = true;
+                                    }
+                                }
+                            }
+                            if (smoke.saw_shoot_anim && smoke.saw_die_anim &&
+                                smoke.combat_vfx_seen > 0u &&
+                                wptr->clock().tick() <= last_vfx_tick + 200u) {
+                                break;
+                            }
+                        }
+                        // Step 650 more ticks (1300 ms) so fallen soldiers complete their 0x11 collapse
+                        // onto the grass while surviving units keep firing fresh CombatVfx!
+                        for (int settle = 0; settle < 6; ++settle) {
+                            (void)wptr->advance(100u);
+                            std::vector<anno::sim::CombatVfxEvent> s_vfx;
+                            for (const auto& sev : wptr->drain_events()) {
+                                if (sev.kind == anno::sim::SimEventKind::CombatVfx &&
+                                    sev.combat_vfx.has_value()) {
+                                    s_vfx.push_back(*sev.combat_vfx);
+                                }
+                            }
+                            if (!s_vfx.empty()) {
+                                smoke.combat_vfx_seen += s_vfx.size();
+                                figures.push_combat_vfx(s_vfx, wptr->clock().tick() * 2u);
+                            }
+                        }
+                        (void)wptr->advance(110u);
+                        std::vector<anno::sim::CombatVfxEvent> tail_vfx;
+                        for (const auto& sev : wptr->drain_events()) {
+                            if (sev.kind == anno::sim::SimEventKind::CombatVfx &&
+                                sev.combat_vfx.has_value()) {
+                                tail_vfx.push_back(*sev.combat_vfx);
+                            }
+                        }
+                        if (!tail_vfx.empty()) {
+                            smoke.combat_vfx_seen += tail_vfx.size();
+                            figures.push_combat_vfx(tail_vfx, wptr->clock().tick() * 2u);
+                        }
+                        he_hud.mark_dirty();
+                    }
+                    smoke.wait_frames = 10;
+                    smoke.phase = 40970;
+                    break;
+                }
+                case 40970: { // Capture Zoom-0 live land combat frame (Shoot + Die + VFX + HP bars!)
+                    int active_corpses = 0;
+                    std::uint32_t max_die_ms = 0u;
+                    for (const auto& sn : driver.figure_snapshots()) {
+                        if (sn.action == anno::app::FigureAction::Die) {
+                            ++active_corpses;
+                            max_die_ms = std::max(max_die_ms, sn.die_elapsed_ms);
+                        }
+                    }
+                    std::fprintf(stderr, "[live-smoke] active Die corpses=%d max_die_ms=%u\n",
+                                 active_corpses, max_die_ms);
+                    smoke.check(smoke.saw_shoot_anim,
+                                "Live land battle triggered FigureAction::Shoot (0x0C) animation");
+                    smoke.check(smoke.saw_die_anim,
+                                "Live land battle triggered FigureAction::Die (0x11) death animation");
+                    smoke.check(smoke.combat_vfx_seen > 0u,
+                                "Live land battle emitted CombatVfx projectiles (count=" +
+                                    std::to_string(smoke.combat_vfx_seen) + ")");
+                    smoke.pending_shot = "live_14_land_combat_zoom0.png";
+                    smoke.wait_frames = 2;
+                    smoke.phase = 40971;
+                    break;
+                }
+                case 40971: { // Select a live combat soldier, center on it & capture right-side HE unit HUD panel
+                    if (smoke.inspect_soldier) {
+                        selected_units = {*smoke.inspect_soldier};
+                        if (const auto* wptr = driver.world()) {
+                            if (const auto it = wptr->figures().by_id.find(*smoke.inspect_soldier);
+                                it != wptr->figures().by_id.end() &&
+                                wptr->figures().list.slots[it->second].has_value()) {
+                                const auto& sf = *wptr->figures().list.slots[it->second];
+                                center_camera_on_tile(sf.pos.x / 256, sf.pos.y / 256);
+                            }
+                        }
+                        he_hud.mark_dirty();
+                    }
+                    smoke.wait_frames = 2;
+                    smoke.phase = 40972;
+                    break;
+                }
+                case 40972: {
+                    smoke.check(game_hud.selected_unit.has_value() &&
+                                    game_hud.selected_unit->max_hp >= 350u,
+                                "Selected combat soldier HUD shows real HE max_hp & unit icon");
+                    smoke.pending_shot = "live_15_soldier_selected_hud.png";
                     smoke.wait_frames = 2;
                     smoke.phase = 4097;
                     break;

@@ -790,7 +790,7 @@ std::vector<StatusIconView> collect_status_icons(const sim::World& world, sim::P
                                 } else if (wr.status == sim::WhalerStatus::NoWater) {
                                     icon = StatusIcon::MissingInput;
                                 }
-                            } else if (t->cls == sim::RuntimeClass::Cannonworks) {
+                            } else if (sim::is_siege_works_building(*t)) {
                                 const auto cr = world.extension_rules().siege_arsenal.report(
                                     b->id, world.clock().tick(), active);
                                 if (!active) {

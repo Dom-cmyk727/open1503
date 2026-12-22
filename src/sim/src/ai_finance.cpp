@@ -692,9 +692,9 @@ void run_ai_debt(const TickContext& tc, const SerialWorld& sw, const Player& pl,
                             continue;
                         }
                         const std::uint32_t tid = slot->type.v;
-                        const bool mil = (tid == kTypeWatchtower || tid == kTypeCannonTower ||
-                                          tid == kTypeSmallFortress || tid == kTypeMedFortress ||
-                                          tid == kTypeWeaponSmithSmall);
+                        const bool mil = (tid == kTypeWatchtower || tid == kTypeGuardTower ||
+                                          tid == kTypeCannonTower || tid == kTypeSmallFortress ||
+                                          tid == kTypeMedFortress || tid == kTypeWeaponSmithSmall);
                         if (!mil) {
                             continue;
                         }

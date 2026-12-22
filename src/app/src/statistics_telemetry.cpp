@@ -720,7 +720,7 @@ build_statistics_hud(const sim::World& w, sim::PlayerId player, const Statistics
                     }
                     add_bldg(!paused && !no_water && !full, paused, no_water, false, full, eff_pct,
                              live_tpm, og);
-                } else if (enhanced && bt->cls == sim::RuntimeClass::Cannonworks) {
+                } else if (enhanced && sim::is_siege_works_building(*bt)) {
                     const auto* inert = std::get_if<sim::Inert>(&sl->payload);
                     const bool active = inert == nullptr || inert->financial_active.value_or(true);
                     const auto cr =

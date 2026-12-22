@@ -180,6 +180,55 @@ void blit_tex(assets::Rgba& canvas, UiTexCache& cache, const char* file, int tid
     }
 }
 
+void blit_tex_scaled(assets::Rgba& canvas, UiTexCache& cache, const char* file, int tid, int x,
+                     int y, int tw, int th, bool dimmed) {
+    const assets::Rgba* sp = cache.decode(file, tid);
+    if (sp == nullptr || sp->width == 0u || sp->height == 0u || tw <= 0 || th <= 0) {
+        return;
+    }
+    const int sw = static_cast<int>(sp->width);
+    const int sh = static_cast<int>(sp->height);
+    const int cw = static_cast<int>(canvas.width);
+    const int ch = static_cast<int>(canvas.height);
+    for (int dy = 0; dy < th; ++dy) {
+        const int py = y + dy;
+        if (py < 0 || py >= ch) {
+            continue;
+        }
+        const int sy = (dy * sh) / th;
+        for (int dx = 0; dx < tw; ++dx) {
+            const int px = x + dx;
+            if (px < 0 || px >= cw) {
+                continue;
+            }
+            const int sx = (dx * sw) / tw;
+            const std::size_t si =
+                (static_cast<std::size_t>(sy) * sp->width + static_cast<std::size_t>(sx)) * 4u;
+            const std::uint8_t sa = sp->pixels[si + 3];
+            if (sa == 0u) {
+                continue;
+            }
+            int sr = sp->pixels[si];
+            int sg = sp->pixels[si + 1];
+            int sb = sp->pixels[si + 2];
+            if (dimmed) {
+                const int lum = (sr * 77 + sg * 150 + sb * 29) >> 8;
+                sr = (sr + lum * 2) / 5;
+                sg = (sg + lum * 2) / 5;
+                sb = (sb + lum * 2) / 5;
+            }
+            const std::size_t di =
+                (static_cast<std::size_t>(py) * canvas.width + static_cast<std::size_t>(px)) * 4u;
+            const int a = sa;
+            const int inv = 255 - a;
+            canvas.pixels[di + 0] = static_cast<std::uint8_t>((sr * a + canvas.pixels[di + 0] * inv) / 255);
+            canvas.pixels[di + 1] = static_cast<std::uint8_t>((sg * a + canvas.pixels[di + 1] * inv) / 255);
+            canvas.pixels[di + 2] = static_cast<std::uint8_t>((sb * a + canvas.pixels[di + 2] * inv) / 255);
+            canvas.pixels[di + 3] = 255u;
+        }
+    }
+}
+
 void blit_tex_dimmed(assets::Rgba& canvas, UiTexCache& cache, const char* file, int tid, int x,
                      int y) {
     const assets::Rgba* sp = cache.decode(file, tid);
@@ -360,17 +409,22 @@ std::optional<int> infra_icon_tex_id(sim::GoodsId g) {
 std::optional<int> unit_icon_tex_id(std::uint32_t fig_kind) {
     // Authentic WARENICONS_SOLDAT (803..824) mapping from fenster.inc
     switch (fig_kind) {
-    case 702u: return kTexUnitIconBase + 0;  // 803 Pikeman
-    case 703u: return kTexUnitIconBase + 1;  // 804 Swordsman
+    case 700u: return kTexUnitIconBase + 0;  // 803 Pikeman
+    case 704u: return kTexUnitIconBase + 1;  // 804 Swordsman
     case 701u: return kTexUnitIconBase + 2;  // 805 Archer
-    case 706u: return kTexUnitIconBase + 3;  // 806 Lancer
-    case 707u: return kTexUnitIconBase + 4;  // 807 Cavalry
-    case 704u: return kTexUnitIconBase + 5;  // 808 Crossbowman
-    case 705u: return kTexUnitIconBase + 7;  // 810 Musketeer
+    case 702u: return kTexUnitIconBase + 3;  // 806 Lancer
+    case 705u: return kTexUnitIconBase + 4;  // 807 Cavalry
+    case 709u: return kTexUnitIconBase + 5;  // 808 Crossbowman
+    case 708u: return kTexUnitIconBase + 6;  // 809 Marksman
+    case 703u: return kTexUnitIconBase + 7;  // 810 Musketeer
     case 717u: return kTexUnitIconBase + 8;  // 811 Scout (ERKUNDER)
     case 713u: return kTexUnitIconBase + 9;  // 812 Crew
     case 716u: return kTexUnitIconBase + 10; // 813 Medic
     case 718u: return kTexUnitIconBase + 11; // 814 Pack Mule (ESEL)
+    case 706u: return kTexUnitIconBase + 12; // 815 Catapult
+    case 710u: return kTexUnitIconBase + 14; // 817 Field Cannon
+    case 711u: return kTexUnitIconBase + 16; // 819 Mortar
+    case 712u: return kTexUnitIconBase + 18; // 821 Siege Tower
     default: return kTexUnitIconBase + 8;
     }
 }
@@ -917,8 +971,7 @@ void draw_unit_panel(assets::Rgba& canvas, int dx, UiTexCache& cache,
     draw_help_tab_selected(canvas, cache, dx);
     blit_tex(canvas, cache, kFenster, kTexMainUntergrund, 779 + dx, 244);
     blit_tex(canvas, cache, kFenster, kTexPlankeGross, 783 + dx, 252);
-    blit_tex(canvas, cache, kFenster, kTexShipEmblem, 980 + dx, 249);
-    draw_ui_text_rgba(canvas, cache, u.name, 788 + dx, 261, true, 192, kWhite);
+    draw_ui_text_rgba(canvas, cache, u.name, 788 + dx, 261, true, 226, kWhite);
 
     if (!u.is_own) {
         // Foreign land unit privacy: show only unit icon, health bar, and faction owner.
@@ -969,11 +1022,11 @@ void draw_unit_panel(assets::Rgba& canvas, int dx, UiTexCache& cache,
         draw_ui_text_rgba(canvas, cache,
                           (ui::is_german() ? "Gesundheit: " : "Health: ") + std::to_string(u.hp) +
                               " / " + std::to_string(u.max_hp),
-                          806 + dx, 368, true, 206, kWhite);
-        fill_rect_rgba(canvas, 816 + dx, 386, 184, 8, 28, 22, 16, 235);
+                          806 + dx, 364, true, 206, kWhite);
+        fill_rect_rgba(canvas, 816 + dx, 388, 184, 8, 28, 22, 16, 235);
         const int fw = (hp_pct * 182 + 50) / 100;
         if (fw > 0) {
-            fill_rect_rgba(canvas, 817 + dx, 387, fw, 6,
+            fill_rect_rgba(canvas, 817 + dx, 389, fw, 6,
                            hp_pct > 50 ? 68 : 220, hp_pct > 25 ? 204 : 68, 56, 255);
         }
         blit_tex(canvas, cache, kFenster, kTexShipSep, 828 + dx, 404);
@@ -1437,37 +1490,52 @@ struct FortressUnitSpec {
     std::uint32_t req_res;
 };
 
-constexpr std::array<FortressUnitSpec, 13> kFortressUnits{{
-    {717u, "Scout+Esel", "Kundsch.", "50g+2T",
-     "Scout + Donkey (50g + 2t Tools): prospect hills & build Market Houses",
-     "Kundschafter + Esel (50g + 2t Wkz): Berge erkunden & Markth\xC3\xA4user bauen", 0u},
-    {701u, "Archer", "Bogensch.", "250g",
-     "Archer (250g, -90g with 1t Bow in city storage)",
-     "Bogensch\xC3\xBCtze (250g, -90g mit 1t Bogen im Lager)", 0u},
-    {702u, "Pikeman", "Pikenier", "200g",
-     "Pikeman (200g, -60g with 1t Lance in city storage)",
-     "Pikenier (200g, -60g mit 1t Lanze im Lager)", 0u},
-    {703u, "Swordsman", "Schwertk.", "250g",
-     "Swordsman (250g, -80g w/ Sword; +25 HP w/ Armor)",
-     "Schwertk\xC3\xA4mpfer (250g, -80g mit Schwert; +25 LP mit R\xC3\xBCstung)", 1u},
-    {706u, "Lancer", "Lanzentr.", "280g",
-     "Lancer (280g, -80g w/ Lance)", "Lanzentr\xC3\xA4ger (280g, -80g mit Lanze)", 3u},
-    {707u, "Cavalry", "Kavallerie", "350g",
-     "Cavalry (350g, -100g w/ Axe)", "Kavallerie (350g, -100g mit Axt)", 6u},
-    {704u, "Crossbow", "Armbrust", "300g",
-     "Crossbowman (300g, -90g w/ Crossbow)", "Armbrustsch\xC3\xBCtze (300g, -90g mit Armbrust)", 9u},
-    {705u, "Musketeer", "Musketier", "400g",
-     "Musketeer (400g, -120g w/ Musket)", "Musketier (400g, -120g mit Muskete)", 12u},
-    {716u, "Medic", "Medikus", "200g",
-     "Medic (200g, -80g w/ Herbs)", "Medikus (200g, -80g mit Heilkr\xC3\xA4utern)", 54u},
-    {708u, "Catapult", "Katapult", "450g",
-     "Catapult (450g, -200g w/ Siege stock)", "Katapult (450g, -200g aus Arsenal)", 2u},
-    {712u, "Siege Twr", "Belag.Trm", "500g",
-     "Siege Tower (500g, -220g w/ Siege stock)", "Belagerungsturm (500g, -220g aus Arsenal)", 5u},
-    {710u, "Fld.Cannon", "Feldkan.", "600g",
-     "Field Cannon (600g, -250g w/ Siege stock)", "Feldkanone (600g, -250g aus Arsenal)", 21u},
-    {711u, "Mortar", "M\xC3\xB6rser", "700g",
-     "Mortar (700g, -300g w/ Siege stock)", "M\xC3\xB6rser (700g, -300g aus Arsenal)", 24u},
+constexpr std::array<FortressUnitSpec, 15> kFortressUnits{{
+    {717u, "Scout", "Kundsch", "50g+1T",
+     "Scout + Mule (50g + 1t Tool): prospect hills & build Market Houses",
+     "Kundschafter + Esel (50g + 1t Wkz): Berge erkunden & Markth\xC3\xA4user bauen", 0u},
+    {700u, "Pikeman", "Spie\xC3\x9F" "er", "90g",
+     "Pikeman (110g, 90g w/ 1t Wood): anti-cavalry starter unit",
+     "Spie\xC3\x9Ftr\xC3\xA4ger (110g, 90g mit 1t Holz): stark gegen Kavallerie", 0u},
+    {701u, "Archer", "Bogen", "150g",
+     "Archer (240g, 150g w/ 1t Bow): long-range bowman",
+     "Bogensch\xC3\xBCtze (240g, 150g mit 1t Bogen): Fernk\xC3\xA4mpfer", 4u},
+    {704u, "Sword", "Schwert", "150g",
+     "Swordsman (230g, 150g w/ 1t Sword): durable melee infantry",
+     "Schwertk\xC3\xA4mpfer (230g, 150g mit 1t Schwert): Nahk\xC3\xA4mpfer", 1u},
+    {702u, "Lancer", "Lanze", "150g",
+     "Lancer (230g, 150g w/ 1t Lance): heavy anti-cavalry pike infantry",
+     "Lanzenknecht (230g, 150g mit 1t Lanze): schwerer Reiterabwehr-K\xC3\xA4mpfer", 3u},
+    {705u, "Cavalry", "Reiter", "200g",
+     "Cavalry (300g, 200g w/ 1t Axe): fast shock horsemen",
+     "Kavallerie (300g, 200g mit 1t Axt): schnelle Reiter", 6u},
+    {709u, "Crossb.", "Armbr.", "200g",
+     "Crossbowman (290g, 200g w/ 1t Crossbow): heavy ranged bolt troop",
+     "Armbrustsch\xC3\xBCtze (290g, 200g mit 1t Armbrust)", 9u},
+    {708u, "Marks.", "Sch\xC3\xBCtze", "220g",
+     "Marksman (340g, 220g w/ 1t Musket): high-impact gunpowder rifleman",
+     "Musketensch\xC3\xBCtze (340g, 220g mit 1t Muskete)", 12u},
+    {703u, "Musket.", "Musket.", "190g",
+     "Musketeer (310g, 190g w/ 1t Musket): elite heavy melee specialist",
+     "Musketier (310g, 190g mit 1t Muskete): schwerer Elite-Nahk\xC3\xA4mpfer", 12u},
+    {713u, "Crew", "Bedien.", "100g",
+     "Artillery Crew (100g): operates siege engines",
+     "Bedienung (100g): bedient Belagerungsger\xC3\xA4t", 0u},
+    {716u, "Medic", "Medikus", "350g",
+     "Medic (350g, -80g w/ Herbs): heals wounded troops in the field",
+     "Medikus (350g, -80g mit Heilkr\xC3\xA4utern): heilt verwundete Einheiten", 54u},
+    {706u, "Catapult", "Katapult", "300g",
+     "Catapult (500g, 300g w/ Siege stock): long-range stone siege",
+     "Katapult (500g, 300g aus Arsenal)", 2u},
+    {712u, "S.Tower", "B.Turm", "700g",
+     "Siege Tower (920g, 700g w/ Siege stock): armored wall assault engine",
+     "Belagerungsturm (920g, 700g aus Arsenal)", 5u},
+    {710u, "Cannon", "Kanone", "350g",
+     "Field Cannon (600g, 350g w/ Siege stock): direct-fire artillery",
+     "Feldkanone (600g, 350g aus Arsenal)", 21u},
+    {711u, "Mortar", "M\xC3\xB6rser", "400g",
+     "Mortar (700g, 400g w/ Siege stock): high-arc wide-splash artillery",
+     "M\xC3\xB6rser (700g, 400g aus Arsenal)", 24u},
 }};
 constexpr int kFortressPages = 3;
 
@@ -1746,17 +1814,17 @@ void draw_building_panel(assets::Rgba& canvas, int dx, int ui_h, UiTexCache& cac
         draw_good_slot(canvas, cache, 877 + dx, 571, 29u, bi.inn_alcohol_x10 / 10u);
         draw_ui_text_rgba(canvas, cache, trs("Tavern stock"), 806 + dx, 624, true, 192, kGold);
     } else if (bi.is_castle) {
-        // S-11/S-12/U-03/Review #8: Direct inline Fortress training panel (includes Pikeman 702)
+        // S-11/S-12/U-03/Review #8: Direct inline Fortress training panel (includes Pikeman 700)
         const bool de = ui::is_german();
         const int page = std::clamp(sel_state.fortress_page, 0, kFortressPages - 1);
         draw_ui_text_in_rect_rgba(
             canvas, cache,
             (de ? "Ausbildung (" : "Train Units (") + std::to_string(page + 1) + "/" +
                 std::to_string(kFortressPages) + ")",
-            794 + dx, 520, 152, 20, kGold);
-        fill_rect_rgba(canvas, 952 + dx, 520, 56, 20, 70, 52, 34, 240);
+            794 + dx, 532, 152, 20, kGold);
+        fill_rect_rgba(canvas, 952 + dx, 532, 56, 20, 70, 52, 34, 240);
         const int next_p = (page + 1) % kFortressPages;
-        draw_ui_text_in_rect_rgba(canvas, cache, std::to_string(next_p + 1) + " >", 952 + dx, 520,
+        draw_ui_text_in_rect_rgba(canvas, cache, std::to_string(next_p + 1) + " >", 952 + dx, 532,
                                   56, 20, kGold);
         for (int i = 0; i < 6; ++i) {
             const std::size_t idx = static_cast<std::size_t>(page * 6 + i);
@@ -1768,14 +1836,18 @@ void draw_building_panel(assets::Rgba& canvas, int dx, int ui_h, UiTexCache& cac
             const int col = i % 2;
             const int row = i / 2;
             const int bx = 794 + dx + col * 108;
-            const int by = 544 + row * 40;
+            const int by = 556 + row * 40;
             fill_rect_rgba(canvas, bx, by, 104, 36, ok ? 74 : 42, ok ? 56 : 36, ok ? 36 : 30, 240);
             fill_rect_rgba(canvas, bx + 1, by + 1, 102, 34, ok ? 104 : 52, ok ? 76 : 44,
                            ok ? 46 : 38, 245);
-            draw_ui_text_in_rect_rgba(canvas, cache, de ? u.name_de : u.name_en, bx + 2, by + 2, 100,
+            if (const auto utid = unit_icon_tex_id(u.kind)) {
+                fill_rect_rgba(canvas, bx + 2, by + 6, 24, 24, 32, 24, 18, 220);
+                blit_tex_scaled(canvas, cache, kFenster, *utid, bx + 3, by + 7, 22, 22, !ok);
+            }
+            draw_ui_text_in_rect_rgba(canvas, cache, de ? u.name_de : u.name_en, bx + 28, by + 2, 74,
                                       16, ok ? kWhite : kMuted);
             draw_ui_text_in_rect_rgba(canvas, cache, ok ? u.cost_short : (de ? "[Forsch]" : "[Tech]"),
-                                      bx + 2, by + 18, 100, 16, ok ? kGold : kMuted);
+                                      bx + 28, by + 18, 74, 16, ok ? kGold : kMuted);
         }
     } else if (bi.is_shipyard || bi.is_school_or_university) {
         if (bi.is_school_or_university) {
@@ -2766,7 +2838,7 @@ HePanelAction click_he_selection_panel(const ui::GameHudView& game_hud, HeSelect
             }
         }
         if (bi.is_own && bi.is_castle) {
-            if (in_rect(rx, ry, 952, 520, 56, 20)) {
+            if (in_rect(rx, ry, 952, 532, 56, 20)) {
                 sel_state.fortress_page = (sel_state.fortress_page + 1) % kFortressPages;
                 out.kind = HePanelActionKind::FortressSwitchPage;
                 out.int_arg = sel_state.fortress_page;
@@ -2781,7 +2853,7 @@ HePanelAction click_he_selection_panel(const ui::GameHudView& game_hud, HeSelect
                 const int col = i % 2;
                 const int row = i / 2;
                 const int bx = 794 + col * 108;
-                const int by = 544 + row * 40;
+                const int by = 556 + row * 40;
                 if (in_rect(rx, ry, bx, by, 104, 36)) {
                     const auto& u = kFortressUnits[idx];
                     if (fortress_unit_unlocked(game_hud, u.req_res)) {
@@ -3300,7 +3372,7 @@ hover_he_selection_panel(const ui::GameHudView& game_hud, const HeSelectionState
                 const int col = i % 2;
                 const int row = i / 2;
                 const int bx = 794 + col * 108;
-                const int by = 544 + row * 40;
+                const int by = 556 + row * 40;
                 if (in_rect(rx, ry, bx, by, 104, 36)) {
                     const auto& u = kFortressUnits[idx];
                     std::string tip = de ? u.tip_de : u.tip_en;

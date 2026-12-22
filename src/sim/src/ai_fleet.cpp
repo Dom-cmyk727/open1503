@@ -1722,8 +1722,10 @@ bool run_ai_fleet_and_colonies(const TickContext& tc, const SerialWorld& sw,
             (pl.free_build ||
              (pl.money >= 1500 &&
               (!tc.ai_improved || memory.fits(kAiSoldierRecruitGold, kAiSoldierUpkeepPerMin))))) {
-            out.push_back(Command{pl.index, make_recruit_soldier_cmd({capital.ref, kFigArcher})});
-            emit_trace(trace, tc.tick, pl.index, capital.ref, "recruit_soldier", kFigArcher,
+            const std::uint32_t recruit_kind =
+                (pl.free_build || pl.research.researched(4u)) ? kFigArcher : kFigPikeman;
+            out.push_back(Command{pl.index, make_recruit_soldier_cmd({capital.ref, recruit_kind})});
+            emit_trace(trace, tc.tick, pl.index, capital.ref, "recruit_soldier", recruit_kind,
                        tr_pos.x, tr_pos.y, "garrison");
             return true;
         }

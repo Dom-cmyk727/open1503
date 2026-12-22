@@ -186,8 +186,8 @@ CityCensus build_city_census(const TickContext& tc, const Island& isl, const Cit
             case kTypeMedFortress:
             case 2223u: ++cc.fortresses; break;
             case kTypeWatchtower:
-            case kTypeCannonTower:
-            case 2229u: ++cc.towers; break;
+            case kTypeGuardTower:
+            case kTypeCannonTower: ++cc.towers; break;
             case kTypeWeaponSmithSmall:
             case kTypeBowyer:
             case kTypeArmorer:

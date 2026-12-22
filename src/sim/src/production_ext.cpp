@@ -509,8 +509,8 @@ CannonworksReport SiegeArsenalState::report(BuildingId id, std::uint64_t now, bo
         }
         r.crafted_60s = static_cast<std::uint32_t>(
             std::min<std::uint64_t>(sum, std::numeric_limits<std::uint32_t>::max()));
-        r.pct = static_cast<std::uint32_t>(
-            std::min<std::uint64_t>(100u, (sum * 100u) / kCannonNominalPerMin));
+        r.pct = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+            100u, (sum * 100u + kCannonNominalPerMin / 2u) / kCannonNominalPerMin));
     }
     return r;
 }

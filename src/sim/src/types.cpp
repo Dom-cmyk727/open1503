@@ -1392,7 +1392,7 @@ CropInfo TypeRegistry::crop_info(TypeId id) const {
         } else {
             ripe = bt;
         }
-    } else { // prodtype == 227 (ROHSTDUERR: dry variant of source crop id-1 / id-2)
+    } else { // prodtype == 227 (ROHSTDUERR: dry growing = id-2, dry ripe = id-2 -> ripe, id-3 -> growing)
         if (first_good_of(bt) != 0u) {
             ripe = bt;
         } else if (id.v > 0u) {
@@ -1404,6 +1404,20 @@ CropInfo TypeRegistry::crop_info(TypeId id) const {
                         prev2 != nullptr && prev2->prodtype == 226u) {
                         growing = prev2;
                     }
+                }
+            } else if (id.v > 1u) {
+                if (const BuildingType* prev2 = find(TypeId{id.v - 2u});
+                    prev2 != nullptr && prev2->prodtype == 225u) {
+                    ripe = prev2;
+                    if (id.v > 2u) {
+                        if (const BuildingType* prev3 = find(TypeId{id.v - 3u});
+                            prev3 != nullptr && prev3->prodtype == 226u) {
+                            growing = prev3;
+                        }
+                    }
+                } else if (const BuildingType* next = find(TypeId{id.v + 1u});
+                           next != nullptr && next->prodtype == 225u) {
+                    ripe = next;
                 }
             } else if (const BuildingType* next = find(TypeId{id.v + 1u});
                        next != nullptr && next->prodtype == 225u) {

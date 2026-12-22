@@ -4791,7 +4791,7 @@ TEST_CASE("package 2 S-09/S-11/U-18/U-19: inline sidebar trade editing, fortress
     CHECK_FALSE(a_stale.kind == HePanelActionKind::CitySetTradeSlot);
     CHECK_FALSE(sel.trade_draft.active);
 
-    // S-11/U-03: Fortress (is_castle) trains Scout (717) & Archer (701) directly, never opens Kontor
+    // S-11/U-03: Fortress (is_castle) trains Scout (717) & Pikeman (700) directly, never opens Kontor
     anno::ui::BuildingHudInfo fort;
     fort.id = anno::sim::BuildingId{20u};
     fort.city = c0.ref;
@@ -4801,13 +4801,13 @@ TEST_CASE("package 2 S-09/S-11/U-18/U-19: inline sidebar trade editing, fortress
     const auto a_scout = click_he_selection_panel(hud, sel, false, false, 820.0, 560.0);
     CHECK(a_scout.kind == HePanelActionKind::FortressRecruitUnit);
     CHECK(a_scout.u32_arg == 717u);
-    const auto a_archer = click_he_selection_panel(hud, sel, false, false, 930.0, 560.0);
-    CHECK(a_archer.kind == HePanelActionKind::FortressRecruitUnit);
-    CHECK(a_archer.u32_arg == 701u);
-    const auto archer_tip = hover_he_selection_panel(hud, sel, false, false, 930.0, 560.0);
-    REQUIRE(archer_tip.has_value());
-    CHECK(archer_tip->find("Archer") != std::string::npos);
-    CHECK(archer_tip->find("Guard") == std::string::npos);
+    const auto a_pikeman = click_he_selection_panel(hud, sel, false, false, 930.0, 560.0);
+    CHECK(a_pikeman.kind == HePanelActionKind::FortressRecruitUnit);
+    CHECK(a_pikeman.u32_arg == 700u);
+    const auto pikeman_tip = hover_he_selection_panel(hud, sel, false, false, 930.0, 560.0);
+    REQUIRE(pikeman_tip.has_value());
+    CHECK(pikeman_tip->find("Pikeman") != std::string::npos);
+    CHECK(pikeman_tip->find("Guard") == std::string::npos);
 }
 
 TEST_CASE("package 3 U-08/U-11: 4x90 HUD-excluded pivot returns within 1px and field drag totals cost + rejected cells") {
@@ -5095,7 +5095,7 @@ TEST_CASE("review #6/#8/#12/#13/#15: inline trade finalize, Pikeman 702, Foreste
         CHECK_FALSE(st.trade_draft.price_input_active);
     }
 
-    // 2. Review #8: Fortress panel includes Pikeman 702 and carries building_id.
+    // 2. Review #8: Fortress panel includes Pikeman 700 and carries building_id.
     {
         anno::ui::GameHudView hud;
         anno::ui::BuildingHudInfo bi;
@@ -5110,9 +5110,9 @@ TEST_CASE("review #6/#8/#12/#13/#15: inline trade finalize, Pikeman 702, Foreste
             st.fortress_page = page;
             for (int i = 0; i < 6; ++i) {
                 const double bx = 794.0 + (i % 2) * 108.0 + 40.0;
-                const double by = 544.0 + (i / 2) * 40.0 + 18.0;
+                const double by = 556.0 + (i / 2) * 40.0 + 18.0;
                 const auto act = click_he_selection_panel(hud, st, false, false, bx, by);
-                if (act.kind == HePanelActionKind::FortressRecruitUnit && act.u32_arg == 702u) {
+                if (act.kind == HePanelActionKind::FortressRecruitUnit && act.u32_arg == 700u) {
                     saw_pikeman = true;
                     CHECK(act.building_id == bi.id);
                 }
@@ -5356,5 +5356,18 @@ TEST_CASE("feedback 06: Shipyard aligned controls, Ship upkeep, House pop boxes,
     REQUIRE(w != nullptr);
     // Find any own building with footprint > 1x1 (e.g. if none, verify empty on water)
     CHECK_FALSE(driver.demolishable_building_footprint({0, 0}).has_value());
+
+    // 4. Soldier Shoot (0x0C) and Die (0x11) figure_visible_action + 5s expiry window
+    {
+        anno::sim::Figure sol;
+        sol.id = anno::sim::FigureId{901u};
+        sol.kind = 704u; // Swordsman
+        sol.job = 0x3Bu; // kJobSoldierPatrol
+        sol.state_word = 0x0400u;
+        CHECK(figure_visible_action(sol, nullptr, std::uint16_t{1000u}) == FigureAction::Shoot);
+        sol.expiry_stamp = std::uint16_t{1000u};
+        CHECK(figure_visible_action(sol, nullptr, std::uint16_t{1500u}) == FigureAction::Die);
+        CHECK_FALSE(figure_visible_action(sol, nullptr, std::uint16_t{4000u}).has_value());
+    }
     anno::ui::set_active_language(anno::ui::UiLanguage::English);
 }

@@ -368,6 +368,16 @@ struct BuildingType {
     std::uint8_t walk_class = 0;
 };
 
+/// Military training facilities: Small Fortress (2220), Fortress (2221), Military Academy (2223).
+[[nodiscard]] constexpr bool is_fortress_building(const BuildingType& bt) {
+    return bt.prodtype == 130u;
+}
+
+/// Siege workshops: War Machine Builder (1010) and Cannon Foundry (1038).
+[[nodiscard]] constexpr bool is_siege_works_building(const BuildingType& bt) {
+    return bt.prodtype == 11u;
+}
+
 /// The immutable inputs of one population calculation: a group, its derived tables, the goods table
 /// and the roles they were derived under (MAP-POP-IMPL-1 C,
 /// section 3). Obtained only from TypeRegistry::population_view, which refuses a config whose

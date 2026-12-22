@@ -2255,9 +2255,9 @@ TEST_CASE("ships: cannon capacities, authentic DPS scaling, Reinforced Hull save
     World w = std::move(wres).value();
     REQUIRE(w.check_invariants().empty());
 
-    // Recruit an exposed coastal soldier for Player 2 via real kWireRecruitSoldier!
+    // Recruit an exposed coastal soldier (Pikeman 700, zero-research starter) for Player 2!
     const CityRef c2ref{IslandId{0}, CityNo{1}};
-    REQUIRE(w.apply(Command{PlayerId{2}, make_recruit_soldier_cmd({c2ref, 701u})}).ok());
+    REQUIRE(w.apply(Command{PlayerId{2}, make_recruit_soldier_cmd({c2ref, 700u})}).ok());
     FigureId p2_soldier{};
     for (const auto& sl : w.figures().list.slots) {
         if (sl && !sl->nav.has_value() && !sl->parent.valid() && sl->owner == PlayerId{2}) {
@@ -3050,57 +3050,69 @@ TEST_CASE("enhanced: critical verification of all combat, armor, artillery, and 
     pl.research.state.assign(64, 0);
     auto grant = [&](std::uint32_t id) { pl.research.state[id] = 0x03u; };
 
-    // 1. Archer upgrades: ID 7 Hardened Arrowheads (+2 dmg), ID 8 Feathered Shafts (+2 range),
-    //    ID 11 Fire Arrows (+2 dmg).
+    // 1. Archer (701) upgrades: ID 7 Hardened Arrowheads (*140/128 dmg), ID 8 Feathered Shafts
+    //    (+1 range: 8 -> 9), ID 11 Fire Arrows (enables building ignition damage).
     const auto a0 = land_unit_combat_stats(701u, kJobSoldierPatrol, &pl);
+    CHECK(a0.dmg == 70u);
+    CHECK(a0.range_tiles == 8);
+    CHECK_FALSE(a0.can_damage_buildings);
     grant(7u);
     const auto a1 = land_unit_combat_stats(701u, kJobSoldierPatrol, &pl);
-    CHECK(a1.dmg == a0.dmg + 2u);
+    CHECK(a1.dmg == (70u * 140u) / 128u);
     grant(8u);
     const auto a2 = land_unit_combat_stats(701u, kJobSoldierPatrol, &pl);
-    CHECK(a2.range_tiles == a0.range_tiles + 2);
+    CHECK(a2.range_tiles == a0.range_tiles + 1);
     grant(11u);
     const auto a3 = land_unit_combat_stats(701u, kJobSoldierPatrol, &pl);
-    CHECK(a3.dmg == a1.dmg + 2u);
+    CHECK(a3.can_damage_buildings);
 
-    // 2. Crossbow Range (ID 10) & Wheellock (ID 13)
-    const auto xb0 = land_unit_combat_stats(704u, kJobSoldierPatrol, &pl);
+    // 2. Crossbowman (709) Crossbow Range (ID 10: 8 -> 9) & Marksman (708) Wheellock (ID 13: 7 -> 8)
+    const auto xb0 = land_unit_combat_stats(709u, kJobSoldierPatrol, &pl);
+    CHECK(xb0.dmg == 90u);
+    CHECK(xb0.range_tiles == 8);
     grant(10u);
-    CHECK(land_unit_combat_stats(704u, kJobSoldierPatrol, &pl).range_tiles == xb0.range_tiles + 2);
-    const auto m0 = land_unit_combat_stats(705u, kJobSoldierPatrol, &pl);
+    CHECK(land_unit_combat_stats(709u, kJobSoldierPatrol, &pl).range_tiles == xb0.range_tiles + 1);
+    const auto m0 = land_unit_combat_stats(708u, kJobSoldierPatrol, &pl);
+    CHECK(m0.dmg == 200u);
+    CHECK(m0.range_tiles == 7);
     grant(13u);
-    const auto m1 = land_unit_combat_stats(705u, kJobSoldierPatrol, &pl);
-    CHECK(m1.dmg == m0.dmg + 3u);
+    const auto m1 = land_unit_combat_stats(708u, kJobSoldierPatrol, &pl);
     CHECK(m1.range_tiles == m0.range_tiles + 1);
 
-    // 3. Infantry & Cavalry Armor I / II (IDs 17, 18, 19, 20)
-    const auto inf0 = land_unit_max_hp(703u, &pl);
+    // 3. Infantry & Cavalry Armor I / II (IDs 17/19 on Swordsman 704, IDs 18/20 on Cavalry 705):
+    //    exact incoming damage mitigation (115/128 and 108/128) with unchanged max HP!
+    CHECK(land_unit_max_hp(704u, &pl) == 900u);
+    CHECK(land_unit_max_hp(705u, &pl) == 1100u);
+    const auto inf_d0 = land_armor_mitigation(200u, 704u, &pl);
     grant(17u);
-    const auto inf1 = land_unit_max_hp(703u, &pl);
-    CHECK(inf1 > inf0);
+    const auto inf_d1 = land_armor_mitigation(200u, 704u, &pl);
+    CHECK(inf_d1 < inf_d0);
     grant(19u);
-    CHECK(land_unit_max_hp(703u, &pl) > inf1);
+    CHECK(land_armor_mitigation(200u, 704u, &pl) < inf_d1);
 
-    const auto cav0 = land_unit_max_hp(707u, &pl);
+    const auto cav_d0 = land_armor_mitigation(200u, 705u, &pl);
     grant(18u);
-    const auto cav1 = land_unit_max_hp(707u, &pl);
-    CHECK(cav1 > cav0);
+    const auto cav_d1 = land_armor_mitigation(200u, 705u, &pl);
+    CHECK(cav_d1 < cav_d0);
     grant(20u);
-    CHECK(land_unit_max_hp(707u, &pl) > cav1);
+    CHECK(land_armor_mitigation(200u, 705u, &pl) < cav_d1);
 
-    // 4. Artillery upgrades: ID 22 Standardized Caliber, ID 23 Explosive Shells, ID 25 Mortar Powder
+    // 4. Artillery upgrades: ID 22 Standardized Caliber (+1 range on Cannon 710), ID 23 Explosive
+    //    Shells (0.5t -> 1.5t splash on Cannon 710), ID 25 Mortar Powder (+1 range on Mortar 711).
     const auto fc0 = land_unit_combat_stats(710u, kJobSoldierPatrol, &pl);
+    CHECK(fc0.dmg == 400u);
+    CHECK(fc0.splash_radius_q8 == 128);
     grant(22u);
     const auto fc1 = land_unit_combat_stats(710u, kJobSoldierPatrol, &pl);
-    CHECK(fc1.dmg > fc0.dmg);
+    CHECK(fc1.range_tiles == fc0.range_tiles + 1);
     grant(23u);
-    CHECK(land_unit_combat_stats(710u, kJobSoldierPatrol, &pl).dmg > fc1.dmg);
+    CHECK(land_unit_combat_stats(710u, kJobSoldierPatrol, &pl).splash_radius_q8 == 384);
 
     const auto mo0 = land_unit_combat_stats(711u, kJobSoldierPatrol, &pl);
+    CHECK(mo0.dmg == 600u);
     grant(25u);
     const auto mo1 = land_unit_combat_stats(711u, kJobSoldierPatrol, &pl);
-    CHECK(mo1.dmg > mo0.dmg);
-    CHECK(mo1.range_tiles == mo0.range_tiles + 2);
+    CHECK(mo1.range_tiles == mo0.range_tiles + 1);
 
     // 5. Live SteamLibrary check: Stone Bridge (ID 53) unlocks Bridge 2518, and recruitment gates
     //    (IDs 1, 2, 3, 5, 6, 9, 12, 21, 24, 54) reject before research & accept after!
@@ -4378,12 +4390,12 @@ TEST_CASE("production audit: real Whaler boat 1511, Fur Trapper 0x0d, Jungle/Pin
         CHECK(reloaded.value().state_hash() == w.state_hash());
         CHECK(reloaded.value().check_invariants().empty());
 
-        // Recruiting Catapult (708) consumes 1 from SiegeArsenalState & gives 200g discount (450 -> 250g)!
+        // Recruiting Catapult (706) consumes 1 from SiegeArsenalState & gives 200g discount (500 -> 300g)!
         const std::uint32_t cat_before = sa.stock_of(cref, 108u);
         const std::int64_t gold_before = pl.money;
-        REQUIRE(w.apply(Command{PlayerId{1}, make_recruit_soldier_cmd({cref, 708u})}).ok());
+        REQUIRE(w.apply(Command{PlayerId{1}, make_recruit_soldier_cmd({cref, 706u})}).ok());
         CHECK(w.extension_rules().siege_arsenal.stock_of(cref, 108u) == cat_before - 1u);
-        CHECK(pl.money == gold_before - 250); // 450 - 200 discount!
+        CHECK(pl.money == gold_before - 300); // 500 - 200 discount = authentic 300g!
 
         // Pause toggle works cleanly on Cannonworks.
         REQUIRE(w.apply(Command{PlayerId{1}, SetProductionLineCmd{{22, 16}, 108u, false}}).ok());
@@ -5330,7 +5342,7 @@ TEST_CASE("package 2 S-10/S-11/S-12: warehouse cap/parity gate and transactional
         World w_nofort = make_city_world(/*enhanced=*/true, false, 180u, 30u, 20u);
         CHECK(w_nofort.apply(Command{PlayerId{1}, make_recruit_soldier_cmd({cref, 717u})}).status ==
               Reject::NoBuildingAtTile);
-        CHECK(w_nofort.apply(Command{PlayerId{1}, make_recruit_soldier_cmd({cref, 701u})}).status ==
+        CHECK(w_nofort.apply(Command{PlayerId{1}, make_recruit_soldier_cmd({cref, 700u})}).status ==
               Reject::NoBuildingAtTile);
         CHECK(w_nofort.players().find(PlayerId{1})->money == 5000);
         CHECK(w_nofort.islands()[0]->city(CityNo{1})->stock.stock[41u] == 20u * kTon);
@@ -5355,7 +5367,7 @@ TEST_CASE("package 2 S-10/S-11/S-12: warehouse cap/parity gate and transactional
         World w = make_city_world(/*enhanced=*/true, true, 180u, 30u, 20u);
         REQUIRE(w.apply(Command{PlayerId{1}, make_recruit_soldier_cmd({cref, 717u})}).ok());
         CHECK(w.players().find(PlayerId{1})->money == 5000 - 50);
-        CHECK(w.islands()[0]->city(CityNo{1})->stock.stock[41u] == 18u * kTon);
+        CHECK(w.islands()[0]->city(CityNo{1})->stock.stock[41u] == 19u * kTon);
         FigureId scout_id{}, mule_id{};
         for (const auto& sl : w.figures().list.slots) {
             if (!sl || sl->expiry_stamp.has_value()) continue;

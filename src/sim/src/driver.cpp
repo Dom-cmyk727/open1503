@@ -396,7 +396,7 @@ void tick_building(const TickContext& ctx, Island& island, City& city, Building&
             [](void* p) -> std::optional<std::size_t> {
                 const Relook& rl = *static_cast<const Relook*>(p);
                 if (const auto bound =
-                        bind_mine_deposit(rl.island, rl.types, rl.b, rl.type, rl.deep)) {
+                        bind_mine_deposit(rl.island, rl.types, rl.b, rl.type, rl.deep, rl.stats)) {
                     return bound;
                 }
                 if (rl.stats != nullptr) {

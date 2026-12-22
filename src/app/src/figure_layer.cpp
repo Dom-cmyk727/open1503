@@ -47,7 +47,7 @@ render::UnitFrame make_ring_frame(std::size_t group, std::uint32_t rgb, bool com
                            : std::max(5, static_cast<int>(tw * 3 / 4));
     const int ry = compact ? std::max(2, static_cast<int>(th * 3 / 10))
                            : std::max(3, static_cast<int>(th * 3 / 4));
-    const int thick = std::max(1, static_cast<int>(tw / (compact ? 48 : 36)));
+    const int thick = std::max(1, static_cast<int>(tw / (compact ? 28 : 36)));
     const int w = 2 * rx + 3, h = 2 * ry + 3;
     auto img = std::make_shared<render::Rgba>();
     img->width = static_cast<std::uint16_t>(w);
@@ -388,8 +388,19 @@ std::pair<float, float> interpolated_figure_pos(std::pair<float, float> prev,
 }
 
 std::optional<FigureAction> figure_visible_action(const sim::Figure& f,
-                                                const sim::WildlifeState* wildlife) {
-    if (f.parent.valid() || f.expiry_stamp.has_value()) {
+                                                const sim::WildlifeState* wildlife,
+                                                std::optional<std::uint16_t> world_t) {
+    if (f.parent.valid()) {
+        return std::nullopt;
+    }
+    if (f.expiry_stamp.has_value()) {
+        // Show dying soldiers/scouts playing their 0x11 death animation for 5s (2500 ticks).
+        if (f.job == kJobSoldierPatrol || f.job == kJobScoutPatrol) {
+            if (!world_t.has_value() ||
+                static_cast<std::uint16_t>(*world_t - *f.expiry_stamp) < 2500u) {
+                return FigureAction::Die;
+            }
+        }
         return std::nullopt;
     }
     if (f.nav.has_value()) {
@@ -505,6 +516,14 @@ std::optional<FigureAction> figure_visible_action(const sim::Figure& f,
     }
     if (f.job == kJobHunterPatrol || f.job == kJobScoutPatrol ||
         f.job == kJobSoldierPatrol || f.job == 0x3Au) {
+        if ((f.job == kJobSoldierPatrol || f.job == kJobScoutPatrol) &&
+            f.expiry_stamp.has_value()) {
+            return FigureAction::Die;
+        }
+        if ((f.job == kJobSoldierPatrol || f.job == kJobScoutPatrol) &&
+            (f.state_word & 0x0400u) != 0u) {
+            return FigureAction::Shoot;
+        }
         if ((f.transport.step == sim::TransportStep::ToSource ||
              (f.job == kJobHunterPatrol && f.transport.step == sim::TransportStep::ToHome)) &&
             !f.transport.route.empty()) {
@@ -646,7 +665,9 @@ FigureLayer::snapshot_world(const sim::World& world,
                 continue;
             }
         }
-        const auto action = figure_visible_action(f, &world.extension_rules().wildlife);
+        const std::uint16_t world_t = static_cast<std::uint16_t>(world.clock().tick());
+        const auto action =
+            figure_visible_action(f, &world.extension_rules().wildlife, world_t);
         if (!action.has_value()) {
             continue;
         }
@@ -703,6 +724,11 @@ FigureLayer::snapshot_world(const sim::World& world,
         s.is_wildlife = (f.job == kJobWildlife);
         s.action = *action;
         s.job = f.job;
+        if (*action == FigureAction::Die && f.expiry_stamp.has_value()) {
+            const std::uint16_t age_ticks =
+                static_cast<std::uint16_t>(world_t - *f.expiry_stamp);
+            s.die_elapsed_ms = static_cast<std::uint32_t>(age_ticks) * 2u;
+        }
         if (f.kind == 718u && f.job == kJobScoutMule) {
             const std::uint64_t linked = static_cast<std::uint64_t>(f.home_counter) |
                                          (static_cast<std::uint64_t>(f.cargo_88) << 32);
@@ -716,9 +742,8 @@ FigureLayer::snapshot_world(const sim::World& world,
                 (ft != nullptr && ft->nav.has_value() && ft->nav->max_hp > 0) ? ft->nav->max_hp : 100u;
             s.hp = f.nav->health.value_or(s.max_hp);
         } else {
-            const std::uint32_t base_max =
-                (f.kind == 703u || f.kind == 705u || f.kind == 710u) ? 160u : 100u;
-            s.hp = f.hp > 0 ? f.hp : base_max;
+            const std::uint32_t base_max = sim::land_unit_max_hp(f.kind, players.find(f.owner));
+            s.hp = (*action == FigureAction::Die) ? 0u : (f.hp > 0 ? f.hp : base_max);
             s.max_hp = std::max(base_max, s.hp);
         }
         out.push_back(s);
@@ -756,8 +781,10 @@ void FigureLayer::ensure_rings() {
                     img->height = static_cast<std::uint16_t>(h);
                     img->pixels.assign(
                         static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 4, 0);
-                    const int fill = std::clamp(
-                        static_cast<int>(std::lround(static_cast<float>(w - 2) * frac)), 0, w - 2);
+                    const int raw_fill =
+                        static_cast<int>(std::lround(static_cast<float>(w - 2) * frac));
+                    const int fill =
+                        (bucket > 0u) ? std::clamp(std::max(3, raw_fill), 1, w - 2) : 0;
                     const std::uint8_t fr = frac > 0.5f ? 58 : (frac > 0.25f ? 228 : 216);
                     const std::uint8_t fg = frac > 0.5f ? 204 : (frac > 0.25f ? 174 : 50);
                     const std::uint8_t fb = 48;
@@ -1572,7 +1599,9 @@ render::UnitSprite FigureLayer::make_hp_bar_sprite(float x, float y, float frac,
                                                    std::optional<float> ground_z, bool land_unit) {
     ensure_rings();
     const std::uint32_t bucket =
-        static_cast<std::uint32_t>(std::clamp(std::lround(frac * 20.0f), 0l, 20l));
+        (frac > 0.0f)
+            ? static_cast<std::uint32_t>(std::clamp(std::lround(frac * 20.0f), 1l, 20l))
+            : 0u;
     render::UnitSprite bar = land_unit ? land_hp_bars_[bucket] : hp_bars_[bucket];
     bar.x = x;
     bar.y = y;
@@ -1780,7 +1809,8 @@ void FigureLayer::ensure_combat_vfx_sprites() {
 }
 
 void FigureLayer::append_combat_vfx(std::vector<render::UnitSprite>& out, std::uint64_t ambient_ms,
-                                    const sim::World* world, std::uint8_t cam_rot) {
+                                    const render::Scene* scene, const sim::World* world,
+                                    std::uint8_t cam_rot) {
     if (combat_vfx_.empty()) {
         return;
     }
@@ -1811,7 +1841,7 @@ void FigureLayer::append_combat_vfx(std::vector<render::UnitSprite>& out, std::u
                            bool depth_test) {
         sp.x = x;
         sp.y = y;
-        sp.z = std::nullopt;
+        sp.z = (scene != nullptr) ? scene->walkable_height(x, y) : std::nullopt;
         sp.depth_test = depth_test;
         sp.decorative = true;
         for (std::size_t g = 0; g < sp.frames.size() && g < render::kGroups; ++g) {
@@ -2920,14 +2950,15 @@ FigureLayer::build_sprites(const std::vector<LiveFigureSnapshot>& figs,
             return false;
         };
         const bool is_sel =
-            id_in_selection(f.id) || (f.linked_scout && id_in_selection(*f.linked_scout));
+            f.action != FigureAction::Die &&
+            (id_in_selection(f.id) || (f.linked_scout && id_in_selection(*f.linked_scout)));
         if (is_sel) {
             const auto& ring_pool = f.is_ship ? rings_ : land_rings_;
             render::UnitSprite ring = ring_pool[f.owner == local_player ? 0 : 1];
             ring.x = x;
             ring.y = y;
             ring.z = ground_z;
-            ring.depth_test = true;
+            ring.depth_test = f.is_ship;
             ring.decorative = true;
             out.push_back(std::move(ring));
         }
@@ -2979,7 +3010,11 @@ FigureLayer::build_sprites(const std::vector<LiveFigureSnapshot>& figs,
                 anim->facings;
             const std::uint32_t step =
                 f.action == FigureAction::Die
-                    ? (anim->frames_per_facing > 0u ? anim->frames_per_facing - 1u : 0u)
+                    ? (anim->frames_per_facing > 0u
+                           ? std::min<std::uint32_t>(
+                                 anim->frames_per_facing - 1u,
+                                 f.die_elapsed_ms / std::max<std::uint32_t>(1u, anim->frame_ms))
+                           : 0u)
                     : (anim->frames_per_facing > 1u
                            ? static_cast<std::uint32_t>((now_ms + f.id.v * 173u) / anim->frame_ms) %
                                  anim->frames_per_facing
@@ -2991,28 +3026,30 @@ FigureLayer::build_sprites(const std::vector<LiveFigureSnapshot>& figs,
         sp.z = ground_z;
         sp.depth_test = true;
         sp.figure_id = f.id.v + 1u;
-        PublishedFigure pub;
-        pub.id = f.id;
-        pub.kind = f.kind;
-        pub.owner = f.owner;
-        pub.is_ship = f.is_ship;
-        pub.job = f.job;
-        pub.linked_scout = f.linked_scout;
-        pub.x = sp.x;
-        pub.y = sp.y;
-        pub.z = sp.z;
-        pub.depth_key = static_cast<double>(sp.x) + static_cast<double>(sp.y);
-        pub.cam_rot = cam_rot & 3u;
-        pub.publish_rev = publish_rev_;
-        pub.is_fallback = is_fallback;
-        for (std::size_t g = 0; g < render::kGroups && g < sp.frames.size(); ++g) {
-            if (sp.frames[g]) {
-                pub.group_frames[g] = sp.frames[g]->frame;
-                pub.group_images[g] = sp.frames[g]->image;
+        if (f.action != FigureAction::Die) {
+            PublishedFigure pub;
+            pub.id = f.id;
+            pub.kind = f.kind;
+            pub.owner = f.owner;
+            pub.is_ship = f.is_ship;
+            pub.job = f.job;
+            pub.linked_scout = f.linked_scout;
+            pub.x = sp.x;
+            pub.y = sp.y;
+            pub.z = sp.z;
+            pub.depth_key = static_cast<double>(sp.x) + static_cast<double>(sp.y);
+            pub.cam_rot = cam_rot & 3u;
+            pub.publish_rev = publish_rev_;
+            pub.is_fallback = is_fallback;
+            for (std::size_t g = 0; g < render::kGroups && g < sp.frames.size(); ++g) {
+                if (sp.frames[g]) {
+                    pub.group_frames[g] = sp.frames[g]->frame;
+                    pub.group_images[g] = sp.frames[g]->image;
+                }
             }
+            published_by_id_[f.id.v] = published_.size();
+            published_.push_back(pub);
         }
-        published_by_id_[f.id.v] = published_.size();
-        published_.push_back(pub);
         out.push_back(std::move(sp));
         // Anno 1503 Market Cart (220 = Marktler\Wagen) is paired with its human pusher (221 = Marktler\Träger)
         // walking right behind it along the opposite heading vector.
@@ -3044,8 +3081,9 @@ FigureLayer::build_sprites(const std::vector<LiveFigureSnapshot>& figs,
             }
         }
         const bool is_combat_or_scout =
-            (!f.is_ship && (f.kind == 717u || f.kind == 718u || f.job == kJobScoutPatrol ||
-                            f.job == kJobSoldierPatrol || f.job == kJobScoutMule));
+            (!f.is_ship && f.action != FigureAction::Die &&
+             (f.kind == 717u || f.kind == 718u || f.job == kJobScoutPatrol ||
+              f.job == kJobSoldierPatrol || f.job == kJobScoutMule));
         if (f.is_ship && f.max_hp > 0 && (f.hp < f.max_hp || is_sel)) {
             out.push_back(make_hp_bar_sprite(x, y,
                                              static_cast<float>(f.hp) / static_cast<float>(f.max_hp),
@@ -3090,7 +3128,7 @@ FigureLayer::build_sprites(const std::vector<LiveFigureSnapshot>& figs,
     }
     append_ambient_marine_wildlife(out, scene, world, ambient_ms, cam_rot);
     append_ambient_birds(out, scene, world, ambient_ms, cam_rot);
-    append_combat_vfx(out, ambient_ms, world, cam_rot);
+    append_combat_vfx(out, ambient_ms, scene, world, cam_rot);
     for (auto i = first_ambient; i < out.size(); ++i) {
         out[i].decorative = true;
     }

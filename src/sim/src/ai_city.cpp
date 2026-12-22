@@ -1169,21 +1169,24 @@ bool run_city_build_waterfall(const TickContext& tc, const SerialWorld& sw, cons
                           "p7_watchtower", out, trace)) {
             return true;
         }
-        // Phase E.4: military profiles reinforce the harbour with Cannon Towers at Citizen tier.
+        // Phase E.4: military profiles reinforce the harbour with Guard Towers (2230) at Citizen
+        // tier and upgrade to Cannon Towers (2229) once Field Cannon (21) is researched.
         if (tc.ai_improved && cc.tier >= kAiCitizenTier) {
             const AiProfileWeights pw = ai_profile_weights(prof);
-            std::uint32_t cannon_towers = 0u;
+            const std::uint32_t heavy_tid =
+                pl.research.researched(21u) ? kTypeCannonTower : kTypeGuardTower;
+            std::uint32_t heavy_towers = 0u;
             for (const auto& list : cc.city->index.lists) {
                 for (const auto& sl : list.slots) {
-                    if (sl.has_value() && sl->type.v == kTypeCannonTower) {
-                        ++cannon_towers;
+                    if (sl.has_value() &&
+                        (sl->type.v == kTypeCannonTower || sl->type.v == kTypeGuardTower)) {
+                        ++heavy_towers;
                     }
                 }
             }
-            if (cannon_towers < pw.want_cannon_towers &&
-                try_build_one(cc, tc, sw, pl, kTypeCannonTower, harbour, PlaceZone::Defense,
-                              gold_res, up_wood_res, up_tools_res, "p7_cannon_tower", out,
-                              trace)) {
+            if (heavy_towers < pw.want_cannon_towers &&
+                try_build_one(cc, tc, sw, pl, heavy_tid, harbour, PlaceZone::Defense, gold_res,
+                              up_wood_res, up_tools_res, "p7_cannon_tower", out, trace)) {
                 return true;
             }
         }
