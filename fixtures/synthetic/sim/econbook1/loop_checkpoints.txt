@@ -1,0 +1,9 @@
+# Engine recording, complete normal Tutorial input, state133 ECONBK1; not an independent arithmetic oracle.
+# entry tick hash
+39 1950 96c9da96005c4343
+41 2000 bfda9452b2d0241d
+3002 150000 4937401fac81b499
+3804 190000 b238b5e47b1b8a11
+5405 270000 cb8f492343daa1f4
+6207 310000 07b2ece195df686a
+10208 510000 98dba8eaa5fea83a

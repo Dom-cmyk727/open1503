@@ -1,0 +1,12 @@
+# anno-mp-soak: 12-player late-game Huge-map multiplayer endurance & camera/VRAM stress harness.
+add_executable(mp_soak main.cpp)
+set_target_properties(mp_soak PROPERTIES OUTPUT_NAME anno-mp-soak)
+target_link_libraries(mp_soak PRIVATE anno_app_core)
+if(WIN32)
+  target_link_libraries(mp_soak PRIVATE psapi)
+endif()
+anno_target_defaults(mp_soak)
+if(ANNO_HAVE_WGPU)
+  target_link_libraries(mp_soak PRIVATE anno_render_gpu)
+  target_compile_definitions(mp_soak PRIVATE ANNO_SOAK_GPU)
+endif()

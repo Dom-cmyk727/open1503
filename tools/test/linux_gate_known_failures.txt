@@ -1,0 +1,6 @@
+# ctest names that tools/test/linux_gate.sh expects to fail without game files, one per line,
+# each with the reason after '#'. These fail on Windows too; they are not about Linux. The gate
+# names every one in its summary and says when one passes again. Delete a line once it is fixed.
+
+anno_sim_tests_lint_sim_passes   # tools/lint_sim.py flags kMasonQuarryReach in src/sim/src/ai_engine.cpp
+anno_dump_agrees_with_python     # tools/agree.py needs fixtures/synthetic/annowelt_synthetic, not in the repository

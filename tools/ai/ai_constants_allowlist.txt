@@ -1,0 +1,6 @@
+# Values the computer players' code may bring in although they are numbers or names of their own
+# (tools/ai/check_ai_constants.py). A named constant with a /// derivation above it needs no entry.
+# One per line:
+#     VALUE | PATH (a glob) | derived from: WHAT IT FOLLOWS FROM
+# An entry without its derivation is not taken.
+2 | src/sim/src/ai_fleet.cpp | derived from: the mode as in the original routes colonies to the capital once the player holds two cities (its own condition, kept for that mode)

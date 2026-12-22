@@ -1,0 +1,1644 @@
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <cstdlib>
+#include <limits>
+#include <utility>
+
+#include <anno/sim/building.hpp>
+#include <anno/sim/config.hpp>
+#include <anno/sim/driver.hpp>
+#include <anno/sim/enhanced_gameplay.hpp>
+#include <anno/sim/hunting.hpp>
+#include <anno/sim/island.hpp>
+#include <anno/sim/placement.hpp>
+#include <anno/sim/production.hpp>
+#include <anno/sim/terrain_view.hpp>
+#include <anno/sim/tick.hpp>
+#include <anno/sim/transport.hpp>
+#include <anno/sim/wildlife.hpp>
+
+namespace anno::sim {
+namespace {
+
+constexpr std::uint32_t kStepTicksHunter = 500u;
+constexpr std::uint32_t kRepeatHunterStatus = 45000u; // 90 s
+
+bool is_wildlife_road_object(const BuildingType& bt) noexcept {
+    return (bt.flags_word & kRoadFlag) != 0u || is_land_road(bt) || is_road_ramp(bt) ||
+           is_road_pier(bt) || (bt.id.v >= 2510u && bt.id.v <= 2515u) ||
+           (bt.id.v >= 2530u && bt.id.v <= 2535u);
+}
+
+// Exact live 7x32 climate wildlife species table.
+// Note: Sunflowers shipped slot C4[4] = 101 (MAEHER) in Jungle; remapped to 119 (Jungle deer/tapir)
+// so a farm mower never spawns in the jungle.
+constexpr std::array<std::array<std::uint16_t, 32>, 7> kClimateWildlifeTable = {{
+    // C0 Polar
+    {128, 1206, 129, 129, 128, 128, 129, 128, 129, 1206, 128, 529, 129, 129, 128, 128,
+     128, 1206, 129, 129, 128, 128, 129, 128, 129, 1206, 128, 529, 129, 129, 128, 128},
+    // C1 Tundra
+    {127, 127, 530, 131, 516, 516, 529, 503, 501, 516, 501, 516, 514, 504, 514, 514,
+     127, 127, 131, 530, 516, 516, 530, 503, 501, 516, 501, 516, 514, 504, 514, 514},
+    // C2 Nord (Temperate)
+    {501, 501, 528, 501, 501, 502, 502, 514, 503, 503, 504, 504, 504, 505, 505, 530,
+     501, 501, 528, 501, 501, 502, 502, 514, 503, 530, 504, 504, 504, 505, 505, 131},
+    // C3 Prairie
+    {141, 141, 141, 117, 117, 117, 117, 117, 530, 131, 502, 502, 502, 502, 502, 502,
+     141, 141, 141, 117, 117, 117, 117, 117, 131, 131, 502, 502, 502, 502, 502, 502},
+    // C4 Jungle
+    {531, 116, 201, 201, 119, 132, 132, 116, 531, 135, 135, 120, 119, 531, 119, 119,
+     116, 120, 201, 120, 201, 132, 132, 116, 135, 531, 135, 116, 531, 119, 119, 119},
+    // C5 Steppe
+    {517, 117, 117, 118, 531, 120, 120, 122, 517, 122, 123, 132, 137, 137, 120, 126,
+     117, 517, 517, 118, 517, 120, 531, 122, 122, 122, 123, 132, 137, 137, 201, 117},
+    // C6 Desert (identical to Steppe in AnnoWelt.dll)
+    {517, 117, 117, 118, 531, 120, 120, 122, 517, 122, 123, 132, 137, 137, 120, 126,
+     117, 517, 517, 118, 517, 120, 531, 122, 122, 122, 123, 132, 137, 137, 201, 117},
+}};
+
+// Exact live HE FigurenHeader.dat wildlife species table (sorted by kind for binary search).
+constexpr std::array<WildlifeSpeciesInfo, 36> kWildlifeSpecies = {{
+    {116u, true,  true,  0u,                0u,    80u,  170u}, // Jaguar/Panther (RAUBTIER)
+    {117u, false, false, kGoodsFleischtier, 768u,  40u,  0u},   // Gazelle/Antelope
+    {118u, false, false, kGoodsFleischtier, 1024u, 40u,  0u},   // Zebra
+    {119u, false, false, kGoodsFleischtier, 1024u, 40u,  0u},   // Tapir / Jungle game
+    {120u, false, false, kGoodsFleischtier, 1024u, 40u,  0u},   // Wild Pig / Warthog
+    {121u, false, false, 0u,                0u,    40u,  0u},   // Decorative
+    {122u, false, false, kGoodsFleischtier, 768u,  40u,  0u},   // Steppe gazelle
+    {123u, false, false, kGoodsFleischtier, 1024u, 80u,  0u},   // Buffalo
+    {124u, false, false, kGoodsFleischtier, 768u,  40u,  0u},   // Game
+    {125u, false, false, kGoodsFleischtier, 768u,  40u,  0u},   // Game
+    {126u, true,  true,  kGoodsPelztier,    768u,  80u,  170u}, // Lion / Steppe predator (PELZTIER)
+    {127u, false, false, kGoodsFleischtier, 1024u, 80u,  0u},   // Elk / Moose
+    {128u, false, false, 0u,                0u,    40u,  0u},   // Penguin (decorative)
+    {129u, false, false, kGoodsPelztier,    512u,  40u,  0u},   // Arctic Fox (PELZTIER)
+    {130u, false, false, 0u,                0u,    40u,  0u},   // Decorative
+    {131u, true,  true,  0u,                0u,    40u,  170u}, // Grey Wolf (RAUBTIER)
+    {132u, false, false, kGoodsFleischtier, 1024u, 100u, 0u},   // Elephant / Rhino
+    {135u, false, false, 0u,                0u,    40u,  0u},   // Monkey (decorative)
+    {137u, false, false, kGoodsFleischtier, 768u,  40u,  0u},   // Ostrich
+    {141u, false, false, kGoodsFleischtier, 1024u, 40u,  0u},   // Bison / Prairie game
+    {201u, true,  true,  0u,                0u,    40u,  170u}, // Alligator/Hyena (RAUBTIER)
+    {501u, false, false, kGoodsFleischtier, 768u,  40u,  0u},   // Stag / Hirsch
+    {502u, false, false, 0u,                0u,    40u,  0u},   // Rabbit / Hare
+    {503u, true,  false, 0u,                0u,    40u,  170u}, // Forest Wolf (RAUBTIER, short prey)
+    {504u, false, false, kGoodsFleischtier, 768u,  40u,  0u},   // Doe / Reh
+    {505u, false, false, kGoodsFleischtier, 768u,  40u,  0u},   // Wild Boar
+    {514u, false, false, kGoodsPelztier,    768u,  40u,  0u},   // Red Fox (PELZTIER)
+    {515u, false, false, 0u,                0u,    40u,  0u},   // Decorative
+    {516u, false, false, kGoodsPelztier,    768u,  40u,  0u},   // Lynx / Snow Hare (PELZTIER)
+    {517u, false, false, kGoodsPelztier,    512u,  40u,  0u},   // Jackal / Steppe Fox (PELZTIER)
+    {527u, false, false, 0u,                0u,    40u,  0u},   // Decorative
+    {528u, false, false, 0u,                0u,    40u,  0u},   // Squirrel / Decorative
+    {529u, true,  true,  kGoodsPelztier,    768u,  40u,  170u}, // Polar Bear (RAUBTIER + PELZTIER)
+    {530u, true,  false, kGoodsPelztier,    768u,  40u,  170u}, // Brown Bear (RAUBTIER + PELZTIER)
+    {531u, false, false, 0u,                0u,    40u,  0u},   // Gorilla (decorative; HE FigurenHeader.dat)
+    {1206u, false, false, 0u,               0u,    40u,  0u},   // Seal / Walrus (decorative)
+}};
+
+// Exact chunk spawn-record count for n=0..16 qualifying odd cells.
+constexpr std::array<std::uint8_t, 17> kChunkDensityTable = {
+    0u, 1u, 1u, 1u, 2u, 2u, 2u, 2u, 3u, 3u, 3u, 3u, 4u, 4u, 5u, 5u, 5u};
+
+std::uint64_t det_hash(std::uint64_t a, std::uint64_t b, std::uint64_t c) noexcept {
+    std::uint64_t h = a * 0x9E3779B97F4A7C15ULL ^ (b * 0xBF58476D1CE4E5B9ULL) ^
+                      (c * 0x94D049BB133111EBULL);
+    h ^= h >> 30;
+    h *= 0xBF58476D1CE4E5B9ULL;
+    h ^= h >> 27;
+    h *= 0x94D049BB133111EBULL;
+    return h ^ (h >> 31);
+}
+
+std::uint8_t dir16_delta(std::int64_t dx, std::int64_t dy) noexcept {
+    if (dx == 0 && dy == 0) {
+        return 0u;
+    }
+    // 16-direction compass matching ship/figure convention: 0=W, 4=S, 8=E, 12=N.
+    const std::int64_t ax = dx < 0 ? -dx : dx;
+    const std::int64_t ay = dy < 0 ? -dy : dy;
+    // Octant index 0..3 from angle ratio against tan(pi/8) ~ 5/12 and tan(3*pi/8) ~ 12/5.
+    auto oct = [](std::int64_t u, std::int64_t v) -> int {
+        // u >= 0, v >= 0: 0 near u-axis, 1 ~22.5 deg, 2 ~45 deg, 3 ~67.5 deg, 4 near v-axis.
+        if (v * 5 <= u) return 0;      // < ~11 deg
+        if (v * 3 <= u * 2) return 1;  // ~22.5 deg
+        if (v * 2 <= u * 3) return 2;  // ~45 deg
+        if (v <= u * 5) return 3;      // ~67.5 deg
+        return 4;                      // > ~79 deg
+    };
+    const int k = oct(ax, ay);
+    if (dx <= 0 && dy >= 0) return static_cast<std::uint8_t>(k);          // W(0) -> S(4)
+    if (dx >= 0 && dy >= 0) return static_cast<std::uint8_t>(8 - k);      // E(8) -> S(4)
+    if (dx >= 0 && dy <= 0) return static_cast<std::uint8_t>((8 + k) & 15); // E(8) -> N(12)
+    return static_cast<std::uint8_t>((16 - k) & 15);                      // W(0) -> N(12)
+}
+
+bool is_fauna_cover(const BuildingType& bt, const TypeRegistry& types) {
+    return bt.prodtype == 325u || is_hunt_tree(bt, &types);
+}
+
+bool fauna_cell_qualifies_tile(const Island& isl, const TypeRegistry& types, const SimConfig& cfg,
+                               std::int32_t wx, std::int32_t wy) {
+    const Slot cidx = isl.tile_index(wx, wy);
+    if (cidx == kNoSlot) {
+        return false;
+    }
+    const std::uint32_t cobj = isl.tiles.object(cidx);
+    const BuildingType* cbt = cobj ? types.find(TypeId{cobj}) : nullptr;
+    if (cbt == nullptr || !is_fauna_cover(*cbt, types)) {
+        return false;
+    }
+    if (!wildlife_tile_walkable(isl, types, cfg, wx, wy, true)) {
+        return false;
+    }
+    std::uint32_t score = 1u;
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            if (dx == 0 && dy == 0) {
+                continue;
+            }
+            const Slot nidx = isl.tile_index(wx + dx, wy + dy);
+            if (nidx == kNoSlot) {
+                continue;
+            }
+            const std::uint32_t nobj = isl.tiles.object(nidx);
+            const BuildingType* nbt = nobj ? types.find(TypeId{nobj}) : nullptr;
+            if (nbt != nullptr && is_fauna_cover(*nbt, types)) {
+                ++score;
+            }
+        }
+    }
+    // Require a real forest grove (center cover + >=2 adjacent trees, or >=1 in Steppe) so mixed
+    // temperate woodlands maintain lively game density without ever spawning in open meadows/towns.
+    return score >= (isl.climate == 5u ? 1u : 3u);
+}
+
+std::vector<TileXY> compute_chunk_spawn_tiles(const Island& isl, const TypeRegistry& types,
+                                              const SimConfig& cfg, std::int32_t cx,
+                                              std::int32_t cy) {
+    const TileRect r = isl.rect();
+    const std::int32_t base_x = r.x0 + cx * 8;
+    const std::int32_t base_y = r.y0 + cy * 8;
+    std::array<TileXY, 16> cand{};
+    std::size_t n = 0;
+    for (int oy : {1, 3, 5, 7}) {
+        for (int ox : {1, 3, 5, 7}) {
+            const std::int32_t wx = base_x + ox;
+            const std::int32_t wy = base_y + oy;
+            if (fauna_cell_qualifies_tile(isl, types, cfg, wx, wy)) {
+                cand[n++] = TileXY{wx, wy};
+            }
+        }
+    }
+    const std::uint8_t k = kChunkDensityTable[n];
+    std::vector<TileXY> out;
+    out.reserve(k);
+    for (std::uint8_t s = 0; s < k; ++s) {
+        out.push_back(cand[(static_cast<std::size_t>(s) * n) / k]);
+    }
+    return out;
+}
+
+bool segment_walkable(const Island& isl, const TypeRegistry& types, const SimConfig& cfg,
+                      std::int32_t x0, std::int32_t y0, std::int32_t x1, std::int32_t y1,
+                      bool avoid_roads) {
+    const std::int32_t dx = std::abs(x1 - x0);
+    const std::int32_t dy = std::abs(y1 - y0);
+    const std::int32_t steps = std::max(dx, dy);
+    if (steps == 0) {
+        return wildlife_tile_walkable(isl, types, cfg, x1, y1, avoid_roads);
+    }
+    std::int32_t px = x0;
+    std::int32_t py = y0;
+    for (std::int32_t s = 1; s <= steps; ++s) {
+        const std::int32_t tx = x0 + ((x1 - x0) * s) / steps;
+        const std::int32_t ty = y0 + ((y1 - y0) * s) / steps;
+        if (!wildlife_tile_walkable(isl, types, cfg, tx, ty, avoid_roads)) {
+            return false;
+        }
+        // Prevent diagonal corner-cutting across impassable or blocked orthogonal neighbors.
+        if (tx != px && ty != py) {
+            if (!wildlife_tile_walkable(isl, types, cfg, tx, py, avoid_roads) ||
+                !wildlife_tile_walkable(isl, types, cfg, px, ty, avoid_roads)) {
+                return false;
+            }
+        }
+        px = tx;
+        py = ty;
+    }
+    return true;
+}
+
+struct FootprintBox {
+    std::int32_t x0 = 0, y0 = 0, x1 = 0, y1 = 0; // inclusive
+    bool inside(std::int32_t x, std::int32_t y) const noexcept {
+        return x >= x0 && x <= x1 && y >= y0 && y <= y1;
+    }
+    bool on_perimeter(std::int32_t x, std::int32_t y) const noexcept {
+        return !inside(x, y) && x >= x0 - 1 && x <= x1 + 1 && y >= y0 - 1 && y <= y1 + 1;
+    }
+    FixedPos center_q8() const noexcept {
+        return FixedPos{(x0 + x1 + 1) * 128, (y0 + y1 + 1) * 128};
+    }
+};
+
+FootprintBox building_box(const Building& b, const BuildingType* bt) {
+    const auto [fw, fh] = bt != nullptr ? footprint(*bt, b.rotation)
+                                        : std::pair<std::uint32_t, std::uint32_t>{3u, 3u};
+    const std::int32_t w = std::max<std::int32_t>(1, static_cast<std::int32_t>(fw));
+    const std::int32_t h = std::max<std::int32_t>(1, static_cast<std::int32_t>(fh));
+    return FootprintBox{b.x, b.y, b.x + w - 1, b.y + h - 1};
+}
+
+std::optional<TileXY> find_lodge_doorstep(const Island& isl, const TypeRegistry& types,
+                                          const SimConfig& cfg, const FootprintBox& box) {
+    for (std::int32_t y = box.y0 - 1; y <= box.y1 + 1; ++y) {
+        for (std::int32_t x = box.x0 - 1; x <= box.x1 + 1; ++x) {
+            if (box.on_perimeter(x, y) && wildlife_tile_walkable(isl, types, cfg, x, y, false)) {
+                return TileXY{x, y};
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+// Fast bounded 4-way BFS pathfinder for Hunter / Fur Trapper workers (zero heap churn beyond path).
+bool hunt_bfs_path(const Island& isl, const TypeRegistry& types, const SimConfig& cfg,
+                   TileXY start, TileXY goal, const FootprintBox* goal_perimeter,
+                   std::int32_t max_rad, std::vector<TileXY>& out_path) {
+    out_path.clear();
+    const std::int32_t rad = std::clamp<std::int32_t>(max_rad, 6, 22);
+    const std::int32_t w = 2 * rad + 1;
+    const std::int32_t cx = (start.x + goal.x) / 2;
+    const std::int32_t cy = (start.y + goal.y) / 2;
+    const std::int32_t x0 = cx - rad;
+    const std::int32_t y0 = cy - rad;
+    auto in_win = [&](TileXY p) {
+        return p.x >= x0 && p.x < x0 + w && p.y >= y0 && p.y < y0 + w;
+    };
+    if (!in_win(start)) {
+        return false;
+    }
+    auto idx_of = [&](TileXY p) -> std::size_t {
+        return static_cast<std::size_t>((p.y - y0) * w + (p.x - x0));
+    };
+    auto pt_of = [&](std::size_t i) -> TileXY {
+        const std::int32_t ii = static_cast<std::int32_t>(i);
+        return TileXY{x0 + ii % w, y0 + ii / w};
+    };
+    const std::size_t ncells = static_cast<std::size_t>(w * w);
+    std::vector<std::int32_t> parent(ncells, -1);
+    std::vector<std::size_t> queue;
+    queue.reserve(ncells);
+    const std::size_t sidx = idx_of(start);
+    parent[sidx] = static_cast<std::int32_t>(sidx);
+    queue.push_back(sidx);
+
+    constexpr std::array<TileXY, 4> kDirs{{{0, -1}, {1, 0}, {0, 1}, {-1, 0}}};
+    std::size_t best_idx = sidx;
+    std::int64_t best_d2 = std::numeric_limits<std::int64_t>::max();
+    bool exact = false;
+
+    for (std::size_t head = 0; head < queue.size(); ++head) {
+        const std::size_t cur = queue[head];
+        const TileXY p = pt_of(cur);
+        if (goal_perimeter != nullptr ? goal_perimeter->on_perimeter(p.x, p.y)
+                                      : (p.x == goal.x && p.y == goal.y)) {
+            best_idx = cur;
+            exact = true;
+            break;
+        }
+        const std::int64_t gdx = static_cast<std::int64_t>(p.x) - goal.x;
+        const std::int64_t gdy = static_cast<std::int64_t>(p.y) - goal.y;
+        const std::int64_t gd2 = gdx * gdx + gdy * gdy;
+        if (gd2 < best_d2) {
+            best_d2 = gd2;
+            best_idx = cur;
+        }
+        for (const TileXY d : kDirs) {
+            const TileXY q{p.x + d.x, p.y + d.y};
+            if (!in_win(q)) {
+                continue;
+            }
+            const std::size_t qidx = idx_of(q);
+            if (parent[qidx] != -1) {
+                continue;
+            }
+            if (!wildlife_tile_walkable(isl, types, cfg, q.x, q.y, false)) {
+                parent[qidx] = -2;
+                continue;
+            }
+            parent[qidx] = static_cast<std::int32_t>(cur);
+            queue.push_back(qidx);
+        }
+    }
+    if (!exact && (goal_perimeter != nullptr || best_d2 > 2)) {
+        return false;
+    }
+    for (std::size_t i = best_idx;;) {
+        out_path.push_back(pt_of(i));
+        if (i == sidx) {
+            break;
+        }
+        i = static_cast<std::size_t>(parent[i]);
+    }
+    std::reverse(out_path.begin(), out_path.end());
+    return !out_path.empty();
+}
+
+auto spawn_key(const WildlifeSpawn& s) noexcept {
+    return std::tuple{s.island, s.y, s.x};
+}
+
+} // namespace
+
+const WildlifeSpeciesInfo* wildlife_species_info(std::uint32_t kind) noexcept {
+    const auto it = std::ranges::lower_bound(kWildlifeSpecies, kind, {}, &WildlifeSpeciesInfo::kind);
+    return (it != kWildlifeSpecies.end() && it->kind == kind) ? &*it : nullptr;
+}
+
+std::uint32_t wildlife_climate_species(std::uint32_t climate, std::uint32_t slot_0_to_31) noexcept {
+    const std::size_t cl = climate < kClimateWildlifeTable.size() ? climate : 2u;
+    return kClimateWildlifeTable[cl][slot_0_to_31 & 31u];
+}
+
+bool predator_hunts_prey(std::uint32_t predator_kind, std::uint32_t prey_kind) noexcept {
+    const WildlifeSpeciesInfo* pi = wildlife_species_info(predator_kind);
+    if (pi == nullptr || !pi->is_predator) {
+        return false;
+    }
+    // Exact short prey list (all 7 predators).
+    switch (prey_kind) {
+    case 117u:
+    case 122u:
+    case 129u:
+    case 135u:
+    case 502u:
+    case 504u:
+    case 505u:
+        return true;
+    default:
+        break;
+    }
+    if (!pi->extended_prey) {
+        return false;
+    }
+    // Exact extended prey list (116, 126, 131, 201, 529 only).
+    switch (prey_kind) {
+    case 118u:
+    case 119u:
+    case 120u:
+    case 123u:
+    case 127u:
+    case 128u:
+    case 130u:
+    case 132u:
+    case 137u:
+    case 141u:
+    case 501u:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool WildlifeState::is_seeded(IslandId island) const {
+    return std::ranges::binary_search(seeded_islands, island);
+}
+
+void WildlifeState::mark_seeded(IslandId island) {
+    const auto it = std::ranges::lower_bound(seeded_islands, island);
+    if (it == seeded_islands.end() || *it != island) {
+        seeded_islands.insert(it, island);
+    }
+}
+
+const WildlifeAgent* WildlifeState::find_agent(FigureId fig) const {
+    const auto it = std::ranges::lower_bound(agents, fig, {}, &WildlifeAgent::figure);
+    return (it != agents.end() && it->figure == fig) ? &*it : nullptr;
+}
+
+WildlifeAgent* WildlifeState::find_agent_mut(FigureId fig) {
+    const auto it = std::ranges::lower_bound(agents, fig, {}, &WildlifeAgent::figure);
+    return (it != agents.end() && it->figure == fig) ? &*it : nullptr;
+}
+
+const HunterLodgeState* WildlifeState::find_lodge(BuildingId lodge) const {
+    const auto it = std::ranges::lower_bound(lodges, lodge, {}, &HunterLodgeState::lodge);
+    return (it != lodges.end() && it->lodge == lodge) ? &*it : nullptr;
+}
+
+HunterLodgeState* WildlifeState::find_lodge_mut(BuildingId lodge) {
+    const auto it = std::ranges::lower_bound(lodges, lodge, {}, &HunterLodgeState::lodge);
+    return (it != lodges.end() && it->lodge == lodge) ? &*it : nullptr;
+}
+
+HunterLodgeState& WildlifeState::ensure_lodge(BuildingId lodge) {
+    const auto it = std::ranges::lower_bound(lodges, lodge, {}, &HunterLodgeState::lodge);
+    if (it != lodges.end() && it->lodge == lodge) {
+        return *it;
+    }
+    HunterLodgeState fresh;
+    fresh.lodge = lodge;
+    return *lodges.insert(it, fresh);
+}
+
+const HunterMission* WildlifeState::find_mission(FigureId fig) const {
+    const auto it = std::ranges::lower_bound(missions, fig, {}, &HunterMission::figure);
+    return (it != missions.end() && it->figure == fig) ? &*it : nullptr;
+}
+
+HunterMission* WildlifeState::find_mission_mut(FigureId fig) {
+    const auto it = std::ranges::lower_bound(missions, fig, {}, &HunterMission::figure);
+    return (it != missions.end() && it->figure == fig) ? &*it : nullptr;
+}
+
+void WildlifeState::upsert_agent(const WildlifeAgent& agent) {
+    const auto it = std::ranges::lower_bound(agents, agent.figure, {}, &WildlifeAgent::figure);
+    if (it != agents.end() && it->figure == agent.figure) {
+        *it = agent;
+    } else {
+        agents.insert(it, agent);
+    }
+}
+
+void WildlifeState::erase_agent(FigureId fig) {
+    const auto it = std::ranges::lower_bound(agents, fig, {}, &WildlifeAgent::figure);
+    if (it != agents.end() && it->figure == fig) {
+        agents.erase(it);
+    }
+}
+
+void WildlifeState::upsert_mission(const HunterMission& mission) {
+    const auto it = std::ranges::lower_bound(missions, mission.figure, {}, &HunterMission::figure);
+    if (it != missions.end() && it->figure == mission.figure) {
+        *it = mission;
+    } else {
+        missions.insert(it, mission);
+    }
+}
+
+void WildlifeState::erase_mission(FigureId fig) {
+    const auto it = std::ranges::lower_bound(missions, fig, {}, &HunterMission::figure);
+    if (it != missions.end() && it->figure == fig) {
+        missions.erase(it);
+    }
+}
+
+void WildlifeState::release_spawn_for_figure(FigureId fig, std::uint64_t ready_tick) {
+    if (!fig.valid()) {
+        return;
+    }
+    for (WildlifeSpawn& s : spawns) {
+        if (s.figure == fig) {
+            s.figure = FigureId{};
+            s.ready_tick = ready_tick;
+            return;
+        }
+    }
+}
+
+std::string WildlifeState::validate() const {
+    IslandId prev_seed;
+    for (const IslandId id : seeded_islands) {
+        if (!id.valid() || (prev_seed.valid() && prev_seed >= id)) {
+            return "wildlife: invalid or unordered seeded_islands";
+        }
+        prev_seed = id;
+    }
+    const WildlifeSpawn* prev_sp = nullptr;
+    for (const WildlifeSpawn& s : spawns) {
+        if (!s.island.valid() || (prev_sp != nullptr && spawn_key(*prev_sp) >= spawn_key(s))) {
+            return "wildlife: invalid or unordered spawn slot";
+        }
+        prev_sp = &s;
+    }
+    FigureId prev_ag;
+    for (const WildlifeAgent& a : agents) {
+        if (!a.figure.valid() || !a.island.valid() || (prev_ag.valid() && prev_ag >= a.figure)) {
+            return "wildlife: invalid or unordered agent";
+        }
+        prev_ag = a.figure;
+    }
+    BuildingId prev_ld;
+    for (const HunterLodgeState& l : lodges) {
+        if (!l.lodge.valid() || !serial_of(l.lodge) || (prev_ld.valid() && prev_ld >= l.lodge)) {
+            return "wildlife: invalid or unordered hunter lodge";
+        }
+        prev_ld = l.lodge;
+    }
+    FigureId prev_ms;
+    for (const HunterMission& m : missions) {
+        if (!m.figure.valid() || static_cast<std::uint8_t>(m.phase) > 4u ||
+            (prev_ms.valid() && prev_ms >= m.figure)) {
+            return "wildlife: invalid or unordered hunter mission";
+        }
+        prev_ms = m.figure;
+    }
+    return {};
+}
+
+std::uint32_t hunter_lodge_measured_rate_88(const HunterLodgeState& lodge,
+                                            std::size_t line) noexcept {
+    if (line >= lodge.activity.size()) {
+        return 0u;
+    }
+    // Authentic AnnoWelt.dll tProdHandwerkDual / tProdJagdhaus: 127/128 EMA with `made << 4`
+    // -> rate_88 = (activity * 60) >> 11 (exact match to production_activity_shift::TwoOutputWorkshop).
+    return static_cast<std::uint32_t>((std::uint64_t{lodge.activity[line]} * 60u) >> 11u);
+}
+
+int hunter_lodge_efficiency_pct(const HunterLodgeState& lodge, const BuildingType* bt,
+                                std::size_t line, bool line_on) noexcept {
+    if (!line_on || line >= lodge.activity.size()) {
+        return 0;
+    }
+    std::uint32_t nominal = 152u; // Exact Anlagen.dat 805 display_rate (0.59375 t/min)
+    if (bt != nullptr && bt->has_prod) {
+        const std::uint32_t dr = production_nominal_rate_88(bt->prod, line);
+        if (dr > 0u) {
+            nominal = dr;
+        }
+    }
+    const std::uint64_t denom = std::uint64_t{nominal} << 11u;
+    const std::uint64_t pct = (std::uint64_t{lodge.activity[line]} * 6000u + denom / 2u) / denom;
+    return static_cast<int>(pct > 100u ? 100u : pct);
+}
+
+bool wildlife_tile_walkable(const Island& isl, const TypeRegistry& types, const SimConfig& cfg,
+                            std::int32_t wx, std::int32_t wy, bool avoid_roads) {
+    const TileRect r = isl.rect();
+    if (wx < r.x0 + 1 || wy < r.y0 + 1 ||
+        wx + 1 >= r.x0 + static_cast<std::int32_t>(r.w) ||
+        wy + 1 >= r.y0 + static_cast<std::int32_t>(r.h)) {
+        return false;
+    }
+    const Slot idx = isl.tile_index(wx, wy);
+    if (idx == kNoSlot) {
+        return false;
+    }
+    const auto grid = VertexGrid::of(isl);
+    if (grid.ok()) {
+        const auto h00 = grid.at(wx, wy);
+        const auto h10 = grid.at(wx + 1, wy);
+        const auto h01 = grid.at(wx, wy + 1);
+        const auto h11 = grid.at(wx + 1, wy + 1);
+        if (!h00 || !h10 || !h01 || !h11) {
+            return false;
+        }
+        const std::uint8_t lo_h = std::min({*h00, *h10, *h01, *h11});
+        const std::uint8_t hi_h = std::max({*h00, *h10, *h01, *h11});
+        const unsigned mean_h = (static_cast<unsigned>(*h00) + static_cast<unsigned>(*h10) +
+                                 static_cast<unsigned>(*h01) + static_cast<unsigned>(*h11)) /
+                                4u;
+        const bool polar_shore =
+            isl.climate == 0u && lo_h >= 16u && mean_h >= 24u &&
+            static_cast<unsigned>(hi_h - lo_h) <= 8u;
+        if (lo_h == 0u || (!polar_shore && mean_h < 32u)) {
+            return false;
+        }
+        if (avoid_roads && !polar_shore && lo_h < 32u) {
+            return false;
+        }
+        if (static_cast<unsigned>(hi_h - lo_h) > (avoid_roads ? 16u : 32u)) {
+            return false;
+        }
+    } else if (isl.terrain && idx < isl.terrain->height.size() && isl.terrain->height[idx] < 32u) {
+        return false;
+    }
+    const std::uint32_t obj = isl.tiles.object(idx);
+    if (obj >= 2701u && obj <= 2707u) {
+        return false; // river, waterfall, river mouth
+    }
+    const std::uint16_t wc = isl.tiles.walk_code(idx);
+    if (wc == 3u) {
+        return false; // deep water / cliff
+    }
+    if (obj != 0u) {
+        const BuildingType* bt = types.find(TypeId{obj});
+        if (bt != nullptr) {
+            // Trees (BAUM) & animal dens (TIERHOEHLE) are walkable for both wildlife and hunters!
+            if (is_fauna_cover(*bt, types)) {
+                return true;
+            }
+            if (cfg.layout.list_for(bt->prodtype).has_value()) {
+                return false; // real building footprint
+            }
+            if (bt->prodtype == 321u || bt->prodtype == 322u || bt->prodtype == 323u ||
+                bt->prodtype == 324u || (bt->prodtype >= 199u && bt->prodtype <= 201u) ||
+                (bt->prodtype >= 257u && bt->prodtype <= 259u)) {
+                return false; // rock, cliff, stone, ore deposit, plaza, wall, gate, fence
+            }
+            if (avoid_roads && is_wildlife_road_object(*bt)) {
+                return false;
+            }
+            if (avoid_roads) {
+                const CropInfo ci = types.crop_info(TypeId{obj});
+                if (ci.is_crop_family && !ci.is_grass && !ci.is_tree) {
+                    // Keep roaming wildlife out of planted crop fields (wild meadow grass and
+                    // forest cover stay traversable; type 706 is dry flax, not grass).
+                    return false;
+                }
+            }
+        }
+    }
+    if (avoid_roads && wc == 0u) {
+        return false;
+    }
+    return true;
+}
+
+std::optional<FigureId> find_nearest_huntable_prey(const Island& isl, const TypeRegistry& types,
+                                                   const SimConfig& cfg,
+                                                   const FigureRegistry& figs,
+                                                   const WildlifeState& ws, FixedPos origin,
+                                                   TileXY start_tile, std::int32_t radius_tiles,
+                                                   GoodsId want_ware) {
+    const std::int32_t rad = std::max<std::int32_t>(1, radius_tiles);
+    const std::int64_t r_q8 = static_cast<std::int64_t>(rad) * 256LL;
+    const std::int64_t r_sq = r_q8 * r_q8;
+    struct Candidate {
+        FigureId id;
+        TileXY tile;
+        std::int64_t d2 = 0;
+    };
+    std::vector<Candidate> cands;
+    for (const WildlifeAgent& ag : ws.agents) {
+        if (ag.island != isl.index || ag.corpse_until != 0u) {
+            continue;
+        }
+        const Figure* f = find_figure(figs, ag.figure);
+        if (f == nullptr || f->expiry_stamp.has_value() || f->hp == 0u ||
+            (f->state_word & kWildlifeDeadStateBit) != 0u || f->job != kJobWildlife) {
+            continue;
+        }
+        const WildlifeSpeciesInfo* sp = wildlife_species_info(f->kind);
+        if (sp == nullptr || sp->ware != want_ware) {
+            continue;
+        }
+        const std::int64_t dx = static_cast<std::int64_t>(f->pos.x) - origin.x;
+        const std::int64_t dy = static_cast<std::int64_t>(f->pos.y) - origin.y;
+        if (dx < -r_q8 || dx > r_q8 || dy < -r_q8 || dy > r_q8) {
+            continue;
+        }
+        const std::int64_t d2 = dx * dx + dy * dy;
+        if (d2 > r_sq) {
+            continue;
+        }
+        bool claimed = false;
+        for (const HunterMission& m : ws.missions) {
+            if (m.prey == f->id && m.phase != HuntPhase::ReturnHome) {
+                claimed = true;
+                break;
+            }
+        }
+        if (claimed) {
+            continue;
+        }
+        cands.push_back(Candidate{f->id, TileXY{tile_of_q8(f->pos.x), tile_of_q8(f->pos.y)}, d2});
+    }
+    std::sort(cands.begin(), cands.end(), [](const Candidate& a, const Candidate& b) {
+        return a.d2 != b.d2 ? a.d2 < b.d2 : a.id < b.id;
+    });
+    std::vector<TileXY> scratch;
+    for (const Candidate& c : cands) {
+        if (hunt_bfs_path(isl, types, cfg, start_tile, c.tile, nullptr, rad + 6, scratch)) {
+            return c.id;
+        }
+    }
+    return std::nullopt;
+}
+
+void enhanced_wildlife_sweep(void* /*ctx*/, const TickContext& tc, Island& island, std::uint32_t cx,
+                             std::uint32_t cy, Effects& fx) {
+    if (!tc.rules.forestry_claim_hygiene || tc.wildlife == nullptr) {
+        return;
+    }
+    const std::uint32_t edge = tc.cfg.chunk_edge > 0u ? tc.cfg.chunk_edge : 8u;
+    const std::uint32_t chunks_x = (island.tiles.width() + edge - 1u) / edge;
+    const std::uint32_t chunks_y = (island.tiles.height() + edge - 1u) / edge;
+    if (!tc.wildlife->is_seeded(island.index)) {
+        // Initial island bootstrap: immediately populate all 8x8 forest chunks on first tick
+        // (matching HE tInsel::InitWildlife so deer/boars/wolves are visible right at 00:00).
+        WildlifeOp mark;
+        mark.kind = WildlifeOp::Kind::MarkSeeded;
+        mark.island = island.index;
+        fx.wildlife_ops.push_back(std::move(mark));
+        for (std::uint32_t y = 0u; y < chunks_y; ++y) {
+            for (std::uint32_t x = 0u; x < chunks_x; ++x) {
+                auto slots = compute_chunk_spawn_tiles(island, tc.types, tc.cfg,
+                                                       static_cast<std::int32_t>(x),
+                                                       static_cast<std::int32_t>(y));
+                if (!slots.empty()) {
+                    WildlifeOp op;
+                    op.kind = WildlifeOp::Kind::SyncChunk;
+                    op.island = island.index;
+                    op.cx = static_cast<std::int32_t>(x);
+                    op.cy = static_cast<std::int32_t>(y);
+                    op.chunk_slots = std::move(slots);
+                    fx.wildlife_ops.push_back(std::move(op));
+                }
+            }
+        }
+        return;
+    }
+    const std::int32_t icx = static_cast<std::int32_t>(cx / edge);
+    const std::int32_t icy = static_cast<std::int32_t>(cy / edge);
+    WildlifeOp op;
+    op.kind = WildlifeOp::Kind::SyncChunk;
+    op.island = island.index;
+    op.cx = icx;
+    op.cy = icy;
+    op.chunk_slots = compute_chunk_spawn_tiles(island, tc.types, tc.cfg, icx, icy);
+    fx.wildlife_ops.push_back(std::move(op));
+}
+
+void tick_wildlife_agent(const TickContext& tc, SerialWorld& sw, Figure& fig) {
+    const auto ticks = static_cast<std::uint16_t>(tc.t - fig.stamp);
+    fig.stamp = static_cast<std::uint16_t>(tc.t);
+    if (fig.expiry_stamp.has_value() || tc.wildlife == nullptr) {
+        return;
+    }
+    const WildlifeAgent* cur_ag = tc.wildlife->find_agent(fig.id);
+    if (cur_ag == nullptr) {
+        // Legacy kJobWildlife figure without WildlifeAgent metadata -> retire cleanly.
+        (void)sw.end_figure(fig, tc.t);
+        return;
+    }
+    WildlifeAgent ag = *cur_ag;
+    bool agent_dirty = false;
+    auto commit_agent = [&]() {
+        if (agent_dirty) {
+            WildlifeOp op;
+            op.kind = WildlifeOp::Kind::UpsertAgent;
+            op.agent = ag;
+            sw.fx.wildlife_ops.push_back(std::move(op));
+        }
+    };
+
+    // 1. Dead corpse state: stay fallen in death anim (0x11) for 15 s (7,500 ticks), then vanish.
+    if (ag.corpse_until != 0u || fig.hp == 0u || (fig.state_word & kWildlifeDeadStateBit) != 0u) {
+        fig.transport.route.clear();
+        fig.transport.next = 0u;
+        fig.transport.along = 0u;
+        fig.transport.wait = 0u;
+        if (ag.corpse_until == 0u) {
+            ag.corpse_until = tc.tick + kWildlifeCorpseTicks;
+            agent_dirty = true;
+            commit_agent();
+        } else if (tc.tick >= ag.corpse_until) {
+            (void)sw.end_figure(fig, tc.t);
+        }
+        return;
+    }
+
+    const Island* isl = sw.island(ag.island);
+    if (isl == nullptr) {
+        (void)sw.end_figure(fig, tc.t);
+        return;
+    }
+    if (ticks == 0u) {
+        return;
+    }
+
+    const WildlifeSpeciesInfo* sp = wildlife_species_info(fig.kind);
+    const FigureType* ft = tc.types.find_figure_type(fig.kind);
+    const std::uint32_t base_speed =
+        (ft != nullptr && ft->speed_q24 > 0u) ? ft->speed_q24 : 16000u;
+    auto& tr = fig.transport;
+
+    // 2. Active predator attack pose (0x0C): hold ~1.0 s, then deal 170 dmg & consume prey!
+    if (ag.attack_timer > 0u) {
+        if (ag.attack_timer > ticks) {
+            ag.attack_timer -= ticks;
+            agent_dirty = true;
+            commit_agent();
+            return;
+        }
+        ag.attack_timer = 0u;
+        if (ag.prey.valid()) {
+            WildlifeOp dmg;
+            dmg.kind = WildlifeOp::Kind::DamageWildlife;
+            dmg.target = ag.prey;
+            dmg.figure = fig.id;
+            dmg.amount = sp != nullptr && sp->damage > 0u ? sp->damage : kPredatorDamage;
+            dmg.flag = true; // predator kill: releases spawn slot + consumes corpse
+            sw.fx.wildlife_ops.push_back(std::move(dmg));
+        }
+        ag.prey = FigureId{};
+        ag.next_hunt_tick = tc.tick + kPredatorSatietyTicks;
+        agent_dirty = true;
+        tr.route.clear();
+        tr.next = 0u;
+        tr.along = 0u;
+        tr.step = TransportStep::Load;
+        tr.wait = 1500u;
+        commit_agent();
+        return;
+    }
+
+    // 3. Predator chase logic (RAUBTIER: 116, 126, 131, 201, 503, 529, 530).
+    if (sp != nullptr && sp->is_predator) {
+        if (ag.prey.valid()) {
+            const Figure* prey = sw.find_figure(ag.prey);
+            const WildlifeAgent* pag = tc.wildlife->find_agent(ag.prey);
+            if (prey == nullptr || prey->expiry_stamp.has_value() || prey->hp == 0u ||
+                (prey->state_word & kWildlifeDeadStateBit) != 0u ||
+                (pag != nullptr && pag->corpse_until != 0u)) {
+                ag.prey = FigureId{};
+                agent_dirty = true;
+                tr.route.clear();
+                tr.next = 0u;
+                tr.along = 0u;
+            } else {
+                const std::int64_t dx = static_cast<std::int64_t>(prey->pos.x) - fig.pos.x;
+                const std::int64_t dy = static_cast<std::int64_t>(prey->pos.y) - fig.pos.y;
+                const std::int64_t d2 = dx * dx + dy * dy;
+                const std::int64_t max_chase_q8 = 11LL * 256LL;
+                if (d2 <= 320LL * 320LL) {
+                    // Within ~1.25 tiles: strike prey!
+                    fig.dir16 = dir16_delta(dx, dy);
+                    tr.route.clear();
+                    tr.next = 0u;
+                    tr.along = 0u;
+                    tr.wait = 0u;
+                    ag.attack_timer = 500u; // 1.0 s attack pose (0x0C)
+                    agent_dirty = true;
+                    commit_agent();
+                    return;
+                }
+                if (d2 > max_chase_q8 * max_chase_q8) {
+                    ag.prey = FigureId{};
+                    agent_dirty = true;
+                    tr.route.clear();
+                    tr.next = 0u;
+                    tr.along = 0u;
+                } else {
+                    // Chase directly at 2.2x predator sprint speed if tile ahead is walkable.
+                    tr.wait = 0u;
+                    tr.step = TransportStep::ToSource;
+                    tr.route = {fig.pos, prey->pos};
+                    tr.next = 1u;
+                    tr.along = 0u;
+                    const FixedPos prev = fig.pos;
+                    WalkRef walk{tr.route, tr.next, tr.along};
+                    const std::uint32_t sprint = (base_speed * 11u) / 5u;
+                    (void)walk_ticks(fig.pos, walk, ticks, sprint);
+                    if (!wildlife_tile_walkable(*isl, tc.types, tc.cfg, tile_of_q8(fig.pos.x),
+                                                tile_of_q8(fig.pos.y), true)) {
+                        fig.pos = prev;
+                        ag.prey = FigureId{};
+                        agent_dirty = true;
+                        tr.route.clear();
+                        tr.next = 0u;
+                        tr.along = 0u;
+                    } else if (fig.pos != prev) {
+                        fig.dir16 = dir16_delta(static_cast<std::int64_t>(fig.pos.x) - prev.x,
+                                                static_cast<std::int64_t>(fig.pos.y) - prev.y);
+                    }
+                    commit_agent();
+                    return;
+                }
+            }
+        } else if (tc.tick >= ag.next_hunt_tick) {
+            const std::int64_t sight_q8 = static_cast<std::int64_t>(kPredatorSightTiles) * 256LL;
+            const std::int64_t sight_sq = sight_q8 * sight_q8;
+            FigureId best_prey{};
+            std::int64_t best_d2 = sight_sq + 1LL;
+            std::uint32_t nearby_game = 0u;
+            for (const WildlifeAgent& other : tc.wildlife->agents) {
+                if (other.island != ag.island || other.figure == fig.id ||
+                    other.corpse_until != 0u) {
+                    continue;
+                }
+                const Figure* pf = sw.find_figure(other.figure);
+                if (pf == nullptr || pf->expiry_stamp.has_value() || pf->hp == 0u ||
+                    (pf->state_word & kWildlifeDeadStateBit) != 0u) {
+                    continue;
+                }
+                const WildlifeSpeciesInfo* pinfo = wildlife_species_info(pf->kind);
+                const std::int64_t dx = static_cast<std::int64_t>(pf->pos.x) - fig.pos.x;
+                const std::int64_t dy = static_cast<std::int64_t>(pf->pos.y) - fig.pos.y;
+                if (pinfo != nullptr && pinfo->ware == kGoodsFleischtier &&
+                    dx >= -sight_q8 * 2 && dx <= sight_q8 * 2 &&
+                    dy >= -sight_q8 * 2 && dy <= sight_q8 * 2) {
+                    ++nearby_game;
+                }
+                if (!predator_hunts_prey(fig.kind, pf->kind)) {
+                    continue;
+                }
+                if (dx < -sight_q8 || dx > sight_q8 || dy < -sight_q8 || dy > sight_q8) {
+                    continue;
+                }
+                const std::int64_t d2 = dx * dx + dy * dy;
+                if (d2 < best_d2) {
+                    best_d2 = d2;
+                    best_prey = pf->id;
+                }
+            }
+            // Keep predators from hunting the last remaining Fleischtier near a lodge to extinction.
+            if (best_prey.valid()) {
+                const Figure* bpf = sw.find_figure(best_prey);
+                const WildlifeSpeciesInfo* binfo =
+                    bpf != nullptr ? wildlife_species_info(bpf->kind) : nullptr;
+                if (binfo != nullptr && binfo->ware == kGoodsFleischtier && nearby_game < 2u) {
+                    best_prey = FigureId{};
+                }
+            }
+            if (best_prey.valid()) {
+                ag.prey = best_prey;
+                tr.wait = 0u;
+                tr.route.clear();
+                tr.next = 0u;
+                tr.along = 0u;
+                agent_dirty = true;
+                commit_agent();
+                return;
+            }
+            ag.next_hunt_tick = tc.tick + 1000u; // re-scan every 2 s when no prey in sight
+            agent_dirty = true;
+        }
+    }
+
+    // 4. Advance ongoing stroll segment.
+    if (!tr.route.empty() && tr.next < tr.route.size()) {
+        const FixedPos prev = fig.pos;
+        const std::int32_t prev_tx = tile_of_q8(prev.x);
+        const std::int32_t prev_ty = tile_of_q8(prev.y);
+        // Copy endpoint by value BEFORE walk_ticks, which clears tr.route on arrival (Review #1).
+        const FixedPos dest_pt = tr.route.back();
+        const std::int32_t dest_tx = tile_of_q8(dest_pt.x);
+        const std::int32_t dest_ty = tile_of_q8(dest_pt.y);
+        const bool step_avoid_roads = (tr.step != TransportStep::ToHome);
+        const bool prev_ok =
+            wildlife_tile_walkable(*isl, tc.types, tc.cfg, prev_tx, prev_ty, step_avoid_roads);
+        const bool dest_ok =
+            wildlife_tile_walkable(*isl, tc.types, tc.cfg, dest_tx, dest_ty, step_avoid_roads);
+        WalkRef walk{tr.route, tr.next, tr.along};
+        const auto rest = walk_ticks(fig.pos, walk, ticks, base_speed);
+        const std::int32_t next_tx = tile_of_q8(fig.pos.x);
+        const std::int32_t next_ty = tile_of_q8(fig.pos.y);
+        const bool next_ok =
+            wildlife_tile_walkable(*isl, tc.types, tc.cfg, next_tx, next_ty, step_avoid_roads);
+        const bool arrived = rest.has_value();
+        // Verify every crossed tile & diagonal corner if the animal moved across tile boundaries.
+        bool step_path_ok = next_ok;
+        if (step_path_ok && (next_tx != prev_tx || next_ty != prev_ty)) {
+            step_path_ok = segment_walkable(*isl, tc.types, tc.cfg, prev_tx, prev_ty, next_tx,
+                                            next_ty, step_avoid_roads);
+        }
+        // U-10: Permit monotonic sub-tile exit from a newly invalidated source tile only while
+        // still making partial progress toward a genuinely walkable destination (never on arrival
+        // onto an invalid tile).
+        const bool evacuating_source =
+            !arrived && !prev_ok && next_tx == prev_tx && next_ty == prev_ty && dest_ok &&
+            (fig.pos != prev || base_speed == 0u);
+        if (!step_path_ok && !evacuating_source) {
+            fig.pos = prev;
+            tr.route.clear();
+            tr.next = 0u;
+            tr.along = 0u;
+            tr.step = TransportStep::Load;
+            // Evacuate immediately if current tile became invalid instead of stalling 1000 ticks.
+            const bool cur_invalid = !wildlife_tile_walkable(*isl, tc.types, tc.cfg, prev_tx,
+                                                             prev_ty, true);
+            tr.wait = cur_invalid ? 0u : 1000u;
+            commit_agent();
+            return;
+        }
+        if (fig.pos != prev) {
+            fig.dir16 = dir16_delta(static_cast<std::int64_t>(fig.pos.x) - prev.x,
+                                    static_cast<std::int64_t>(fig.pos.y) - prev.y);
+        }
+        if (arrived) {
+            const std::uint64_t h = det_hash(fig.id.v, tc.tick, 0x51A7ULL);
+            tr.step = TransportStep::Load;
+            tr.wait = 600u + static_cast<std::uint32_t>(h % 1400u); // 1.2-4.0 s graze/idle
+        }
+        commit_agent();
+        return;
+    }
+
+    // 5. Graze / idle wait between strolls.
+    if (tr.wait > ticks) {
+        tr.wait -= ticks;
+        commit_agent();
+        return;
+    }
+    tr.wait = 0u;
+
+    // 6. Pick next wander waypoint inside authentic +-7 home box.
+    const std::int32_t cur_x = tile_of_q8(fig.pos.x);
+    const std::int32_t cur_y = tile_of_q8(fig.pos.y);
+    for (std::uint32_t attempt = 0u; attempt < 6u; ++attempt) {
+        const std::uint64_t h = det_hash(fig.id.v, tc.tick + attempt * 97u, 0xBEEFULL);
+        std::int32_t gx = cur_x + static_cast<std::int32_t>(h % 9u) - 4;
+        std::int32_t gy = cur_y + static_cast<std::int32_t>((h >> 8) % 9u) - 4;
+        // Authentic +-7 bounce back toward forest home tile.
+        if (gx < ag.home_x - kWildlifeHomeRadius) {
+            gx = ag.home_x - kWildlifeHomeRadius + 2;
+        } else if (gx > ag.home_x + kWildlifeHomeRadius) {
+            gx = ag.home_x + kWildlifeHomeRadius - 2;
+        }
+        if (gy < ag.home_y - kWildlifeHomeRadius) {
+            gy = ag.home_y - kWildlifeHomeRadius + 2;
+        } else if (gy > ag.home_y + kWildlifeHomeRadius) {
+            gy = ag.home_y + kWildlifeHomeRadius - 2;
+        }
+        if (gx == cur_x && gy == cur_y) {
+            continue;
+        }
+        if (!segment_walkable(*isl, tc.types, tc.cfg, cur_x, cur_y, gx, gy, true)) {
+            continue;
+        }
+        // On earlier attempts, avoid steering into cleared urban town tiles without forest cover.
+        if (attempt < 4u) {
+            const Slot gidx = isl->tile_index(gx, gy);
+            if (gidx != kNoSlot && isl->tiles.owner(gidx) != 0u) {
+                const std::uint32_t gobj = isl->tiles.object(gidx);
+                const BuildingType* gbt = gobj ? tc.types.find(TypeId{gobj}) : nullptr;
+                if (gbt == nullptr || !is_fauna_cover(*gbt, tc.types)) {
+                    continue;
+                }
+            }
+        }
+        const FixedPos goal{gx * 256 + 128, gy * 256 + 128};
+        tr.route = {fig.pos, goal};
+        tr.next = 1u;
+        tr.along = 0u;
+        tr.step = TransportStep::ToSource;
+        fig.dir16 = dir16_delta(static_cast<std::int64_t>(goal.x) - fig.pos.x,
+                                static_cast<std::int64_t>(goal.y) - fig.pos.y);
+        commit_agent();
+        return;
+    }
+    // Unstuck fallback (U-10): first try a genuinely free habitat neighbor (avoid_roads=true),
+    // then allow a single road-crossing step toward home, always verifying diagonal corners so
+    // animals never clip diagonally across solid building corners.
+    {
+        TileXY best_step{cur_x, cur_y};
+        std::int64_t best_home_d2 = std::numeric_limits<std::int64_t>::max();
+        bool found_step = false;
+        bool escaped_cleanly = false;
+        for (int pass = 0; pass < 2 && !found_step; ++pass) {
+            const bool avoid_r = (pass == 0);
+            for (int dy = -1; dy <= 1; ++dy) {
+                for (int dx = -1; dx <= 1; ++dx) {
+                    if (dx == 0 && dy == 0) {
+                        continue;
+                    }
+                    const std::int32_t nx = cur_x + dx;
+                    const std::int32_t ny = cur_y + dy;
+                    if (!wildlife_tile_walkable(*isl, tc.types, tc.cfg, nx, ny, avoid_r)) {
+                        continue;
+                    }
+                    if (dx != 0 && dy != 0) {
+                        if (!wildlife_tile_walkable(*isl, tc.types, tc.cfg, cur_x + dx, cur_y,
+                                                    false) ||
+                            !wildlife_tile_walkable(*isl, tc.types, tc.cfg, cur_x, cur_y + dy,
+                                                    false)) {
+                            continue;
+                        }
+                    }
+                    const std::int64_t hx = static_cast<std::int64_t>(nx) - ag.home_x;
+                    const std::int64_t hy = static_cast<std::int64_t>(ny) - ag.home_y;
+                    const std::int64_t hd2 = hx * hx + hy * hy;
+                    if (!found_step || hd2 < best_home_d2) {
+                        best_home_d2 = hd2;
+                        best_step = TileXY{nx, ny};
+                        found_step = true;
+                        escaped_cleanly = avoid_r;
+                    }
+                }
+            }
+        }
+        const std::int64_t cur_hx = static_cast<std::int64_t>(cur_x) - ag.home_x;
+        const std::int64_t cur_hy = static_cast<std::int64_t>(cur_y) - ag.home_y;
+        const std::int64_t cur_home_d2 = cur_hx * cur_hx + cur_hy * cur_hy;
+        const bool boxed_in =
+            !found_step || (!escaped_cleanly && best_home_d2 >= cur_home_d2 && cur_home_d2 > 4);
+        if (boxed_in) {
+            (void)sw.end_figure(fig, tc.t);
+            return;
+        }
+        const FixedPos goal{best_step.x * 256 + 128, best_step.y * 256 + 128};
+        tr.route = {fig.pos, goal};
+        tr.next = 1u;
+        tr.along = 0u;
+        tr.step = escaped_cleanly ? TransportStep::ToSource : TransportStep::ToHome;
+        fig.dir16 = dir16_delta(static_cast<std::int64_t>(goal.x) - fig.pos.x,
+                                static_cast<std::int64_t>(goal.y) - fig.pos.y);
+        commit_agent();
+        return;
+    }
+}
+
+void tick_hunter_lodge(const TickContext& tc, Island& island, City& city, Building& b,
+                       const BuildingType& type, Effects& fx) {
+    auto* inert = std::get_if<Inert>(&b.payload);
+    if (inert == nullptr || !tc.rules.forestry_claim_hygiene || tc.wildlife == nullptr) {
+        return;
+    }
+    // Exact 500-tick (1.0 s) step gate of (tProdJagdhaus).
+    if (static_cast<std::uint16_t>(static_cast<std::uint16_t>(tc.t) - inert->last) <
+        kStepTicksHunter) {
+        return;
+    }
+    inert->last = static_cast<std::uint16_t>(inert->last + kStepTicksHunter);
+    inert->status.shows_icons = tc.players.volk(city.owner) == 1u;
+
+    const HuntProducts mode =
+        tc.hunting != nullptr ? tc.hunting->products(b.id) : HuntProducts{};
+    if (!mode.food && !mode.hides) {
+        return; // Both lines switched off -> frozen activity & idle upkeep (8g).
+    }
+
+    HunterLodgeState st;
+    if (const HunterLodgeState* existing = tc.wildlife->find_lodge(b.id)) {
+        st = *existing;
+    } else {
+        st.lodge = b.id;
+    }
+
+    // Authentic 127/128 EMA decay per 1.0 s step (tProdHandwerkDual / tProdJagdhaus).
+    st.activity[0] = (st.activity[0] * 127u) >> 7u;
+    st.activity[1] = (st.activity[1] * 127u) >> 7u;
+
+    const std::uint32_t need =
+        (type.has_prod && !type.prod.input_per_step.empty() && type.prod.input_per_step[0] > 0u)
+            ? type.prod.input_per_step[0]
+            : 57u;
+    const std::uint32_t rate =
+        (type.has_prod && !type.prod.output_per_step.empty() && type.prod.output_per_step[0] > 0u)
+            ? type.prod.output_per_step[0]
+            : 43u;
+    const std::uint32_t cap =
+        (type.has_prod && !type.prod.capacity.empty() && type.prod.capacity[0] > 0u)
+            ? type.prod.capacity[0]
+            : 1024u;
+
+    bool want_dispatch = false;
+    if (!inert->suspended) {
+        // Authentic tProdJagdhaus rule: conversion skips while worker_out > 0!
+        const std::uint32_t ratio =
+            st.workers_out > 0u ? 0u : std::min<std::uint32_t>(128u, (st.raw << 7u) / need);
+        const bool blocked_before = inert->blocked;
+        Status reported = Status::None;
+        bool full_any = false;
+        if (st.workers_out == 0u) {
+            const bool food_full = mode.food && st.out[0] >= cap;
+            const bool hides_full = mode.hides && st.out[1] >= cap;
+            const bool all_full = (!mode.food || food_full) && (!mode.hides || hides_full);
+            if (all_full) {
+                reported = Status::StorageFull;
+                full_any = true;
+            } else if (ratio < 64u) {
+                reported = Status::MissingInput;
+            } else {
+                const std::uint32_t total = (rate * ratio) >> 7u;
+                const std::uint32_t share = (64u * total) >> 7u; // exact 0x40 = 50:50 split
+                bool produced = false;
+                if (mode.food) {
+                    if (st.out[0] < cap) {
+                        st.out[0] += share;
+                        st.activity[0] += share << 4u;
+                        produced = true;
+                    } else {
+                        full_any = true;
+                    }
+                }
+                if (mode.hides) {
+                    if (st.out[1] < cap) {
+                        st.out[1] += share;
+                        st.activity[1] += share << 4u;
+                        produced = true;
+                    } else {
+                        full_any = true;
+                    }
+                }
+                if (produced) {
+                    st.raw -= std::min(st.raw, (ratio * need) >> 7u);
+                }
+                if (full_any || (mode.food && st.out[0] >= cap) ||
+                    (mode.hides && st.out[1] >= cap)) {
+                    reported = Status::StorageFull;
+                } else {
+                    inert->status.clear(0x0Eu);
+                    inert->blocked = false;
+                }
+            }
+            if (reported != Status::None) {
+                const bool msg = inert->status.report(reported, tc.t, kRepeatHunterStatus);
+                inert->blocked = true;
+                if (msg) {
+                    SimEvent ev;
+                    ev.kind = SimEventKind::StatusMessage;
+                    ev.tick = tc.tick;
+                    ev.player = city.owner;
+                    ev.building = b.id;
+                    ev.code = static_cast<std::uint32_t>(reported);
+                    fx.ui.push_back(ev);
+                }
+            }
+            if (inert->blocked != blocked_before) {
+                SimEvent ev;
+                ev.kind = SimEventKind::BlockedChanged;
+                ev.tick = tc.tick;
+                ev.player = city.owner;
+                ev.building = b.id;
+                ev.code = inert->blocked ? 1u : 0u;
+                ev.x = b.x;
+                ev.y = b.y;
+                fx.ui.push_back(ev);
+            }
+            if (!all_full && ratio < 128u) {
+                want_dispatch = true;
+            }
+        }
+    }
+
+    WildlifeOp op;
+    op.kind = WildlifeOp::Kind::HunterStep;
+    op.island = island.index;
+    op.lodge = b.id;
+    op.city = CityRef{island.index, city.number};
+    op.owner = city.owner;
+    op.raw = st.raw;
+    op.out = st.out;
+    op.activity = st.activity;
+    op.flag = want_dispatch;
+    op.figure_kind =
+        (type.has_prod && !type.prod.figure_ids.empty() && type.prod.figure_ids[0] != 0u)
+            ? type.prod.figure_ids[0]
+            : kHunterFigureKindId;
+    op.radius = type.action_radius > 0u ? static_cast<std::int32_t>(type.action_radius) : 8;
+    const FootprintBox box = building_box(b, &type);
+    if (const auto door = find_lodge_doorstep(island, tc.types, tc.cfg, box)) {
+        op.pos = FixedPos{door->x * 256 + 128, door->y * 256 + 128};
+    } else {
+        op.pos = spawn_position(b, type);
+    }
+    fx.wildlife_ops.push_back(std::move(op));
+}
+
+void tick_hunter_worker(const TickContext& tc, SerialWorld& sw, Figure& fig) {
+    const auto ticks = static_cast<std::uint16_t>(tc.t - fig.stamp);
+    fig.stamp = static_cast<std::uint16_t>(tc.t);
+    if (fig.expiry_stamp.has_value() || tc.wildlife == nullptr) {
+        return;
+    }
+    // Both Hunter (805 -> transport.target) and Fur Trapper (824 -> home) share job 0x0d!
+    const bool is_fur_trapper = fig.home.valid();
+    const BuildingId lodge_id = is_fur_trapper ? fig.home : fig.transport.target;
+    if (!lodge_id.valid()) {
+        (void)sw.end_figure(fig, tc.t);
+        return;
+    }
+    const Island* isl = sw.island(island_of(lodge_id));
+    const Building* lodge = isl != nullptr ? isl->find_building(lodge_id) : nullptr;
+    const BuildingType* bt = lodge != nullptr ? tc.types.find(lodge->type) : nullptr;
+    if (isl == nullptr || lodge == nullptr || bt == nullptr ||
+        (bt->cls != RuntimeClass::Hunter && bt->cls != RuntimeClass::FurTrapper)) {
+        WildlifeOp fin;
+        fin.kind = WildlifeOp::Kind::HunterFinish;
+        fin.lodge = lodge_id;
+        fin.figure = fig.id;
+        sw.fx.wildlife_ops.push_back(std::move(fin));
+        (void)sw.end_figure(fig, tc.t);
+        return;
+    }
+    if (ticks == 0u) {
+        return;
+    }
+
+    const GoodsId want_ware =
+        bt->cls == RuntimeClass::FurTrapper ? kGoodsPelztier : kGoodsFleischtier;
+    const std::int32_t lodge_rad =
+        bt->action_radius > 0u ? static_cast<std::int32_t>(bt->action_radius) : 8;
+    const FootprintBox box = building_box(*lodge, bt);
+    const FigureType* ft = tc.types.find_figure_type(fig.kind);
+    const std::uint32_t speed =
+        (ft != nullptr && ft->speed_q24 > 0u) ? ft->speed_q24 : 24000u;
+
+    HunterMission m;
+    if (const HunterMission* existing = tc.wildlife->find_mission(fig.id)) {
+        m = *existing;
+    } else {
+        m.figure = fig.id;
+        m.phase = fig.cargo_88 > 0u ? HuntPhase::ReturnHome : HuntPhase::Approach;
+    }
+    auto save_mission = [&]() {
+        WildlifeOp op;
+        op.kind = WildlifeOp::Kind::UpsertMission;
+        op.mission = m;
+        sw.fx.wildlife_ops.push_back(std::move(op));
+    };
+    auto finish_at_lodge = [&]() {
+        if (fig.cargo_88 > 0u) {
+            sw.fx.store_deltas.push_back(
+                StoreDelta{lodge_id, StoreDelta::Store::Input, 0u, std::int64_t{fig.cargo_88}});
+            fig.cargo_88 = 0u;
+        }
+        WildlifeOp fin;
+        fin.kind = WildlifeOp::Kind::HunterFinish;
+        fin.lodge = lodge_id;
+        fin.figure = fig.id;
+        sw.fx.wildlife_ops.push_back(std::move(fin));
+        (void)sw.end_figure(fig, tc.t);
+    };
+
+    auto& tr = fig.transport;
+    auto here = [&]() { return TileXY{tile_of_q8(fig.pos.x), tile_of_q8(fig.pos.y)}; };
+    if (box.inside(here().x, here().y)) {
+        if (const auto door = find_lodge_doorstep(*isl, tc.types, tc.cfg, box)) {
+            fig.pos = FixedPos{door->x * 256 + 128, door->y * 256 + 128};
+        }
+    }
+
+    auto start_return_home = [&]() {
+        m.phase = HuntPhase::ReturnHome;
+        m.timer = 0u;
+        tr.route.clear();
+        tr.next = 0u;
+        tr.along = 0u;
+        tr.step = TransportStep::ToHome;
+        if (box.on_perimeter(here().x, here().y)) {
+            finish_at_lodge();
+            return;
+        }
+        std::vector<TileXY> back;
+        if (hunt_bfs_path(*isl, tc.types, tc.cfg, here(),
+                          TileXY{(box.x0 + box.x1) / 2, (box.y0 + box.y1) / 2}, &box,
+                          lodge_rad + 8, back)) {
+            WalkRef walk{tr.route, tr.next, tr.along};
+            start_walk(fig.pos, back, walk);
+            save_mission();
+        } else {
+            finish_at_lodge();
+        }
+    };
+
+    // Phase 1: Aim & shoot bow (0x0C animation) -> deals 50 dmg!
+    if (m.phase == HuntPhase::Shoot) {
+        tr.route.clear();
+        tr.next = 0u;
+        tr.along = 0u;
+        if (m.timer > ticks) {
+            m.timer -= ticks;
+            save_mission();
+            return;
+        }
+        m.timer = 0u;
+        const Figure* prey = sw.find_figure(m.prey);
+        if (prey == nullptr || prey->expiry_stamp.has_value()) {
+            start_return_home();
+            return;
+        }
+        if (prey->hp > 0u && (prey->state_word & kWildlifeDeadStateBit) == 0u) {
+            WildlifeOp dmg;
+            dmg.kind = WildlifeOp::Kind::DamageWildlife;
+            dmg.target = m.prey;
+            dmg.figure = fig.id;
+            dmg.amount = kHunterBowDamage;
+            dmg.flag = false; // hunter kill -> leaves lootable corpse (0x11) for 15 s
+            sw.fx.wildlife_ops.push_back(std::move(dmg));
+            if (prey->hp > kHunterBowDamage) {
+                // Tougher animal (80-100 HP) survived first arrow -> shoot again!
+                m.phase = HuntPhase::Approach;
+                save_mission();
+                return;
+            }
+        }
+        // Prey killed (or already dead corpse) -> walk to corpse and butcher!
+        m.phase = HuntPhase::ToCorpse;
+        std::vector<TileXY> path;
+        const TileXY pt{tile_of_q8(prey->pos.x), tile_of_q8(prey->pos.y)};
+        if (hunt_bfs_path(*isl, tc.types, tc.cfg, here(), pt, nullptr, lodge_rad + 8, path)) {
+            tr.step = TransportStep::ToSource;
+            WalkRef walk{tr.route, tr.next, tr.along};
+            start_walk(fig.pos, path, walk);
+            save_mission();
+        } else {
+            start_return_home();
+        }
+        return;
+    }
+
+    // Phase 3: Kneel & loot corpse (0x07 animation) -> load raw game & remove corpse!
+    if (m.phase == HuntPhase::Loot) {
+        tr.route.clear();
+        tr.next = 0u;
+        tr.along = 0u;
+        if (m.timer > ticks) {
+            m.timer -= ticks;
+            save_mission();
+            return;
+        }
+        m.timer = 0u;
+        const Figure* prey = sw.find_figure(m.prey);
+        if (prey != nullptr && !prey->expiry_stamp.has_value()) {
+            const WildlifeSpeciesInfo* sp = wildlife_species_info(prey->kind);
+            const std::uint32_t raw_amt =
+                (sp != nullptr && sp->raw_88 > 0u) ? sp->raw_88 : 768u;
+            fig.cargo_goods = (sp != nullptr && sp->ware != 0u) ? sp->ware : want_ware;
+            fig.cargo_88 = raw_amt;
+            WildlifeOp cons;
+            cons.kind = WildlifeOp::Kind::ConsumeCorpse;
+            cons.target = prey->id;
+            sw.fx.wildlife_ops.push_back(std::move(cons));
+        }
+        start_return_home();
+        return;
+    }
+
+    // Phase 4: Walk home carrying game (0x05 Carry) -> credit raw & enter hut!
+    if (m.phase == HuntPhase::ReturnHome) {
+        if (box.on_perimeter(here().x, here().y)) {
+            finish_at_lodge();
+            return;
+        }
+        if (!tr.route.empty() && tr.next < tr.route.size()) {
+            const FixedPos prev = fig.pos;
+            WalkRef walk{tr.route, tr.next, tr.along};
+            const auto rest = walk_ticks(fig.pos, walk, ticks, speed);
+            if (fig.pos != prev) {
+                fig.dir16 = dir16_delta(static_cast<std::int64_t>(fig.pos.x) - prev.x,
+                                        static_cast<std::int64_t>(fig.pos.y) - prev.y);
+            }
+            if (!rest.has_value()) {
+                return;
+            }
+        }
+        if (box.on_perimeter(here().x, here().y)) {
+            finish_at_lodge();
+            return;
+        }
+        start_return_home();
+        return;
+    }
+
+    // Phase 2: Walk to dead prey corpse!
+    if (m.phase == HuntPhase::ToCorpse) {
+        const Figure* prey = sw.find_figure(m.prey);
+        if (prey == nullptr || prey->expiry_stamp.has_value()) {
+            start_return_home();
+            return;
+        }
+        const std::int64_t dx = static_cast<std::int64_t>(prey->pos.x) - fig.pos.x;
+        const std::int64_t dy = static_cast<std::int64_t>(prey->pos.y) - fig.pos.y;
+        if (dx * dx + dy * dy <= 384LL * 384LL) {
+            fig.dir16 = dir16_delta(dx, dy);
+            tr.route.clear();
+            tr.next = 0u;
+            tr.along = 0u;
+            tr.step = TransportStep::Load;
+            m.phase = HuntPhase::Loot;
+            m.timer = 800u; // 1.6 s butcher/loot pose (0x07)
+            save_mission();
+            return;
+        }
+        if (!tr.route.empty() && tr.next < tr.route.size()) {
+            const FixedPos prev = fig.pos;
+            WalkRef walk{tr.route, tr.next, tr.along};
+            const auto rest = walk_ticks(fig.pos, walk, ticks, speed);
+            if (fig.pos != prev) {
+                fig.dir16 = dir16_delta(static_cast<std::int64_t>(fig.pos.x) - prev.x,
+                                        static_cast<std::int64_t>(fig.pos.y) - prev.y);
+            }
+            if (!rest.has_value()) {
+                return;
+            }
+        }
+        const std::int64_t dx2 = static_cast<std::int64_t>(prey->pos.x) - fig.pos.x;
+        const std::int64_t dy2 = static_cast<std::int64_t>(prey->pos.y) - fig.pos.y;
+        if (dx2 * dx2 + dy2 * dy2 <= 512LL * 512LL) {
+            fig.dir16 = dir16_delta(dx2, dy2);
+            tr.route.clear();
+            tr.next = 0u;
+            tr.along = 0u;
+            tr.step = TransportStep::Load;
+            m.phase = HuntPhase::Loot;
+            m.timer = 800u;
+            save_mission();
+            return;
+        }
+        std::vector<TileXY> path;
+        if (m.repaths < 3u &&
+            hunt_bfs_path(*isl, tc.types, tc.cfg, here(),
+                          TileXY{tile_of_q8(prey->pos.x), tile_of_q8(prey->pos.y)}, nullptr,
+                          lodge_rad + 8, path)) {
+            ++m.repaths;
+            tr.step = TransportStep::ToSource;
+            WalkRef walk{tr.route, tr.next, tr.along};
+            start_walk(fig.pos, path, walk);
+            save_mission();
+        } else {
+            start_return_home();
+        }
+        return;
+    }
+
+    // Phase 0: Approach live prey until within 4.0-tile bow range!
+    const Figure* prey = m.prey.valid() ? sw.find_figure(m.prey) : nullptr;
+    if (prey == nullptr || prey->expiry_stamp.has_value()) {
+        // Acquire a fresh live prey in reach if initial target vanished.
+        const auto next_prey = find_nearest_huntable_prey(
+            *isl, tc.types, tc.cfg, sw.figures(), *tc.wildlife, box.center_q8(), here(), lodge_rad,
+            want_ware);
+        if (!next_prey) {
+            start_return_home();
+            return;
+        }
+        m.prey = *next_prey;
+        prey = sw.find_figure(m.prey);
+        if (prey == nullptr) {
+            start_return_home();
+            return;
+        }
+    }
+    if (prey->hp == 0u || (prey->state_word & kWildlifeDeadStateBit) != 0u) {
+        m.phase = HuntPhase::ToCorpse;
+        tr.route.clear();
+        tr.next = 0u;
+        tr.along = 0u;
+        save_mission();
+        return;
+    }
+
+    auto enter_bow_shot = [&](std::int64_t dx, std::int64_t dy) {
+        fig.dir16 = dir16_delta(dx, dy);
+        tr.route.clear();
+        tr.next = 0u;
+        tr.along = 0u;
+        tr.step = TransportStep::Load;
+        m.phase = HuntPhase::Shoot;
+        m.timer = 700u; // 1.4 s bow draw + release (0x0C)
+        save_mission();
+        SimEvent vfx;
+        vfx.kind = SimEventKind::CombatVfx;
+        vfx.tick = tc.tick;
+        vfx.player = fig.owner;
+        vfx.figure = fig.id;
+        vfx.building = lodge_id;
+        vfx.combat_vfx = CombatVfxEvent{CombatVfxKind::HunterArrow, fig.pos, prey->pos, fig.dir16, 1u};
+        sw.fx.ui.push_back(vfx);
+    };
+
+    const std::int64_t bow_sq =
+        static_cast<std::int64_t>(kHunterBowRangeQ8) * static_cast<std::int64_t>(kHunterBowRangeQ8);
+    {
+        const std::int64_t dx = static_cast<std::int64_t>(prey->pos.x) - fig.pos.x;
+        const std::int64_t dy = static_cast<std::int64_t>(prey->pos.y) - fig.pos.y;
+        if (dx * dx + dy * dy <= bow_sq) {
+            // Confirm prey is actually reachable on foot (never shoot across an impassable river!).
+            std::vector<TileXY> check_path;
+            if (hunt_bfs_path(*isl, tc.types, tc.cfg, here(),
+                              TileXY{tile_of_q8(prey->pos.x), tile_of_q8(prey->pos.y)}, nullptr,
+                              lodge_rad + 6, check_path)) {
+                enter_bow_shot(dx, dy);
+                return;
+            }
+            start_return_home();
+            return;
+        }
+    }
+
+    if (!tr.route.empty() && tr.next < tr.route.size()) {
+        const FixedPos prev = fig.pos;
+        WalkRef walk{tr.route, tr.next, tr.along};
+        const auto rest = walk_ticks(fig.pos, walk, ticks, speed);
+        if (fig.pos != prev) {
+            fig.dir16 = dir16_delta(static_cast<std::int64_t>(fig.pos.x) - prev.x,
+                                    static_cast<std::int64_t>(fig.pos.y) - prev.y);
+        }
+        const std::int64_t dx = static_cast<std::int64_t>(prey->pos.x) - fig.pos.x;
+        const std::int64_t dy = static_cast<std::int64_t>(prey->pos.y) - fig.pos.y;
+        if (dx * dx + dy * dy <= bow_sq) {
+            enter_bow_shot(dx, dy);
+            return;
+        }
+        if (!rest.has_value()) {
+            return;
+        }
+    }
+
+    if (m.repaths >= 3u) {
+        start_return_home();
+        return;
+    }
+    std::vector<TileXY> path;
+    if (hunt_bfs_path(*isl, tc.types, tc.cfg, here(),
+                      TileXY{tile_of_q8(prey->pos.x), tile_of_q8(prey->pos.y)}, nullptr,
+                      lodge_rad + 6, path)) {
+        ++m.repaths;
+        tr.step = TransportStep::ToSource;
+        WalkRef walk{tr.route, tr.next, tr.along};
+        start_walk(fig.pos, path, walk);
+        save_mission();
+    } else {
+        start_return_home();
+    }
+}
+
+} // namespace anno::sim

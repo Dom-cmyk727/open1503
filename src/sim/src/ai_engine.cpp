@@ -1,0 +1,389 @@
+// Deterministic In-Sim AI Engine modeled on GOG & HE CompLogic.dll:
+//   - 12 authentic COMPPROFIL2 profiles (TYP, LAGER, HANDEL, TRANSPORT, PROZENTE, KAMPFTYP,
+//     MAXSTADT, ZIELGRUPPE)
+//   - CFullCompPlayer: home & secondary island colonization, exact dock-range cargo unloading &
+//     loading, native AssignFreightRouteCmd inter-island supply routes, 37-item research order
+//     , shipyard/fleet management, diplomatic evaluation, naval patrol/combat/repair
+//   - CCityCompStadt (+0x14 waterfall): structured 5x5 residential blocks + road network (2520/2500),
+//     uncovered-house centroid Market Stands & Public Services,
+//     deficit-driven production chains (GoodsA_T0..T3) with fertility checks & automatic crop
+//     planting, auto-prospecting & mines/quarries, Market territory expansion & warehouse upgrades
+//   - CPirateCompPlayer: multi-ship fleet raiding, patrol, retreat & replacement
+//   - CHandelCompPlayer: physical Venetian trade ship loop across active player Kontors
+#include "ai_engine.hpp"
+#include "ai_internal.hpp"
+
+namespace anno::sim::ai_detail {
+
+namespace {
+
+// Exact 12 shipped COMPPROFIL2 profiles (Profiles/Texte/Profil01..12.htm)
+static constexpr std::array<AiProfile, 12> kProfiles = {{
+    {"Hagen V. Sayn", 0, 3, 3, 3, 25, 0, 4, 3},     // Profil01: The Trader
+    {"Padre Boileau", 1, 3, 3, 3, 23, 1, 4, 3},     // Profil02: The Reluctant One
+    {"Herzog Albrecht", 2, 3, 3, 3, 22, 5, 5, 3},   // Profil03: The Upstart
+    {"Duke O Leech", 3, 2, 3, 3, 20, 7, 5, 3},      // Profil04: The Just One
+    {"V. Neidhardt", 4, 2, 3, 1, 18, 4, 6, 3},      // Profil05: The Introvert
+    {"De La Rouke", 5, 2, 3, 1, 18, 3, 6, 3},       // Profil06: The Timid One
+    {"Compte Duvoir", 6, 1, 3, 1, 18, 11, 7, 3},    // Profil07: The Warrior
+    {"Heinrich", 7, 1, 3, 1, 18, 15, 7, 3},         // Profil08: The Tactician
+    {"Ramirez", 1, 1, 3, 1, 18, 2, 5, 3},           // Profil09: The Quiet One
+    {"Kleinmuth", 3, 3, 3, 1, 20, 9, 6, 3},         // Profil10: The Jolly One
+    {"Maximilian", 5, 2, 3, 3, 22, 5, 7, 3},        // Profil11: The Resentful One
+    {"Niklas V. Salach", 7, 3, 3, 3, 22, 11, 5, 3}, // Profil12: The Reckless One
+}};
+
+} // namespace
+
+const AiProfile& profile_for_player(const Player& pl, std::uint32_t world_seed) {
+    const std::uint64_t h = det_mix(pl.index.v, world_seed, 0x1503A1u);
+    return kProfiles[static_cast<std::size_t>(h % kProfiles.size())];
+}
+
+namespace {
+
+const AiProfile& permuted_profile_for_player(const Player& pl, std::uint32_t world_seed) {
+    // Deterministic Fisher-Yates permutation of the 12 profiles so up to 12 rivals on the same
+    // map receive distinct personalities rather than hashing into duplicate entries (A5).
+    std::array<std::size_t, kProfiles.size()> perm{};
+    for (std::size_t i = 0; i < perm.size(); ++i) {
+        perm[i] = i;
+    }
+    for (std::size_t i = perm.size(); i-- > 1u;) {
+        const std::size_t j =
+            static_cast<std::size_t>(det_mix(world_seed, i, kAiSeedMixPrime) % (i + 1u));
+        std::swap(perm[i], perm[j]);
+    }
+    return kProfiles[perm[static_cast<std::size_t>(pl.index.v) % perm.size()]];
+}
+
+} // namespace
+
+bool crossed_period(std::uint64_t tick, std::uint16_t prev_stamp, std::uint64_t period) {
+    if (period == 0u || tick == 0u) {
+        return false;
+    }
+    const std::uint64_t dt =
+        static_cast<std::uint16_t>(static_cast<std::uint16_t>(tick) - prev_stamp);
+    if (dt == 0u) {
+        return false;
+    }
+    if (dt >= period || dt > tick) {
+        return true;
+    }
+    return (tick / period) != ((tick - dt) / period);
+}
+
+bool players_at_war(const PlayerTable& players, PlayerId a, PlayerId b) {
+    if (a == b) {
+        return false;
+    }
+    const Player* pa = players.find(a);
+    const Player* pb = players.find(b);
+    if (pa == nullptr || pb == nullptr) {
+        return false;
+    }
+    const Relation* ra = find_relation(*pa, b);
+    const Relation* rb = find_relation(*pb, a);
+    if (ra != nullptr || rb != nullptr) {
+        return (ra != nullptr && ra->war != 0) || (rb != nullptr && rb->war != 0);
+    }
+    return (pa->kind == 15u && is_human_or_ai_kind(pb->kind)) ||
+           (pb->kind == 15u && is_human_or_ai_kind(pa->kind));
+}
+
+std::uint32_t base_trade_price(const TypeRegistry& types, GoodsId goods, std::uint32_t climate) {
+    if (const GoodsInfo* gi = types.goods(goods);
+        gi != nullptr && gi->prices.has_value() && !gi->prices->climate.empty()) {
+        const std::size_t ci = std::min<std::size_t>(climate, gi->prices->climate.size() - 1u);
+        if (gi->prices->climate[ci] > 0u) {
+            return gi->prices->climate[ci];
+        }
+    }
+    return fallback_goods_price(goods);
+}
+
+void run_ai_pass(AiTraceSink* trace, const TickContext& tc, const SerialWorld& sw,
+                 std::vector<Command>& out) {
+    if (tc.settings.prop9 != 0u) {
+        return; // Authentic AnnoWelt prop9 AI-disabled gate
+    }
+    const std::uint16_t prev_stamp = sw.players().stamp;
+    if (!crossed_period(tc.tick, prev_stamp, kAiPassTicks)) {
+        return;
+    }
+    // F5: bracket only active AI passes (after the 500-tick gate) so inactive ticks never dilute
+    // active-pass timing statistics across 20ms vs 50ms cadences.
+    struct ActivePassTimer {
+        AiTraceSink* sink;
+        std::uint64_t tick;
+        ActivePassTimer(AiTraceSink* s, std::uint64_t t) : sink(s), tick(t) {
+            if (sink != nullptr && sink->on_pass_begin != nullptr) {
+                sink->on_pass_begin(sink->user, tick);
+            }
+        }
+        ~ActivePassTimer() {
+            if (sink != nullptr && sink->on_pass_end != nullptr) {
+                sink->on_pass_end(sink->user, tick);
+            }
+        }
+    } active_timer{trace, tc.tick};
+
+    // 1. Patrolling scouts (kJobScoutPatrol) discover ore deposits near them every 5 s. The seam
+    // (enhanced_ai_pass) runs the same check within the same radius every 250 ticks.
+    if (crossed_period(tc.tick, prev_stamp, kScoutOrePeriodTicks)) {
+        for (const auto& fslot : sw.figures().list.slots) {
+            if (!fslot.has_value() || fslot->expiry_stamp.has_value() || fslot->parent.valid() ||
+                fslot->job != kJobScoutPatrol) {
+                continue;
+            }
+            const std::int32_t sx = fslot->pos.x >> 8;
+            const std::int32_t sy = fslot->pos.y >> 8;
+            for (std::uint32_t i = 0; i < tc.islands.count(); ++i) {
+                const Island* isl = sw.island(IslandId{i});
+                if (isl == nullptr || !isl->tiles.contains(sx, sy)) {
+                    continue;
+                }
+                for (const OreObject& ore : isl->ore_objects) {
+                    if (std::binary_search(ore.discovered.begin(), ore.discovered.end(),
+                                           fslot->owner)) {
+                        continue;
+                    }
+                    const std::int32_t dx = ore.x - sx;
+                    const std::int32_t dy = ore.y - sy;
+                    if (dx * dx + dy * dy <= kScoutOreRadius * kScoutOreRadius) {
+                        out.push_back(
+                            Command{fslot->owner, make_prospect_ore_cmd({isl->index, sx, sy})});
+                        break;
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    const std::uint64_t cycle = tc.tick / kAiPassTicks;
+    const auto island_ptrs = collect_island_ptrs(tc, sw);
+    const WorldTileSource wts(island_ptrs, tc.types,
+                              static_cast<std::int32_t>(tc.settings.world_width),
+                              static_cast<std::int32_t>(tc.settings.world_height),
+                              ship_route_terrain_options(tc.rules.forestry_claim_hygiene));
+
+    const std::uint32_t max_slots = tc.cfg.player_slots;
+    for (std::uint32_t pslot = 0u; pslot < max_slots; ++pslot) {
+        const Player* pl = sw.players().find(PlayerId{pslot});
+        if (pl == nullptr || pl->state != PlayerState::Alive) {
+            continue;
+        }
+        const bool is_ai = (pl->kind == 12u || pl->kind == 13u) ||
+                           ((pl->flags_a0 & 0x80000000u) != 0u);
+        const bool is_pirate = (pl->kind == 15u);
+        const bool is_venetian = (pl->kind == 16u);
+        if (!is_ai && !is_pirate && !is_venetian) {
+            continue;
+        }
+        // Players take turns: each acts every 4 s (kAiTurnPasses passes), for any step_ms.
+        if ((cycle % kAiTurnPasses) != (pslot % kAiTurnPasses)) {
+            continue;
+        }
+
+        if (is_pirate) {
+            run_pirate_ai(tc, sw, wts, *pl, out, trace);
+            continue;
+        }
+        if (is_venetian) {
+            run_free_trader_ai(tc, sw, wts, *pl, out, trace);
+            continue;
+        }
+
+        // Full Computer Rival (CFullCompPlayer)
+        std::uint32_t seed_mix = tc.settings.world_width ^ (tc.islands.count() * kAiSeedMixPrime);
+        if (tc.ai_improved) {
+            seed_mix ^= (tc.settings.world_height << kAiProfileMixShift);
+            const std::uint32_t sample_n = std::min(tc.islands.count(), kAiProfileSampleIslands);
+            for (std::uint32_t si = 0u; si < sample_n; ++si) {
+                if (const Island* sisl = sw.island(IslandId{si}); sisl != nullptr) {
+                    const TileRect sr = sisl->rect();
+                    seed_mix ^= static_cast<std::uint32_t>(sr.x0) ^
+                                (static_cast<std::uint32_t>(sr.y0) << kAiProfileMixShift);
+                }
+            }
+        }
+        // A scenario's profile for this player comes first, as in the original; otherwise one of
+        // the built-in table (distinct permutation in improved mode, hash in legacy mode).
+        AiProfile prof = tc.ai_improved ? permuted_profile_for_player(*pl, seed_mix)
+                                        : profile_for_player(*pl, seed_mix);
+        if (tc.ai_profiles != nullptr) {
+            if (const AiProfileRecord* r = tc.ai_profiles->find(pl->index.v); r != nullptr) {
+                prof.name = "";
+                prof.typ = r->typ;
+                prof.lager = r->lager;
+                prof.handel = r->handel;
+                prof.transport = r->transport;
+                prof.prozente = r->prozente;
+                prof.kampftyp = r->kampftyp;
+                prof.max_stadt = r->max_stadt;
+                prof.zielgruppe = r->zielgruppe;
+            }
+        }
+        if (tc.ai_improved) {
+            // The difficulty changes the city limit (improved mode only).
+            const std::int32_t limit =
+                static_cast<std::int32_t>(prof.max_stadt) +
+                kAiCityLimitByDifficulty[std::min(tc.settings.prop2, kAiHardestDifficulty)];
+            prof.max_stadt =
+                static_cast<std::uint8_t>(std::clamp(limit, kAiMinCityLimit, kAiMaxCityLimit));
+        }
+        // The player's cities in island order; each census reads the world only, so they are
+        // built on the host's threads when there are several.
+        std::vector<std::pair<const Island*, const City*>> owned;
+        for (std::uint32_t i = 0; i < tc.islands.count(); ++i) {
+            const Island* isl = sw.island(IslandId{i});
+            if (isl == nullptr) {
+                continue;
+            }
+            for (const auto& c : isl->cities) {
+                if (c.has_value() && c->owner == pl->index) {
+                    owned.emplace_back(isl, &*c);
+                }
+            }
+        }
+        std::vector<CityCensus> cities(owned.size());
+        auto census = [&](std::uint64_t k) {
+            cities[k] = build_city_census(tc, *owned[k].first, *owned[k].second, *pl);
+        };
+        if (tc.executor != nullptr && owned.size() > 1u) {
+            parallel_for(*tc.executor, owned.size(), census);
+        } else {
+            for (std::uint64_t k = 0; k < owned.size(); ++k) {
+                census(k);
+            }
+        }
+        if (!cities.empty()) {
+            // Capital = city with most houses (tiebreak: first city)
+            std::size_t cap_idx = 0;
+            for (std::size_t ci = 1; ci < cities.size(); ++ci) {
+                if (cities[ci].houses.size() > cities[cap_idx].houses.size()) {
+                    cap_idx = ci;
+                }
+            }
+            if (cap_idx != 0u) {
+                std::swap(cities[0], cities[cap_idx]);
+            }
+            cities[0].is_capital = true;
+        }
+
+        // The improved mode's memory for this turn (ai_memory.cpp); inactive as in the original.
+        // Saved at the end of the turn, after the turn's other commands.
+        AiMemoryTurn memory(tc, *pl, out);
+        if (memory.active()) {
+            // The budget of expensive plans (AI-FIN-2), from the player's own accounts.
+            std::vector<const CityAccounts*> accounts;
+            accounts.reserve(cities.size());
+            for (const CityCensus& cc : cities) {
+                accounts.push_back(cc.city != nullptr ? &cc.city->accounts : nullptr);
+            }
+            const bool subsidised = !cities.empty() && tc.cfg.upkeep_period != 0u &&
+                                    ai_subsidy_eligible(*pl, tc.ai_improved, tc.ai_subsidy);
+            const AiProfileWeights pw = ai_profile_weights(prof);
+            memory.set_budget(
+                pl->money,
+                ai_operating_gold_per_minute(accounts, std::uint64_t{pl->upkeep_a} + pl->upkeep_b,
+                                             tc.cfg),
+                subsidised ? static_cast<std::uint32_t>(kTicksPerMinute / tc.cfg.upkeep_period)
+                           : 0u,
+                tc.tick, pw.budget_cushion);
+        }
+
+        // In the improved mode each phase below runs on its own period (AiMemoryTurn::due);
+        // as in the original, phases 1 to 3 run every turn.
+        // Phase 1: Fleet, Founding, Unloading, Secondary Colonization & Freight Routes
+        const bool fleet_due = memory.due(AiDomain::Fleet, tc.tick, true);
+        if (fleet_due && tc.ai_improved && cities.size() > 1u) {
+            prepare_colony_projects(cities, tc, sw, *pl, memory);
+        }
+        const bool fleet_spent = fleet_due &&
+            run_ai_fleet_and_colonies(tc, sw, wts, *pl, prof, cities, memory, out, trace);
+
+        if (cities.empty()) {
+            continue;
+        }
+
+        // Phase 2: Research (37-item CompLogic table; in improved mode research and city build
+        // share a turn when both fit the budget/reservations, Phase A.7).
+        const std::int64_t research_gold =
+            (!fleet_spent && memory.due(AiDomain::Research, tc.tick, true))
+                ? run_ai_research(tc, *pl, cities, memory, out, trace)
+                : 0;
+        if (research_gold > 0 && memory.active()) {
+            memory.spend(research_gold);
+        }
+        const bool research_spent = research_gold > 0;
+
+        // Phase 3: City Build Waterfall. Improved mode alternates capital and colonies using
+        // turn_idx / kAiCityTurnCapitalMod (immune to even-stride burst/pause phase lock where
+        // turn_idx % 2 froze on 1 and starved the capital forever) and falls back to the other
+        // city if the scheduled city had nothing to build this turn.
+        const std::uint64_t turn_idx = cycle / kAiTurnPasses;
+        std::size_t city_pick = static_cast<std::size_t>(turn_idx % cities.size());
+        std::size_t alt_city = 0u;
+        if (tc.ai_improved && cities.size() > 1u) {
+            const std::uint64_t city_slot = turn_idx / kAiCityTurnCapitalMod;
+            const std::size_t col_pick =
+                1u + static_cast<std::size_t>((city_slot / kAiCityTurnCapitalMod) %
+                                              (cities.size() - 1u));
+            if ((city_slot % kAiCityTurnCapitalMod) == 0u) {
+                city_pick = 0u;
+                alt_city = col_pick;
+            } else {
+                city_pick = col_pick;
+                alt_city = 0u;
+            }
+        }
+        if (!fleet_spent && (tc.ai_improved || !research_spent) &&
+            memory.due(AiDomain::City, tc.tick, true)) {
+            auto run_one_city = [&](std::size_t idx) -> bool {
+                if (memory.active()) {
+                    cities[idx].memory = &memory;
+                    memory.begin_city(cities[idx], tc, trace);
+                    // Maintenance first, one island row a turn (AI-ECO-6); it costs nothing, so
+                    // the build turn still follows.
+                    (void)run_ai_maintenance(cities[idx], tc, *pl, memory.state().turns, out,
+                                             trace);
+                }
+                return run_city_build_waterfall(tc, sw, *pl, prof, cities[idx], cities, out, trace);
+            };
+            if (!run_one_city(city_pick) && tc.ai_improved && cities.size() > 1u) {
+                (void)run_one_city(alt_city);
+            }
+        }
+
+        // Phase 4: trade lists, every 20 s (kTradeListTurns turns).
+        if (memory.due(AiDomain::Trade, tc.tick,
+                       ((cycle / kAiTurnPasses) % kTradeListTurns) == 0u)) {
+            if (memory.active()) {
+                cities[city_pick].memory = &memory;
+            }
+            const bool slot_changed =
+                run_ai_trade_lists(tc, *pl, prof, cities[city_pick], out, trace);
+            // The improved mode's finances on the same period (AI-FIN).
+            if (memory.active()) {
+                run_ai_taxes(tc, *pl, cities, memory, out, trace);
+                run_ai_debt(tc, sw, *pl, prof, cities, memory, out, trace);
+                // Skip trade-buffer linking on the exact turn run_ai_trade_lists rewrote a slot so
+                // SetTradeFlag never races a stale trade_lists entry (0x7c BadValue).
+                if (!slot_changed) {
+                    run_ai_trade_buffers(tc, *pl, cities[city_pick], memory, out, trace);
+                }
+            }
+        }
+
+        // Phase 5: diplomacy, every 120 s (kDiplomacyTurns turns).
+        if (memory.due(AiDomain::Diplomacy, tc.tick,
+                       ((cycle / kAiTurnPasses) % kDiplomacyTurns) == 0u)) {
+            run_ai_diplomacy(tc, sw, *pl, prof, cities, memory, out, trace);
+        }
+    }
+}
+
+} // namespace anno::sim::ai_detail

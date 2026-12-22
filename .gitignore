@@ -1,0 +1,42 @@
+# Build outputs & local caches
+build/
+cache/
+logs/
+saves/
+vendor/
+.tools/
+
+# Local game data & user media (never commit original game files)
+game/
+reference/
+test_videos/
+
+# Compiled binaries & build artifacts
+*.exe
+*.dll
+*.so
+*.dylib
+*.pdb
+*.lib
+*.a
+*.obj
+*.o
+*.bin
+
+# Media & recordings
+*.mp4
+*.mkv
+*.mov
+*.webm
+*.wav
+*.m4a
+
+# Python & IDE / local config
+__pycache__/
+*.pyc
+.vs/
+.vscode/
+.idea/
+CMakeUserPresets.json
+/*.pdf
+/*.log

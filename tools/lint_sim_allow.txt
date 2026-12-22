@@ -1,0 +1,205 @@
+# Exceptions to tools/lint_sim.py, one per line:
+#   <path>:<regex>  # <reason>
+# The regex is searched in the flagged source line. Every entry needs a reason,
+# and an entry that matches nothing is an error, so the list cannot rot.
+# A new line here needs a reason a reviewer accepts.
+
+# --- production.hpp / production.cpp (predate the lint)
+# std::vector<bool> payload fields: the archives visit them through a local
+# bool per element (ar::bools), never through the proxy reference.
+src/sim/include/anno/sim/production.hpp:std::vector<bool> (?:line_on|unlocked);  # payload fields, visited through a local bool by ar::bools
+# Mine::deposit is an index into Island::deposits, converted with
+# static_cast<std::uint64_t> at the archive boundary.
+src/sim/include/anno/sim/production.hpp:std::optional<std::size_t> deposit;  # index into Island::deposits, widened to u64 at the archive boundary
+src/sim/src/production.cpp:std::vector<bool> working\(  # local scratch of one step, not state
+# The load-time conversion of the type data (x87 float to integer, in double
+# precision) is the only floating point in the sim; no state holds a float
+# ("Load-time conversion").
+src/sim/src/production.cpp:ftol\(double v\)  # load-time conversion of type data, no float in state
+src/sim/src/production.cpp:float f32_at\(  # load-time conversion: reads an f32 of Anlagen.dat
+src/sim/src/production.cpp:bit_cast<float>  # load-time conversion: reads an f32 of Anlagen.dat
+src/sim/src/production.cpp:float [TI]\d  # load-time conversion: f32 production times and rates
+src/sim/src/production.cpp:static_cast<double>  # load-time conversion in double precision (x87 sequence)
+
+# --- archive.hpp
+# The one byte view: a string's chars as u8, for hashing and writing (char and
+# std::uint8_t are both byte types, so the view aliases legally).
+src/sim/include/anno/sim/archive.hpp:reinterpret_cast<const std::uint8_t\*>  # byte view of a std::string for the archives (detail::bytes_of), no struct image
+src/sim/include/anno/sim/archive.hpp:std::size_t pos_  # read offset into a std::span (an in-memory index, not a field of any saved struct)
+
+# --- events.hpp
+# The subtype tag of a tile event (cancel_tile accepts only 4); a
+# discriminant of the payload, not a count or size.
+src/sim/include/anno/sim/events.hpp:kTileSubtype = 4;  # event subtype tag, a discriminant not a count
+
+# --- draw.hpp / driver.cpp (stage S7)
+# The length of a per-site count table: derived from the DrawSite enumerators, not a
+# game count.
+src/sim/include/anno/sim/draw.hpp:kDrawSiteCount = static_cast<std::size_t>\(DrawSite::Count_\);  # table length derived from the enum, not a count of the game
+# Job codes of the figures a building sends (D: the unit job table,
+# §4.9): discriminants of Figure::job, not counts or sizes.
+src/sim/src/driver.cpp:kJob(?:WorkshopCarrier|FurTrapper|SmallFarmWorker|SmallFarmAnimal) = 0x\w+;  # figure job code (D: unit job table), a discriminant not a count
+
+# --- building.hpp
+# The initial values of the flag byte +0x0e of a building (D: 0x86 in the base
+# constructor, 0x82 for a house): byte values with an unknown meaning
+# (O-38), not counts or sizes.
+src/sim/include/anno/sim/building.hpp:kByte0e(?:Default|House)  # initial value of the building flag byte +0x0e, a byte value not a count
+
+# --- types.cpp (task T24)
+# The load-time conversion of the type data, as production.cpp's: the ENTRANCE
+# points of Anlagen.dat and the speed and load wait of FigurenHeader.dat are f32;
+# they become integers (sixths of a tile, 2^-24 tile per tick, ticks) when the
+# registry is built, and no state holds a float.
+src/sim/src/types.cpp:bit_cast<float>  # load-time conversion: reads an f32 of Anlagen.dat / FigurenHeader.dat
+src/sim/src/types.cpp:const double (?:six|q24|ticks|hull) = static_cast<double>  # load-time conversion in double precision to an integer of the registry
+src/sim/src/types.cpp:float (?:speed|wait|half) = f32\(  # load-time conversion: the f32 speed and load wait of a figure type
+src/sim/src/types.cpp:constexpr std::uint32_t kMaxDenseId  # size cap of the derived id -> slot lookup table (TypeRegistry::find), not an original count
+
+# --- transport.hpp / transport.cpp (task T24)
+# Job codes (D: the unit job table) and a HEAD flag bit: discriminants, not counts.
+src/sim/include/anno/sim/transport.hpp:kJob(?:MarketCart|WorkshopCarrier) = 0x\w+;  # figure job code, a discriminant not a count
+src/sim/include/anno/sim/types.hpp:kRoadFlag = 0x4000;  # HEAD flag word bit of a road (P), a bit not a count
+# List masks of the city's building index: bit sets.
+src/sim/src/transport.cpp:k(?:Cart|Carrier)Mask = 0x[0-9a-f]+;  # list mask of the candidate query (D), a bit set not a count
+# The formula constants of the cart's score and of the filters (
+# ): a score scale and the 1 t minimum in the 8.8 goods unit.
+src/sim/src/transport.cpp:kStopScore = 128;  # the cart's stop score, a score value not a count
+src/sim/src/transport.cpp:kOneTon = 256;  # 1 t in the 8.8 goods unit, a unit not a count
+src/sim/src/transport.cpp:kAllGoods = 0x8e;  # the goods id "ALL", a discriminant not a count
+src/sim/src/transport.cpp:kDiagonalQ24 = 23726566;  # the f32 sqrt(2) of the segment builder in 2^-24, a ratio not a count
+
+# --- scenario_formats.cpp (T26)
+# The original's default trade-list slot counts (VK list ctor count
+# byte +0x64 = 4, EK list ctor count byte +0x94 = 6). Defaults, not
+# limits: HEAD2 [0x26]/[0x27] override them and the lists grow to the entries read
+# (TradeEntryBeyondSlots); a modded warehouse would carry its own (OQ-155).
+src/sim/src/scenario_formats.cpp:kDefaultVkSlots = 4, kDefaultEkSlots = 6;  # the original's trade-list slot defaults, overridden by HEAD2, the lists grow
+
+# --- walk_cells.hpp (T33.5 F1)
+# The original's working block is 8 tiles (the steps of 8
+# at and). The edge is the block the writer walks, not a
+# cap on the footprint or the map.
+src/sim/include/anno/sim/walk_cells.hpp:kPlacementBlockEdge = 8;  # the original's 8-tile placement block, not a limit
+
+# --- terrain_view.hpp (MAP-2 U1)
+src/sim/include/anno/sim/terrain_view.hpp:kBoundaryVertexHeight = 0;  # the value 0 of the original's zero-filled corner grid beyond the stored samples: a datum of the file layout, not a count or a limit
+
+# --- figure.hpp (MAP-2 package B)
+src/sim/include/anno/sim/figure.hpp:kHoldUnitsPerTon = 256;  # the unit of the 8.8 cargo format (1/256 ton per raw unit), a conversion factor like kTon in production.hpp, not a count or a limit
+
+# --- figure_veto.cpp (MAP-2 package 2)
+src/sim/src/figure_veto.cpp:kFar = std::int64_t\{1\} << 40;  # an overflow guard, not a game limit: coordinates are clamped to +-2^40 tiles before arithmetic because a FixedPos is below 2^23 tiles and a footprint or margin is a u32, so no comparison changes; documented at its definition
+
+# --- scenario_formats.cpp (MAP-2 package D)
+src/sim/src/scenario_formats.cpp:(?:const float local_[xz] = std::bit_cast<float>|std::trunc\(local_[xz]\))  # load-time conversion: the f32 world position of an OCCUR ore object to its integer tile (ftol, truncation toward zero, the original\'s object manager); the engine stores only the tile
+src/sim/include/anno/sim/types.hpp:inline constexpr std::int64_t kMaxHullHalf88  # arithmetic-safety domain of the signed hull fact (2^31 tiles, the file decoder's bound); a mod needing more raises it together with the veto saturation (MAP-FOUND-3 A)
+src/sim/src/figure_veto.cpp:constexpr std::int64_t kHullSat  # saturation limit that keeps position +- hull inside int64 for any caller-supplied hull; a numeric-safety bound, not game data (MAP-FOUND-3 A)
+
+# --- ship navigation state (MAP-NAV-2 package B)
+src/sim/include/anno/sim/figure.hpp:inline constexpr std::int64_t kNavPosUnitsPerQ8  # a unit conversion (position denominator 500 x 2^24 per Q24.8 step, derived in 12.4), not a count
+src/sim/include/anno/sim/ship.hpp:inline constexpr std::uint32_t kNavIdleSpeedQ32  # the original's constant 0.01f as q32, a fact of the arithmetic not a limit
+src/sim/include/anno/sim/ship.hpp:inline constexpr std::uint64_t kNavUnitQ32  # 1.0 tile as q32, a unit of the fixed-point format
+src/sim/include/anno/sim/ship.hpp:inline constexpr std::uint64_t kNavDiagStepQ32  # the diagonal step length 11863283 x 2^9 q32 (12.4), a derived constant of the arithmetic
+src/sim/include/anno/sim/ship.hpp:inline constexpr std::size_t kNavMaxNodes  # allocation bound for a corrupt save, with the stated path to derive it from NavRules once routes exist (comment at its definition)
+src/sim/include/anno/sim/types.hpp:inline constexpr std::uint32_t kMaxNavSpeedQ32  # arithmetic-safety domain of the speed fact (budget d x speed x V stays below 2^51), the same kind as kMaxHullHalf88
+src/sim/src/types.cpp:std::optional<std::uint32_t> q32_of_f32\(float value\)  # load-time conversion of an f32 file field to an integer fact (round to nearest even on the exact value); no float reaches state
+src/sim/include/anno/sim/ship.hpp:inline constexpr std::uint64_t kNavScale  # the integrator budget scale (one tick = 1/5 unit, V a percent: q32 x 500), a unit of the fixed-point format
+src/sim/src/ship_step.cpp:constexpr std::uint64_t kDiagNumerator  # the exact rational numerator of the original's f32 0x3F3504F3 (c = 11863283 / 2^24), a constant of the arithmetic (12.4)
+src/sim/src/ship_step.cpp:constexpr unsigned kDiagShift  # the denominator exponent of c
+src/sim/include/anno/sim/ship.hpp:inline constexpr std::uint64_t kNavChunkLimitQ32  # the original constant 1.0 + f32(1e-4) of the chunk compare (12.9), derived from the f32 bit pattern
+src/sim/src/ship_step.cpp:constexpr std::uint32_t kMaxIterations  # termination guard of one visit on a corrupt state, not game data; every iteration leaves a valid state
+src/sim/src/ship_step.cpp:constexpr std::uint32_t kStateMoving  # state word bit 0 "moving" of the original
+
+# --- MAP-POP-LIVE-1 L5
+# Named bits of the player flag word (SetProperty 0x21, population-live.md section 5a): file facts.
+src/sim/include/anno/sim/house_tick.hpp:kPlayerBit2[4-8]  # bits 24-28 of the player flags
+# The diagnostic record cap of PopulationStats (never state); counts the records dropped past it.
+src/sim/include/anno/sim/transport.hpp:kRecordCap  # cap of the diagnostic record vectors, not sim state
+
+# --- MAP-POP-LIVE-1 bundle (L1-L4): original constants of the live House path. Each is an original
+# default read specification; the ones
+# that are tunable by a mod have the config path noted: none is state.
+src/sim/include/anno/sim/figure.hpp:kJobResidentCode  # job code 0x35 of the house walker (D: the House send); a job id, not a limit
+src/sim/include/anno/sim/resident_job.hpp:kJobResident  # alias of kJobResidentCode
+src/sim/include/anno/sim/resident_job.hpp:kWalkerSpawnBelow  # : spawn while lowest < 102; original default, path: a SimConfig field (not added, schema stays 128)
+src/sim/include/anno/sim/house_tick.hpp:kStagePassPeriod  # : stage pass gate 2500; original default, path: a SimConfig field
+src/sim/include/anno/sim/house_tick.hpp:kStageCompareMask  # : the 23-bit compare (X16 quirk), a file fact
+src/sim/include/anno/sim/resident.hpp:kDemandDivisor  # : 44236 in the house demand
+src/sim/include/anno/sim/resident.hpp:kPurchaseScoreGate  # D: callers require choice >= 12; original default, path: a SimConfig field
+src/sim/include/anno/sim/resident.hpp:kThresholdDen  # : availability threshold R * Menge * 256 / 4096
+src/sim/include/anno/sim/resident.hpp:kThresholdNum  # : same threshold, numerator
+src/sim/include/anno/sim/resident.hpp:kUrgencyBase  # : urg = 128 - s
+src/sim/include/anno/sim/resident.hpp:kUrgencySaturation  # : s capped at 160
+src/sim/include/anno/sim/resident.hpp:kUrgencyScale  # : 1536 * stock / (E * Menge)
+src/sim/include/anno/sim/resident.hpp:kFireBrigadeAvailability  # D: FireBrigade supplies 512 (supplier availability, section 2)
+src/sim/include/anno/sim/resident.hpp:kServiceAvailability  # D: PublicService, School, Doctor supply the constant 256
+src/sim/include/anno/sim/resident.hpp:kStockPerDelivered  # : a delivery adds amount * 16 to the stock
+src/sim/src/house_transition.cpp:kU32Max  # the u32 width of the widened stock/counter checks (a type width, not a game limit)
+src/sim/src/resident.cpp:kU32Max  # the u32 width of the widened stock/billed checks (a type width, not a game limit)
+
+# --- Findings that lint_sim already reported at the accepted start 73e7ab1a (4 at 2f876af5, 5 at 73e7ab1a; the CTest anno_sim_tests_lint_sim_passes was failing there). Allowlisted at the MAP-POP-LIVE-1 gate; each is a documented fact, not a limit.
+src/sim/include/anno/sim/figure.hpp:inline constexpr std::uint32_t kHarvestStartDelay  # constructor's first micro-step, 5 ticks; a fact of the original
+src/sim/include/anno/sim/goods_metadata.hpp:inline constexpr std::uint32_t kStageIndexCount  # bit width of Player::flags (u32), a state-format fact; widening is a format change
+src/sim/include/anno/sim/harvest.hpp:inline constexpr std::uint32_t kHarvestCredit88  # cargo credit of a cut, 1 t in 8.8
+src/sim/include/anno/sim/island.hpp:inline constexpr std::uint32_t kTileClaim  # tile word claim bit 29 of the original TileLayer format
+src/sim/src/harvest.cpp:constexpr std::uint32_t kRohstwachs  # PRODTYPE 226 ROHSTWACHS
+src/sim/src/harvest.cpp:constexpr std::uint32_t kFisherOutsideEndWaitTicks  # original duration, not a capacity limit: 15.0 / 0.01 / 0.2 = 7500 nominal ticks; no state/config field added
+src/sim/include/anno/sim/inn.hpp:kInnGatePeriod  # the Inn tick compare constant 0x1388: a rule constant of the original, not a count or limit
+src/sim/include/anno/sim/inn.hpp:kInnRefillStock  # the stock threshold 0x100 (1 t) of the Inn tick: a rule constant, not a limit
+
+# SCRIPT1 fixed compatibility identities, not content limits.
+src/sim/include/anno/sim/script.hpp:inline constexpr std::uint32_t kScriptPolicy = 2;  # execution policy version, persisted and checked before rebuilding immutable instructions
+src/sim/include/anno/sim/script_runtime.hpp:inline constexpr std::uint64_t kScriptSchema =  # fixed SIMINT1 lineage discriminator; a compatibility identity, not a content limit
+src/sim/include/anno/sim/figure.hpp:inline constexpr std::uint16_t kAnimalSearchLimit  # step A's callback limit of the animal job ( = 0x14 vs = 0): a rule constant of the original job, not a count or limit
+
+src/sim/include/anno/sim/script_runtime.hpp:ScriptLimits limits =  # default arguments of prepare_script declaration; no variable or global state (lint parser false positive)
+src/sim/src/city_booking.cpp:constexpr std::uint64_t kBias  # exact 2^63 offset orders the complete i64 money domain without signed overflow; a type-width arithmetic fact, not a game count or configurable capacity (ECON-BOOK-1 B1c/B4)
+src/sim/include/anno/sim/mason.hpp:inline constexpr std::uint32_t kMasonMask  # the BuildingIndex list mask of the mason's collector query, `push 8`; a fact of the original
+src/sim/include/anno/sim/mason.hpp:inline constexpr std::uint32_t kQuarryStock88  # a quarry's constant stock answer, 1 t in 8.8 ( `mov eax, 0x100`)
+src/sim/include/anno/sim/mason.hpp:inline constexpr std::uint32_t kMasonTripCredit88  # cargo credit of a mason trip, 1 t in 8.8
+
+# --- extension_context.hpp (SAVE-SECTIONS-1b)
+# Compile-time type-pack length used to size the schema identity array; derived
+# from registered types, never saved state or a gameplay/content limit.
+src/sim/include/anno/sim/extension_context.hpp:static constexpr std::size_t size = sizeof\.\.\.\(E\);  # schema type-pack length, not state or a fixed content count
+
+# --- fisher.hpp (FISHER-1a)
+# Original mode-3 water threshold: initialized by
+# . A parameter default, never a size or content limit.
+src/sim/include/anno/sim/fisher.hpp:kFisherFillThreshold = 16;  # original fish depth, exposed as a parameter default
+src/sim/include/anno/sim/fisher.hpp:kFisherWaterThreshold = 32;  # original height threshold; callers can supply another value
+
+# FISHER-1b permanent header tag 1, owner-reserved on the board; a wire discriminant, not a limit.
+src/sim/include/anno/sim/extension_context.hpp:static constexpr std::uint16_t tag = 1;  # state.md §9.8 permanent fisher_rules (header), ai_state (players) and city_taxes (islands) tags
+# ROADS-1 permanent header tag 2, officially reserved in state.md §9.8; a wire discriminant, not a limit.
+src/sim/include/anno/sim/extension_context.hpp:static constexpr std::uint16_t tag = 2;  # state.md §9.8 permanent road_rules tag
+src/sim/include/anno/sim/extension_context.hpp:static constexpr std::uint16_t tag = 3;  # state.md §9.8 permanent ai_rules tag
+src/sim/include/anno/sim/extension_context.hpp:static constexpr std::uint16_t tag = 4;  # state.md §9.8 permanent storage_rules (header) and whaling (islands) tags
+src/sim/include/anno/sim/extension_context.hpp:static constexpr std::uint16_t tag = 5;  # state.md §9.8 permanent siege_arsenal (islands) tag
+src/sim/include/anno/sim/extension_context.hpp:static constexpr std::uint16_t tag = 6;  # state.md §9.8 permanent wildlife (islands) tag
+src/sim/src/house_tick.cpp:kResearchStepTicks  # : research step every 250 ticks, a file fact
+src/sim/src/house_tick.cpp:kResearchDoneProgress  # : research done at 0xA00, a file fact
+src/sim/src/placement.cpp:kCoastalPlateau  # the dry-plateau height 48 of the island vertex grid, a file fact
+src/sim/include/anno/sim/city_taxes.hpp:kCityTaxesMaxEntries  # a bound of the reader, state.md §9.8 city_taxes
+src/sim/include/anno/sim/city_taxes.hpp:kClear  # the column value that clears an entry, a wire value, not a limit
+src/sim/include/anno/sim/enhanced_gameplay.hpp:kShipOnStocksState  # a bit of the ship state word (one of the move-blocked mask's), a state value, not a count
+src/sim/include/anno/sim/enhanced_gameplay.hpp:kShipBuildTicksPerGold  # the enhanced shipyard's build time, a tuning of the enhanced rules, not an original count
+src/sim/src/hunting.cpp:kCycle  # enhanced lodge cycle in 2 ms ticks, inherited from the gathering cadence
+src/sim/src/hunting.cpp:kDeerRespawnTicks  #  wildlife slot respawn cadence in 2 ms ticks (not a count)
+src/sim/src/hunting.cpp:kFood = 26u, kHides = 18u  # indices in the goods table
+src/sim/src/hunting.cpp:kSharePerTrip  # exact Anlagen.dat 805 / per-trip 50:50 share in 8.8 tons
+src/sim/src/hunting.cpp:kFullSiteSlots  # reachable chunk spawn slots for 100% lodge coverage (derived from respawn/cycle)
+src/sim/src/hunting.cpp:kRadius = 14  # Enhanced lodge max forest search range in tiles (Hunter 8, Trapper 12)
+src/sim/src/hunting.cpp:kWidth = 2 \* kRadius  # diameter including the center of the search
+src/sim/src/hunting.cpp:kCells = kWidth \* kWidth  # scratch capacity derived from the search diameter
+src/sim/include/anno/sim/enhanced_gameplay.hpp:kDiplomacyOfferPeace  # pending diplomacy offer bitmask bit in Relation::credit, not a count
+src/sim/include/anno/sim/enhanced_gameplay.hpp:kDiplomacyOfferTrade  # pending diplomacy offer bitmask bit in Relation::credit, not a count
+src/sim/include/anno/sim/enhanced_gameplay.hpp:kDiplomacyOfferAlliance  # pending diplomacy offer bitmask bit in Relation::credit, not a count
+src/sim/include/anno/sim/enhanced_gameplay.hpp:kPirateAggressiveFlag  # bit 30 of pirate Player::flags_a0 carrying EndlessGenParams::pirates >= 2 without changing save format
+src/sim/src/enhanced_gameplay.cpp:kShipCannonDpsScale(?:Num|Den)  # B7 enhanced naval cannon DPS multiplier (3/1), tuning of enhanced rules not a limit
+src/sim/src/walk_cells.cpp:kYardSeam(?:Lo|Hi)  # B9b sub-tile Q8 outer-seam offsets (12/244 of 256) for fallback perimeter transit, not a count
+src/sim/include/anno/sim/figure_names.hpp:kFigureNamesMaxEntries  # bound of the reader, state.md §9.8 figure_names
+src/sim/include/anno/sim/figure_names.hpp:kMaxCustomNameLen  # wire/save byte length bound for custom city and ship names, not a gameplay count
+src/sim/include/anno/sim/wildlife.hpp:k(?:GoodsFleischtier|GoodsPelztier|HunterFigureKindId|JobHunterBow|WildlifeRespawnTicks|WildlifeCorpseTicks|WildlifeHomeRadius|HunterBowRangeQ8|HunterBowDamage|PredatorSightTiles|PredatorDamage|PredatorSatietyTicks|WildlifeDeadStateBit)  # exact AnnoWelt.dll / FigurenHeader.dat wildlife and bow-hunting constants, not gameplay limits
+src/sim/src/wildlife.cpp:k(?:StepTicksHunter|RepeatHunterStatus|RoadFlagBit)  # exact tProdJagdhaus cadence and road flag bit, not limits

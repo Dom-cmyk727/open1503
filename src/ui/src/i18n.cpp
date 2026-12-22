@@ -1,0 +1,516 @@
+#include <anno/ui/i18n.hpp>
+
+#include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <fstream>
+#include <string>
+#include <unordered_map>
+
+namespace anno::ui {
+namespace {
+
+std::atomic<std::uint8_t> g_active_lang{static_cast<std::uint8_t>(UiLanguage::English)};
+
+std::string to_lower_ascii(std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    for (char c : s) {
+        out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    }
+    return out;
+}
+
+const std::unordered_map<std::string_view, std::string_view>& german_table() {
+    static const std::unordered_map<std::string_view, std::string_view> kMap = {
+        // --- Main Menu & Startup Modal ---
+        {"MAIN MENU", "HAUPTMENÜ"},
+        {"WORLD PREVIEW", "WELTVORSCHAU"},
+        {"Governor:", "Gouverneur:"},
+        {"Enter your name...", "Name eingeben..."},
+        {"New Endless Game (Enhanced)", "Neues Endlosspiel (Enhanced)"},
+        {"Multiplayer (LAN / Direct IP)", "Mehrspieler (LAN / Direkt-IP)"},
+        {"Scenarios & Campaigns", "Szenarien & Kampagnen"},
+        {"Load Saved Game", "Spielstand laden"},
+        {"Graphics, Water & Audio Settings", "Grafik-, Wasser- & Audio-Einstellungen"},
+        {"Exit to Desktop", "Spiel beenden"},
+        {"WELCOME TO OPEN1503", "WILLKOMMEN BEI OPEN1503"},
+        {"Enter your Governor name (editable anytime in Main Menu",
+         "Gouverneursnamen eingeben (jederzeit im Hauptmenü"},
+        {"or Multiplayer Lobby):", "oder in der Mehrspieler-Lobby änderbar):"},
+        {"Confirm Name", "Namen bestätigen"},
+        {"Use Default", "Standard"},
+        {"THE NEW WORLD  -  ENHANCED EDITION", "DIE NEUE WELT  -  ENHANCED EDITION"},
+        {"OPEN1503 Enhanced Edition  |  Source: ", "OPEN1503 Enhanced Edition  |  Quelle: "},
+        {"Enhanced Water + Lockstep MP", "Verbessertes Wasser + Lockstep-MP"},
+        {"Click or press Esc to skip", "Klicken oder Esc dr\xC3\xBC""cken zum \xC3\x9C""berspringen"},
+
+        // --- Singleplayer Endless Setup ---
+        {"NEW ENDLESS GAME SETUP", "NEUES ENDLOSSPIEL EINRICHTEN"},
+        {"Banner Colour (Required):", "Wappenfarbe (Pflicht):"},
+        {"Total Parties (1-12):", "Parteien gesamt (1-12):"},
+        {"World Size:", "Weltgröße:"},
+        {"Island Size:", "Inselgröße:"},
+        {"Island Density:", "Inseldichte:"},
+        {"Resources:", "Rohstoffe:"},
+        {"Fleet Start Mode:", "Flotten-Startmodus:"},
+        {"Pirates:", "Piraten:"},
+        {"Starting Treasury:", "Startkapital:"},
+        {"World Seed:", "Welt-Seed:"},
+        {"Small", "Klein"},
+        {"Medium", "Mittel"},
+        {"Large", "Groß"},
+        {"Huge", "Riesig"},
+        {"Huge (Mega)", "Riesig (Mega)"},
+        {"Scarce", "Knapp"},
+        {"Regular (HE)", "Normal (HE)"},
+        {"Plenty", "Reichlich"},
+        {"Few", "Wenig"},
+        {"Normal", "Normal"},
+        {"Many", "Viele"},
+        {"Together (Fleet)", "Gemeinsam (Flotte)"},
+        {"Spread (Islands)", "Verteilt (Inseln)"},
+        {"Off", "Aus"},
+        {"Active (Mild)", "Aktiv (Mild)"},
+        {"Aggressive", "Aggressiv"},
+        {"Enhanced Gameplay Mode", "Enhanced-Spielmodus"},
+        {"Enhanced Water Graphics", "Verbesserte Wassergrafik"},
+        {"AI:", "KI:"},
+        {"Improved", "Verbessert"},
+        {"Classic", "Klassisch"},
+        {"AI Gold Bonus (Subsidy)", "KI-Goldbonus (Zuschuss)"},
+        {"AI Bonus", "KI-Bonus"},
+        {"Sandbox Test Mode (10,000,000 Gold + 5,000t of Every Good)",
+         "Sandbox-Testmodus (10.000.000 Gold + 5.000t jeder Ware)"},
+        {"< Back", "< Zurück"},
+        {"Set Sail! (Start)", "Segel setzen! (Start)"},
+        {"Select Banner Colour First", "Zuerst Wappenfarbe wählen"},
+
+        // --- Scenario Browser & Load Game ---
+        {"SCENARIOS & HISTORY EDITION MAPS", "SZENARIEN & HISTORY-EDITION-KARTEN"},
+        {"No .sze scenarios found in game directory.",
+         "Keine .sze-Szenarien im Spielverzeichnis gefunden."},
+        {"Enable Enhanced Rules (Living Economy + AI)",
+         "Enhanced-Regeln aktivieren (Wirtschaft + KI)"},
+        {"Play Scenario", "Szenario starten"},
+        {"LOAD SAVED GAME", "SPIELSTAND LADEN"},
+        {"No saved games in saves/ folder yet.",
+         "Noch keine Spielstände im Ordner saves/ vorhanden."},
+        {"Load", "Laden"},
+
+        // --- Multiplayer Home & Lobby ---
+        {"MULTIPLAYER  -  LAN & DIRECT IP (UDP LOCKSTEP)",
+         "MEHRSPIELER  -  LAN & DIREKT-IP (UDP-LOCKSTEP)"},
+        {"Host New Match", "Neue Partie hosten"},
+        {"Refresh LAN", "LAN aktualisieren"},
+        {"Join IP", "IP beitreten"},
+        {"Human", "Mensch"},
+        {"AI Opponent", "KI-Gegner"},
+        {"Open Slot", "Offener Platz"},
+        {"Ready", "Bereit"},
+        {"Not Ready", "Nicht bereit"},
+        {"Start Match", "Partie starten"},
+        {"Leave Lobby", "Lobby verlassen"},
+
+        // --- In-Game Menu & Settings ---
+        {"OPEN 1503  -  IN-GAME MENU", "OPEN 1503  -  SPIELMENÜ"},
+        {"OPEN 1503  -  SETTINGS", "OPEN 1503  -  EINSTELLUNGEN"},
+        {"Game", "Spiel"},
+        {"Save / Load", "Spielstand"},
+        {"Multiplayer", "Mehrspieler"},
+        {"Water / Gfx", "Wasser / Grafik"},
+        {"Audio", "Audio"},
+        {"Controls", "Steuerung"},
+        {"Resume Game (Esc)", "Spiel fortsetzen (Esc)"},
+        {"Quick Save (F10)", "Schnellspeichern (F10)"},
+        {"Quick Load (F9)", "Schnellladen (F9)"},
+        {"Speed:", "Tempo:"},
+        {"Pause (P)", "Pause (P)"},
+        {"Paused", "Pausiert"},
+        {"Return to Main Menu", "Zurück zum Hauptmenü"},
+        {"Save Slot Name:", "Spielstand-Name:"},
+        {"Save Now", "Speichern"},
+        {"Confirm Overwrite", "Überschreiben"},
+        {"Cancel", "Abbrechen"},
+        {"Existing Saves (click row to select slot):",
+         "Vorhandene Spielstände (Zeile anklicken zum Auswählen):"},
+        {"No saves found yet.", "Noch keine Spielstände vorhanden."},
+        {"Not currently in a multiplayer match.", "Derzeit nicht in einer Mehrspieler-Partie."},
+        {"Return to the Main Menu -> Multiplayer to host or join a LAN/IP game.",
+         "Über Hauptmenü -> Mehrspieler eine LAN-/IP-Partie hosten oder beitreten."},
+        {"Open Multiplayer Lobby", "Mehrspieler-Lobby öffnen"},
+        {"Disconnect Match", "Verbindung trennen"},
+        {"Enhanced Water Graphics (Real-Time Waves, Breakers & Sun Sparkle)",
+         "Verbesserte Wassergrafik (Echtzeit-Wellen, Brandung & Sonnenglitzern)"},
+        {"GPU Coastal Wave Simulation (Shallow-Water Solver)",
+         "GPU-Küstenwellensimulation (Flachwasser-Löser)"},
+        {"Enhanced Flowing Rivers & Rapids", "Verbesserte Flüsse & Stromschnellen"},
+        {"River Flow Speed:", "Flusstempo:"},
+        {"Interface Scale:", "UI-Skalierung:"},
+        {"Fullscreen Window", "Vollbildfenster"},
+        {"Show FPS & Telemetry", "FPS & Telemetrie anzeigen"},
+        {"Language:", "Sprache:"},
+        {"Mute All Audio", "Ton stummschalten"},
+        {"Master Volume:", "Gesamtlautstärke:"},
+        {"Music Volume:", "Musiklautstärke:"},
+        {"Sound Effects (SFX):", "Soundeffekte (SFX):"},
+        {"Speech & Voices:", "Sprache & Stimmen:"},
+        {"Close (Esc)", "Schließen (Esc)"},
+        {"Close (F2/Tab)", "Schließen (F2/Tab)"},
+        {"Close", "Schließen"},
+
+        // --- Controls Reference ---
+        {"Camera & View", "Kamera & Ansicht"},
+        {"Build & Economy", "Bau & Wirtschaft"},
+        {"Units & Ships", "Einheiten & Schiffe"},
+        {"Game & Speed", "Spiel & Tempo"},
+        {"Hotkey Reference (F1 to toggle  |  Esc to close)",
+         "Tastenbelegung (F1 zum Umschalten  |  Esc zum Schließen)"},
+        {"Camera Pan:         WASD / Arrow Keys / Right-Mouse Drag / Minimap",
+         "Kamera bewegen:     WASD / Pfeiltasten / Rechtsklick ziehen / Minikarte"},
+        {"Smooth Zoom:        Mouse Wheel  (+ / - / Home to reset)",
+         "Stufenloser Zoom:   Mausrad  (+ / - / Pos1 zum Zurücksetzen)"},
+        {"Construction Menu:  B  (8 Categories, Drag Roads/Fields/Houses)",
+         "Baumenü:            B  (8 Kategorien, Straßen/Felder/Häuser ziehen)"},
+        {"Demolish Tool:      X  (Click building/road, or Drag area for roads/crops/trees)",
+         "Abriss-Werkzeug:    X  (Klick auf Gebäude/Straße oder Bereich ziehen)"},
+        {"Auto-Fill Fields:   F  (Select Farm/Forester/Plantation -> auto-plant crops/trees)",
+         "Felder anlegen:     F  (Farm/Forsthaus/Plantage wählen -> automatisch pflanzen)"},
+        {"Scout & Pack Mule:  G  (Land/Board Ship)  |  M (Scout Markthaus)  |  RClick Prospect",
+         "Kundschafter:       G  (Anlanden/An Bord)  |  M (Markthaus)  |  RKlick Prospektion"},
+        {"Rotate Building:    R / , / . / Middle Click  |  Rotate Map: Q / E",
+         "Gebäude drehen:     R / , / . / Mittelklick  |  Karte drehen: Q / E"},
+        {"Pause / Speed:      P (Pause), F5 (1x), F6 (2x), F7 (4x), F8 (8x)",
+         "Pause / Tempo:      P (Pause), F5 (1x), F6 (2x), F7 (4x), F8 (8x)"},
+        {"Kontor / Shipyard:  K  (Goods, Buy/Sell, 4 Ship Classes & Scouts)",
+         "Kontor / Werft:     K  (Waren, Kauf/Verkauf, Schiffe & Kundschafter)"},
+        {"Trade Route Editor: T  (Multi-Stop Ports, Load/Unload & Pause/Resume)",
+         "Handelsrouten:      T  (Häfen, Ein-/Ausladen & Pause/Fortsetzen)"},
+        {"Research / Log:     U (School & University Tech Tree)  |  L (Chronicle)",
+         "Forschung / Log:    U (Schule & Hochschule)  |  L (Chronik)"},
+        {"Diplomacy / Stats:  F11 (Treaties & Tribute)  |  F2 / Tab (Detailed Statistics)",
+         "Diplomatie / Stat.: F11 (Verträge & Tribut)  |  F2 / Tab (Statistiken)"},
+        {"Display / Debug:    F1 (Hotkeys)  |  Shift+F1 (FPS)  |  F3 (Water)  |  F12 (Sandbox)",
+         "Anzeige / Debug:    F1 (Tasten)  |  Umschalt+F1 (FPS)  |  F3 (Wasser)  |  F12 (Sandbox)"},
+        {"Multiplayer Chat:   Enter   |   Quick Save / Load: F10 / F9   |   Menu: Esc",
+         "Mehrspieler-Chat:   Enter   |   Schnellsp./Laden: F10 / F9   |   Menü: Esc"},
+
+        // --- F2 Statistics Panel ---
+        {"EMPIRE STATISTICS  -  STORAGE, PREDICTIONS & FINANCES (F2 / TAB)",
+         "REICHSSTATISTIK  -  LAGER, PROGNOSEN & FINANZEN (F2 / TAB)"},
+        {"Collecting history...", "Sammle Verlauf..."},
+        {"Now", "Jetzt"},
+        {"Scope:", "Bereich:"},
+        {"All Islands", "Alle Inseln"},
+        {"Predict:", "Prognose:"},
+        {"Goods & Forecast", "Waren & Prognose"},
+        {"Finances", "Finanzen"},
+        {"Population", "Bevölkerung"},
+        {"Production Chains", "Produktionsketten"},
+        {"Fleet & Routes", "Flotte & Routen"},
+        {"Sort: Deficit", "Sort: Defizit"},
+        {"Sort: Stock", "Sort: Bestand"},
+        {"Sort: Name", "Sort: Name"},
+        {"Sort: Prod", "Sort: Prod."},
+        {"Sort: Cons", "Sort: Verbr."},
+        {"Sort: Forecast", "Sort: Progn."},
+        {"Sort: Projected", "Sort: Ziel"},
+        {"Sort: Status", "Sort: Status"},
+        {"Filter: Active Flow", "Filter: Aktiv"},
+        {"Filter: All Goods", "Filter: Alle Waren"},
+        {"CIVILIZATION TIER (Click to inspect houses)   HOUSES   RESIDENTS    HAPPINESS       TOP UNMET NEED",
+         "ZIVILISATIONSSTUFE (Klick für Häuser)        HÄUSER   BEWOHNER     ZUFRIEDENH.     FEHLENDER BEDARF"},
+        {"No houses", "Keine Häuser"},
+        {"All needs met", "Alle Bedürfnisse erfüllt"},
+        {"Low happy", "Unzufrieden"},
+        {"GOOD", "WARE"},
+        {"STOCK / CAP", "BESTAND / MAX"},
+        {"LIVE/m", "NETTO/m"},
+        {"PROD/m", "PROD/m"},
+        {"CONS/m", "VERBR/m"},
+        {"PROJ", "PROG"},
+        {"STATUS", "STATUS"},
+        {"Found a settlement to track live island storage & predictions.",
+         "Gründen Sie eine Siedlung für Lager- & Prognosedaten."},
+        {"LIVE INCOME", "EINNAHMEN"},
+        {"LIVE EXPENSES", "AUSGABEN"},
+        {"Fleet & units in empire only", "Flotte & Einheiten nur im Reich"},
+        {"Empire debt limit reached", "Schuldenlimit erreicht"},
+        {"Empire cash flow stable or up", "Bilanz stabil oder steigend"},
+        {"ISLAND / CITY", "INSEL / STADT"},
+        {"POP", "EINW"},
+        {"CAP", "MAX"},
+        {"HAPPY", "ZUFR"},
+        {"SALES", "VERK"},
+        {"TRADE", "HANDEL"},
+        {"CIVIL", "ZIVIL"},
+        {"MILIT", "MILIT"},
+        {"NET/m", "NETTO/m"},
+        {"EMPIRE TOTAL", "REICH GESAMT"},
+        {"Incl. fleet & units", "Inkl. Flotte & Truppen"},
+        {"Every house in this tier has all needs & service ranges met!",
+         "Alle Häuser dieser Stufe sind vollständig versorgt!"},
+        {"Houses in need (click a house to jump camera directly to it):",
+         "Unterversorgte Häuser (anklicken zum Hinspringen):"},
+        {"[Jump ->]", "[Zeigen ->]"},
+        {"BUILDING TYPE", "GEBÄUDETYP"},
+        {"CNT", "ANZ"},
+        {"ACT", "AKT"},
+        {"PAU", "PAU"},
+        {"NO-IN", "OHNE"},
+        {"FULL", "VOLL"},
+        {"EFF%", "EFF%"},
+        {"UPKEEP", "KOSTEN"},
+        {"OUTPUT/m", "AUSSTOSS/m"},
+        {"SHIP", "SCHIFF"},
+        {"CALLING HERE", "LÄUFT HIER AN"},
+        {"HP", "LP"},
+        {"CARGO / CAP", "LADUNG / MAX"},
+        {"ROUTE STATUS", "ROUTENSTATUS"},
+        {"CYC", "ZYK"},
+        {"STOPS", "HALTE"},
+        {"No ships in fleet.", "Keine Schiffe in der Flotte."},
+        {"No routes call at this settlement.", "Keine Handelsroute läuft diese Siedlung an."},
+
+        // --- Overlays & Custom HUD Chrome ---
+        {"Stats (F2)", "Statistik (F2)"},
+        {"Hover to see build costs", "Mauszeiger für Baukosten"},
+        {"Empire", "Reich"},
+        {"City Info", "Stadtinfo"},
+        {"Settlement", "Siedlung"},
+        {"Small Shipyard", "Kleine Werft"},
+        {"Large Shipyard", "Große Werft"},
+        {"Low", "Niedrig"},
+        {"Norm", "Normal"},
+        {"High", "Hoch"},
+        {"Full", "Voll"},
+        {"Tavern stock", "Schankvorrat"},
+        {"Open Shipyard", "Werft öffnen"},
+        {"Recruit Troops", "Truppen ausheben"},
+        {"Open Research", "Forschung öffnen"},
+        {"Pack Cargo", "Gepäck"},
+        {"Board Ship (G)", "An Bord gehen (G)"},
+        {"Walk near hills to prospect", "Nahe Hügeln nach Erzen suchen"},
+        {"Dismiss", "Auflösen"},
+        {"Scout Orders", "Kundschafter-Befehle"},
+        {"RClick hills: Prospect", "RKlick Hügel: Prospektion"},
+        {"M: Build Market House", "M: Markthaus errichten"},
+        {"G: Board nearby ship", "G: Schiff in Nähe betreten"},
+        {"Sell Goods", "Waren verkaufen"},
+        {"Buy Goods", "Waren kaufen"},
+        {"Unarmed (0)", "Unbewaffnet (0)"},
+        {"No cannons", "Keine Kanonen"},
+        {"Stop / Patrol", "Stopp / Patrouille"},
+        {"Click to repair at Shipyard", "Klick zum Reparieren an Werft"},
+        {"Sail near a Shipyard to repair", "Für Reparatur an Werft segeln"},
+        {"Sail near own or", "Nahe eigenem oder"},
+        {"trade-partner Kontor", "Handelspartner-Kontor"},
+        {"New entry", "Neuer Eintrag"},
+        {"Click icon to edit", "Symbol klicken zum Bearbeiten"},
+        {"No offers available", "Keine Angebote verfügbar"},
+        {"Click basket to cancel", "Korb klicken zum Abbrechen"},
+        {"Small Trader", "Kleines Handelsschiff"},
+        {"Medium Trader", "Mittleres Handelsschiff"},
+        {"Large Trader", "Großes Handelsschiff"},
+        {"Small Warship", "Kleines Kriegsschiff"},
+        {"Medium Warship", "Mittleres Kriegsschiff"},
+        {"Large Warship", "Großes Kriegsschiff"},
+        {"Double-click to rename ship", "Doppelklick zum Umbenennen des Schiffs"},
+        {"Double-click to rename settlement", "Doppelklick zum Umbenennen der Siedlung"},
+        {"Ship construction in progress", "Schiffbau im Gange"},
+        {"Commission staged ship", "Ausgewähltes Schiff bauen"},
+        {"Cancel construction and refund resources",
+         "Bau abbrechen und Rohstoffe erstatten"},
+        {"Clear staged ship order", "Schiffauswahl zurücksetzen"},
+        {"Low market prices for this city: less revenue, happier citizens (+1 mood)",
+         "Niedrige Marktpreise für diese Stadt: weniger Einnahmen, zufriedenere Bewohner (+1 Stimmung)"},
+        {"Normal market prices for this city: balanced revenue and citizen mood",
+         "Normale Marktpreise für diese Stadt: ausgewogene Einnahmen und Zufriedenheit"},
+        {"High market prices for this city: more revenue, unhappier citizens (-1 mood)",
+         "Hohe Marktpreise für diese Stadt: mehr Einnahmen, unzufriedenere Bewohner (-1 Stimmung)"},
+        {"Low market prices for this city (lower stall revenue)",
+         "Niedrige Marktpreise für diese Stadt (geringere Einnahmen)"},
+        {"Normal market prices for this city (standard Anno 1503 prices)",
+         "Normale Marktpreise für diese Stadt (Standardpreise)"},
+        {"High market prices for this city (maximum stall revenue)",
+         "Hohe Marktpreise für diese Stadt (maximale Einnahmen)"},
+        {"Resume all production", "Produktion fortsetzen"},
+        {"Pause all production", "Produktion pausieren"},
+        {"Running", "Aktiv"},
+        {"Failed", "Fehler"},
+        {"Idle", "Inaktiv"},
+        {"Active", "Aktiv"},
+        {"Inactive", "Inaktiv"},
+        {"Missing Input", "Rohstoff fehlt"},
+        {"Needs grass pasture", "Weideland (Gras) fehlt"},
+        {"Needs pasture", "Braucht Weide"},
+        {"Needs potatoes", "Braucht Kartoffeln"},
+        {"Needs potatoes / grass", "Braucht Kartoffeln / Gras"},
+        {"Needs quarry", "Braucht Steinbruch"},
+        {"Needs trees", "Braucht B\xC3\xA4ume"},
+        {"Needs ripe crops", "Braucht reife Felder"},
+        {"Needs fish", "Braucht Fischgrund"},
+        {"Waiting for Mason", "Wartet auf Steinmetz"},
+        {"Storage Full", "Lager voll"},
+        {"Depleted", "Ersch\xC3\xB6pft"},
+        {"No Deposit", "Kein Vorkommen"},
+        {"No Water", "Kein Wasser"},
+        {"No Research", "Forschung fehlt"},
+        {"Suspended", "Ausgesetzt"},
+        {"Sailing", "Auf See"},
+        {"Whaling", "Walfang"},
+        {"Returning", "R\xC3\xBC""ckkehr"},
+        {"Waiting for hunter", "Wartet auf J\xC3\xA4ger"},
+        {"Path blocked", "Weg blockiert"},
+        {"No forest in range", "Kein Wald in Reichweite"},
+        {"No nearby forest", "Kein Wald in Reichweite"},
+        {"Game depleted", "Wild ersch\xC3\xB6pft"},
+        {"Wildlife recovering", "Wild erholt sich"},
+        {"Hunting", "Auf der Jagd"},
+        {"Searching woods", "Sucht im Wald"},
+        {"Searching", "Auf Suche"},
+        {"At lodge", "An der H\xC3\xBCtte"},
+
+        // --- Kontor Modal & HE Sidebar Details ---
+        {"KONTOR  -  WAREHOUSE, LEDGER & SHIPYARD", "KONTOR  -  LAGER, BILANZ & WERFT"},
+        {"Found a Kontor with your flagship first!",
+         "Gründen Sie zuerst ein Kontor mit Ihrem Flaggschiff!"},
+        {"Jump", "Zeigen"},
+        {"Build Mat: ALLOWED", "Baumaterial: ERLAUBT"},
+        {"Build Mat: DENIED", "Baumaterial: GESPERRT"},
+        {"Prospect Ore", "Erz suchen"},
+        {"+50t Storage (350g)", "+50t Lager (350g)"},
+        {"SHIPYARD (Large Shipyard Ready):", "WERFT (Große Werft bereit):"},
+        {"SHIPYARD (Small Shipyard - Large needed for Lg. ships):",
+         "WERFT (Kleine Werft - Große für gr. Schiffe nötig):"},
+        {"SHIPYARD (Build a Small or Large Shipyard first):",
+         "WERFT (Zuerst Kleine oder Große Werft bauen):"},
+        {"Recruit Scout (50g + 2 Tools)", "Kundschafter (50g + 2 Werkz.)"},
+        {"Recruit Guard (250g)", "Wache ausheben (250g)"},
+        {"Qty:", "Menge:"},
+        {"Price:", "Preis:"},
+        {"Up", "Hoch"},
+        {"Dn", "Run."},
+        {"GOOD         STOCK  ORDER          FREE TRADER",
+         "WARE        BESTAND AUFTRAG        FREIER HÄNDLER"},
+        {"Buy", "Kauf"},
+        {"Buy full", "Voll"},
+        {"Sell", "Verk."},
+        {"Sell full", "Voll"},
+        {"Clear", "Aus"},
+        {"Close (K)", "Schließen (K)"},
+        {"Anchored at sea", "Vor Anker"},
+        {"Route blocked", "Route blockiert"},
+        {"Route paused", "Route pausiert"},
+        {"Trade route active", "Handelsroute aktiv"},
+        {"Click to edit trade", "Klick für Handel"},
+        {"Unarmed (0 cannons max)", "Unbewaffnet (0 Kanonen)"},
+        {"Select a ship class above", "Schiffsklasse oben wählen"},
+        {"Hover any ship to view costs", "Schiff zeigen für Baukosten"},
+        {"Dots=Ships | N=Polar S=Desert", "Punkte=Schiffe | N=Polar S=Wüste"},
+
+        // --- Research, Diplomacy & Gameplay Toasts ---
+        {"SCHOOL & UNIVERSITY  -  TECHNOLOGY RESEARCH TREE",
+         "SCHULE & HOCHSCHULE  -  FORSCHUNGSBAUM"},
+        {"DIPLOMACY  &  TREATIES", "DIPLOMATIE  &  VERTRÄGE"},
+        {"No other factions discovered yet.", "Noch keine anderen Parteien entdeckt."},
+        {"Weapons", "Waffen"},
+        {"Military", "Militär"},
+        {"Maritime", "Seefahrt"},
+        {"Civilian", "Zivil"},
+        {"Close (U)", "Schließen (U)"},
+        {"Close (F11)", "Schließen (F11)"},
+        {"Accept Peace", "Frieden annehmen"},
+        {"Accept Ally", "Bündnis annehmen"},
+        {"Accept Trade", "Handel annehmen"},
+        {"Decline", "Ablehnen"},
+        {"Sent..", "Gesendet"},
+        {"Peace", "Frieden"},
+        {"War", "Krieg"},
+        {"Trade", "Handel"},
+        {"Ally", "Bündnis"},
+        {"No own ships available.", "Keine eigenen Schiffe vorhanden."},
+        {"Ship construction started at Shipyard.", "Schiffsbau in der Werft gestartet."},
+        {"Ship construction cancelled; resources refunded.",
+         "Schiffsbau abgebrochen; Rohstoffe erstattet."},
+        {"Unit dismissed.", "Einheit entlassen."},
+        {"Units boarding nearby ship.", "Einheiten gehen an Bord."},
+        {"No settlement yet — select your flagship to settle.",
+         "Noch keine Siedlung — wählen Sie Ihr Flaggschiff zum Gründen."},
+        {"Scout: click valid land to build Market House.",
+         "Kundschafter: Freies Land für Markthaus wählen."},
+        {"Click basket to cancel", "Korb klicken zum Abbrechen"},
+        {"Commission staged ship", "Ausgewähltes Schiff bauen"},
+        {"Ship construction in progress", "Schiffsbau läuft"},
+        {"Cancel construction and refund resources", "Bau abbrechen und Rohstoffe erstatten"},
+        {"Clear staged ship order", "Schiffsauswahl verwerfen"},
+    };
+    return kMap;
+}
+
+} // namespace
+
+UiLanguage active_language() {
+    return static_cast<UiLanguage>(g_active_lang.load(std::memory_order_relaxed));
+}
+
+void set_active_language(UiLanguage lang) {
+    g_active_lang.store(static_cast<std::uint8_t>(lang), std::memory_order_relaxed);
+}
+
+UiLanguage parse_language_code(std::string_view code) {
+    const std::string low = to_lower_ascii(code);
+    if (low == "de" || low == "ger" || low == "deu" || low == "german" || low == "deutsch" ||
+        low.rfind("de_", 0) == 0 || low.rfind("de-", 0) == 0) {
+        return UiLanguage::German;
+    }
+    return UiLanguage::English;
+}
+
+UiLanguage detect_game_language(std::string_view gs_language,
+                                const std::filesystem::path& texte_path) {
+    if (parse_language_code(gs_language) == UiLanguage::German) {
+        return UiLanguage::German;
+    }
+    if (!texte_path.empty()) {
+        std::ifstream f(texte_path, std::ios::binary);
+        if (f) {
+            std::string buf(65536u, '\0');
+            f.read(buf.data(), static_cast<std::streamsize>(buf.size()));
+            buf.resize(static_cast<std::size_t>(f.gcount()));
+            int de_hits = 0;
+            int en_hits = 0;
+            static constexpr std::string_view kDeMarkers[] = {
+                "Marktplatz", "Kontor", "Beenden", "Einstellungen", "Speichern", "Pioniere"};
+            static constexpr std::string_view kEnMarkers[] = {
+                "Marketplace", "Warehouse", "Options", "Settings", "Save Game", "Pioneers"};
+            for (const auto m : kDeMarkers) {
+                if (buf.find(m) != std::string::npos) {
+                    ++de_hits;
+                }
+            }
+            for (const auto m : kEnMarkers) {
+                if (buf.find(m) != std::string::npos) {
+                    ++en_hits;
+                }
+            }
+            if (de_hits >= 2 && de_hits > en_hits) {
+                return UiLanguage::German;
+            }
+        }
+    }
+    return UiLanguage::English;
+}
+
+std::string_view tr(UiLanguage lang, std::string_view en) {
+    if (lang == UiLanguage::English || en.empty()) {
+        return en;
+    }
+    const auto& tbl = german_table();
+    if (const auto it = tbl.find(en); it != tbl.end()) {
+        return it->second;
+    }
+    return en;
+}
+
+} // namespace anno::ui

@@ -1,0 +1,30 @@
+// Loads a generated endless world (1..8 players) against a real History Edition / GOG game directory.
+#pragma once
+
+#include <filesystem>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include <anno/formats/result.hpp>
+#include <anno/sim/world.hpp>
+#include <anno/sim/world_gen.hpp>
+#include <anno/sim_load/scenario_load.hpp>
+
+namespace anno::sim_load {
+
+struct ResolvedEndlessWorld {
+    sim::World world;
+    std::shared_ptr<const sim::TypeRegistry> types;
+    sim::GeneratedEndlessSpec generated;
+    sim::LinkResolution resolution;
+    std::vector<std::pair<std::uint32_t, std::filesystem::path>> island_template_paths;
+};
+
+/// Generates an endless world for 1..8 players, resolves all island links against the real
+/// island templates in `game_dir`, places them, and creates a deterministic sim::World
+/// (with OPEN1503 Enhanced Mode rules, extensions, and seams enabled when `params.enhanced_rules`).
+[[nodiscard]] formats::Result<ResolvedEndlessWorld, std::string>
+create_endless_world(const std::filesystem::path& game_dir, const sim::EndlessGenParams& params);
+
+} // namespace anno::sim_load

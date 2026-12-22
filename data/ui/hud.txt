@@ -1,0 +1,297 @@
+# HUD and build-test surface at 1024 x 768. Derived facts. Shots in cache/orig/ui-1/shots/.
+# method sprite-sad: mean abs RGB on opaque tex pixels vs the named shot; mean quoted in
+# method pixel-row: first non-water row at x=20 (statusbar y).
+# method atlas-right: 1024 minus fenster MAINUNTERGRUND width 245.
+# Clicks are rectangle centres, not screens.json fractions.
+anno1503-ui-hud 1
+resolution 1024 768
+shot hud_idle_running
+element statusbar pos 0 733 size 746 35 file toolgfx/statusbar.tex access STATUSBAR tex_id 0 anchor bottom for_width 1024 method sprite-sad shot hud_idle_running
+element gold pos 0 733 size 33 35 file toolgfx/statusbar.tex access STATUSBAR_GELDSYMBOL tex_id 52 anchor bottom method sprite-sad shot hud_idle_running
+element baumat_tools pos 132 735 size 30 30 file toolgfx/statusbar.tex access STATUSBAR_BAUMAT tex_id 36 segment 0 anchor bottom method sprite-sad shot r2_construction_public
+element baumat_wood pos 192 735 size 30 30 file toolgfx/statusbar.tex access STATUSBAR_BAUMAT tex_id 37 segment 1 anchor bottom method sprite-sad shot r2_construction_public
+element baumat_bricks pos 252 735 size 30 30 file toolgfx/statusbar.tex access STATUSBAR_BAUMAT tex_id 38 segment 2 anchor bottom method sprite-sad shot r2_construction_public
+element baumat_marble pos 312 735 size 30 30 file toolgfx/statusbar.tex access STATUSBAR_BAUMAT tex_id 39 segment 3 anchor bottom method sprite-sad shot r2_construction_public
+element einwohner pos 401 733 size 38 35 file toolgfx/statusbar.tex access STATUSBAR_EINWOHNER tex_id 53 anchor bottom method sprite-sad shot r2_construction_public
+# UI-STATUS-1 B: the four ROSHTOFFE slots of the fertility row (
+# x = 547 + 40k, y = the bar row + 2). tex_id is STATUSBAR_ROSHTOFFE's id 40 =
+# segment 0; the live window draws tex_id + the segment the island under the cursor gives (its
+# climate, status_bar.hpp). `segment` is the segment the oracle shots show in that slot: every GOG
+# shot shows a NORD island's row, 6, 8, 11 (sprite-sad on hud_idle_running, tex ids 46, 48, 51);
+# slot 3 (667, only DSCHUNGEL islands fill it) is on no shot. The original's green bar
+# STATUSBAR_BALKEN (5 x 29 at x + 25 in each slot) is a named placeholder, not drawn:
+# its length comes from island property 11, which the sim does not hold (OQ-702).
+element rosh_0 pos 547 735 size 30 30 file toolgfx/statusbar.tex access STATUSBAR_ROSHTOFFE tex_id 40 segment 6 anchor bottom method sprite-sad shot hud_idle_running
+element rosh_1 pos 587 735 size 30 30 file toolgfx/statusbar.tex access STATUSBAR_ROSHTOFFE tex_id 40 segment 8 anchor bottom method sprite-sad shot hud_idle_running
+element rosh_2 pos 627 735 size 30 30 file toolgfx/statusbar.tex access STATUSBAR_ROSHTOFFE tex_id 40 segment 11 anchor bottom method sprite-sad shot hud_idle_running
+element rosh_3 pos 667 735 size 30 30 file toolgfx/statusbar.tex access STATUSBAR_ROSHTOFFE tex_id 40 anchor bottom method code
+element fragezeichen pos 746 733 size 34 35 file toolgfx/statusbar.tex access STATUSBAR_FRAGEZEICHEN tex_id 1 anchor after-statusbar method sprite-sad shot hud_idle_running
+element weltkarte pos 779 0 size 245 248 file toolgfx/fenster.tex access WELTKARTE tex_id 2 anchor right method sprite-sad shot hud_idle_running
+# UI-MINIMAP-1 fix F1: the scroll's rolled left end, fenster.tex id 3 (34 x 47, the texture after
+# WELTKARTE id 2, no ACCESS name of its own; GOG and History Edition files identical). It hangs left of
+# the column over the map. Sprite-sad on hud_idle_running at (745, 49): mean 7.61 (37.9 one pixel off);
+# on the History Edition's lossless capture he_s10_hud_idle_win (2542 x 1351, UI scale 1.0) right-
+# anchored at the same place: median 0, mean 0.78. The code that draws it was not found (ui.md 2.9).
+element minimap_curl pos 745 49 size 34 47 file toolgfx/fenster.tex tex_id 3 anchor right method sprite-sad shot hud_idle_running
+element mainuntergrund pos 779 244 size 245 524 file toolgfx/fenster.tex access MAINUNTERGRUND tex_id 4 anchor right method sprite-sad shot hud_idle_running
+element panel pos 779 0 size 245 733 file toolgfx/fenster.tex access MAINUNTERGRUND anchor right method atlas-right
+# Default HUD (hud_idle_running / f13_hud_cursor_map / r2_player_menu): military uses frame_selected 13.
+# Unselected military (frame 9) is on r2_construction_public, r2_options, r2_tab_help.
+# UI-TABS-1: `view <name>` on a main tab names the view it shows: the bust the
+# player view, "?" the city view, the gears the options view. A main-tab click shows its view with
+# the sub-tab that view showed last (the view keeps its column,
+# ). Key O shows the options view the same way (HUD message
+# 0x10 param 9). The first view here is the start state (hud_idle_running).
+# Key D is a sub-tab key now (player_subtab_1 below), not the bust's.
+element tab_construction pos 779 181 size 61 63 file toolgfx/fenster.tex access MAINTAB tex_id 8 frame_idle 8 frame_selected 12 hotkey B anchor right method sprite-sad shot hud_idle_running
+element tab_military pos 840 181 size 61 63 file toolgfx/fenster.tex access MAINTAB tex_id 13 frame_idle 9 frame_selected 13 view player anchor right method sprite-sad shot hud_idle_running
+element tab_help pos 901 181 size 61 63 file toolgfx/fenster.tex access MAINTAB tex_id 10 frame_idle 10 frame_selected 14 view info anchor right method sprite-sad shot r2_construction_public
+element tab_options pos 962 181 size 61 63 file toolgfx/fenster.tex access MAINTAB tex_id 11 frame_idle 11 frame_selected 15 view options hotkey O anchor right method sprite-sad shot r2_construction_public
+element zoom_plus pos 959 7 size 19 21 file toolgfx/fenster.tex access KARTEPLUS tex_id 44 anchor right method sprite-sad shot hud_idle_running
+element zoom_minus pos 982 19 size 19 21 file toolgfx/fenster.tex access KARTEPLUS tex_id 46 anchor right method sprite-sad shot hud_idle_running
+element lupe pos 805 132 size 42 45 file toolgfx/fenster.tex access LUPE tex_id 7 anchor right method sprite-sad shot hud_idle_running
+element compass_w pos 965 140 size 19 31 file toolgfx/fenster.tex access KARTEPLUS tex_id 48 anchor right method sprite-sad shot hud_idle_running
+element compass_e pos 986 140 size 19 31 file toolgfx/fenster.tex access KARTEPLUS tex_id 50 anchor right method sprite-sad shot hud_idle_running
+# UI-MINIMAP-1 C: the magnifier's + and - (KARTEPLUS gadgets 1 and 2, ids 40 and 42, View.dll
+# ; sprite-sad means 1.81 and 1.19, pressed frames 41 and 43). Not drawn:
+# WELTKARTE's own pixels show them; here for the click only.
+element lupe_plus pos 796 135 size 19 21 file toolgfx/fenster.tex access KARTEPLUS tex_id 40 anchor right method sprite-sad shot hud_idle_running
+element lupe_minus pos 826 153 size 19 21 file toolgfx/fenster.tex access KARTEPLUS tex_id 42 anchor right method sprite-sad shot hud_idle_running
+element karteplus_access size 19 21 file toolgfx/fenster.tex access KARTEPLUS tex_id 40 method inc-size
+element karte_nordung size 256 133 file toolgfx/fenster.tex access KARTE_NORDUNG tex_id 52 method inc-size
+element plankegross pos 783 252 size 241 48 file toolgfx/fenster.tex access PLANKEGROSS tex_id 1019 anchor right panel player,player_list,info,main_menu method sprite-sad shot r2_construction_public
+# UI-PLANK-1 ("Banner text"): the text gadget over the plank (View.dll class 0xb1c
+# 241 x 39), the open category's line of TOOLTIP:BAUMENU_EX (tab handler
+# ). pos x/size w are the gadget's; centring it puts the text's middle on the
+# shot's (white glyph box 843..962, middle 902.5). pos y: the shot's first white row 264 minus 3, the
+# info names' offset (info_name 316 vs 319); font as the info names (OQ-905). Measured on
+# r2_construction_public ("Public buildings").
+element plank_text pos 783 261 size 241 25 file toolgfx/mainsmall.zei align centre anchor right text_section TOOLTIP:BAUMENU_EX fallback_text_section TOOLTIP:BAUMENUTAB method glyph-match shot r2_construction_public
+# UI-BUILDCAT-1: the construction menu's eight category tabs, viewbautab_<k> for construction.txt
+# `index` k+1.: VIEWBAUTAB, one 42 x 46 gadget per category,
+# texture 0x198 = VIEWBAUTAB + 2k ( add esi, 2), loop cmp ebp, 8. Selected =
+# +1. Positions: sprite-565 exact (1879/1879 px per tab) on f13_construction_open and every
+# r2_construction_* shot, x 762, y 303 + 46k. `panel construction`: the
+# press area while the construction menu shows (ui_hit; they stick out left of the column).
+element viewbautab_0 pos 762 303 size 42 46 file toolgfx/fenster.tex access VIEWBAUTAB tex_id 16 frame_idle 16 frame_selected 17 anchor right panel construction method sprite-565 shot r2_construction_public
+element viewbautab_1 pos 762 349 size 42 46 file toolgfx/fenster.tex access VIEWBAUTAB tex_id 18 frame_idle 18 frame_selected 19 anchor right panel construction method sprite-565 shot r2_construction_roads
+element viewbautab_2 pos 762 395 size 42 46 file toolgfx/fenster.tex access VIEWBAUTAB tex_id 20 frame_idle 20 frame_selected 21 anchor right panel construction method sprite-565 shot r2_construction_farms
+element viewbautab_3 pos 762 441 size 42 46 file toolgfx/fenster.tex access VIEWBAUTAB tex_id 22 frame_idle 22 frame_selected 23 anchor right panel construction method sprite-565 shot r2_construction_workshops
+element viewbautab_4 pos 762 487 size 42 46 file toolgfx/fenster.tex access VIEWBAUTAB tex_id 24 frame_idle 24 frame_selected 25 anchor right panel construction method sprite-565 shot r2_construction_coastal
+element viewbautab_5 pos 762 533 size 42 46 file toolgfx/fenster.tex access VIEWBAUTAB tex_id 26 frame_idle 26 frame_selected 27 anchor right panel construction method sprite-565 shot r2_construction_mines
+element viewbautab_6 pos 762 579 size 42 46 file toolgfx/fenster.tex access VIEWBAUTAB tex_id 28 frame_idle 28 frame_selected 29 anchor right panel construction method sprite-565 shot r2_construction_military
+element viewbautab_7 pos 762 625 size 42 46 file toolgfx/fenster.tex access VIEWBAUTAB tex_id 30 frame_idle 30 frame_selected 31 anchor right panel construction method sprite-565 shot r2_construction_ornamental
+element baukosten size 32 29 file toolgfx/B_Baukosten.tex access image001.pcx tex_id 1 method inc-size
+element betriebskosten pos 815 674 size 40 37 file toolgfx/B_Betriebskosten.tex access image001.pcx tex_id 1 anchor right method sprite-sad shot r2_info_pioneer_house
+# UI-INFO-1: not drawn. The upkeep icon the shots show here is INFOUNTERGRUND id 33's own pixels:
+# panel alone, reduced to RGB565, matches all 1478 icon pixels on three shots; blitting this
+# texture on top makes 1477 of them differ. The grey-key match above found the baked icon.
+element wohnhaus_platte size 244 469 file toolgfx/fenster.tex access WOHNHAUS_PLATTE tex_id 883 method inc-size
+element house_portrait pos 812 355 size 100 108 file toolgfx/Pioniere.tex access image001.pcx tex_id 1 anchor right method sprite-sad shot f15_selected_house
+element pause_parchment pos 222 191 size 579 386 file toolgfx/fenster.tex access MESSAGEBOX_BK tex_id 1512 method sprite-sad shot f15_pause
+element pause_button pos 286 500 size 244 67 file toolgfx/fenster.tex access MESSAGEBOX_BUTTONS tex_id 1513 method sprite-sad shot f15_pause
+# UI-PAUSE-1/UI-PAUSE-2a: the box's text and the button's label, Texte.dat MESSAGEBOX lines 24 and 16 (shown
+# by the message box). MainSmall.zei, glyph-exact on f15_pause
+# (0 differing pixels): "Pause!" drawn at (497, 349), centre 521 (the parchment's centre + 10; the
+# box's own text gadget was not read); the label at (350, 523), centred on the button.
+element pause_text pos 232 349 size 579 25 file toolgfx/mainsmall.zei align centre text_section MESSAGEBOX text_index 24 method glyph-match shot f15_pause
+element pause_label pos 286 523 size 244 25 file toolgfx/mainsmall.zei align centre text_section MESSAGEBOX text_index 16 method glyph-match shot f15_pause
+element abrissicon pos 970 710 size 53 53 file toolgfx/fenster.tex access ABRISSICON tex_id 659 frame_normal 659 frame_active 660 anchor right method sprite-sad shot r2_construction_public
+element info_panel pos 804 302 size 220 466 file toolgfx/fenster.tex access INFOUNTERGRUND tex_id 33 anchor right method sprite-sad shot r2_info_pioneer_house
+# UI-INFO-1: INFOEXIT draws 33 x 35 (View.dll gadget pushes 0x23, 0x21), the texture's last three
+# rows are not drawn; RGB565-exact on r2_info_forester_801, f12_info_kontor_1302, r2_info_pioneer_house.
+element infoexit pos 984 725 size 33 35 file toolgfx/fenster.tex access INFOEXIT tex_id 38 anchor right method sprite-565 shot r2_info_forester_801
+# UI-INFO-2: `turn` = the quarter turns a click adds to the armed type's rotation. GOG View.dll
+# builds the arrows in (gadget 2, image INFOROTPFEIL id 34, tooltip
+# TOOLTIP:BAUMENUINFO line 0 "Rotate left", click handler: cursor property 5 =
+# (v - 1) & 3) and (gadget 3, id 36, line 1 "Rotate right",: (v + 1) & 3).
+# Wine runner shots u2_501_L1..L4 / R1..R4 / u2_2520_R1..R4: the preview and the map ghost show
+# rotation block (v - 1) / (v + 1) mod blocks.
+element rotate_left pos 808 451 size 33 38 file toolgfx/fenster.tex access INFOROTPFEIL tex_id 34 anchor right turn -1 method sprite-sad shot r2_info_pioneer_house
+# UI-INFO-1: rotate_right is at x 988, not 987 (0 of 1254 pixels differ in RGB565 at 988 on three shots, 984 at 987).
+element rotate_right pos 988 451 size 33 38 file toolgfx/fenster.tex access INFOROTPFEIL tex_id 36 anchor right turn 1 method sprite-565 shot r2_info_forester_801
+# UI-INFO-1 (2026-11-14): the info panel's text boxes and preview.
+# Box widths are the View.dll gadgets (class 0xb1c, loop): name 200 x 18
+# , the four materials 50 x 18, gold and upkeep 145 x 18.
+# align centre: text x = pos_x + size_w/2 - text_w/2 (integer, rounding down), text y = pos_y;
+# pos_x and pos_y are measured (method glyph-match: MainSmall.zei rendered by the
+# assets::render_text advance rule, levels painted 255,255,255 / 0,0,0 / 66,61,66, 0 differing
+# pixels on all 15 GOG info-panel shots for every name and figure; re-run with
+# python -I tools/ui_layout.py info-compare --type <id> --shot <png> --game-dir <dir>). size_h is the font's 25 glyph rows, not the
+# gadget's 18 (where the gadget top sits is not measured). GOG MainSmall, MainMedium and
+# HelpNormal.zei are byte-identical, so the shots cannot tell which name the gadget uses.
+element info_name pos 819 316 size 200 25 file toolgfx/mainsmall.zei align centre anchor right method glyph-match shot r2_info_forester_801
+element info_tools pos 852 564 size 50 25 file toolgfx/mainsmall.zei align centre anchor right method glyph-match shot r2_info_forester_801
+element info_wood pos 954 564 size 50 25 file toolgfx/mainsmall.zei align centre anchor right method glyph-match shot f12_info_kontor_1302
+element info_bricks pos 852 593 size 50 25 file toolgfx/mainsmall.zei align centre anchor right method glyph-match shot r2_info_forester_801
+element info_marble pos 954 593 size 50 25 file toolgfx/mainsmall.zei align centre anchor right method glyph-match shot r2_info_forester_801
+element info_gold pos 852 624 size 145 25 file toolgfx/mainsmall.zei align centre anchor right method glyph-match shot r2_info_forester_801
+element info_upkeep pos 852 684 size 145 25 file toolgfx/mainsmall.zei align centre anchor right method glyph-match shot r2_info_forester_801
+# The preview gadget (class 0xb17, 135 x 135: pushes 0x87, 0x87; 135.0f at
+# ). Position and rule measured (method sprite-565: Anlagen.dat sprite set 0, group 0,
+# frame 0, centred in the box, reduced to RGB565 the way the 16-bit frame shows it): the whole
+# 135 x 135 box is pixel-identical on r2_info_dirt_road, f12_info_field_104, f12_info_field_708.
+# info_preview_shadow pos is the shadow's offset from the sprite (its silhouette in 66,65,66),
+# not a screen position. UI-INFO-2b: the picture is the building and its entrance arrows
+# (Anlagen OBJECTPOS/CONPO2, drawn with FigurenHeader entry `figure`, the green
+# "Strassenanschluss" arrows: asks figure 0x625 for its display object)
+# composed in one canvas sized over all four turns, centred; the shadow is that canvas's
+# silhouette. Exact on f12_info_stall_1310 and f12_info_stall_1314. Canvases larger than the box
+# are drawn at the original's scaled size with a placeholder sampler (OQ-612).
+element info_preview pos 844 360 size 135 135 anchor right method sprite-565 shot r2_info_dirt_road
+element info_preview_shadow pos 5 10 method sprite-565 shot r2_info_dirt_road
+element info_preview_arrows figure 1573 method view-dll shot f12_info_stall_1310
+element no_klick pos 860 305 size 50 50 file toolgfx/fenster.tex access NO_KLICK tex_id 56 anchor right method sprite-sad shot r2_construction_public
+element option_exit pos 927 660 size 92 100 file toolgfx/fenster.tex access OPTION_EXIT tex_id 1492 anchor right method sprite-sad shot r2_options
+element rating_bg pos 0 0 size 1024 768 file toolgfx/fenster.tex access STATISTIK_UNTERGRUND tex_id 1509 method sprite-sad shot f15_rating
+element pionier_bk pos 783 252 size 245 467 file toolgfx/fenster.tex access VIEWINFOPIONIERMAIN_BK tex_id 974 anchor right method sprite-sad shot f15_selected_house
+# G6 (2026-11-11 fix review, finding 7): this plate's own grey-key mean was recorded here as 17.8;
+# that figure is not reproduced. The defined grey-key rule gives 32.07 on
+# this same (783, 252), on both f15_selected_house and a second shot (f22b_help_house); two
+# committed plain (non-grey-key) sprite-sad figures on hud_idle_running (zoom_plus, compass_w)
+# aren't reproduced either (0.962/1.029 vs the committed 2.885/3.088), so the gap is not specific
+# to this element or to grey-key. The position itself is unaffected - not moved.
+# H1 (2026-11-11, docs follow-up after the acceptance, finding 1): G6's calibration check above
+# divided the plain zoom_plus/compass_w figures by 3, which is wrong - the plain method is per
+# pixel, never divided by 3 (grey-key alone divides by 3). Measured per pixel, zoom_plus and
+# compass_w give 2.885 and 3.088 on both kept hud_idle_running copies - exactly the committed
+# figures, so the plain method is calibrated and the gap IS specific to grey-key (and/or this
+# element): 32.07 per channel (96.21 per pixel), not 17.8, still not reproduced. Position unmoved.
+# Row 18's need-icon row (W4-NEXT-2 K): three 50x50 goods icons below the portrait. Only the
+# first (food/Nahrung) is measured: WARENICONS_BEDARF id 727 (fenster.inc; inc.txt line 2110),
+# best sprite-sad mean 39.3 at (794, 480) in f15_selected_house (cache/w4-next-2/sad_search.py,
+# full RGB SAD, stride 2, alpha>=128 pixels only - in the project's existing good-match range).
+# The other two (leather, wood) are visibly the same 50x50 size and row
+# in the same shot but their own tex ids (an offset within the WARENICONS_BEDARF family, by
+# analogy with construction.txt's cell_icon_tex_id formula) are not resolved - OQ-569. Not drawn
+# until resolved.
+element need_icon_0 pos 794 480 size 50 50 file toolgfx/fenster.tex access WARENICONS_BEDARF tex_id 727 anchor right method sprite-sad shot f15_selected_house
+# Row 19 (ADR 0004 screen table): the deselected right panel. Same file and size as
+# mainuntergrund (fenster.inc ACCESS table,: MAINUNTERGRUND id 4
+# and MAX_PIC id 5 are both 245 x 524), drawn in the same slot ("the right
+# panel is MAX_PIC id 5 245 x 524" after ESC from Kontor or a miss-click) - so its position is
+# mainuntergrund's own measured one (779, 244), not a separate, unmeasured guess. No shot has
+# this specific texture isolated behind an opaque key yet (it is the castle-illustration content
+# of f15_ship_guess_0 as a whole, not sprite-sad verified on its own); method inc-size, not
+# sprite-sad, until that measurement exists (an OQ, not a guess presented as fact).
+element max_pic pos 779 244 size 245 524 file toolgfx/fenster.tex access MAX_PIC tex_id 5 anchor right method inc-size
+element option_background size 245 467 file toolgfx/fenster.tex access OPTION_BACKGROUND tex_id 1475 method inc-size
+element fenster_statusbar size 780 43 file toolgfx/fenster.tex access STATUSBAR method inc-size
+# UI-WINDOW-1 (2026-11-14): anchors for a layer larger than 1024 x 768.
+# anchor right: the right chrome is right- and top-anchored (HE View.dll 0x3b428..0x3b455:
+# x = Sizex - 245, the same 779 at 1024; captures he_s10/15/20_hud_idle_win.png: panel at
+# W - 245, top rows 0..767). anchor bottom: the status bar row sits on the bottom edge (733 =
+# 768 - 35; he_s10_hud_idle_win.png: gold at (0, H - 35), sprite-sad 0.0). anchor
+# after-statusbar: the question mark closes the bar's span (746 at 1024; 2263 = 2542 - 279 on
+# he_s10_hud_idle_win.png, sprite-sad 0.0). The pause parchment and the rating screen keep
+# their 1024 x 768 position (OQ-618).
+# The status bar per display width: picks the graphic by
+# width (1152 -> 0x38, 1280 -> 0x39, else 0, ids in statusbaraddon.tex; statusbar.tex ids 55/56
+# here decode to byte-identical pixels). Elements without pos take statusbar's pos and anchor.
+element statusbar02 size 873 35 file toolgfx/statusbar.tex access STATUSBAR02 tex_id 55 for_width 1152 method annoframe-dll
+element statusbar03 size 1001 35 file toolgfx/statusbar.tex access STATUSBAR03 tex_id 56 for_width 1280 method annoframe-dll
+# The right column below row 768: picks FUELLER02 (1152),
+# FUELLER01 (1280 x 960) or FUELLER03 (other 1280) - 96/192/256 rows, the 864/960/1024-line
+# modes' gap; FUELLER01/02 are FUELLER03's top rows (byte-identical). Drawn from row 768 down,
+# cropped to the gap; a taller gap puts it at the bottom (he_s10_hud_idle_win.png: sprite-sad 0.0
+# at (W - 245, H - 256)) over repeated mainuntergrund (OQ-615).
+element fueller03 size 245 256 file toolgfx/statusbar.tex access FUELLER03 tex_id 59 anchor right method annoframe-dll
+click tab_construction pos 809 212
+click tab_military pos 870 212
+click tab_help pos 931 212
+click tab_options pos 992 212
+click zoom_plus pos 968 17
+click cancel_x pos 1000 744
+click demolish pos 996 736
+click rotate_left pos 824 470
+click rotate_right pos 1003 470
+click category_column_x 782
+click cell_origin pos 808 305
+# UI-WINDOW-1 fix round R2 (2026-11-14): the tab panels' static chrome, drawn in file order while
+# the panel shows (`panel`). Positions by matching each ACCESS id on its shot after the RGB565
+# reduction: exact = fraction of the texture's opaque pixels equal; sad = mean abs difference per
+# channel over the region named. Not drawn here: the plank's name, every figure and list row, the
+# list's player planks (DIPLISTE_UNTERGRUND 1137/1139 per row) and the diplomacy cluster
+# (DIPACTIONS_*, only half of their pixels match), the info plank's settlement emblem; the player
+# list's background is not identified (OQ-621). The crest is this session's player's shield
+# (GRPLAYERSCHILDER + 4); which index a player gets is OQ-621.
+# UI-TABS-1: each view's sub-tab column. `view <v> subtab <k>` is sub-tab k
+# of view v, `body <panel>` the panel it shows (the `panel` group drawn while it is selected);
+# `frame_idle` / `frame_selected` the ACCESS range's pair k (fenster.inc: VIEWINFOPIELERTAB 1184,
+# VIEWINFOSTADTTAB 661, OPTION_TABS 1476, 2 frames per tab, idle first; the builders set image
+# base + 2k with the two-state flag,..,..; selected frames
+# checked on hud_idle_running, r2_tab_military, f15_ship_list, f15_city_list, r2_tab_help,
+# r2_options, f15_options_y360..y510). `tex_id` stays the frame the element's shot shows. A
+# view's count is its sub-tab elements (player 5: `cmp esi, 5`; city 8: `cmp esi, 8`
+# ; options 5: TOOLTIP:OPTION 0..4). `hotkey` on a sub-tab: the key that shows that
+# view at that sub-tab ( key switch: d ->, c ->,
+# s ->, HUD message 0x10 params 5/7/6, -> player view
+#  table: 5 -> 1, 7 -> 2, 6 -> 3).
+# Bodies: player tab 0 = player (the overview, hud_idle_running), tab 1 = player_list (the
+# diplomacy status, r2_player_menu); info tab 0 = info (r2_tab_help); options tab 0 = main_menu
+# (r2_options). Every other body is a named placeholder until its packet fills it: its view's
+# column, its crest (player view: GRPLAYERSCHILDER exact 1.00 on f15_ship_list and f15_city_list)
+# and, in the options view, OPTION_BACKGROUND (18-36 % of its pixels exact on f15_options_y360..
+# y510, the rest under the page). player_cities (city list) and player_ships (ship list) and
+# player_ships_buy: ui-ships-diplomacy-1.md; info_tab_1..7: ui-warehouse-1.md; options_load,
+# options_save, options_music, options_speech: ui-options-mainmenu-1.md.
+element player_bk pos 779 301 size 245 468 file toolgfx/fenster.tex access SPIELER_BILANZ_BK tex_id 1128 anchor right panel player method sprite-565 shot hud_idle_running
+element player_subtab_0 pos 762 303 size 42 46 file toolgfx/fenster.tex access VIEWINFOPIELERTAB tex_id 1185 frame_idle 1184 frame_selected 1185 view player subtab 0 body player anchor right panel player,player_list,player_cities,player_ships,player_ships_buy method sprite-565 shot hud_idle_running
+element player_subtab_1 pos 762 349 size 42 46 file toolgfx/fenster.tex access VIEWINFOPIELERTAB tex_id 1186 frame_idle 1186 frame_selected 1187 view player subtab 1 body player_list hotkey D anchor right panel player,player_list,player_cities,player_ships,player_ships_buy method sprite-565 shot hud_idle_running
+element player_subtab_2 pos 762 395 size 42 46 file toolgfx/fenster.tex access VIEWINFOPIELERTAB tex_id 1188 frame_idle 1188 frame_selected 1189 view player subtab 2 body player_cities hotkey C anchor right panel player,player_list,player_cities,player_ships,player_ships_buy method sprite-565 shot hud_idle_running
+element player_subtab_3 pos 762 441 size 42 46 file toolgfx/fenster.tex access VIEWINFOPIELERTAB tex_id 1190 frame_idle 1190 frame_selected 1191 view player subtab 3 body player_ships hotkey S anchor right panel player,player_list,player_cities,player_ships,player_ships_buy method sprite-565 shot hud_idle_running
+element player_subtab_4 pos 762 487 size 42 46 file toolgfx/fenster.tex access VIEWINFOPIELERTAB tex_id 1192 frame_idle 1192 frame_selected 1193 view player subtab 4 body player_ships_buy anchor right panel player,player_list,player_cities,player_ships,player_ships_buy method sprite-565 shot hud_idle_running
+element player_list_up pos 871 300 size 87 20 file toolgfx/fenster.tex access VIEWINFOSCHIFF_SCROLL_PFEILE tex_id 1007 anchor right panel player_list method sprite-565 shot r2_player_menu
+element player_list_down pos 871 494 size 84 25 file toolgfx/fenster.tex access DIPLISTE_SCROLL_PFEILE tex_id 1143 anchor right panel player_list method sprite-565 shot r2_player_menu
+element player_crest pos 982 249 size 42 54 file toolgfx/fenster.tex access GRPLAYERSCHILDER tex_id 1407 anchor right panel player,player_list,player_cities,player_ships,player_ships_buy method sprite-565 shot r2_player_menu
+element info_bk pos 779 301 size 245 468 file toolgfx/fenster.tex access STADT_BILANZ_BK tex_id 677 anchor right panel info method sprite-565 shot r2_tab_help
+element info_subtab_0 pos 762 303 size 42 46 file toolgfx/fenster.tex access VIEWINFOSTADTTAB tex_id 662 frame_idle 661 frame_selected 662 view info subtab 0 body info anchor right panel info,info_tab_1,info_tab_2,info_tab_3,info_tab_4,info_tab_5,info_tab_6,info_tab_7 method sprite-565 shot r2_tab_help
+element info_subtab_1 pos 762 349 size 42 46 file toolgfx/fenster.tex access VIEWINFOSTADTTAB tex_id 663 frame_idle 663 frame_selected 664 view info subtab 1 body info_tab_1 anchor right panel info,info_tab_1,info_tab_2,info_tab_3,info_tab_4,info_tab_5,info_tab_6,info_tab_7 method sprite-565 shot r2_tab_help
+element info_subtab_2 pos 762 395 size 42 46 file toolgfx/fenster.tex access VIEWINFOSTADTTAB tex_id 665 frame_idle 665 frame_selected 666 view info subtab 2 body info_tab_2 anchor right panel info,info_tab_1,info_tab_2,info_tab_3,info_tab_4,info_tab_5,info_tab_6,info_tab_7 method sprite-565 shot r2_tab_help
+element info_subtab_3 pos 762 441 size 42 46 file toolgfx/fenster.tex access VIEWINFOSTADTTAB tex_id 667 frame_idle 667 frame_selected 668 view info subtab 3 body info_tab_3 anchor right panel info,info_tab_1,info_tab_2,info_tab_3,info_tab_4,info_tab_5,info_tab_6,info_tab_7 method sprite-565 shot r2_tab_help
+element info_subtab_4 pos 762 487 size 42 46 file toolgfx/fenster.tex access VIEWINFOSTADTTAB tex_id 669 frame_idle 669 frame_selected 670 view info subtab 4 body info_tab_4 anchor right panel info,info_tab_1,info_tab_2,info_tab_3,info_tab_4,info_tab_5,info_tab_6,info_tab_7 method sprite-565 shot r2_tab_help
+element info_subtab_5 pos 762 533 size 42 46 file toolgfx/fenster.tex access VIEWINFOSTADTTAB tex_id 671 frame_idle 671 frame_selected 672 view info subtab 5 body info_tab_5 anchor right panel info,info_tab_1,info_tab_2,info_tab_3,info_tab_4,info_tab_5,info_tab_6,info_tab_7 method sprite-565 shot r2_tab_help
+element info_subtab_6 pos 762 579 size 42 46 file toolgfx/fenster.tex access VIEWINFOSTADTTAB tex_id 673 frame_idle 673 frame_selected 674 view info subtab 6 body info_tab_6 anchor right panel info,info_tab_1,info_tab_2,info_tab_3,info_tab_4,info_tab_5,info_tab_6,info_tab_7 method sprite-565 shot r2_tab_help
+element info_subtab_7 pos 762 625 size 42 46 file toolgfx/fenster.tex access VIEWINFOSTADTTAB tex_id 675 frame_idle 675 frame_selected 676 view info subtab 7 body info_tab_7 anchor right panel info,info_tab_1,info_tab_2,info_tab_3,info_tab_4,info_tab_5,info_tab_6,info_tab_7 method sprite-565 shot r2_tab_help
+element info_build_stop pos 858 674 size 112 60 file toolgfx/fenster.tex access VIEWINFOSTADTAUSBAUSTOP tex_id 678 anchor right panel info method sprite-565 shot r2_tab_help
+# UI-TABS-1 stage B: the balance pages' figure rows, text gadgets class 0xb1c
+# 195 x 15 (size: `push 0xf; push 0xc3`), alignment property
+# 0x1c6 = 1 (the info panel's centred boxes set 2), font = the page's
+# [+0x5c0] as the info panel's boxes. Positions from the
+# pages' layout functions (city, player): x = page x + 35.0f,
+# y = page y + C - 244.0f with C = 323, 353, 383, 413, 443, 473, 533, 633
+# ;
+# the page sits at (779, 244): its deny button, 79.0f / 674.0f, is
+# measured at (858, 674). Text: right edge on the gadget's right edge, top 3 rows above the
+# gadget, cut to the gadget (method glyph-match: MainSmall.zei by the assets::render_text advance
+# rule, levels 255,255,255 / 0,0,0 / 66,61,66; 0 differing pixels after RGB565 on every row of
+# hud_idle_running (0 0 15 0 0 16 -31), f15_kontor (0 0 15 0 0 0 -15 0) and r2_tab_help row 0;
+# the '1' glyph's top outline row falls above the gadget and is not drawn). The balance row is
+# red below 0: colour property 0x1c5 = 0xffffff, 0xff0000 below 0 (
+# ), glyph-matched red on both shots. `value` names the figure
+# (src/app balance_rows.hpp), `page` the panel it is drawn on.
+element player_row_0 pos 814 323 size 195 15 file toolgfx/mainsmall.zei align right text_dy -3 clip box value player.0 page player anchor right method glyph-match shot hud_idle_running
+element player_row_1 pos 814 353 size 195 15 file toolgfx/mainsmall.zei align right text_dy -3 clip box value player.1 page player anchor right method glyph-match shot hud_idle_running
+element player_row_2 pos 814 383 size 195 15 file toolgfx/mainsmall.zei align right text_dy -3 clip box value player.2 page player anchor right method glyph-match shot hud_idle_running
+element player_row_3 pos 814 413 size 195 15 file toolgfx/mainsmall.zei align right text_dy -3 clip box value player.3 page player anchor right method glyph-match shot hud_idle_running
+element player_row_4 pos 814 443 size 195 15 file toolgfx/mainsmall.zei align right text_dy -3 clip box value player.4 page player anchor right method glyph-match shot hud_idle_running
+element player_row_5 pos 814 473 size 195 15 file toolgfx/mainsmall.zei align right text_dy -3 clip box value player.5 page player anchor right method glyph-match shot hud_idle_running
+element player_row_6 pos 814 533 size 195 15 file toolgfx/mainsmall.zei align right text_dy -3 clip box value player.6 page player negative_rgb ff0000 anchor right method glyph-match shot hud_idle_running
+element city_row_0 pos 814 323 size 195 15 file toolgfx/mainsmall.zei align right text_dy -3 clip box value city.0 page info anchor right method glyph-match shot f15_kontor
+element city_row_1 pos 814 353 size 195 15 file toolgfx/mainsmall.zei align right text_dy -3 clip box value city.1 page info anchor right method glyph-match shot f15_kontor
+element city_row_2 pos 814 383 size 195 15 file toolgfx/mainsmall.zei align right text_dy -3 clip box value city.2 page info anchor right method glyph-match shot f15_kontor
+element city_row_3 pos 814 413 size 195 15 file toolgfx/mainsmall.zei align right text_dy -3 clip box value city.3 page info anchor right method glyph-match shot f15_kontor
+element city_row_4 pos 814 443 size 195 15 file toolgfx/mainsmall.zei align right text_dy -3 clip box value city.4 page info anchor right method glyph-match shot f15_kontor
+element city_row_5 pos 814 473 size 195 15 file toolgfx/mainsmall.zei align right text_dy -3 clip box value city.5 page info anchor right method glyph-match shot f15_kontor
+element city_row_6 pos 814 533 size 195 15 file toolgfx/mainsmall.zei align right text_dy -3 clip box value city.6 page info negative_rgb ff0000 anchor right method glyph-match shot f15_kontor
+element city_row_7 pos 814 633 size 195 15 file toolgfx/mainsmall.zei align right text_dy -3 clip box value city.7 page info anchor right method glyph-match shot f15_kontor
+element menu_bk pos 779 301 size 245 467 file toolgfx/fenster.tex access OPTION_BACKGROUND tex_id 1475 anchor right panel main_menu,options_load,options_save,options_music,options_speech method sprite-565 shot r2_options
+element menu_statistics pos 793 348 size 94 82 file toolgfx/fenster.tex access ADDON_SPIELERSTATISTIK tex_id 1580 anchor right panel main_menu method sprite-565 shot r2_options
+element menu_tab_0 pos 762 303 size 42 46 file toolgfx/fenster.tex access OPTION_TABS tex_id 1477 frame_idle 1476 frame_selected 1477 view options subtab 0 body main_menu anchor right panel main_menu,options_load,options_save,options_music,options_speech method sprite-565 shot r2_options
+element menu_tab_1 pos 762 349 size 42 46 file toolgfx/fenster.tex access OPTION_TABS tex_id 1478 frame_idle 1478 frame_selected 1479 view options subtab 1 body options_load anchor right panel main_menu,options_load,options_save,options_music,options_speech method sprite-565 shot r2_options
+element menu_tab_2 pos 762 395 size 42 46 file toolgfx/fenster.tex access OPTION_TABS tex_id 1480 frame_idle 1480 frame_selected 1481 view options subtab 2 body options_save anchor right panel main_menu,options_load,options_save,options_music,options_speech method sprite-565 shot r2_options
+element menu_tab_3 pos 762 441 size 42 46 file toolgfx/fenster.tex access OPTION_TABS tex_id 1482 frame_idle 1482 frame_selected 1483 view options subtab 3 body options_music anchor right panel main_menu,options_load,options_save,options_music,options_speech method sprite-565 shot r2_options
+element menu_tab_4 pos 762 487 size 42 46 file toolgfx/fenster.tex access OPTION_TABS tex_id 1484 frame_idle 1484 frame_selected 1485 view options subtab 4 body options_speech anchor right panel main_menu,options_load,options_save,options_music,options_speech method sprite-565 shot r2_options
+element menu_help pos 936 455 size 64 55 file toolgfx/fenster.tex access OPTION_HELPPLAYER tex_id 1488 anchor right panel main_menu method sprite-565 shot r2_options
+element menu_balance pos 934 533 size 69 61 file toolgfx/fenster.tex access OPTION_BILANZ tex_id 1486 anchor right panel main_menu method sprite-565 shot r2_options
+element menu_exit pos 927 660 size 92 100 file toolgfx/fenster.tex access OPTION_EXIT tex_id 1492 anchor right panel main_menu method sprite-565 shot r2_options
