@@ -294,11 +294,50 @@ void run_pirate_ai(const TickContext& tc, const SerialWorld& sw, const WorldTile
                 px = bx0 + static_cast<std::int32_t>(h % static_cast<std::uint64_t>(span));
                 py = by0 + static_cast<std::int32_t>((h >> 16) % static_cast<std::uint64_t>(span));
             } else {
-                px = margin + static_cast<std::int32_t>(
-                                  h % static_cast<std::uint64_t>(std::max<int>(1, ww - 2 * margin)));
-                py = margin + static_cast<std::int32_t>(
-                                  (h >> 16) %
-                                  static_cast<std::uint64_t>(std::max<int>(1, wh - 2 * margin)));
+                // Alternate between open-ocean sweeps and sea-lane patrols 28-36 tiles offshore
+                // from active major-player harbours so pirates intercept shipping without entering
+                // harbour cannon tower range (still strictly gated by qual_cities > 2 & cargo_gold).
+                std::vector<TileXY> harbours;
+                if ((h & 1u) == 0u) {
+                    for (std::uint32_t ii = 0u; ii < tc.islands.count(); ++ii) {
+                        const Island* isl = sw.island(IslandId{ii});
+                        if (isl == nullptr) {
+                            continue;
+                        }
+                        for (const auto& c : isl->cities) {
+                            if (!c.has_value() || !players_at_war(sw.players(), pl.index, c->owner)) {
+                                continue;
+                            }
+                            const Player* op = sw.players().find(c->owner);
+                            if (op == nullptr || op->kind == 14u || op->kind == 15u ||
+                                op->kind == 16u) {
+                                continue;
+                            }
+                            for (const auto& list : c->index.lists) {
+                                for (const auto& bs : list.slots) {
+                                    if (bs.has_value() && is_kontor_type(bs->type.v)) {
+                                        harbours.push_back(TileXY{bs->x, bs->y});
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if (!harbours.empty()) {
+                    const TileXY kh = harbours[static_cast<std::size_t>((h >> 8) % harbours.size())];
+                    static constexpr std::array<TileXY, 8> kOffs = {
+                        {{32, 0}, {-32, 0}, {0, 32}, {0, -32}, {24, 24}, {-24, 24}, {24, -24}, {-24, -24}}};
+                    const TileXY off = kOffs[static_cast<std::size_t>((h >> 24) & 7u)];
+                    px = std::clamp<std::int32_t>(kh.x + off.x, margin, std::max(margin, ww - margin - 1));
+                    py = std::clamp<std::int32_t>(kh.y + off.y, margin, std::max(margin, wh - margin - 1));
+                } else {
+                    px = margin + static_cast<std::int32_t>(
+                                      h % static_cast<std::uint64_t>(std::max<int>(1, ww - 2 * margin)));
+                    py = margin + static_cast<std::int32_t>(
+                                      (h >> 16) %
+                                      static_cast<std::uint64_t>(std::max<int>(1, wh - 2 * margin)));
+                }
             }
             if (wts.tile_is_water(px, py)) {
                 out.push_back(Command{

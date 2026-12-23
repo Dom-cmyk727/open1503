@@ -1026,9 +1026,10 @@ bool run_need_services(const CityCensus& cc, const TickContext& tc, const Serial
                 ++existing;
             }
         }
-        // Cap unique grand civic monuments (University, Bathhouse, Theater) to 1 per normal city
-        // so suburban house expansion never triggers duplicate 8x8 Universities or Bathhouses.
-        const bool unique_monument = providers[0].v == kTypeUniversity ||
+        // Cap unique grand civic monuments (Church, University, Bathhouse, Theater) to 1 per
+        // normal city so only truly island-spanning 80+-house cities justify a second Church.
+        const bool unique_monument = providers[0].v == kTypeChurch ||
+                                     providers[0].v == kTypeUniversity ||
                                      providers[0].v == kTypeBathhouse ||
                                      providers[0].v == kTypeTheater;
         if (unique_monument && existing >= 1u && cc.houses.size() < kAiMonumentSingleMaxHouses) {

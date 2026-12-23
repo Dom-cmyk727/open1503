@@ -719,7 +719,6 @@ std::optional<PlacementWire> find_best_placement(const CityCensus& cc, const Tic
             hyp_q.y = qy;
             hyp_q.rotation = qrot;
             const auto [qfw, qfh] = footprint(bt, qrot);
-            const auto [mfw, mfh] = footprint(*mason_bt, 0u);
             const std::int32_t qx1 = qx + static_cast<std::int32_t>(qfw);
             const std::int32_t qy1 = qy + static_cast<std::int32_t>(qfh);
             for (const WalkPoint& e : entrance_walk_points(hyp_q, bt)) {
@@ -727,15 +726,24 @@ std::optional<PlacementWire> find_best_placement(const CityCensus& cc, const Tic
                      my <= e.tile.y + kMasonQuarryReach; ++my) {
                     for (std::int32_t mx = e.tile.x - kMasonQuarryReach;
                          mx <= e.tile.x + kMasonQuarryReach; ++mx) {
-                        const std::int32_t mx1 = mx + static_cast<std::int32_t>(mfw);
-                        const std::int32_t my1 = my + static_cast<std::int32_t>(mfh);
-                        if (mx < qx1 && mx1 > qx && my < qy1 && my1 > qy) {
-                            continue; // overlaps the quarry itself
-                        }
-                        if (mason_serves(*mason_bt, mx, my, 0u, hyp_q, bt) &&
-                            site_valid_for_build(isl, city, tc, *mason_bt, mx, my, 0u) &&
-                            cart_can_reach_type(*mason_bt, mx, my, 0u)) {
-                            return true;
+                        for (std::uint8_t mrot = 0u; mrot < 4u; ++mrot) {
+                            const auto [rmfw, rmfh] = footprint(*mason_bt, mrot);
+                            const std::int32_t rmx1 = mx + static_cast<std::int32_t>(rmfw);
+                            const std::int32_t rmy1 = my + static_cast<std::int32_t>(rmfh);
+                            if (mx < qx1 && rmx1 > qx && my < qy1 && rmy1 > qy) {
+                                continue; // overlaps the quarry itself
+                            }
+                            const bool in_mkt = cc.markets.empty() ||
+                                std::any_of(cc.markets.begin(), cc.markets.end(),
+                                            [&](const Building* m) {
+                                                return std::max(std::abs(mx - m->x),
+                                                                std::abs(my - m->y)) <= 22;
+                                            });
+                            if (mason_serves(*mason_bt, mx, my, mrot, hyp_q, bt) && in_mkt &&
+                                site_valid_for_build(isl, city, tc, *mason_bt, mx, my, mrot) &&
+                                cart_can_reach_type(*mason_bt, mx, my, mrot)) {
+                                return true;
+                            }
                         }
                     }
                 }
@@ -807,7 +815,9 @@ std::optional<PlacementWire> find_best_placement(const CityCensus& cc, const Tic
                         if (vgrid.ok()) {
                             if (const auto vh = vgrid.at(wx + dx, wy + dy);
                                 vh.has_value() && *vh >= 64u) {
-                                gained += 35;
+                                gained += (cc.is_capital && cc.quarries == 0u && cc.stonemasons == 0u)
+                                              ? 120
+                                              : 35;
                             }
                         }
                     }
@@ -1202,7 +1212,7 @@ std::optional<PlacementWire> find_best_placement(const CityCensus& cc, const Tic
                 continue;
             }
             if ((zone == PlaceZone::Farm || zone == PlaceZone::Workshop) &&
-                !within_market_reach(wx, wy, 19)) {
+                !within_market_reach(wx, wy, is_quarry_mason ? 22 : 19)) {
                 continue;
             }
             const std::int64_t dx = wx - target.x;

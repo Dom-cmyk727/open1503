@@ -941,7 +941,7 @@ bool run_ai_fleet_and_colonies(const TickContext& tc, const SerialWorld& sw,
     const auto cap_dock =
         (capital.kontor != nullptr && cap_ktype != nullptr)
             ? find_kontor_water_dock(*capital.island, *capital.city, *capital.kontor, *cap_ktype,
-                                     wts, tc, FixedPos{0, 0}, false)
+                                     wts, tc, FixedPos{0, 0}, false, &sw.figures())
             : std::nullopt;
 
     // The good the next colony is for: in the improved mode by its worth (AI-LOG-2), else by
@@ -1026,6 +1026,9 @@ bool run_ai_fleet_and_colonies(const TickContext& tc, const SerialWorld& sw,
 
         // B3. Warship patrol, interception, harbour blockade, and route escort (Phase E.4)
         if (is_warship_kind(ship->kind)) {
+            if ((ship->state_word & tc.rules.nav.move_blocked_mask) != 0u) {
+                continue;
+            }
             const std::uint32_t my_war_idx = warship_ord++;
             const bool armed = ship->cargo_88 > 0u;
             const Figure* hostile = nullptr;
@@ -1293,7 +1296,7 @@ bool run_ai_fleet_and_colonies(const TickContext& tc, const SerialWorld& sw,
                 if (!ship->nav->order.has_value()) {
                     if (const auto dock = find_kontor_water_dock(
                             *unload_city->island, *unload_city->city, *unload_city->kontor, *uktype,
-                            wts, tc, ship->pos, true);
+                            wts, tc, ship->pos, true, &sw.figures(), ship->id);
                         dock.has_value()) {
                         out.push_back(Command{
                             pl.index, MoveCmd{ship->id, dock->x * 256 + 128, dock->y * 256 + 128}});
@@ -1332,7 +1335,7 @@ bool run_ai_fleet_and_colonies(const TickContext& tc, const SerialWorld& sw,
             ? free_colony_ship
             : nullptr;
     if (tc.ai_improved && cities.size() >= kAiSupplyRouteStops &&
-        run_supply_routes(tc, wts, pl, cities, ships, route_ship, out, trace)) {
+        run_supply_routes(tc, wts, pl, cities, ships, route_ship, out, trace, &sw.figures())) {
         return false;
     }
     if (!tc.ai_improved && free_colony_ship != nullptr && free_ship_empty && cities.size() >= 2u &&
@@ -1390,7 +1393,7 @@ bool run_ai_fleet_and_colonies(const TickContext& tc, const SerialWorld& sw,
             }
             const auto col_dock =
                 find_kontor_water_dock(*col.island, *col.city, *col.kontor, *col_kt, wts, tc,
-                                       FixedPos{0, 0}, false);
+                                       FixedPos{0, 0}, false, &sw.figures(), free_colony_ship->id);
             if (!col_dock.has_value()) {
                 continue;
             }
@@ -1708,13 +1711,25 @@ bool run_ai_fleet_and_colonies(const TickContext& tc, const SerialWorld& sw,
         }
     }
 
-    // Recruit garrison soldiers if Fortress exists (per KAMPFTYP)
+    // Recruit balanced combined-arms garrison if Fortress exists (per KAMPFTYP).
     if (capital.fortresses > 0u && (prof.kampftyp & 0x0Fu) != 0u) {
-        std::uint32_t soldiers = 0;
+        std::uint32_t soldiers = 0, melee = 0, ranged = 0, cavalry = 0, siege = 0, medics = 0;
         for (const auto& sl : sw.figures().list.slots) {
-            if (sl.has_value() && !sl->expiry_stamp.has_value() && !sl->nav.has_value() &&
-                sl->owner == pl.index && sl->job == kJobSoldierPatrol) {
-                ++soldiers;
+            if (!sl.has_value() || sl->expiry_stamp.has_value() || sl->nav.has_value() ||
+                sl->owner != pl.index || sl->job != kJobSoldierPatrol) {
+                continue;
+            }
+            ++soldiers;
+            switch (sl->kind) {
+            case kFigArcher:
+            case kFigCrossbowman:
+            case kFigMusketeer: ++ranged; break;
+            case kFigCavalry: ++cavalry; break;
+            case kFigCatapult:
+            case kFigFieldCannon:
+            case kFigMortar: ++siege; break;
+            case kFigMedic: ++medics; break;
+            default: ++melee; break;
             }
         }
         const std::uint32_t want_soldiers = wanted_garrison(prof, capital);
@@ -1722,8 +1737,42 @@ bool run_ai_fleet_and_colonies(const TickContext& tc, const SerialWorld& sw,
             (pl.free_build ||
              (pl.money >= 1500 &&
               (!tc.ai_improved || memory.fits(kAiSoldierRecruitGold, kAiSoldierUpkeepPerMin))))) {
-            const std::uint32_t recruit_kind =
-                (pl.free_build || pl.research.researched(4u)) ? kFigArcher : kFigPikeman;
+            bool has_siege_works = false;
+            if (capital.city != nullptr) {
+                for (const Building* pb : capital.prod_buildings) {
+                    if (pb->type.v == 1010u || pb->type.v == 1038u) {
+                        has_siege_works = true;
+                        break;
+                    }
+                }
+            }
+            const bool fb = pl.free_build;
+            const auto has_tech = [&](std::uint32_t rid) { return fb || pl.research.researched(rid); };
+            const std::uint32_t best_melee =
+                has_tech(1u) ? kFigSwordsman : (has_tech(3u) ? kFigLancer : kFigPikeman);
+            const std::uint32_t best_ranged =
+                has_tech(12u) ? kFigMusketeer
+                              : (has_tech(9u) ? kFigCrossbowman
+                                              : (has_tech(4u) ? kFigArcher : 0u));
+            const std::uint32_t best_siege =
+                (fb || has_siege_works)
+                    ? (has_tech(21u) ? kFigFieldCannon
+                                     : (has_tech(24u) ? kFigMortar
+                                                      : (has_tech(2u) ? kFigCatapult : 0u)))
+                    : 0u;
+            std::uint32_t recruit_kind = best_melee;
+            if (soldiers >= 6u && medics < (soldiers + 7u) / 8u && has_tech(54u) &&
+                (fb || pl.money >= 1800)) {
+                recruit_kind = kFigMedic;
+            } else if (best_siege != 0u && siege * 10u < soldiers + 1u &&
+                       (fb || pl.money >= 2200)) {
+                recruit_kind = best_siege;
+            } else if (has_tech(6u) && cavalry * 6u < soldiers + 1u &&
+                       (fb || pl.money >= 1800)) {
+                recruit_kind = kFigCavalry;
+            } else if (best_ranged != 0u && ranged * 3u < soldiers + 1u) {
+                recruit_kind = best_ranged;
+            }
             out.push_back(Command{pl.index, make_recruit_soldier_cmd({capital.ref, recruit_kind})});
             emit_trace(trace, tc.tick, pl.index, capital.ref, "recruit_soldier", recruit_kind,
                        tr_pos.x, tr_pos.y, "garrison");

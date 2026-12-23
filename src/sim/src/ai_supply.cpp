@@ -399,7 +399,8 @@ bool missed_deliveries(const TickContext& tc, const Figure& hull, BuildingId por
 
 SupplyGraph build_supply_graph(const TickContext& tc, const WorldTileSource& wts, const Player& pl,
                                const std::vector<CityCensus>& cities,
-                               const std::vector<const Figure*>& ships) {
+                               const std::vector<const Figure*>& ships,
+                               const FigureRegistry* figures = nullptr) {
     SupplyGraph g;
     g.summary.resize(cities.size());
     g.docks.resize(cities.size());
@@ -417,7 +418,7 @@ SupplyGraph build_supply_graph(const TickContext& tc, const WorldTileSource& wts
             continue;
         }
         g.docks[k] = find_kontor_water_dock(*cc.island, *cc.city, *cc.kontor, *kt, wts, tc,
-                                            FixedPos{0, 0}, false);
+                                            FixedPos{0, 0}, false, figures);
         if (!g.docks[k].has_value()) {
             continue;
         }
@@ -632,22 +633,55 @@ FreightStop make_stop(const SupplyGraph& g, const std::vector<CityCensus>& citie
     return {cities[index].kontor->id, dock.x, dock.y, {}};
 }
 
-bool emit_multi_route(const TickContext& tc, const Player& pl, const SupplyGraph& g,
-                      const std::vector<CityCensus>& cities, const Figure& ship,
+FreightStop make_stop(const TickContext& tc, const WorldTileSource& wts, const SupplyGraph& g,
+                      const std::vector<CityCensus>& cities, std::uint32_t index,
+                      const FigureRegistry* figures, FigureId self_ship,
+                      std::vector<TileXY>& used_docks) {
+    TileXY d = *g.docks[index];
+    const CityCensus& cc = cities[index];
+    if (figures != nullptr && cc.island != nullptr && cc.city != nullptr && cc.kontor != nullptr) {
+        if (const BuildingType* kt = tc.types.find(cc.kontor->type); kt != nullptr) {
+            if (const auto clear = find_kontor_water_dock(*cc.island, *cc.city, *cc.kontor, *kt,
+                                                          wts, tc, FixedPos{0, 0}, false, figures,
+                                                          self_ship, &used_docks);
+                clear.has_value()) {
+                d = *clear;
+            }
+        }
+    }
+    used_docks.push_back(d);
+    const auto dock = tile_centre(d);
+    return {cc.kontor->id, dock.x, dock.y, {}};
+}
+
+bool emit_multi_route(const TickContext& tc, const WorldTileSource& wts, const Player& pl,
+                      const SupplyGraph& g, const std::vector<CityCensus>& cities,
+                      const std::vector<const Figure*>& ships, const Figure& ship,
                       const AiSupplyShip& spec, const AiMultiSupplyRoute& plan, const char* note,
-                      std::vector<Command>& out, AiTraceSink* trace) {
+                      std::vector<Command>& out, AiTraceSink* trace,
+                      const FigureRegistry* figures) {
+    std::vector<TileXY> used_docks;
+    for (const Figure* other : ships) {
+        if (other == nullptr || other->id == ship.id || !other->freight.has_value() ||
+            other->freight->status != FreightStatus::Running) {
+            continue;
+        }
+        for (const FreightStop& st : other->freight->stops) {
+            used_docks.push_back(TileXY{st.dock_x_q8 >> 8, st.dock_y_q8 >> 8});
+        }
+    }
     AssignFreightRouteCmd cmd;
     cmd.ship = ship.id;
-    cmd.stops.push_back(make_stop(g, cities, plan.from));
-    cmd.stops.push_back(make_stop(g, cities, plan.to));
+    cmd.stops.push_back(make_stop(tc, wts, g, cities, plan.from, figures, ship.id, used_docks));
+    cmd.stops.push_back(make_stop(tc, wts, g, cities, plan.to, figures, ship.id, used_docks));
     if (!ai_pack_supply(plan, spec, g.summary, g.needs, cmd.stops[0], cmd.stops[1]) ||
         cmd.stops[0].actions.size() + cmd.stops[1].actions.size() > tc.rules.freight.max_actions) {
         return false;
     }
     out.push_back(Command{pl.index, std::move(cmd)});
     emit_trace(trace, tc.tick, pl.index, cities[plan.to].ref, "supply_route",
-               plan.forward.empty() ? GoodsId{0} : plan.forward[0], g.docks[plan.from]->x,
-               g.docks[plan.from]->y, note);
+               plan.forward.empty() ? GoodsId{0} : plan.forward[0], used_docks[used_docks.size() - 2].x,
+               used_docks[used_docks.size() - 2].y, note);
     return true;
 }
 
@@ -656,11 +690,12 @@ bool emit_multi_route(const TickContext& tc, const Player& pl, const SupplyGraph
 bool run_supply_routes(const TickContext& tc, const WorldTileSource& wts, const Player& pl,
                        const std::vector<CityCensus>& cities,
                        const std::vector<const Figure*>& ships, const Figure* free_ship,
-                       std::vector<Command>& out, AiTraceSink* trace) {
+                       std::vector<Command>& out, AiTraceSink* trace,
+                       const FigureRegistry* figures) {
     if (cities.size() < kAiSupplyRouteStops || tc.rules.freight.max_stops < kAiSupplyRouteStops) {
         return false;
     }
-    const SupplyGraph g = build_supply_graph(tc, wts, pl, cities, ships);
+    const SupplyGraph g = build_supply_graph(tc, wts, pl, cities, ships, figures);
     for (const Figure* s : ships) {
         // Count inherited services, but never reassign their stops, quantities or clocks.
         if ((pl.flags_a0 & kAiTemporaryController) != 0u || !s->freight.has_value() ||
@@ -685,8 +720,8 @@ bool run_supply_routes(const TickContext& tc, const WorldTileSource& wts, const 
                        g.docks[*c0]->x, g.docks[*c0]->y, "release_shuttle");
             return true;
         }
-        return emit_multi_route(tc, pl, g, cities, *s, spec, *plan, "expand_multi_route", out,
-                                trace);
+        return emit_multi_route(tc, wts, pl, g, cities, ships, *s, spec, *plan,
+                                "expand_multi_route", out, trace, figures);
     }
     if (free_ship == nullptr || free_ship->freight.has_value() || !ship_is_empty(*free_ship) ||
         g.needs.empty()) {
@@ -700,8 +735,9 @@ bool run_supply_routes(const TickContext& tc, const WorldTileSource& wts, const 
     const auto plan = ai_plan_multi_route(g.summary, g.needs, g.running, spec, kAiMaxShipsPerGood,
                                           kAiMaxFreightActionsPerStop, kAiMaxBackhaulGoods);
     return plan &&
-           emit_multi_route(tc, pl, g, cities, *free_ship, spec, *plan,
-                            plan->backhaul.empty() ? "own_city" : "multi_backhaul", out, trace);
+           emit_multi_route(tc, wts, pl, g, cities, ships, *free_ship, spec, *plan,
+                            plan->backhaul.empty() ? "own_city" : "multi_backhaul", out, trace,
+                            figures);
 }
 
 std::uint32_t count_needed_supply_routes(const TickContext& tc, const WorldTileSource& wts,

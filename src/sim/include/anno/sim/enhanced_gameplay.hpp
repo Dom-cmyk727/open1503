@@ -442,4 +442,7 @@ void sandbox_grant_resources(World& world, PlayerId player, std::int64_t gold,
 /// subsequent production-chain & trade-route measurements reflect 100% real output.
 void sandbox_clear_stocks(World& world, PlayerId player);
 
+/// Headless/testing helper: ignites a burnable building directly (used by fire disaster tests).
+bool sandbox_ignite_building(World& world, BuildingId building, std::uint16_t intensity = 100u);
+
 } // namespace anno::sim

@@ -681,4 +681,79 @@ void tick_cannonworks_building(const TickContext& tc, const Island& island, City
         CannonworksAction{b.id, cref, CannonworksStatus::Working, best_out, 1u, max_store});
 }
 
+// ---- Active Building Fires (Islands tag 7) ---------------------------------------------
+
+const BuildingFire* FireState::find(BuildingId building) const {
+    if (!building.valid()) {
+        return nullptr;
+    }
+    const auto it = std::lower_bound(
+        fires.begin(), fires.end(), building,
+        [](const BuildingFire& f, BuildingId id) { return f.building < id; });
+    return (it != fires.end() && it->building == building) ? &*it : nullptr;
+}
+
+bool FireState::ignite(BuildingId building, std::uint64_t tick, std::uint16_t intensity) {
+    if (!building.valid() || serial_of(building) == 0u || intensity == 0u) {
+        return false;
+    }
+    const std::uint16_t clamped = std::min<std::uint16_t>(intensity, 255u);
+    const auto it = std::lower_bound(
+        fires.begin(), fires.end(), building,
+        [](const BuildingFire& f, BuildingId id) { return f.building < id; });
+    if (it != fires.end() && it->building == building) {
+        return false;
+    }
+    fires.insert(it, BuildingFire{building, tick, tick, clamped});
+    return true;
+}
+
+bool FireState::extinguish(BuildingId building) {
+    if (!building.valid()) {
+        return false;
+    }
+    const auto it = std::lower_bound(
+        fires.begin(), fires.end(), building,
+        [](const BuildingFire& f, BuildingId id) { return f.building < id; });
+    if (it == fires.end() || it->building != building) {
+        return false;
+    }
+    fires.erase(it);
+    return true;
+}
+
+void FireState::apply(const FireAction& action, std::uint64_t tick) {
+    if (!action.building.valid() || serial_of(action.building) == 0u) {
+        return;
+    }
+    if (action.kind == FireAction::Kind::Ignite) {
+        (void)ignite(action.building, tick, action.intensity > 0u ? action.intensity : 100u);
+        return;
+    }
+    if (action.kind == FireAction::Kind::Extinguish || action.intensity == 0u) {
+        (void)extinguish(action.building);
+        return;
+    }
+    const auto it = std::lower_bound(
+        fires.begin(), fires.end(), action.building,
+        [](const BuildingFire& f, BuildingId id) { return f.building < id; });
+    if (it != fires.end() && it->building == action.building) {
+        it->last_tick = tick;
+        it->intensity = std::min<std::uint16_t>(action.intensity, 255u);
+    }
+}
+
+std::string FireState::validate() const {
+    const BuildingFire* prev = nullptr;
+    for (const BuildingFire& f : fires) {
+        if (!f.building.valid() || serial_of(f.building) == 0u || f.intensity == 0u ||
+            f.intensity > 255u || f.last_tick < f.started_tick ||
+            (prev != nullptr && !(prev->building < f.building))) {
+            return "invalid or unordered active fire entry";
+        }
+        prev = &f;
+    }
+    return {};
+}
+
 } // namespace anno::sim

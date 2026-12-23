@@ -1907,6 +1907,11 @@ ApplyResult Commands::apply(World& w, const Command& command, const InAdvance* i
         result = build(env, command, *b);
     } else if (const auto* d = std::get_if<DemolishCmd>(&command.body)) {
         result = demolish(env, command, *d);
+        for (const auto& rec : result.records) {
+            if (rec.status == Reject::None && rec.building.valid()) {
+                w.extensions_.fires.extinguish(rec.building);
+            }
+        }
     } else if (const auto* f = std::get_if<SetTradeFlagCmd>(&command.body)) {
         result = set_trade_flag(env, command, *f);
     } else if (const auto* s = std::get_if<SetTradeSlotCmd>(&command.body)) {

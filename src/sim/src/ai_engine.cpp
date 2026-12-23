@@ -309,6 +309,49 @@ void run_ai_pass(AiTraceSink* trace, const TickContext& tc, const SerialWorld& s
             continue;
         }
 
+        // Emergency firebreak (0 gold, never starved by fleet/recruit turns or colony rotation):
+        // demolish any burning building not covered by an active Fire Brigade to stop spread.
+        if (tc.fires != nullptr && !tc.fires->fires.empty()) {
+            for (const CityCensus& cc : cities) {
+                if (cc.city == nullptr) {
+                    continue;
+                }
+                auto brigade_covers = [&](const Building& b) -> bool {
+                    for (const Building* sb : cc.service_buildings) {
+                        if (sb->type.v != kTypeFireBrigade) {
+                            continue;
+                        }
+                        const auto* in = std::get_if<Inert>(&sb->payload);
+                        if (in != nullptr && !in->financial_active.value_or(true)) {
+                            continue;
+                        }
+                        const std::int64_t dx = static_cast<std::int64_t>(b.x) - sb->x;
+                        const std::int64_t dy = static_cast<std::int64_t>(b.y) - sb->y;
+                        if (dx * dx + dy * dy <= 24LL * 24LL) {
+                            return true;
+                        }
+                    }
+                    return false;
+                };
+                for (const auto& list : cc.city->index.lists) {
+                    for (const auto& slot : list.slots) {
+                        if (!slot.has_value() || tc.fires->find(slot->id) == nullptr) {
+                            continue;
+                        }
+                        if (is_kontor_type(slot->type.v) || slot->type.v == kTypeMarket ||
+                            slot->type.v == kTypeMarketMid || brigade_covers(*slot)) {
+                            continue;
+                        }
+                        out.push_back(
+                            Command{pl->index, DemolishCmd{cc.ref, {{slot->x, slot->y}}}});
+                        emit_trace(trace, tc.tick, pl->index, cc.ref, "firebreak_demolish",
+                                   slot->type.v, slot->x, slot->y, "stop_fire_spread");
+                        break;
+                    }
+                }
+            }
+        }
+
         // Phase 2: Research (37-item CompLogic table; in improved mode research and city build
         // share a turn when both fit the budget/reservations, Phase A.7).
         const std::int64_t research_gold =

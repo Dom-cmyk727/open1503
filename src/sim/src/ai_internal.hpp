@@ -211,6 +211,15 @@ enum : std::uint32_t {
     kFigPirate2 = 1508,
     kFigPikeman = 700,
     kFigArcher = 701,
+    kFigLancer = 702,
+    kFigMusketeer = 703,
+    kFigSwordsman = 704,
+    kFigCavalry = 705,
+    kFigCatapult = 706,
+    kFigCrossbowman = 709,
+    kFigFieldCannon = 710,
+    kFigMortar = 711,
+    kFigMedic = 716,
     kFigScout = 717,
 
     // Job codes (shared with enhanced_gameplay.cpp)
@@ -579,7 +588,8 @@ bool ore_found_for_player(const Island& isl, const TickContext& tc, PlayerId pl,
 bool run_supply_routes(const TickContext& tc, const WorldTileSource& wts, const Player& pl,
                        const std::vector<CityCensus>& cities,
                        const std::vector<const Figure*>& ships, const Figure* free_ship,
-                       std::vector<Command>& out, AiTraceSink* trace);
+                       std::vector<Command>& out, AiTraceSink* trace,
+                       const FigureRegistry* figures = nullptr);
 /// Improved mode: returns the number of distinct supply ship routes currently needed by the empire.
 std::uint32_t count_needed_supply_routes(const TickContext& tc, const WorldTileSource& wts,
                                          const Player& pl, const std::vector<CityCensus>& cities,

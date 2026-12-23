@@ -185,4 +185,31 @@ struct SiegeArsenalState {
 void tick_cannonworks_building(const TickContext& tc, const Island& island, City& city,
                                const Building& b, const BuildingType& bt, Effects& fx);
 
+// ---- Active Building Fires (Islands tag 7) ---------------------------------------------
+
+struct BuildingFire {
+    BuildingId building;
+    std::uint64_t started_tick = 0;
+    std::uint64_t last_tick = 0;
+    std::uint16_t intensity = 100; // 1..255; extinguished at 0
+    friend bool operator==(const BuildingFire&, const BuildingFire&) = default;
+};
+
+struct FireAction {
+    enum class Kind : std::uint8_t { Ignite = 0, Update = 1, Extinguish = 2 };
+    Kind kind = Kind::Ignite;
+    BuildingId building;
+    std::uint16_t intensity = 100;
+};
+
+struct FireState {
+    std::vector<BuildingFire> fires; // sparse, sorted unique by building id
+    [[nodiscard]] const BuildingFire* find(BuildingId building) const;
+    bool ignite(BuildingId building, std::uint64_t tick, std::uint16_t intensity = 100u);
+    bool extinguish(BuildingId building);
+    void apply(const FireAction& action, std::uint64_t tick);
+    [[nodiscard]] std::string validate() const;
+    friend bool operator==(const FireState&, const FireState&) = default;
+};
+
 } // namespace anno::sim

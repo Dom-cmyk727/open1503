@@ -136,6 +136,12 @@ std::int64_t run_ai_research(const TickContext& tc, const Player& pl,
         if (cap.tier >= kAiSettlerTier) {
             push_with_prereqs(push_with_prereqs, kAiResearchWeavingMill, 0u);
         }
+        if (cap.fortresses > 0u && (pl.free_build || pl.money >= 2000)) {
+            push_with_prereqs(push_with_prereqs, 1u, 0u);  // Swordsman
+            push_with_prereqs(push_with_prereqs, 4u, 0u);  // Archer
+            push_with_prereqs(push_with_prereqs, 6u, 0u);  // Cavalry
+            push_with_prereqs(push_with_prereqs, 9u, 0u);  // Crossbowman
+        }
         if (cap.tier >= kAiCitizenTier) {
             push_with_prereqs(push_with_prereqs, kAiResearchDeepMine, 0u);
             if (cap.universities > 0u && cap.libraries == 0u) {
@@ -444,6 +450,14 @@ bool run_city_build_waterfall(const TickContext& tc, const SerialWorld& sw, cons
             return true;
         }
     }
+    // Improved mode: build 1 School at Settlers so knowledge accrues for Well -> Fire Brigade
+    // and mid-game techs (matches real players and HE Settler AI).
+    if (tc.ai_improved && cc.is_capital && cc.tier >= kAiSettlerTier && house_cnt >= 14u &&
+        cc.schools == 0u && cc.universities == 0u &&
+        try_build_one(cc, tc, sw, pl, kTypeSchool, house_target(kTypeSchool),
+                      PlaceZone::PublicCenter, gold_res, 0, 0, "p1_school", out, trace)) {
+        return true;
+    }
     if (house_cnt >= 14u && cc.doctors < 1u &&
         try_build_one(cc, tc, sw, pl, kTypeDoctor, house_target(kTypeDoctor),
                       PlaceZone::PublicCenter, gold_res, 0, 0, "p1_doctor", out, trace)) {
@@ -604,7 +618,7 @@ bool run_city_build_waterfall(const TickContext& tc, const SerialWorld& sw, cons
                 }
             }
             const std::uint32_t max_pub = (pub_tid == kTypeChurch)
-                                              ? std::min<std::uint32_t>(2u, 1u + house_cnt / 24u)
+                                              ? std::min<std::uint32_t>(2u, 1u + house_cnt / 80u)
                                               : std::max<std::uint32_t>(2u, (house_cnt + 9u) / 10u);
             if (existing >= max_pub) {
                 return false;
@@ -716,7 +730,13 @@ bool run_city_build_waterfall(const TickContext& tc, const SerialWorld& sw, cons
                 return true;
             }
         }
-        if (house_cnt < target_houses && food_ok && cloth_ok) {
+        // Damp endless Pioneer house rebuild churn when Settler forced needs (Salt/Alcohol) are
+        // completely empty so production chains & territory expansion run instead of rebuilding ruins.
+        const bool settler_needs_stable =
+            cc.tier < kAiSettlerTier || house_cnt < 16u ||
+            ((cc.stock_tons(kGoodsSalt) > 0u || cc.salt_works > 0u) &&
+             (cc.stock_tons(kGoodsAlcohol) > 0u || cc.breweries > 0u || cc.distilleries > 0u));
+        if (house_cnt < target_houses && food_ok && cloth_ok && settler_needs_stable) {
             if (try_build_one(cc, tc, sw, pl, kTypePioneerHouse, house_anchor, PlaceZone::HouseGrid,
                               0, up_wood_res, 0, "p5_house", out, trace)) {
                 return true;
@@ -1207,9 +1227,13 @@ bool run_city_build_waterfall(const TickContext& tc, const SerialWorld& sw, cons
     const bool need_site_territory =
         tc.ai_improved && cc.markets.size() < kAiMarketExpandLockCap && cc.memory != nullptr &&
         cc.memory->has_build_lock(cc, tc.tick);
+    const bool need_quarry_territory =
+        tc.ai_improved && cc.is_capital && cc.quarries == 0u && cc.stonemasons == 0u &&
+        (cc.tier >= kAiSettlerTier || house_cnt >= 8u) && cc.island != nullptr &&
+        island_has_mountain(*cc.island);
     if (cc.markets.size() < kMaxMarketsPerCity &&
         (cc.markets.size() < want_markets || cc.free_flat < kAiMarketExpandFreeFlat ||
-         need_site_territory)) {
+         need_site_territory || need_quarry_territory)) {
         if (try_build_one(cc, tc, sw, pl, kTypeMarket, cc.hub, PlaceZone::MarketExpand, 350, 0, 0,
                           "p8_market_expand", out, trace)) {
             return true;

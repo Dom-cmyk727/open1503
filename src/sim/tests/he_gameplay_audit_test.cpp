@@ -642,3 +642,204 @@ TEST_CASE("he_audit: 60-minute late-game Aristocrat and multi-unit land siege so
         total_vfx, total_bldg_destroyed, static_cast<unsigned long long>(hash_m30),
         static_cast<unsigned long long>(hash_m60));
 }
+
+TEST_CASE("he_audit: Settler+ city fire spread, firebreak demolish, Fire Brigade extinguish, and save roundtrip") {
+    const auto gdir = anno::test::game_dir();
+    if (!gdir) {
+        MESSAGE("skipping: ANNO1503_GAME_DIR not set");
+        return;
+    }
+    const auto loaded = anno::sim_load::load_original_registry(*gdir, anno::sim_load::FigureEntries::Required);
+    REQUIRE_MESSAGE(loaded.types != nullptr, loaded.error);
+    const auto types = loaded.types;
+    const SimConfig cfg;
+
+    auto find_building_of_type = [&](World& w, CityNo cno, std::uint32_t tid,
+                                     std::int32_t at_x = -1) -> const Building* {
+        const City* c = w.islands()[0]->city(cno);
+        if (!c) return nullptr;
+        for (const auto& list : c->index.lists) {
+            for (const auto& sl : list.slots) {
+                if (sl.has_value() && sl->type.v == tid && (at_x < 0 || sl->x == at_x)) {
+                    return &*sl;
+                }
+            }
+        }
+        return nullptr;
+    };
+
+    // 1. Fire spread & firebreak demolish (no Fire Brigade)
+    {
+        auto spec = make_two_player_arena(cfg, 8901);
+        spec.islands[0].cities[0].buildings.push_back(
+            ScenarioSpec::BuildingSpec{TypeId{501u}, 26, 22, 0, 48}); // House A
+        spec.islands[0].cities[0].buildings.push_back(
+            ScenarioSpec::BuildingSpec{TypeId{501u}, 30, 22, 0, 48}); // House B (2 tiles adjacent)
+
+        Rules rules = enhanced_mode_rules();
+        rules.house_updates = false;
+        auto wres = World::create(spec, types, cfg, rules, enhanced_seams(cfg), serial_executor(),
+                                  enhanced_mode_extensions());
+        REQUIRE(wres.ok());
+        World w = std::move(wres).value();
+
+        const Building* ha = find_building_of_type(w, CityNo{1}, 501u, 26);
+        const Building* hb = find_building_of_type(w, CityNo{1}, 501u, 30);
+        REQUIRE(ha != nullptr);
+        REQUIRE(hb != nullptr);
+        const BuildingId id_a = ha->id;
+        const BuildingId id_b = hb->id;
+
+        REQUIRE(sandbox_ignite_building(w, id_a, 100u));
+        CHECK(w.extension_rules().fires.find(id_a) != nullptr);
+
+        // Save/load roundtrip preserves active FireState bit-for-bit!
+        const auto saved = w.save();
+        const auto hash_before = w.state_hash();
+        auto rel = World::load(saved, types, enhanced_seams(cfg));
+        REQUIRE(rel.ok());
+        CHECK(rel.value().state_hash() == hash_before);
+        CHECK(rel.value().extension_rules().fires.find(id_a) != nullptr);
+
+        // Firebreak test: demolish House A before spread (at 3s) -> fire clears, House B stays safe!
+        for (int i = 0; i < 6; ++i) {
+            w.advance(500u);
+        }
+        CHECK(w.extension_rules().fires.find(id_b) == nullptr);
+        const auto d_res = w.apply(
+            Command{PlayerId{1}, DemolishCmd{CityRef{IslandId{0}, CityNo{1}}, {{26, 22}}}});
+        CHECK(d_res.ok());
+        CHECK(w.extension_rules().fires.find(id_a) == nullptr);
+        for (int i = 0; i < 30; ++i) {
+            w.advance(500u);
+        }
+        CHECK(w.extension_rules().fires.find(id_b) == nullptr);
+
+        // Spread test on reloaded world (no firebreak): after 12s, House A spreads fire to House B!
+        World w_spread = std::move(rel).value();
+        bool saw_fire_notice = false;
+        bool saw_fire_vfx = false;
+        for (int i = 0; i < 28; ++i) {
+            w_spread.advance(500u);
+            for (const auto& ev : w_spread.drain_events()) {
+                if (ev.kind == SimEventKind::Notice && ev.code == 0xF1AEu) {
+                    saw_fire_notice = true;
+                } else if (ev.kind == SimEventKind::CombatVfx && ev.combat_vfx.has_value() &&
+                           ev.combat_vfx->kind == CombatVfxKind::BuildingFire) {
+                    saw_fire_vfx = true;
+                }
+            }
+        }
+        CHECK(saw_fire_notice);
+        CHECK(saw_fire_vfx);
+        CHECK(w_spread.extension_rules().fires.find(id_b) != nullptr);
+    }
+
+    // 2. Active Fire Brigade (1350) + Well (1341) extinguishes burning house and saves it
+    {
+        auto spec = make_two_player_arena(cfg, 8902);
+        spec.islands[0].cities[0].buildings.push_back(
+            ScenarioSpec::BuildingSpec{TypeId{501u}, 26, 22, 0, 48}); // House A
+        spec.islands[0].cities[0].buildings.push_back(
+            ScenarioSpec::BuildingSpec{TypeId{1350u}, 31, 22, 0, 48}); // Fire Brigade within 24t
+        spec.islands[0].cities[0].buildings.push_back(
+            ScenarioSpec::BuildingSpec{TypeId{1341u}, 35, 22, 0, 48}); // Well
+
+        Rules rules = enhanced_mode_rules();
+        rules.house_updates = false;
+        auto wres = World::create(spec, types, cfg, rules, enhanced_seams(cfg), serial_executor(),
+                                  enhanced_mode_extensions());
+        REQUIRE(wres.ok());
+        World w = std::move(wres).value();
+
+        const Building* ha = find_building_of_type(w, CityNo{1}, 501u, 26);
+        REQUIRE(ha != nullptr);
+        const BuildingId id_a = ha->id;
+        REQUIRE(sandbox_ignite_building(w, id_a, 100u));
+
+        for (int i = 0; i < 24; ++i) {
+            w.advance(500u); // 12s -> Fire Brigade + Well extinguishes cleanly!
+        }
+        CHECK(w.extension_rules().fires.find(id_a) == nullptr);
+        CHECK(find_building_of_type(w, CityNo{1}, 501u, 26) != nullptr); // House survived!
+    }
+
+    // 3. AI firebreak response: computer player demolishes burning house when no Fire Brigade exists
+    {
+        auto spec = make_two_player_arena(cfg, 8903);
+        spec.players[0].kind = 12u; // AI player
+        spec.islands[0].cities[0].buildings.push_back(
+            ScenarioSpec::BuildingSpec{TypeId{501u}, 26, 22, 0, 48});
+
+        Rules rules = enhanced_mode_rules();
+        rules.house_updates = false;
+        auto wres = World::create(spec, types, cfg, rules, enhanced_seams(cfg), serial_executor(),
+                                  enhanced_mode_extensions());
+        REQUIRE(wres.ok());
+        World w = std::move(wres).value();
+        const Building* ha = find_building_of_type(w, CityNo{1}, 501u, 26);
+        REQUIRE(ha != nullptr);
+        const BuildingId id_a = ha->id;
+        REQUIRE(sandbox_ignite_building(w, id_a, 100u));
+
+        for (int i = 0; i < 32; ++i) {
+            w.advance(500u); // 16s = 8000 ticks -> AI city turn fires and demolishes burning house
+        }
+        CHECK(w.extension_rules().fires.find(id_a) == nullptr);
+        CHECK(find_building_of_type(w, CityNo{1}, 501u, 26) == nullptr);
+    }
+}
+
+TEST_CASE("he_audit: AI recruits balanced combined-arms garrison with Fortress + Siege Works") {
+    const auto gdir = anno::test::game_dir();
+    if (!gdir) {
+        MESSAGE("skipping: ANNO1503_GAME_DIR not set");
+        return;
+    }
+    const auto loaded = anno::sim_load::load_original_registry(*gdir, anno::sim_load::FigureEntries::Required);
+    REQUIRE_MESSAGE(loaded.types != nullptr, loaded.error);
+    const auto types = loaded.types;
+    const SimConfig cfg;
+
+    auto spec = make_two_player_arena(cfg, 8904);
+    spec.players[0].kind = 12u; // AI player
+    spec.players[0].money = 100000;
+    spec.islands[0].cities[0].buildings.push_back(
+        ScenarioSpec::BuildingSpec{TypeId{1010u}, 26, 26, 0, 48}); // Siege Works
+    // Add houses strictly inside Player 1's flat land [16..43] x [16..51] so wanted_garrison >= 8
+    for (int i = 0; i < 9; ++i) {
+        spec.islands[0].cities[0].buildings.push_back(
+            ScenarioSpec::BuildingSpec{TypeId{501u}, 24 + (i % 3) * 5, 32 + (i / 3) * 5, 0, 48});
+    }
+
+    Rules rules = enhanced_mode_rules();
+    rules.house_updates = false;
+    auto wres = World::create(spec, types, cfg, rules, enhanced_seams(cfg), serial_executor(),
+                              enhanced_mode_extensions());
+    if (!wres.ok()) {
+        FAIL(wres.error());
+    }
+    World w = std::move(wres).value();
+    unlock_all_research(w, PlayerId{1});
+
+    for (int i = 0; i < 120; ++i) {
+        w.advance(500u); // 60s -> AI recruits multiple soldiers across roles
+    }
+    std::uint32_t total = 0, swords = 0, ranged = 0, cav = 0, siege = 0;
+    for (const auto& sl : w.figures().list.slots) {
+        if (!sl.has_value() || sl->expiry_stamp.has_value() || sl->nav.has_value() ||
+            sl->owner != PlayerId{1} || sl->job != kJobSoldierPatrol) {
+            continue;
+        }
+        ++total;
+        if (sl->kind == 704u) ++swords;
+        else if (sl->kind == 703u || sl->kind == 709u || sl->kind == 701u) ++ranged;
+        else if (sl->kind == 705u) ++cav;
+        else if (sl->kind == 710u || sl->kind == 711u || sl->kind == 706u) ++siege;
+    }
+    CHECK(total >= 5u);
+    CHECK(swords >= 1u);
+    CHECK(ranged >= 1u);
+    CHECK((cav >= 1u || siege >= 1u));
+    CHECK(w.check_invariants().empty());
+}

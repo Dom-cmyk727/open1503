@@ -373,6 +373,23 @@ struct WildlifeExtension {
     }
     static std::string validate(const Payload& payload) { return payload.validate(); }
 };
+// Islands tag 7: active building fires (sparse; 0 bytes when no building is burning).
+struct FireStateExtension {
+    using Payload = FireState;
+    static constexpr std::uint16_t tag = 7;
+    static constexpr const char* name = "fires";
+    static Payload default_value() { return {}; }
+    template <class Context> static auto& state(Context& context) { return context.fires; }
+    template <class A, class P> static void fields(A& a, P& payload) {
+        ar::seq(a, payload.fires, 26, [&](auto& f) {
+            a.u64(f.building.v);
+            a.u64(f.started_tick);
+            a.u64(f.last_tick);
+            a.u16(f.intensity);
+        });
+    }
+    static std::string validate(const Payload& payload) { return payload.validate(); }
+};
 // Figures tag 1 (U4): player-assigned custom ship/figure names (figure_names.hpp). Empty by
 // default, so unmodified saves emit 0 bytes and keep their exact state hash.
 struct FigureNamesExtension {
@@ -401,6 +418,7 @@ struct ExtensionContext {
     WhalingState whaling;
     SiegeArsenalState siege_arsenal;
     WildlifeState wildlife;
+    FireState fires;
     FigureNameTable figure_names;
     friend bool operator==(const ExtensionContext&, const ExtensionContext&) = default;
     using Lists =
@@ -409,7 +427,8 @@ struct ExtensionContext {
                    ExtensionList<>, ExtensionList<>, ExtensionList<>,
                    ExtensionList<AiStateExtension, AiProfilesExtension, FreightReceiptsExtension>,
                    ExtensionList<CityTaxesExtension, HuntingExtension, HuntOrdersExtension,
-                                 WhalingExtension, SiegeArsenalExtension, WildlifeExtension>,
+                                 WhalingExtension, SiegeArsenalExtension, WildlifeExtension,
+                                 FireStateExtension>,
                    ExtensionList<FigureNamesExtension>, ExtensionList<>,
                    ExtensionList<>, ExtensionList<>>;
     template <StateSection S> using List = std::tuple_element_t<static_cast<std::size_t>(S), Lists>;

@@ -1490,7 +1490,8 @@ struct HumanBot {
             return false;
         }
         const int step =
-            (tid == 1310u || tid == 1314u || tid == 1315u || tid == 1317u) ? 1 : 2;
+            ((tid >= 1310u && tid <= 1380u) || tid == 1001u || tid == 1023u || tid == 1030u) ? 1
+                                                                                              : 2;
         const std::uint8_t rmax = multi_rot ? 4u : 1u;
         for (int rad = 0; rad <= max_rad; rad += step) {
             for (int dy = -rad; dy <= rad; dy += step) {
@@ -1520,6 +1521,23 @@ struct HumanBot {
             }
         }
         return false;
+    }
+
+    static bool island_grows_crop(const sim::Island& isl, const sim::TypeRegistry& types,
+                                  std::uint32_t crop_tile_id, sim::GoodsId crop_good) {
+        const sim::BuildingType* ripe = types.find(sim::TypeId{crop_tile_id + 1u});
+        if (ripe == nullptr) {
+            ripe = types.find(sim::TypeId{crop_tile_id});
+        }
+        if (ripe != nullptr && ripe->head_raw.size() > 0x13u && ripe->head_raw[0x13] != 0u) {
+            if (isl.climate >= 8u || (ripe->head_raw[0x13] & (1u << isl.climate)) == 0u) {
+                return false;
+            }
+        }
+        if (isl.crops.empty()) {
+            return true;
+        }
+        return std::binary_search(isl.crops.begin(), isl.crops.end(), crop_good);
     }
 
     static bool plant_crops_for_farm(sim::World& w, sim::PlayerId pid, sim::CityRef cref,
@@ -1883,23 +1901,31 @@ struct HumanBot {
                       salt_mines = 0, salt_works = 0, ore_mines = 0, smelters = 0, smiths = 0,
                       grain_farms = 0, mills = 0, bakeries = 0, hops_farms = 0, breweries = 0,
                       cattle_farms = 0, butchers = 0, tailors = 0, whalers = 0, whale_oil = 0,
-                      shipyards = 0, markets = 0;
+                      hemp_farms = 0, ropemakers = 0, shipyards = 0, markets = 0;
         sim::TileXY hub{0, 0};
         if (kontor != nullptr) {
             hub = sim::TileXY{kontor->x, kontor->y};
         }
+        std::int64_t hsum_x = 0, hsum_y = 0;
         for (const auto& list : city->index.lists) {
             for (const auto& sl : list.slots) {
                 if (!sl.has_value()) continue;
                 const std::uint32_t t = sl->type.v;
-                if (std::holds_alternative<sim::House>(sl->payload)) { ++houses; continue; }
+                if (std::holds_alternative<sim::House>(sl->payload)) {
+                    ++houses;
+                    hsum_x += sl->x;
+                    hsum_y += sl->y;
+                    continue;
+                }
                 switch (t) {
                 case 1301u: case 1303u: ++markets; break;
                 case 801u: ++foresters; break;
                 case 805u: ++hunters; break;
                 case 809u: ++small_farms; break;
                 case 807u: ++sheep; break;
+                case 808u: ++hemp_farms; break;
                 case 1001u: case 1005u: ++weavers; break;
+                case 1030u: ++ropemakers; break;
                 case 1310u: ++stands_food; break;
                 case 1314u: ++stands_cloth; break;
                 case 1315u: ++stands_tob_sp; break;
@@ -1945,12 +1971,75 @@ struct HumanBot {
         if (kontor == nullptr) {
             return;
         }
+        const sim::TileXY house_center =
+            houses > 0u ? sim::TileXY{static_cast<std::int32_t>(hsum_x / houses),
+                                      static_cast<std::int32_t>(hsum_y / houses)}
+                        : hub;
 
-        // Step 2a: Shipbuilding at Capital Shipyard -> build up to 4 trade ships!
-        if (shipyards > 0u && my_ships.size() < 4u && pl->money >= 3000) {
-            const std::uint32_t skind = (my_ships.size() == 1u) ? 1505u : 1503u;
-            if (w.apply(sim::Command{pid, sim::make_build_ship_cmd({*cref, skind})}).ok()) {
-                return;
+        // Emergency firebreak: demolish burning building immediately if no Fire Brigade exists yet.
+        if (fire_brig == 0u && !w.extension_rules().fires.fires.empty()) {
+            for (const auto& list : city->index.lists) {
+                for (const auto& sl : list.slots) {
+                    if (!sl.has_value() || w.extension_rules().fires.find(sl->id) == nullptr) {
+                        continue;
+                    }
+                    if (sl->type.v == 1302u || sl->type.v == 1304u || sl->type.v == 1306u ||
+                        sl->type.v == 1301u || sl->type.v == 1303u) {
+                        continue;
+                    }
+                    if (w.apply(sim::Command{pid, sim::DemolishCmd{*cref, {{sl->x, sl->y}}}}).ok()) {
+                        return;
+                    }
+                }
+            }
+        }
+
+        // Active School/University research (prioritizing Well -> Fire Station 51 like a real player!).
+        if ((schools > 0u || universities > 0u) && city->active_research_id == 0u) {
+            static constexpr std::array<std::uint32_t, 12> kHumanResearch = {
+                49u, 51u, 50u, 33u, 38u, 54u, 57u, 1u, 4u, 6u, 9u, 55u};
+            for (const std::uint32_t rid : kHumanResearch) {
+                if (rid >= pl->research.state.size() || pl->research.researched(rid)) {
+                    continue;
+                }
+                const auto* sp = sim::find_research_spec(rid);
+                if (sp == nullptr || (sp->requires_university && universities == 0u)) {
+                    continue;
+                }
+                if ((sp->pre1 != 0u && !pl->research.researched(sp->pre1)) ||
+                    (sp->pre2 != 0u && !pl->research.researched(sp->pre2))) {
+                    continue;
+                }
+                if (pl->free_build ||
+                    (city->knowledge_q8 >= (static_cast<std::uint32_t>(sp->cost_knowledge) << 8) &&
+                     pl->money >= static_cast<std::int64_t>(sp->cost_gold) + 250)) {
+                    if (w.apply(sim::Command{pid, sim::make_research_cmd({rid})}).ok()) {
+                        return;
+                    }
+                }
+            }
+        }
+
+        auto hb_cap_tons = [&](std::size_t g) -> std::uint32_t {
+            return g < city->stock.stock.size() ? (city->stock.stock[g] / sim::kTon) : 0u;
+        };
+
+        // Step 2a: Shipbuilding at Capital Shipyard -> build up to 4 trade ships (only when affordable!).
+        if (shipyards > 0u && my_ships.size() < 4u) {
+            const std::uint32_t skind =
+                (my_ships.size() == 1u && (pl->free_build || pl->research.researched(33u)))
+                    ? 1505u
+                    : 1502u;
+            const std::int64_t sgold = (skind == 1505u) ? 2500 : 1500;
+            const std::uint32_t swood = (skind == 1505u) ? 25u : 15u;
+            const std::uint32_t scloth = (skind == 1505u) ? 10u : 8u;
+            const std::uint32_t sropes = (skind == 1505u) ? 7u : 5u;
+            if (pl->free_build ||
+                (pl->money >= sgold + 500 && hb_cap_tons(42u) >= swood &&
+                 hb_cap_tons(33u) >= scloth && hb_cap_tons(19u) >= sropes)) {
+                if (w.apply(sim::Command{pid, sim::make_build_ship_cmd({*cref, skind})}).ok()) {
+                    return;
+                }
             }
         }
 
@@ -1991,16 +2080,24 @@ struct HumanBot {
             }
             if (c_for < 2u && try_place(w, pid, col.ref, 801u, chub, 18, false)) return;
             if (c_hun < 1u && try_place(w, pid, col.ref, 805u, chub, 18, false)) return;
-            // Warm/Southern colony crops (climate 4/5/6 or fallback)
-            if (c_sp < 2u && try_place(w, pid, col.ref, 812u, chub, 24, false)) return;
-            if (c_sp > 0u && plant_crops_for_farm(w, pid, col.ref, *col.isl, *col.city, 812u, 732u, 6u)) return;
-            if (c_tob < 2u && try_place(w, pid, col.ref, 813u, chub, 24, false)) return;
-            if (c_tob > 0u && plant_crops_for_farm(w, pid, col.ref, *col.isl, *col.city, 813u, 736u, 6u)) return;
+            // Warm/Southern colony crops (strictly gated on real island climate & ANBAU fertility!)
+            if (c_sp < 2u && island_grows_crop(*col.isl, w.types(), 732u, 58u) &&
+                try_place(w, pid, col.ref, 812u, chub, 24, false)) return;
+            if (c_sp > 0u && island_grows_crop(*col.isl, w.types(), 732u, 58u) &&
+                plant_crops_for_farm(w, pid, col.ref, *col.isl, *col.city, 812u, 732u, 6u)) return;
+            if (c_tob < 2u && island_grows_crop(*col.isl, w.types(), 736u, 57u) &&
+                try_place(w, pid, col.ref, 813u, chub, 24, false)) return;
+            if (c_tob > 0u && island_grows_crop(*col.isl, w.types(), 736u, 57u) &&
+                plant_crops_for_farm(w, pid, col.ref, *col.isl, *col.city, 813u, 736u, 6u)) return;
             if (c_tob > 0u && c_tobf < 1u && try_place(w, pid, col.ref, 1008u, chub, 22, false)) return;
-            if (c_win < 2u && try_place(w, pid, col.ref, 822u, chub, 24, false)) return;
-            if (c_win > 0u && plant_crops_for_farm(w, pid, col.ref, *col.isl, *col.city, 822u, 716u, 6u)) return;
-            if (c_silk < 1u && try_place(w, pid, col.ref, 817u, chub, 24, false)) return;
-            if (c_silk > 0u && plant_crops_for_farm(w, pid, col.ref, *col.isl, *col.city, 817u, 740u, 6u)) return;
+            if (c_win < 2u && island_grows_crop(*col.isl, w.types(), 716u, 62u) &&
+                try_place(w, pid, col.ref, 822u, chub, 24, false)) return;
+            if (c_win > 0u && island_grows_crop(*col.isl, w.types(), 716u, 62u) &&
+                plant_crops_for_farm(w, pid, col.ref, *col.isl, *col.city, 822u, 716u, 6u)) return;
+            if (c_silk < 1u && island_grows_crop(*col.isl, w.types(), 740u, 65u) &&
+                try_place(w, pid, col.ref, 817u, chub, 24, false)) return;
+            if (c_silk > 0u && island_grows_crop(*col.isl, w.types(), 740u, 65u) &&
+                plant_crops_for_farm(w, pid, col.ref, *col.isl, *col.city, 817u, 740u, 6u)) return;
             // Resource/Northern colony chains (Salt, Iron/Tools, Whaling -> Lamp Oil)
             if (c_sm < 1u && try_place(w, pid, col.ref, 1203u, chub, 26, true)) return;
             if (c_sm > 0u && c_sw < 1u && try_place(w, pid, col.ref, 1022u, chub, 22, false)) return;
@@ -2085,9 +2182,6 @@ struct HumanBot {
         }
 
         // Step 2c: Expand to Colony #2 (warm climate for Spices/Tobacco/Wine) and Colony #3 (resource island for Salt/Ore/Whaling)!
-        auto hb_cap_tons = [&](std::size_t g) -> std::uint32_t {
-            return g < city->stock.stock.size() ? (city->stock.stock[g] / sim::kTon) : 0u;
-        };
         const sim::Figure* colony_ship = nullptr;
         for (const sim::Figure* sh : my_ships) {
             if (!sh->freight.has_value()) {
@@ -2254,15 +2348,20 @@ struct HumanBot {
         if (weavers < 1u && try_place(w, pid, *cref, 1001u, hub, 20, false)) return;
         if (stands_cloth < 1u && try_place(w, pid, *cref, 1314u, hub, 18, false)) return;
         // Pioneer -> Settler -> Citizen essentials FIRST (Chapel, Tavern, Tannery, School, Shipyard, Stands)!
-        if (chapels < 1u && try_place(w, pid, *cref, 1320u, hub, 22, false)) return;
-        if (taverns < 1u && try_place(w, pid, *cref, 1335u, hub, 22, false)) return;
+        if (chapels < 1u && try_place(w, pid, *cref, 1320u, house_center, 32, true)) return;
+        if (taverns < 1u && try_place(w, pid, *cref, 1335u, house_center, 32, true)) return;
         if (cattle_farms < 2u && try_place(w, pid, *cref, 820u, hub, 24, false)) return;
         if (tanneries < 1u && try_place(w, pid, *cref, 1023u, hub, 22, false)) return;
-        if (schools < 1u && try_place(w, pid, *cref, 1346u, hub, 24, false)) return;
-        if (fire_brig < 1u && try_place(w, pid, *cref, 1350u, hub, 24, false)) return;
+        if (schools < 1u && try_place(w, pid, *cref, 1346u, house_center, 28, true)) return;
+        if (fire_brig < 1u && try_place(w, pid, *cref, 1350u, house_center, 28, true)) return;
+        if (hemp_farms < 2u && island_grows_crop(*isl, w.types(), 704u, 59u) &&
+            try_place(w, pid, *cref, 808u, hub, 26, false)) return;
+        if (hemp_farms > 0u && island_grows_crop(*isl, w.types(), 704u, 59u) &&
+            plant_crops_for_farm(w, pid, *cref, *isl, *city, 808u, 704u, 6u)) return;
+        if (hemp_farms > 0u && ropemakers < 1u && try_place(w, pid, *cref, 1030u, hub, 24, false)) return;
         if (shipyards < 1u && try_place(w, pid, *cref, 1020u, hub, 36, true)) return;
-        if (stands_tob_sp < 1u && try_place(w, pid, *cref, 1315u, hub, 24, false)) return;
-        if (churches < 1u && try_place(w, pid, *cref, 1325u, hub, 26, false)) return;
+        if (stands_tob_sp < 1u && try_place(w, pid, *cref, 1315u, house_center, 24, false)) return;
+        if (churches < 1u && try_place(w, pid, *cref, 1325u, house_center, 36, true)) return;
         if (sheep < 4u && try_place(w, pid, *cref, 807u, hub, 24, false)) return;
         if (weavers < 2u && try_place(w, pid, *cref, 1001u, hub, 22, false)) return;
         if (cattle_farms > 0u && butchers < 1u && try_place(w, pid, *cref, 1018u, hub, 22, false)) return;
@@ -2294,7 +2393,7 @@ struct HumanBot {
         if (stands_clothing < 1u && try_place(w, pid, *cref, 1318u, hub, 24, false)) return;
         if (stands_wine < 1u && try_place(w, pid, *cref, 1316u, hub, 24, false)) return;
         if (stands_jewel < 1u && try_place(w, pid, *cref, 1313u, hub, 24, false)) return;
-        if (churches < 1u && try_place(w, pid, *cref, 1325u, hub, 26, false)) return;
+        if (churches < 1u && try_place(w, pid, *cref, 1325u, house_center, 36, true)) return;
         if (large_taverns < 1u && try_place(w, pid, *cref, 1336u, hub, 26, false)) return;
         if (doctors < 1u && try_place(w, pid, *cref, 1337u, hub, 26, false)) return;
         if (courthouses < 1u && try_place(w, pid, *cref, 1339u, hub, 26, false)) return;
@@ -2554,7 +2653,7 @@ PlayerCensus player_census(const sim::World& w, const sim::Player* pl) {
                 const std::int64_t flow = static_cast<std::int64_t>(a.sales) +
                                           static_cast<std::int64_t>(a.trade_sales) -
                                           static_cast<std::int64_t>(a.trade_purchases);
-                income_pm += (flow * share / den) * bookings;
+                income_pm += (flow * share * bookings) / den;
                 if (cfg.upkeep_slices > 0u) {
                     upkeep_pm += static_cast<std::int64_t>((a.civil_cost + a.military_cost) /
                                                            cfg.upkeep_slices) *

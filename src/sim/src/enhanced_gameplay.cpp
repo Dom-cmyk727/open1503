@@ -15,6 +15,7 @@
 #include <anno/sim/enhanced_gameplay.hpp>
 #include <anno/sim/founding.hpp>
 #include <anno/sim/harvest.hpp>
+#include <anno/sim/house_transition.hpp>
 #include <anno/sim/market_storage.hpp>
 #include <anno/sim/production_ext.hpp>
 #include <anno/sim/resident_job.hpp>
@@ -647,17 +648,29 @@ void enhanced_drought_tiles(void* /*ctx*/, const TickContext& tc, Island& island
 }
 
 // --- 1. Enhanced City Pass: Wildlife/Hunter/Trapper/Whaler + Free Trader + Market Storage ---
+std::uint64_t det_mix(std::uint64_t a, std::uint64_t b, std::uint64_t c);
+
 void enhanced_city_pass(void* /*ctx*/, const TickContext& tc, Island& island, City& city,
                         Effects& fx) {
     if (!ai_detail::crossed_period(tc.tick, city.tick_stamp, 500u)) {
         return;
     }
 
+    struct BrigadePost {
+        std::int32_t cx = 0;
+        std::int32_t cy = 0;
+        std::int32_t radius = 24;
+    };
     std::uint32_t market_count = 0;
     std::uint32_t wells = 0;
     std::uint32_t deep_wells = 0;
     std::uint32_t fire_brigades = 0;
     std::uint32_t courthouses = 0;
+    std::uint32_t total_pop = 0;
+    bool has_settler_plus = false;
+    std::vector<BrigadePost> active_brigades;
+    std::vector<const Building*> burn_candidates;
+    std::vector<const Building*> burning_blds;
     const bool gather_tick = ai_detail::crossed_period(tc.tick, city.tick_stamp, 7500u);
     for (auto& list : city.index.lists) {
         for (auto& slot : list.slots) {
@@ -666,6 +679,12 @@ void enhanced_city_pass(void* /*ctx*/, const TickContext& tc, Island& island, Ci
             }
             const BuildingType* bt = tc.types.find(slot->type);
             if (bt != nullptr) {
+                if (const auto* h = std::get_if<House>(&slot->payload); h != nullptr) {
+                    total_pop += h->e;
+                    if (house_group(tc.cfg, bt->prodtype).value_or(0u) >= 1u) {
+                        has_settler_plus = true;
+                    }
+                }
                 if (bt->cls == RuntimeClass::Market || bt->cls == RuntimeClass::MarketCombi) {
                     ++market_count;
                 } else if (is_siege_works_building(*bt)) {
@@ -681,11 +700,29 @@ void enhanced_city_pass(void* /*ctx*/, const TickContext& tc, Island& island, Ci
                 } else if (bt->cls == RuntimeClass::FireBrigade ||
                            slot->type.v == kTypeFireBrigade) {
                     ++fire_brigades;
+                    const auto* in = std::get_if<Inert>(&slot->payload);
+                    if (in == nullptr || in->financial_active.value_or(true)) {
+                        const auto [fw, fh] = footprint(*bt, slot->rotation);
+                        active_brigades.push_back(BrigadePost{
+                            slot->x + static_cast<std::int32_t>(fw / 2u),
+                            slot->y + static_cast<std::int32_t>(fh / 2u),
+                            static_cast<std::int32_t>(bt->action_radius > 0u ? bt->action_radius
+                                                                             : 24u)});
+                    }
                 } else if (slot->type.v == kTypeCourthouse || bt->prodtype == 76u) {
                     ++courthouses;
                 }
+                if (bt->can_burn != 0u && bt->max_hp > 0u &&
+                    bt->cls != RuntimeClass::Market && bt->cls != RuntimeClass::MarketCombi &&
+                    bt->cls != RuntimeClass::FireBrigade && slot->type.v != kTypeFireBrigade &&
+                    slot->type.v != kTypeKontor && slot->type.v != kTypeMarket) {
+                    burn_candidates.push_back(&*slot);
+                }
             } else if (slot->type.v == kTypeMarket || slot->type.v == kTypeKontor) {
                 ++market_count;
+            }
+            if (tc.fires != nullptr && tc.fires->find(slot->id) != nullptr) {
+                burning_blds.push_back(&*slot);
             }
         }
     }
@@ -730,6 +767,137 @@ void enhanced_city_pass(void* /*ctx*/, const TickContext& tc, Island& island, Ci
                 std::max<std::uint64_t>(1u, (city.accounts.sales * 8u) / 2800u);
             fx.money.push_back(MoneyDelta{city.owner, static_cast<std::int64_t>(bonus_u)});
             city.accounts.sales += bonus_u;
+        }
+    }
+
+    // Authentic Settler+ city fires: spontaneous outbreaks (post-10m grace, Settler+ towns only),
+    // active burning damage, adjacent spread (stopped by demolishing as firebreak), and Fire
+    // Brigade + Well/Deep Well extinguishing.
+    if (tc.fires != nullptr) {
+        auto bldg_center = [&](const Building& b, const BuildingType* bt) -> TileXY {
+            if (bt == nullptr) {
+                return {b.x, b.y};
+            }
+            const auto [fw, fh] = footprint(*bt, b.rotation);
+            return {b.x + static_cast<std::int32_t>(fw / 2u),
+                    b.y + static_cast<std::int32_t>(fh / 2u)};
+        };
+        auto covered_by_brigade = [&](TileXY c) -> bool {
+            for (const BrigadePost& bp : active_brigades) {
+                const std::int64_t dx = static_cast<std::int64_t>(c.x) - bp.cx;
+                const std::int64_t dy = static_cast<std::int64_t>(c.y) - bp.cy;
+                if (dx * dx + dy * dy <=
+                    static_cast<std::int64_t>(bp.radius) * static_cast<std::int64_t>(bp.radius)) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        auto emit_fire_vfx = [&](TileXY c, std::uint8_t shots) {
+            SimEvent vf;
+            vf.kind = SimEventKind::CombatVfx;
+            vf.tick = tc.tick;
+            vf.player = city.owner;
+            vf.x = c.x;
+            vf.y = c.y;
+            const FixedPos fp{c.x * 256 + 128, c.y * 256 + 128};
+            vf.combat_vfx = CombatVfxEvent{CombatVfxKind::BuildingFire, fp, fp, 0u, shots};
+            fx.ui.push_back(vf);
+        };
+        auto emit_fire_notice = [&](const Building& b) {
+            SimEvent ev;
+            ev.kind = SimEventKind::Notice;
+            ev.tick = tc.tick;
+            ev.player = city.owner;
+            ev.building = b.id;
+            ev.code = 0xF1AEu;
+            ev.x = b.x;
+            ev.y = b.y;
+            fx.ui.push_back(ev);
+        };
+
+        std::vector<BuildingId> newly_ignited;
+        const std::uint16_t ext_power =
+            static_cast<std::uint16_t>(35u + (deep_wells > 0u ? 40u : (wells > 0u ? 20u : 0u)));
+        for (const Building* b : burning_blds) {
+            const BuildingFire* f = tc.fires->find(b->id);
+            if (f == nullptr || tc.tick < f->last_tick + 1500u) {
+                continue;
+            }
+            const BuildingType* bt = tc.types.find(b->type);
+            const TileXY bc = bldg_center(*b, bt);
+            emit_fire_vfx(bc, 2u);
+            if (covered_by_brigade(bc)) {
+                const std::uint16_t next_int =
+                    f->intensity > ext_power ? static_cast<std::uint16_t>(f->intensity - ext_power)
+                                             : 0u;
+                fx.fire_actions.push_back(FireAction{
+                    next_int == 0u ? FireAction::Kind::Extinguish : FireAction::Kind::Update,
+                    b->id, next_int});
+                continue;
+            }
+            fx.fire_actions.push_back(FireAction{FireAction::Kind::Update, b->id, f->intensity});
+            if (bt != nullptr && bt->max_hp > 0u) {
+                const std::uint32_t dmg = std::max<std::uint32_t>(1u, bt->max_hp / 10u);
+                fx.combat_effects.push_back(
+                    CombatEffect{CombatEffect::Kind::DamageBuilding, {}, b->id, {}, dmg});
+            }
+            // Spread to one adjacent burnable building within 2 tiles once burning >= 9s.
+            if (bt != nullptr && tc.tick >= f->started_tick + 4500u) {
+                const auto [fw, fh] = footprint(*bt, b->rotation);
+                const std::int32_t ax0 = b->x - 2;
+                const std::int32_t ay0 = b->y - 2;
+                const std::int32_t ax1 = b->x + static_cast<std::int32_t>(fw) + 1;
+                const std::int32_t ay1 = b->y + static_cast<std::int32_t>(fh) + 1;
+                const Building* spread_target = nullptr;
+                for (const Building* cand : burn_candidates) {
+                    if (cand->id == b->id || tc.fires->find(cand->id) != nullptr ||
+                        std::find(newly_ignited.begin(), newly_ignited.end(), cand->id) !=
+                            newly_ignited.end()) {
+                        continue;
+                    }
+                    const BuildingType* cbt = tc.types.find(cand->type);
+                    if (cbt == nullptr) {
+                        continue;
+                    }
+                    const auto [cw, ch] = footprint(*cbt, cand->rotation);
+                    const std::int32_t cx1 = cand->x + static_cast<std::int32_t>(cw) - 1;
+                    const std::int32_t cy1 = cand->y + static_cast<std::int32_t>(ch) - 1;
+                    if (cx1 >= ax0 && cand->x <= ax1 && cy1 >= ay0 && cand->y <= ay1) {
+                        spread_target = cand;
+                        break;
+                    }
+                }
+                if (spread_target != nullptr) {
+                    newly_ignited.push_back(spread_target->id);
+                    fx.fire_actions.push_back(
+                        FireAction{FireAction::Kind::Ignite, spread_target->id, 100u});
+                    emit_fire_notice(*spread_target);
+                    emit_fire_vfx(bldg_center(*spread_target, tc.types.find(spread_target->type)),
+                                  2u);
+                }
+            }
+        }
+
+        // Spontaneous fire outbreak: Settler+ major cities only, after 10m grace period.
+        const std::uint32_t pkind = tc.players.kind(city.owner);
+        const bool is_major = (pkind == 8u || pkind == 11u || pkind == 12u);
+        if (gather_tick && burning_blds.empty() && has_settler_plus && total_pop >= 40u &&
+            is_major && !burn_candidates.empty() && tc.tick >= 300000u &&
+            !tc.settings.city_events_off() && !tc.rules.free_build_cheat) {
+            const std::uint64_t roll =
+                det_mix(island.index.v, city.number.v, (tc.tick / 7500u) ^ 0xF1AE1503ULL);
+            if ((roll % 120u) == 0u) {
+                const Building* pick =
+                    burn_candidates[static_cast<std::size_t>((roll >> 8) % burn_candidates.size())];
+                const TileXY pc = bldg_center(*pick, tc.types.find(pick->type));
+                const bool protected_fire = covered_by_brigade(pc);
+                if (!protected_fire || ((roll >> 24) % 5u) == 0u) {
+                    fx.fire_actions.push_back(FireAction{FireAction::Kind::Ignite, pick->id, 100u});
+                    emit_fire_notice(*pick);
+                    emit_fire_vfx(pc, 2u);
+                }
+            }
         }
     }
 
@@ -2471,13 +2639,15 @@ void enhanced_figure_tick(void* /*ctx*/, const TickContext& tc, SerialWorld& sw,
             }
             return true;
         });
-        const bool freight_sailing = fig.freight.has_value() &&
-                                     fig.freight->status == FreightStatus::Running &&
-                                     fig.freight->phase == FreightPhase::Sailing;
-        // Do not push an arriving freight ship back off its own occupied dock tile, or ShipMover
-        // can never emit ShipArrived and finish the freight leg.
+        const bool freight_active =
+            fig.freight.has_value() && fig.freight->status == FreightStatus::Running;
+        const bool freight_sailing = freight_active && fig.freight->phase == FreightPhase::Sailing;
+        const bool freight_docked = freight_active && !freight_sailing &&
+                                    fig.freight->phase != FreightPhase::NeedLeg;
+        // Never push a moored freight ship off its stop dock during Wait/Scan/Transfer/CompleteStop,
+        // nor push an arriving freight ship back off its occupied dock tile (prevents Reject::OutOfRange).
         if (max_overlap > 0 && (push_x != 0 || push_y != 0) &&
-            !(freight_sailing && dest_occupied_by_stationary)) {
+            !freight_docked && !(freight_sailing && dest_occupied_by_stationary)) {
             auto isqrt64 = [](std::int64_t v) -> std::int64_t {
                 if (v <= 0) return 0;
                 std::uint64_t x = static_cast<std::uint64_t>(v);
@@ -6883,6 +7053,18 @@ struct EnhancedCommands {
             }
         }
     }
+
+    static bool ignite_building(World& w, BuildingId building, std::uint16_t intensity) {
+        const IslandId iid = island_of(building);
+        if (!iid.valid() || iid.v >= w.islands_.size() || !w.islands_[iid.v].has_value()) {
+            return false;
+        }
+        const Building* b = w.islands_[iid.v]->find_building(building);
+        if (b == nullptr) {
+            return false;
+        }
+        return w.extensions_.fires.ignite(building, w.clock_.tick(), intensity);
+    }
 };
 
 // Authentic Anno 1503 research table ( +).
@@ -7343,6 +7525,10 @@ void sandbox_grant_resources(World& world, PlayerId player, std::int64_t gold,
 
 void sandbox_clear_stocks(World& world, PlayerId player) {
     EnhancedCommands::clear_stocks(world, player);
+}
+
+bool sandbox_ignite_building(World& world, BuildingId building, std::uint16_t intensity) {
+    return EnhancedCommands::ignite_building(world, building, intensity);
 }
 
 namespace ai_detail {

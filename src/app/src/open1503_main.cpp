@@ -53,6 +53,7 @@
 #include <anno/render/iso.hpp>
 #include <anno/render/picking.hpp>
 #include <anno/render/scene.hpp>
+#include <anno/sim/enhanced_gameplay.hpp>
 #include <anno/sim/house_transition.hpp>
 #include <anno/sim/market_storage.hpp>
 #include <anno/sim/reject.hpp>
@@ -221,6 +222,7 @@ struct LaunchOptions {
     std::uint32_t fast_forward_min = 0;
     int window_w = 0, window_h = 0; // --window WxH (logical size); 0 = default
     bool fullscreen = false;        // --fullscreen: force borderless fullscreen
+    bool headless = false;          // --headless: hidden window + offscreen WebGPU rendering
     std::string lang;               // --lang de|en: override game + UI language
 };
 
@@ -415,6 +417,8 @@ LaunchOptions parse_launch_options(const std::vector<std::string>& args) {
             }
         } else if (a == "--fullscreen") {
             o.fullscreen = true;
+        } else if (a == "--headless") {
+            o.headless = true;
         } else if (a == "--lang") {
             o.lang = next();
             if (!o.lang.empty()) {
@@ -2073,6 +2077,7 @@ WGPUTextureFormat linear_format(WGPUTextureFormat f) {
 
 struct WindowGpu {
     bool wave_simulation = false;
+    bool headless = false;
     SDL_MetalView metal_view = nullptr;
     anno::render::gpu::Context ctx;
     anno::render::gpu::Surface surface;
@@ -2083,8 +2088,12 @@ struct WindowGpu {
     /// Fifo (vsync) unless OPEN1503_PRESENT=mailbox|immediate names a mode the surface supports.
     WGPUPresentMode present_mode = WGPUPresentMode_Fifo;
     std::unique_ptr<anno::render::gpu::GpuFrame> frame;
+    anno::render::gpu::Texture headless_tex;
+    anno::render::gpu::TextureView headless_view;
 
     ~WindowGpu() {
+        headless_view.reset();
+        headless_tex.reset();
         frame.reset();
         if (surface) {
             wgpuSurfaceUnconfigure(surface.get());
@@ -2104,16 +2113,21 @@ struct WindowGpu {
         if (w == 0 || h == 0) {
             return;
         }
-        WGPUSurfaceConfiguration c = WGPU_SURFACE_CONFIGURATION_INIT;
-        c.device = ctx.device.get();
-        c.format = format;
-        c.usage = WGPUTextureUsage_RenderAttachment;
-        c.width = w;
-        c.height = h;
-        c.viewFormatCount = view_format != format ? 1 : 0;
-        c.viewFormats = &view_format;
-        c.presentMode = present_mode;
-        wgpuSurfaceConfigure(surface.get(), &c);
+        if (headless) {
+            headless_view.reset();
+            headless_tex.reset();
+        } else {
+            WGPUSurfaceConfiguration c = WGPU_SURFACE_CONFIGURATION_INIT;
+            c.device = ctx.device.get();
+            c.format = format;
+            c.usage = WGPUTextureUsage_RenderAttachment;
+            c.width = w;
+            c.height = h;
+            c.viewFormatCount = view_format != format ? 1 : 0;
+            c.viewFormats = &view_format;
+            c.presentMode = present_mode;
+            wgpuSurfaceConfigure(surface.get(), &c);
+        }
         width = w;
         height = h;
         if (frame) {
@@ -2122,6 +2136,20 @@ struct WindowGpu {
                                                 prewarm_budget_mb())
                     .chunks);
             frame->set_view_size(w, h);
+        }
+    }
+
+    void ensure_headless_target(std::uint32_t w, std::uint32_t h) {
+        if (!frame || w == 0 || h == 0) {
+            return;
+        }
+        if (!headless_tex || !headless_view || width != w || height != h) {
+            width = w;
+            height = h;
+            frame->set_view_size(w, h);
+            auto [t, v] = frame->offscreen_target(w, h);
+            headless_tex = std::move(t);
+            headless_view = std::move(v);
         }
     }
 
@@ -2141,7 +2169,7 @@ struct WindowGpu {
         // cap and time budget, but let cheap chunks finish in the same frame.
         lim.zoom_prefetch_per_frame = 24;
         lim.prefetch_budget_ms = 1.0;
-        lim.chunk_fade_ms = 60;
+        lim.chunk_fade_ms = headless ? 0 : 60;
         const std::size_t budget_mb = prewarm_budget_mb();
         lim.idle_plane_budget_mb = budget_mb;
         lim.prewarm_world = true;
@@ -2231,6 +2259,29 @@ std::unique_ptr<WindowGpu> create_window_gpu(SDL_Window* win, int w, int h,
         return nullptr;
     }
     std::fprintf(stderr, "open1503: WebGPU active on %s\n", g->ctx.name.c_str());
+    return g;
+}
+
+std::unique_ptr<WindowGpu> create_headless_gpu(int w, int h,
+                                               const anno::ui::GraphicsSettings& gfx) {
+    auto ctx_res = anno::render::gpu::headless_context();
+    if (!ctx_res) {
+        std::fprintf(stderr, "open1503: headless WebGPU init failed: %s\n",
+                     ctx_res.error().c_str());
+        return nullptr;
+    }
+    auto g = std::make_unique<WindowGpu>();
+    g->headless = true;
+    g->ctx = std::move(ctx_res).value();
+    g->format = WGPUTextureFormat_RGBA8Unorm;
+    g->view_format = WGPUTextureFormat_RGBA8Unorm;
+    g->width = static_cast<std::uint32_t>(std::max(320, w));
+    g->height = static_cast<std::uint32_t>(std::max(240, h));
+    g->recreate_frame(gfx);
+    if (!g->frame) {
+        return nullptr;
+    }
+    std::fprintf(stderr, "open1503: headless WebGPU active on %s\n", g->ctx.name.c_str());
     return g;
 }
 
@@ -3296,15 +3347,19 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
 
     int win_w = opt.window_w > 0 ? opt.window_w : 1366;
     int win_h = opt.window_h > 0 ? opt.window_h : 768;
-    SDL_Window* window = SDL_CreateWindow("OPEN1503 - Enhanced Edition", win_w, win_h,
-                                          SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
+    const SDL_WindowFlags win_flags =
+        SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY |
+        (opt.headless ? SDL_WINDOW_HIDDEN : SDL_WindowFlags{0});
+    SDL_Window* window = SDL_CreateWindow("OPEN1503 - Enhanced Edition", win_w, win_h, win_flags);
     if (window == nullptr) {
         std::fprintf(stderr, "SDL_CreateWindow failed: %s\n", SDL_GetError());
         SDL_Quit();
         return 1;
     }
-    SDL_StartTextInput(window);
-    SDL_GetWindowSizeInPixels(window, &win_w, &win_h);
+    if (!opt.headless) {
+        SDL_StartTextInput(window);
+        SDL_GetWindowSizeInPixels(window, &win_w, &win_h);
+    }
     win_w = std::max(320, win_w);
     win_h = std::max(240, win_h);
     boot_mark("window");
@@ -3370,10 +3425,11 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
     {
         const bool automated = opt.perf_bench_out.has_value() || opt.mp_self_test ||
                                opt.screenshot_suite_dir.has_value() ||
-                               opt.interactive_smoke_dir.has_value();
+                               opt.interactive_smoke_dir.has_value() || opt.headless;
         const auto saved_fs = anno::app::load_profile_value(driver.saves_dir(), "fullscreen");
         ui_state.graphics.fullscreen =
-            opt.fullscreen || (!automated && opt.window_w == 0 && saved_fs.value_or("1") != "0");
+            !opt.headless &&
+            (opt.fullscreen || (!automated && opt.window_w == 0 && saved_fs.value_or("1") != "0"));
         if (ui_state.graphics.fullscreen && SDL_SetWindowFullscreen(window, true)) {
             SDL_SyncWindow(window);
             SDL_GetWindowSizeInPixels(window, &win_w, &win_h);
@@ -3411,7 +3467,9 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
     anno::ui::set_active_language(ui_state.language);
 
 #ifdef ANNO_VIEWER_GPU
-    std::unique_ptr<WindowGpu> gpu = create_window_gpu(window, win_w, win_h, ui_state.graphics);
+    std::unique_ptr<WindowGpu> gpu =
+        opt.headless ? create_headless_gpu(win_w, win_h, ui_state.graphics)
+                     : create_window_gpu(window, win_w, win_h, ui_state.graphics);
 #endif
     boot_mark("gpu");
     const bool use_gpu =
@@ -3429,7 +3487,8 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
     bool intro_user_quit = false;
     const bool should_play_intro =
         !opt.skip_intro && !opt.interactive_smoke_dir && !opt.screenshot_suite_dir &&
-        !opt.start_endless && !opt.host_mp && opt.join_addr.empty() && opened_game_source.has_value();
+        !opt.headless && !opt.start_endless && !opt.host_mp && opt.join_addr.empty() &&
+        opened_game_source.has_value();
     if (should_play_intro) {
 #ifdef ANNO_VIEWER_GPU
         // Scoped to the intro block (never function-local static) so SceneReclaimer/FrameRenderer
@@ -3897,7 +3956,8 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
     }
     if (opened_game_source.has_value()) {
         (void)audio.init(*opened_game_source);
-        audio.set_settings(anno::app::mixer_settings(ui_state.audio, opt.interactive_smoke_dir.has_value()));
+        audio.set_settings(anno::app::mixer_settings(
+            ui_state.audio, opt.interactive_smoke_dir.has_value() || opt.headless));
         audio.set_music_mood(anno::audio::MusicMood::Menu);
     }
 
@@ -4994,6 +5054,10 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
         anno::sim::TileXY battle_tile{0, 0};
         std::optional<anno::sim::BuildingId> fortress_id;
         std::optional<anno::sim::BuildingId> palace_id;
+        std::optional<anno::sim::BuildingId> fire_h1;
+        std::optional<anno::sim::BuildingId> fire_h2;
+        anno::sim::TileXY fire_center{0, 0};
+        bool saw_fire_notice = false;
         std::optional<anno::sim::FigureId> inspect_soldier;
         bool saw_shoot_anim = false;
         bool saw_die_anim = false;
@@ -5758,7 +5822,9 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
         fps_smooth += (1.0 / std::max(dt_s, 1e-5) - fps_smooth) * fps_alpha;
         (void)ghost_blink.advance(dt_ms);
 
-        SDL_GetWindowSizeInPixels(window, &win_w, &win_h);
+        if (!opt.headless) {
+            SDL_GetWindowSizeInPixels(window, &win_w, &win_h);
+        }
         win_w = std::max(320, win_w);
         win_h = std::max(240, win_h);
         if (static_cast<int>(ui_overlay.width) != win_w ||
@@ -5799,7 +5865,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
         bool left_release_map = false;
         int lr_x = 0, lr_y = 0;
 
-        const float dpi = std::max(1.0f, SDL_GetWindowPixelDensity(window));
+        const float dpi = opt.headless ? 1.0f : std::max(1.0f, SDL_GetWindowPixelDensity(window));
         auto to_px = [dpi](float v) { return static_cast<int>(std::lround(v * dpi)); };
 
         auto cycle_select_unit = [&](bool prefer_recent) {
@@ -10921,24 +10987,41 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
         const bool gpu_ovl_was_small = std::exchange(ovl_gpu_was_small, false);
 #ifdef ANNO_VIEWER_GPU
         if (use_gpu && gpu && gpu->frame) {
+            bool acquired = false;
             WGPUSurfaceTexture stex = WGPU_SURFACE_TEXTURE_INIT;
-            wgpuSurfaceGetCurrentTexture(gpu->surface.get(), &stex);
-            perf.mark(FramePerf::Acquire);
-            if (stex.status == WGPUSurfaceGetCurrentTextureStatus_SuccessOptimal ||
-                stex.status == WGPUSurfaceGetCurrentTextureStatus_SuccessSuboptimal) {
-                const std::uint32_t sw_w = wgpuTextureGetWidth(stex.texture);
-                const std::uint32_t sw_h = wgpuTextureGetHeight(stex.texture);
-                if (sw_w != static_cast<std::uint32_t>(win_w) ||
-                    sw_h != static_cast<std::uint32_t>(win_h)) {
-                    wgpuTextureRelease(stex.texture);
-                    gpu->configure(static_cast<std::uint32_t>(win_w),
-                                   static_cast<std::uint32_t>(win_h));
-                    continue;
+            anno::render::gpu::TextureView owned_tview;
+            WGPUTextureView raw_tview = nullptr;
+            std::uint32_t sw_w = static_cast<std::uint32_t>(win_w);
+            std::uint32_t sw_h = static_cast<std::uint32_t>(win_h);
+            if (gpu->headless) {
+                gpu->ensure_headless_target(sw_w, sw_h);
+                raw_tview = gpu->headless_view.get();
+                acquired = (raw_tview != nullptr);
+                perf.mark(FramePerf::Acquire);
+            } else {
+                wgpuSurfaceGetCurrentTexture(gpu->surface.get(), &stex);
+                perf.mark(FramePerf::Acquire);
+                if (stex.status == WGPUSurfaceGetCurrentTextureStatus_SuccessOptimal ||
+                    stex.status == WGPUSurfaceGetCurrentTextureStatus_SuccessSuboptimal) {
+                    sw_w = wgpuTextureGetWidth(stex.texture);
+                    sw_h = wgpuTextureGetHeight(stex.texture);
+                    if (sw_w != static_cast<std::uint32_t>(win_w) ||
+                        sw_h != static_cast<std::uint32_t>(win_h)) {
+                        wgpuTextureRelease(stex.texture);
+                        gpu->configure(static_cast<std::uint32_t>(win_w),
+                                       static_cast<std::uint32_t>(win_h));
+                        continue;
+                    }
+                    WGPUTextureViewDescriptor vd = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
+                    vd.format = gpu->view_format;
+                    vd.dimension = WGPUTextureViewDimension_2D;
+                    owned_tview =
+                        anno::render::gpu::TextureView(wgpuTextureCreateView(stex.texture, &vd));
+                    raw_tview = owned_tview.get();
+                    acquired = true;
                 }
-                WGPUTextureViewDescriptor vd = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
-                vd.format = gpu->view_format;
-                vd.dimension = WGPUTextureViewDimension_2D;
-                anno::render::gpu::TextureView tview(wgpuTextureCreateView(stex.texture, &vd));
+            }
+            if (acquired) {
 
                 if (show_world) {
                     const auto fv = compute_frame_view(cam_cx, cam_cy, sw_w, sw_h, zoom_scale);
@@ -11049,7 +11132,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                     gpu->frame->set_chunk_deadline(perf.frame_start + std::chrono::milliseconds(9));
                     const auto rs = gpu->frame->render(*frames, scene, fv.view, zoom_group,
                                                        world_anim_ms,
-                                                       ui_state.graphics.water_style, tview.get(),
+                                                       ui_state.graphics.water_style, raw_tview,
                                                        fv.resample_ptr(), ghost_sprites,
                                                        unit_sprites, final_overlay, false,
                                                        overlay_rev, nullptr);
@@ -11226,6 +11309,22 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                     ovl_gpu_y1 = own ? ovl_cpu_y1 : 0u;
                     ovl_gpu_hash = own ? next_ovl_gpu_hash : 0u;
                     if (smoke.active && !smoke.pending_shot.empty()) {
+                        // Ensure every visible terrain/building chunk is built and uploaded to GPU
+                        // before capturing (especially after scene rebuilds in fast headless runs).
+                        if (shown_missing > 0u || rs.chunks_fading > 0u) {
+                            frames->fill_visible_sync(scene, fv.view, zoom_group);
+                            for (int wr = 0; wr < 12; ++wr) {
+                                const auto wrs = gpu->frame->render(
+                                    *frames, scene, fv.view, zoom_group, world_anim_ms,
+                                    ui_state.graphics.water_style, raw_tview, fv.resample_ptr(),
+                                    ghost_sprites, unit_sprites, final_overlay, false, overlay_rev,
+                                    nullptr);
+                                if (wrs.chunks_missing == 0u && wrs.chunks_not_on_gpu == 0u &&
+                                    wrs.chunks_fading == 0u) {
+                                    break;
+                                }
+                            }
+                        }
                         auto [otex, oview] = gpu->frame->offscreen_target(sw_w, sw_h);
                         stretch_hud();
                         (void)gpu->frame->render(*frames, scene, fv.view, zoom_group, now_ms,
@@ -11249,18 +11348,21 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                     // Lightweight single-pass UI overlay present for Main Menu / Setup / Lobby:
                     // skips empty 3D world passes entirely for silky high FPS.
                     stretch_hud();
-                    gpu->frame->present_overlay(tview.get(), *final_overlay, 0);
+                    gpu->frame->present_overlay(raw_tview, *final_overlay, 0);
                 }
                 perf.mark(FramePerf::GpuRender);
-                wgpuSurfacePresent(gpu->surface.get());
-                wgpuTextureRelease(stex.texture);
+                if (!gpu->headless) {
+                    wgpuSurfacePresent(gpu->surface.get());
+                    wgpuTextureRelease(stex.texture);
+                }
                 perf.mark(FramePerf::Present);
                 if (static bool first_frame = true; first_frame) {
                     first_frame = false;
                     boot_mark("first frame");
                 }
-            } else if (stex.status == WGPUSurfaceGetCurrentTextureStatus_Outdated ||
-                       stex.status == WGPUSurfaceGetCurrentTextureStatus_Lost) {
+            } else if (!gpu->headless &&
+                       (stex.status == WGPUSurfaceGetCurrentTextureStatus_Outdated ||
+                        stex.status == WGPUSurfaceGetCurrentTextureStatus_Lost)) {
                 gpu->configure(static_cast<std::uint32_t>(win_w),
                                static_cast<std::uint32_t>(win_h));
             }
@@ -12330,6 +12432,9 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                     break;
                 }
                 case 403: { // Verify full Zoom 0 reached cleanly after compass rotate -> capture screenshot!
+                    if (std::abs(zoom_now - zoom_target) > 0.5 && smoke.total_frames < 2400) {
+                        break;
+                    }
                     smoke.check(zoom_group == 0u && zoom_now >= kZoomNativeTileW - 0.5,
                                 "Zoomed cleanly back to Zoom 0 after compass click (group=" +
                                     std::to_string(zoom_group) + ", zoom=" +
@@ -12374,7 +12479,17 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                     break;
                 }
                 case 4081: { // Reproduce vid_2254: maximize/2560x1440, arm Dirt Road, rotate 8x while hovering Kontor/shore!
-                    SDL_MaximizeWindow(window);
+                    if (opt.headless) {
+                        win_w = 2560;
+                        win_h = 1440;
+#ifdef ANNO_VIEWER_GPU
+                        if (gpu) {
+                            gpu->configure(2560u, 1440u);
+                        }
+#endif
+                    } else {
+                        SDL_MaximizeWindow(window);
+                    }
                     smoke.wait_frames = 15;
                     smoke.phase = 4082;
                     break;
@@ -12562,6 +12677,12 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                             }
                         }
                     }
+                    if (house_smoke_sprites == 0u && smoke.wait_frames == 0 &&
+                        smoke.total_frames < 2600 && smoke.scroll_step < 120) {
+                        ++smoke.scroll_step;
+                        break;
+                    }
+                    smoke.scroll_step = 0;
                     smoke.check(house_smoke_sprites > 0u,
                                 "Live Pioneer house block emits animated chimney smoke (sprites=" +
                                     std::to_string(house_smoke_sprites) + ")");
@@ -13018,6 +13139,158 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                     game_hud.selected_unit->max_hp >= 350u,
                                 "Selected combat soldier HUD shows real HE max_hp & unit icon");
                     smoke.pending_shot = "live_15_soldier_selected_hud.png";
+                    smoke.wait_frames = 2;
+                    smoke.phase = 40973;
+                    break;
+                }
+                case 40973: { // Stage live BuildingFire disaster, spread, firebreak demolish & Fire Brigade!
+                    selected_units.clear();
+                    selected_building.reset();
+                    if (auto* wptr = driver.world_mut(); wptr != nullptr && driver.first_own_city()) {
+                        const auto lp = driver.local_player();
+                        const auto cref = *driver.first_own_city();
+                        anno::sim::sandbox_grant_resources(*wptr, lp, 10000000, 5000u, true);
+                        // Reuse the existing 4+ adjacent house block placed in phase 4093!
+                        std::vector<const anno::sim::Building*> own_houses;
+                        if (cref.island.v < wptr->islands().size() &&
+                            wptr->islands()[cref.island.v].has_value()) {
+                            if (const auto* city = wptr->islands()[cref.island.v]->city(cref.city)) {
+                                for (const auto& lst : city->index.lists) {
+                                    for (const auto& sl : lst.slots) {
+                                        if (sl.has_value() &&
+                                            std::holds_alternative<anno::sim::House>(sl->payload)) {
+                                            own_houses.push_back(&*sl);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        for (std::size_t i = 0; i < own_houses.size() && !smoke.fire_h1; ++i) {
+                            for (std::size_t j = i + 1; j < own_houses.size(); ++j) {
+                                if (std::abs(own_houses[i]->x - own_houses[j]->x) <= 4 &&
+                                    std::abs(own_houses[i]->y - own_houses[j]->y) <= 4) {
+                                    smoke.fire_h1 = own_houses[i]->id;
+                                    smoke.fire_h2 = own_houses[j]->id;
+                                    smoke.fire_center = {own_houses[i]->x + 1,
+                                                         own_houses[i]->y + 1};
+                                    break;
+                                }
+                            }
+                        }
+                        if (smoke.fire_h1) {
+                            const bool ign =
+                                anno::sim::sandbox_ignite_building(*wptr, *smoke.fire_h1, 160u);
+                            smoke.check(ign, "Ignited house via sandbox_ignite_building");
+                            for (int st = 0; st < 7; ++st) {
+                                (void)wptr->advance(500u);
+                                for (const auto& sev : wptr->drain_events()) {
+                                    if (sev.kind == anno::sim::SimEventKind::Notice &&
+                                        sev.code == 0xF1AEu) {
+                                        smoke.saw_fire_notice = true;
+                                    }
+                                    if (sev.kind == anno::sim::SimEventKind::CombatVfx &&
+                                        sev.combat_vfx.has_value()) {
+                                        const std::array<anno::sim::CombatVfxEvent, 1> evs{
+                                            *sev.combat_vfx};
+                                        figures.push_combat_vfx(evs, wptr->clock().tick() * 2u);
+                                    }
+                                }
+                            }
+                            (void)driver.rebuild_scene();
+                            center_camera_on_tile(smoke.fire_center.x, smoke.fire_center.y);
+                            zoom_target = kZoomNativeTileW;
+                            zoom_now = kZoomNativeTileW;
+                            zoom_group = 0u;
+                            zoom_scale = 1.0;
+                            he_hud.mark_dirty();
+                        }
+                    }
+                    smoke.wait_frames = 10;
+                    smoke.phase = 40974;
+                    break;
+                }
+                case 40974: { // Capture Zoom-0 live burning house (flames + dark soot smoke!)
+                    const auto* wptr = driver.world();
+                    const bool active_f =
+                        wptr != nullptr && smoke.fire_h1 &&
+                        wptr->extension_rules().fires.find(*smoke.fire_h1) != nullptr;
+                    smoke.check(active_f,
+                                "Active house fire persists in FireState for live rendering");
+                    smoke.pending_shot = "live_16_building_fire_z0.png";
+                    smoke.wait_frames = 2;
+                    smoke.phase = 40975;
+                    break;
+                }
+                case 40975: { // Advance past 9s spread threshold -> capture multi-house fire spread!
+                    if (auto* wptr = driver.world_mut()) {
+                        for (int st = 0; st < 16; ++st) {
+                            (void)wptr->advance(500u);
+                            for (const auto& sev : wptr->drain_events()) {
+                                if (sev.kind == anno::sim::SimEventKind::Notice &&
+                                    sev.code == 0xF1AEu) {
+                                    smoke.saw_fire_notice = true;
+                                }
+                            }
+                        }
+                        (void)driver.rebuild_scene();
+                        smoke.check(wptr->extension_rules().fires.fires.size() >= 2u,
+                                    "Building fire spread to adjacent house (active=" +
+                                        std::to_string(wptr->extension_rules().fires.fires.size()) +
+                                        ")");
+                        smoke.check(smoke.saw_fire_notice,
+                                    "Fire spread emitted 0xF1AE fire alarm notice");
+                        he_hud.mark_dirty();
+                    }
+                    smoke.pending_shot = "live_17_fire_spread_z0.png";
+                    smoke.wait_frames = 2;
+                    smoke.phase = 40976;
+                    break;
+                }
+                case 40976: { // Live firebreak demolish on house #1 + place Fire Brigade (1350) -> extinguish!
+                    if (auto* wptr = driver.world_mut();
+                        wptr != nullptr && driver.first_own_city() && smoke.fire_h1) {
+                        const auto lp = driver.local_player();
+                        const auto cref = *driver.first_own_city();
+                        if (const auto* b1 = wptr->find_building(*smoke.fire_h1)) {
+                            const bool dem_ok =
+                                wptr->apply(anno::sim::Command{
+                                                lp, anno::sim::DemolishCmd{cref, {{b1->x, b1->y}}}})
+                                    .ok();
+                            smoke.check(
+                                dem_ok &&
+                                    wptr->extension_rules().fires.find(*smoke.fire_h1) == nullptr,
+                                "Live firebreak DemolishCmd immediately extinguished house #1");
+                        }
+                        // Place Fire Brigade (1350) adjacent to the remaining burning house(s)
+                        bool placed_fb = false;
+                        for (int rad = 2; rad <= 14 && !placed_fb; ++rad) {
+                            for (int dy = -rad; dy <= rad && !placed_fb; ++dy) {
+                                for (int dx = -rad; dx <= rad && !placed_fb; ++dx) {
+                                    if (std::abs(dx) != rad && std::abs(dy) != rad) continue;
+                                    const anno::sim::PlacementWire pw{
+                                        anno::sim::TypeId{1350u}, smoke.fire_center.x + dx,
+                                        smoke.fire_center.y + dy, 0u};
+                                    if (wptr->check_build_record(cref, pw) ==
+                                        anno::sim::Reject::None) {
+                                        anno::sim::BuildCmd bc;
+                                        bc.city = cref;
+                                        bc.placements.push_back(pw);
+                                        placed_fb = wptr->apply(anno::sim::Command{lp, bc}).ok();
+                                    }
+                                }
+                            }
+                        }
+                        for (int st = 0; st < 28 && !wptr->extension_rules().fires.fires.empty();
+                             ++st) {
+                            (void)wptr->advance(1000u);
+                            (void)wptr->drain_events();
+                        }
+                        (void)driver.rebuild_scene();
+                        smoke.check(placed_fb && wptr->extension_rules().fires.fires.empty(),
+                                    "Fire Brigade (1350) extinguished remaining active fires");
+                        he_hud.mark_dirty();
+                    }
+                    smoke.pending_shot = "live_18_firebreak_and_brigade_z0.png";
                     smoke.wait_frames = 2;
                     smoke.phase = 4097;
                     break;

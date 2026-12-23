@@ -49,6 +49,7 @@ struct TestContext {
     sim::WhalingState whaling{};
     sim::SiegeArsenalState siege_arsenal{};
     sim::WildlifeState wildlife{};
+    sim::FireState fires{};
     template <sim::StateSection Section>
     using List = std::conditional_t<Section == sim::StateSection::Figures,
                                     sim::TestExtensionList<SyntheticExtension>,
@@ -300,7 +301,7 @@ TEST_CASE("extensions schema: production lists are sorted unique and exclude the
     static_assert(!sim::valid_extension_list<false, TagOnly<2>, TagOnly<1>>());
     static_assert(!sim::valid_extension_list<false, TagOnly<0>>());
     static_assert(!sim::valid_extension_list<false, TagOnly<0xf000>>());
-    static_assert(sim::kKnownExtensions.size() == 14);
+    static_assert(sim::kKnownExtensions.size() == 15);
     static_assert(sim::kKnownExtensions[1].tag == 2);
     static_assert(sim::kKnownExtensions[1].name == "road_rules");
     static_assert(sim::kKnownExtensions[2].tag == 3);
@@ -328,14 +329,17 @@ TEST_CASE("extensions schema: production lists are sorted unique and exclude the
     static_assert(sim::kKnownExtensions[12].section == sim::StateSection::Islands);
     static_assert(sim::kKnownExtensions[12].tag == 6);
     static_assert(sim::kKnownExtensions[12].name == "wildlife");
-    static_assert(sim::kKnownExtensions[13].section == sim::StateSection::Figures);
-    static_assert(sim::kKnownExtensions[13].tag == 1);
-    static_assert(sim::kKnownExtensions[13].name == "figure_names");
+    static_assert(sim::kKnownExtensions[13].section == sim::StateSection::Islands);
+    static_assert(sim::kKnownExtensions[13].tag == 7);
+    static_assert(sim::kKnownExtensions[13].name == "fires");
+    static_assert(sim::kKnownExtensions[14].section == sim::StateSection::Figures);
+    static_assert(sim::kKnownExtensions[14].tag == 1);
+    static_assert(sim::kKnownExtensions[14].name == "figure_names");
     static_assert(sim::valid_extension_list<true, SyntheticExtension>());
     static_assert(!sim::valid_extension_list<false, SyntheticExtension>());
     static_assert(!sim::valid_extension_list<true, SyntheticExtension, SyntheticExtension>());
     constexpr auto schema = sim::extension_schema<TestContext>();
-    static_assert(schema.size() == 14);
+    static_assert(schema.size() == 15);
     static_assert(schema[0].section == sim::StateSection::Header);
     static_assert(schema[0].tag == 1);
     static_assert(schema[0].name == "fisher_rules");
@@ -375,9 +379,12 @@ TEST_CASE("extensions schema: production lists are sorted unique and exclude the
     static_assert(schema[12].section == sim::StateSection::Islands);
     static_assert(schema[12].tag == 6);
     static_assert(schema[12].name == "wildlife");
-    static_assert(schema[13].section == sim::StateSection::Figures);
-    static_assert(schema[13].tag == 0xf001);
-    static_assert(schema[13].name == "synthetic_extension");
+    static_assert(schema[13].section == sim::StateSection::Islands);
+    static_assert(schema[13].tag == 7);
+    static_assert(schema[13].name == "fires");
+    static_assert(schema[14].section == sim::StateSection::Figures);
+    static_assert(schema[14].tag == 0xf001);
+    static_assert(schema[14].name == "synthetic_extension");
     CHECK(sim::kStateHashVersion == 139);
     // Header and islands are base 2 since ISLAND-CROPS-1 1b (world_state_test lists all ten).
     for (const auto& section : sim::kSectionVersions)

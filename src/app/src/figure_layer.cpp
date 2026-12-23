@@ -30,6 +30,8 @@ constexpr std::uint32_t kVfxBallFigId = 0xFFFBu;
 constexpr std::uint32_t kVfxFlashFigId = 0xFFFAu;
 constexpr std::uint32_t kVfxSmokeFigId = 0xFFF9u;
 constexpr std::uint32_t kVfxSplashFigId = 0xFFF8u;
+constexpr std::uint32_t kVfxFireFlameFigId = 0xFFF7u;
+constexpr std::uint32_t kVfxFireSmokeFigId = 0xFFF6u;
 constexpr std::uint32_t kShipCannonballFigKind = 1539u; // EffekteKanonenkugel
 constexpr std::uint32_t kShipMuzzleFigKind = 1580u;     // EffektSchiffskanone01
 constexpr std::uint32_t kHunterArrowFigKind = 1586u;    // JAEGER (108) bow arrow projectile
@@ -1806,12 +1808,121 @@ void FigureLayer::ensure_combat_vfx_sprites() {
         }
         vfx_splashes_.push_back(std::move(sp));
     }
+    // 5. Continuous organic building-fire flames (4 animated frames, rounded ember base + dancing tongues)
+    for (std::uint32_t v = 0; v < 4u; ++v) {
+        const double phase = static_cast<double>(v) * 1.5707963;
+        render::UnitSprite sp;
+        for (std::size_t g = 0; g < render::kGroups; ++g) {
+            const int w = (g == 0 ? 38 : (g == 1 ? 24 : 14));
+            const int h = (g == 0 ? 48 : (g == 1 ? 30 : 18));
+            auto img = std::make_shared<render::Rgba>();
+            img->width = static_cast<std::uint16_t>(w);
+            img->height = static_cast<std::uint16_t>(h);
+            img->pixels.assign(static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 4, 0);
+            for (int y = 0; y < h; ++y) {
+                const double vy = static_cast<double>(y) / std::max(1, h - 1); // 0 tip .. 1 base
+                // Smoothly round the bottom ember bed instead of a flat horizontal cutoff.
+                const double base_round =
+                    (vy > 0.72) ? std::sqrt(std::max(0.0, 1.0 - std::pow((vy - 0.72) / 0.28, 2.0)))
+                                : 1.0;
+                const double sway = 0.20 * (1.0 - vy) * std::sin(phase + (1.0 - vy) * 4.2);
+                const double half_w =
+                    std::clamp(std::pow(vy, 0.52) * 0.92 * base_round, 0.04, 0.92);
+                for (int x = 0; x < w; ++x) {
+                    const double nx = (2.0 * x / std::max(1, w - 1)) - 1.0 - sway;
+                    const double main_r = std::abs(nx) / half_w;
+                    const double l_sway = 0.14 * std::cos(phase + vy * 5.0);
+                    const double r_sway = 0.14 * std::sin(phase - vy * 5.0);
+                    const double lick_l =
+                        std::abs(nx + 0.34 * base_round + l_sway) / std::max(0.06, half_w * 0.56);
+                    const double lick_r =
+                        std::abs(nx - 0.34 * base_round + r_sway) / std::max(0.06, half_w * 0.56);
+                    const double d = std::min(main_r, std::min(lick_l + (1.0 - vy) * 0.35,
+                                                               lick_r + (1.0 - vy) * 0.42));
+                    if (d > 1.0) {
+                        continue;
+                    }
+                    const double core = (1.0 - d) * (0.40 + 0.60 * std::sin(vy * 2.55));
+                    std::uint8_t r_c = 255u, g_c = 80u, b_c = 16u;
+                    if (core > 0.64) {
+                        r_c = 255u;
+                        g_c = 248u;
+                        b_c = 175u;
+                    } else if (core > 0.36) {
+                        r_c = 255u;
+                        g_c = 152u;
+                        b_c = 28u;
+                    } else {
+                        r_c = 224u;
+                        g_c = 46u;
+                        b_c = 12u;
+                    }
+                    const double edge_a = std::clamp((1.0 - d * d) * (0.45 + 0.55 * base_round), 0.0, 1.0);
+                    const auto a = static_cast<std::uint8_t>(std::clamp(edge_a * 242.0, 0.0, 242.0));
+                    if (a < 14u) {
+                        continue;
+                    }
+                    std::uint8_t* p =
+                        &img->pixels[(static_cast<std::size_t>(y) * static_cast<std::size_t>(w) +
+                                      static_cast<std::size_t>(x)) *
+                                     4];
+                    p[0] = r_c;
+                    p[1] = g_c;
+                    p[2] = b_c;
+                    p[3] = a;
+                }
+            }
+            formats::figuren::Frame frame;
+            frame.width = img->width;
+            frame.height = img->height;
+            frame.anchor_x = static_cast<std::int16_t>(w / 2);
+            frame.anchor_y = static_cast<std::int16_t>(h - 6);
+            sp.frames.push_back(render::UnitFrame{
+                frame, img,
+                render::UnitFrameId{true, kVfxFireFlameFigId, static_cast<std::uint32_t>(g * 16u + v),
+                                    0u}});
+            sp.shadows.emplace_back();
+        }
+        vfx_fire_flames_.push_back(std::move(sp));
+    }
+    // 6. Thick billowing dark charcoal soot smoke plumes (4 expanding stages, amber fire-lit base)
+    for (std::uint32_t v = 0; v < 4u; ++v) {
+        const int vi = static_cast<int>(v);
+        render::UnitSprite sp;
+        for (std::size_t g = 0; g < render::kGroups; ++g) {
+            const int r = (g == 0 ? (18 + vi * 5) : (g == 1 ? (12 + vi * 3) : (6 + vi * 2)));
+            sp.frames.push_back(make_circle(
+                r, kVfxFireSmokeFigId, v, g, [vi](double nx, double ny, double d) -> std::array<std::uint8_t, 4> {
+                    // Multi-lobed turbulent cloud boundary so soot plumes read as dense billowing smoke.
+                    const double l1 = std::hypot(nx + 0.22, ny + 0.12) * 1.15;
+                    const double l2 = std::hypot(nx - 0.24, ny - 0.08) * 1.18;
+                    const double l3 = std::hypot(nx, ny - 0.22) * 1.22;
+                    const double cd = std::min({d, l1, l2, l3});
+                    if (cd > 1.0) {
+                        return {0, 0, 0, 0};
+                    }
+                    const double solid = std::clamp((1.0 - cd) / 0.34, 0.0, 1.0);
+                    const double fade = 1.0 - static_cast<double>(vi) * 0.14;
+                    const double underglow =
+                        (vi <= 1 && ny > 0.15) ? std::clamp((ny - 0.15) * (1.0 - cd) * 1.6, 0.0, 1.0) : 0.0;
+                    const int base_lum = std::clamp(30 + vi * 10 - static_cast<int>(ny * 12), 18, 76);
+                    const auto rr = static_cast<std::uint8_t>(std::clamp(base_lum + static_cast<int>(underglow * 140.0), 18, 220));
+                    const auto gg = static_cast<std::uint8_t>(std::clamp(base_lum + static_cast<int>(underglow * 58.0), 16, 130));
+                    const auto bb = static_cast<std::uint8_t>(std::clamp(base_lum - 2, 14, 72));
+                    const auto aa = static_cast<std::uint8_t>(std::clamp(solid * fade * 228.0, 0.0, 228.0));
+                    return {rr, gg, bb, aa};
+                }));
+            sp.shadows.emplace_back();
+        }
+        vfx_fire_smokes_.push_back(std::move(sp));
+    }
 }
 
 void FigureLayer::append_combat_vfx(std::vector<render::UnitSprite>& out, std::uint64_t ambient_ms,
                                     const render::Scene* scene, const sim::World* world,
                                     std::uint8_t cam_rot) {
-    if (combat_vfx_.empty()) {
+    const bool has_fires = world != nullptr && !world->extension_rules().fires.fires.empty();
+    if (combat_vfx_.empty() && !has_fires) {
         return;
     }
     ensure_combat_vfx_sprites();
@@ -1822,7 +1933,7 @@ void FigureLayer::append_combat_vfx(std::vector<render::UnitSprite>& out, std::u
                            return ambient_ms > v.start_ms + kMaxLifeMs;
                        }),
         combat_vfx_.end());
-    if (combat_vfx_.empty()) {
+    if (combat_vfx_.empty() && !has_fires) {
         return;
     }
     const int ww = world != nullptr ? static_cast<int>(world->settings().world_width) : 0;
@@ -1898,6 +2009,36 @@ void FigureLayer::append_combat_vfx(std::vector<render::UnitSprite>& out, std::u
                     emit_lifted(auth_arrow->frames[idx], ax, ay, lift, false);
                 } else if (!vfx_balls_.empty()) {
                     emit_lifted(vfx_balls_.front(), ax, ay, lift, false);
+                }
+            }
+            continue;
+        }
+        if (entry.ev.kind == sim::CombatVfxKind::BuildingFire) {
+            if (has_fires) {
+                continue; // Live world FireState renders continuous flames & soot below.
+            }
+            static constexpr std::array<std::array<float, 3>, 3> kFlames = {{
+                {0.0f, 0.0f, 0.0f},
+                {-0.32f, 0.24f, 160.0f},
+                {0.30f, -0.20f, 320.0f},
+            }};
+            for (const auto& fl : kFlames) {
+                const auto delay = static_cast<std::uint64_t>(fl[2]);
+                if (elapsed < delay) {
+                    continue;
+                }
+                const std::uint64_t loc = elapsed - delay;
+                const float bx = fx + fl[0];
+                const float by = fy + fl[1];
+                if (loc < 1100u && !vfx_fire_smokes_.empty()) {
+                    const std::size_t si =
+                        std::min<std::size_t>(vfx_fire_smokes_.size() - 1, loc / 280u);
+                    emit_lifted(vfx_fire_smokes_[si], bx, by,
+                                30.0f + static_cast<float>(loc) * 0.035f, false);
+                }
+                if (loc < 900u && !vfx_fire_flames_.empty()) {
+                    const std::size_t fi = (loc / 120u) % vfx_fire_flames_.size();
+                    emit_lifted(vfx_fire_flames_[fi], bx, by, 10.0f, false);
                 }
             }
             continue;
@@ -2032,6 +2173,50 @@ void FigureLayer::append_combat_vfx(std::vector<render::UnitSprite>& out, std::u
                         emit_lifted(vfx_smokes_[si], aim_x, aim_y, 14.0f + 22.0f * su, false);
                     }
                 }
+            }
+        }
+    }
+    if (has_fires && !vfx_fire_flames_.empty() && !vfx_fire_smokes_.empty()) {
+        // Non-collinear roof cluster offsets (dx, dy, base_lift_g0_px) so flames form one organic
+        // roaring roof blaze instead of a rigid horizontal row of separated spikes.
+        static constexpr std::array<std::array<float, 3>, 4> kTongues = {{
+            {0.0f, 0.0f, 24.0f},
+            {-0.18f, -0.22f, 28.0f},
+            {0.20f, 0.14f, 18.0f},
+            {-0.14f, 0.18f, 20.0f},
+        }};
+        for (const auto& bf : world->extension_rules().fires.fires) {
+            const sim::Building* b = world->find_building(bf.building);
+            if (b == nullptr) {
+                continue;
+            }
+            const auto* bt = world->types().find(b->type);
+            const auto [fw, fh] = bt != nullptr
+                                      ? sim::footprint(*bt, b->rotation)
+                                      : std::pair<std::uint32_t, std::uint32_t>{2u, 2u};
+            const sim::FixedPos center_fp{
+                static_cast<std::int32_t>(b->x * 256 + static_cast<int>(fw) * 128),
+                static_cast<std::int32_t>(b->y * 256 + static_cast<int>(fh) * 128)};
+            const auto [cx, cy] = to_view(center_fp);
+            const std::uint64_t seed = static_cast<std::uint64_t>(bf.building.v) * 197u;
+            // Thick billowing dark charcoal soot column (4 staggered rising plumes curling downwind)
+            for (std::size_t si = 0; si < 4u; ++si) {
+                const std::uint64_t cycle = (ambient_ms + seed + si * 450u) % 1800u;
+                const std::size_t frame_i =
+                    std::min<std::size_t>(vfx_fire_smokes_.size() - 1, cycle / 450u);
+                const float u = static_cast<float>(cycle) / 1800.0f;
+                const float drift_x = u * 0.42f + (si % 2u == 0u ? -0.10f : 0.12f);
+                const float drift_y = -u * 0.28f;
+                emit_lifted(vfx_fire_smokes_[frame_i], cx + drift_x, cy + drift_y,
+                            42.0f + u * 72.0f, false);
+            }
+            // 4 overlapping flickering roof flame tongues
+            for (std::size_t ti = 0; ti < kTongues.size(); ++ti) {
+                const std::uint64_t f_ms = ambient_ms + seed + ti * 137u;
+                const std::size_t fi = (f_ms / 115u) % vfx_fire_flames_.size();
+                const float bob = static_cast<float>((f_ms / 75u) % 4u) * 1.4f;
+                emit_lifted(vfx_fire_flames_[fi], cx + kTongues[ti][0], cy + kTongues[ti][1],
+                            kTongues[ti][2] + bob, false);
             }
         }
     }

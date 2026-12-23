@@ -260,6 +260,9 @@ void Scheduler::merge(World& w, Effects& fx, std::uint64_t tick, std::uint32_t t
     for (const auto& ca : fx.cannonworks) {
         w.extensions_.siege_arsenal.apply(ca, tick);
     }
+    for (const auto& fa : fx.fire_actions) {
+        w.extensions_.fires.apply(fa, tick);
+    }
     for (const WildlifeOp& op : fx.wildlife_ops) {
         WildlifeState& ws = w.extensions_.wildlife;
         switch (op.kind) {
@@ -1089,6 +1092,7 @@ void Scheduler::merge(World& w, Effects& fx, std::uint64_t tick, std::uint32_t t
                 const std::uint32_t cur_hp = building_current_hp(tb, *w.types_);
                 const PlayerId def_owner = c->owner;
                 if (cur_hp <= ce.amount) {
+                    w.extensions_.fires.extinguish(ce.target_building);
                     if (remove_building(w.config_, w.rules_, *w.types_, w.players_, *iopt, key,
                                         std::nullopt, false) &&
                         w.extensions_.storage_rules.enabled &&
@@ -1467,6 +1471,10 @@ std::uint64_t Scheduler::advance(World& w, std::uint32_t game_ms) {
         std::erase_if(w.extensions_.siege_arsenal.stocks, [&](const SiegeStockEntry& s) {
             return city_of_ref(w, s.city) == nullptr;
         });
+        std::erase_if(w.extensions_.fires.fires, [&](const BuildingFire& f) {
+            const Island* is = island_of_id(w, island_of(f.building));
+            return is == nullptr || is->find_building(f.building) == nullptr;
+        });
         auto& wl = w.extensions_.wildlife;
         std::erase_if(wl.lodges, [&](const HunterLodgeState& ld) {
             const Island* is = island_of_id(w, island_of(ld.lodge));
@@ -1528,7 +1536,8 @@ std::uint64_t Scheduler::advance(World& w, std::uint32_t game_ms) {
                           game_ms,
                           &w.extensions_.whaling,
                           &w.extensions_.siege_arsenal,
-                          &w.extensions_.wildlife};
+                          &w.extensions_.wildlife,
+                          &w.extensions_.fires};
     // 1. The islands, in table order (nulls skipped); each island's
     // Effects are merged right after its tick (C1), so figure ids, registry slots
     // and event sequence numbers follow the island order.

@@ -345,6 +345,8 @@ class FigureLayer {
     std::vector<render::UnitSprite> vfx_flashes_;
     std::vector<render::UnitSprite> vfx_smokes_;
     std::vector<render::UnitSprite> vfx_splashes_;
+    std::vector<render::UnitSprite> vfx_fire_flames_;
+    std::vector<render::UnitSprite> vfx_fire_smokes_;
     struct ActiveCombatVfx {
         sim::CombatVfxEvent ev;
         std::uint64_t start_ms = 0;

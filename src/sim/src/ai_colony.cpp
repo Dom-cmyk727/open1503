@@ -124,6 +124,11 @@ GoodsId ai_colony_good(const TickContext& tc, const SerialWorld& sw, const Playe
                           needs_bulk_import(home, tc, pl, target_g,
                                             effective_demand_88(home, tc, pl, target_g));
         return std::any_of(cities.begin(), cities.end(), [&](const CityCensus& cc) {
+            if (cc.is_capital && target_g == kGoodsBricks && cc.quarries == 0u &&
+                cc.stonemasons == 0u && cc.markets.size() >= kAiMarketExpandLockCap &&
+                memory.has_build_lock(cc, tc.tick)) {
+                return false;
+            }
             return !(cc.is_capital && bulk) && cc.island != nullptr && cc.city != nullptr &&
                    (store_at_least(cc, target_g, kAiSurplusQuarters) ||
                     !island_chain(tc, sw, pl, *cc.island, target_g).empty());

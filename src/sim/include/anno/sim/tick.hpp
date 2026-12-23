@@ -232,6 +232,7 @@ struct TickContext {
     const WhalingState* whaling = nullptr;
     const SiegeArsenalState* siege_arsenal = nullptr;
     const WildlifeState* wildlife = nullptr;
+    const FireState* fires = nullptr;
 };
 
 /// A figure a building asks for. The building's own counter was already raised in
@@ -426,6 +427,7 @@ enum class CombatVfxKind : std::uint8_t {
     TowerCannon = 1,
     ShipSink = 2,
     HunterArrow = 3,
+    BuildingFire = 4,
 };
 struct CombatVfxEvent {
     CombatVfxKind kind = CombatVfxKind::ShipBroadside;
@@ -528,6 +530,7 @@ struct Effects {
     std::optional<HuntAction> hunt;
     std::optional<WhalerAction> whaler;
     std::vector<CannonworksAction> cannonworks;
+    std::vector<FireAction> fire_actions;
     std::vector<WildlifeOp> wildlife_ops;
     std::vector<SpawnRequest> spawns;
     std::vector<ReleaseCounter> releases;
