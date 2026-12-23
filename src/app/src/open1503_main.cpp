@@ -537,21 +537,26 @@ collect_shipyard_water_highlights(const anno::render::Scene* scene, int vx, int 
 // Check badge visibility before materializing the full window-sized CPU overlay.
 std::optional<std::pair<int, int>>
 ore_badge_position(const anno::assets::Rgba& dst, const anno::app::PointerFrame& pf,
-                   const anno::app::GameSessionDriver::OreMarker& ore) {
+                   const anno::app::GameSessionDriver::OreMarker& ore, int map_right_px = 0,
+                   int minimap_curl_left_px = 0, int minimap_curl_bottom_px = 0) {
     const double scale = pf.map.scale > 0.0 ? pf.map.scale : 1.0;
     const auto [sx, sy] = tile_to_scene_px(ore.x + 0.5, ore.y + 0.5, pf.group);
     const int cx = static_cast<int>(std::lround((sx - pf.map.x0) * scale));
-    if (cx < 40 || cx >= static_cast<int>(dst.width) - 40) {
-        return std::nullopt;
-    }
     const double lift_per_h = anno::render::pick_geometry(pf.group, 1.0).lift;
     const double z = pf.scene
-                         ? pf.scene->ground_height(static_cast<float>(ore.x),
-                                                   static_cast<float>(ore.y))
+                         ? pf.scene->ground_height(static_cast<float>(ore.x) + 0.5f,
+                                                   static_cast<float>(ore.y) + 0.5f)
                                .value_or(0.0f)
                          : 0.0;
     const int cy = static_cast<int>(std::lround((sy - z * lift_per_h - pf.map.y0) * scale)) - 22;
-    if (cy < 32 || cy >= static_cast<int>(dst.height) - 32) {
+    const int right_bound =
+        (minimap_curl_left_px > 0 && cy < minimap_curl_bottom_px)
+            ? minimap_curl_left_px
+            : (map_right_px > 0 ? map_right_px : static_cast<int>(dst.width));
+    if (cx < 58 || cx > right_bound - 62) {
+        return std::nullopt;
+    }
+    if (cy < 32 || cy >= static_cast<int>(dst.height) - 44) {
         return std::nullopt;
     }
     return std::pair{cx, cy};
@@ -987,6 +992,19 @@ const char* reject_reason_text(anno::sim::Reject r) {
     }
 }
 
+const char* field_reject_reason_text(anno::sim::Reject r, bool dry_soil, bool climate_mismatch) {
+    const bool de = anno::ui::is_german();
+    if (climate_mismatch) {
+        return de ? "Klima auf dieser Insel f\xC3\xBCr diese Pflanze ungeeignet"
+                  : "Incompatible climate on this island for this crop";
+    }
+    if (dry_soil) {
+        return de ? "Boden auf diesem Feld ist zu trocken / karg"
+                  : "Soil is too dry / barren on this tile";
+    }
+    return reject_reason_text(r);
+}
+
 std::string next_save_slot_name(std::string_view current,
                                 const std::vector<anno::ui::SaveSlotInfo>& saves) {
     auto exists_ci = [&](std::string_view cand) {
@@ -1390,7 +1408,7 @@ struct HeHudShell {
         minimap_cfg.colours.push_back(0xb2ab00u); // unclaimed olive land
         minimap_cfg.overrides = {{minimap_cfg.no_owner, 2u, 0x664400u}};
         minimap_cfg.marker_list0 = 0xffe840u; // own scouts / land units (contrasts with all territory colours)
-        minimap_cfg.marker_list1 = 0xffffffu; // own ships
+        minimap_cfg.marker_list1 = 0x00f0ffu; // own ships (vivid cyan contrasts with water & white viewport box)
         minimap_zoom = minimap_cfg.zoom_start;
         palette = anno::app::minimap_palette(minimap_cfg);
         tex_cache.emplace(game_dir);
@@ -1862,9 +1880,6 @@ struct HeHudShell {
                     (bname != nullptr && !bname->empty())
                         ? *bname
                         : ("Building #" + std::to_string(hovered_build_type->v));
-                if (hovered_build_locked) {
-                    title += anno::ui::is_german() ? " [Gesperrt]" : " [Locked]";
-                }
                 const std::array<std::uint8_t, 3> tcol =
                     hovered_build_locked ? std::array<std::uint8_t, 3>{238, 92, 82}
                                          : std::array<std::uint8_t, 3>{246, 212, 118};
@@ -1905,12 +1920,14 @@ struct HeHudShell {
                     bx, by + 2, bw, bh - 4, {248, 238, 212});
             }
         } else if (!sel_active && !construction_open && game_hud != nullptr &&
-                   spec.view != "overview" && spec.view != "options") {
-            // Fill the top wooden header plank on Player/Info overview views so it is never blank
+                   spec.view != "overview") {
+            // Fill the top wooden header plank on Player/Info/Options views so it is never blank
             const int dx = t.ui_w - hud.resolution_w;
             std::string title;
             if (spec.view == "player") {
                 title = std::string(anno::ui::tr("Empire"));
+            } else if (spec.view == "options") {
+                title = std::string(anno::ui::tr("Options"));
             } else if (spec.view == "info") {
                 title = std::string(anno::ui::tr("City Info"));
                 if (active_city) {
@@ -4557,14 +4574,29 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
     auto rotated_camera_center_for = [&](std::uint8_t dst_rot) -> std::pair<double, double> {
         const auto [ww, wh] = world_dims();
         const auto [ox, oy] = pivot_scene_offset();
-        const auto [vx, vy] = scene_px_to_tile(cam_cx + ox, cam_cy + oy, zoom_group);
+        const double lift_h = anno::render::pick_geometry(zoom_group, 1.0).lift;
+        auto cur_sc = resolve_render_scene(driver.scene());
+        double z_pivot = 0.0;
+        auto [vx, vy] = scene_px_to_tile(cam_cx + ox, cam_cy + oy, zoom_group);
+        if (cur_sc != nullptr && lift_h > 0.0) {
+            // Converge onto the true terrain elevation under the viewport center so rotating 180
+            // degrees around a mountain keeps the peak & ore markers centered on screen.
+            for (int it = 0; it < 3; ++it) {
+                const float gh = cur_sc
+                                     ->ground_height(static_cast<float>(vx), static_cast<float>(vy))
+                                     .value_or(0.0f);
+                z_pivot = static_cast<double>(gh);
+                std::tie(vx, vy) =
+                    scene_px_to_tile(cam_cx + ox, cam_cy + oy + z_pivot * lift_h, zoom_group);
+            }
+        }
         const auto [wx, wy] = anno::app::view_to_world_pt(vx, vy, ww, wh, cam_rot);
         const auto [rx, ry] = (dst_rot & 3u) != 0u
                                   ? anno::app::world_to_view_pt(wx, wy, ww, wh, dst_rot)
                                   : std::pair<double, double>{wx, wy};
         const auto [sx, sy] = tile_to_scene_px(rx, ry, zoom_group);
         // Review #4: clamp destination center identically for prefetch, readiness and swap.
-        return clamp_camera_for_rot(sx - ox, sy - oy, zoom_group, dst_rot);
+        return clamp_camera_for_rot(sx - ox, sy - z_pivot * lift_h - oy, zoom_group, dst_rot);
     };
 
     auto rotate_camera = [&](int delta) {
@@ -4948,8 +4980,10 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
         std::size_t saved_bldg_count = 0;
         anno::sim::TileXY kontor_tile{0, 0};
         anno::sim::TileXY beach_tile{0, 0};
+        anno::sim::TileXY ship_coast_tile{0, 0};
         anno::sim::TileXY road_start{0, 0};
         anno::sim::TileXY road_end{0, 0};
+        anno::sim::TileXY forest_bldg_tile{0, 0};
         anno::sim::TileXY pier_tile{0, 0};
         anno::sim::TileXY forest_start{0, 0};
         anno::sim::TileXY forest_end{0, 0};
@@ -4998,7 +5032,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
     }
     // --perf-bench: a fixed camera script over the loaded world, one result line per segment.
     struct PerfBench {
-        enum class Kind { Settle, Static, Pan, Zoom, ZoomSlow, ZoomFast, ZoomReverse, Rotate, Build, Jump };
+        enum class Kind { Settle, Static, Menu, Pan, Zoom, ZoomSlow, ZoomFast, ZoomReverse, Rotate, Build, Jump };
         struct Segment {
             const char* name;
             Kind kind;
@@ -5234,6 +5268,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
             bench.plan.push_back({"zoom_slow", K::ZoomSlow, 10.0});
             bench.plan.push_back({"zoom_fast", K::ZoomFast, 6.4});
             bench.plan.push_back({"zoom_reverse", K::ZoomReverse, 6.4});
+            bench.plan.push_back({"menu", K::Menu, 5.0});
             std::vector<PerfBench::Segment> picked;
             for (std::string_view rest{only}; !rest.empty();) {
                 const auto cut = rest.find(',');
@@ -5511,6 +5546,10 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
             } else {
                 zoom_target = s.zoom_tile > 0.0 ? s.zoom_tile : kZoomNativeTileW;
             }
+            if (s.kind == PerfBench::Kind::Menu) {
+                ui_state.overlay = anno::ui::InGameOverlay::InGameMenu;
+                ui_state.menu_tab = anno::ui::InGameMenuTab::Game;
+            }
             if (s.kind == PerfBench::Kind::Build) {
                 armed_build_type = anno::sim::TypeId{s.build_type};
                 he_hud.construction_open = true;
@@ -5674,6 +5713,9 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                     he_hud.construction_open = false;
                     he_hud.placement_open = false;
                     he_hud.mark_dirty();
+                }
+                if (s.kind == PerfBench::Kind::Menu) {
+                    ui_state.overlay = anno::ui::InGameOverlay::None;
                 }
                 if (++bench.seg >= bench.plan.size()) {
                     const std::string sess =
@@ -6838,8 +6880,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                     }
                 }
                 const std::uint64_t bldg_gen = driver.building_generation();
-                if (bldg_gen != last_commit_bldg_gen ||
-                    (!right_dragging && !kb_panning && !minimap_dragging)) {
+                if (bldg_gen != last_commit_bldg_gen) {
                     last_commit_bldg_gen = bldg_gen;
                     he_hud.mark_dirty();
                 }
@@ -7698,6 +7739,40 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                 }
             }
         };
+        auto add_tree_hide_cover = [&](const anno::render::Scene& sc, std::int32_t vx0,
+                                       std::int32_t vy0, std::int32_t vw, std::int32_t vh,
+                                       int margin) {
+            if (margin < 0 || vw <= 0 || vh <= 0) {
+                return;
+            }
+            const std::int32_t cx = vx0 + vw / 2;
+            const std::int32_t cy = vy0 + vh / 2;
+            for (std::size_t k = 0; k < sc.islands.size(); ++k) {
+                const auto& isl = sc.islands[k];
+                if (cx >= isl.x && cy >= isl.y &&
+                    cx < isl.x + static_cast<std::int32_t>(isl.width) &&
+                    cy < isl.y + static_cast<std::int32_t>(isl.height)) {
+                    if (!ghost_patch_island) {
+                        ghost_patch_island = k;
+                    }
+                    if (*ghost_patch_island == k) {
+                        anno::app::Cover m;
+                        m.x0 = std::max<std::int64_t>(0, static_cast<std::int64_t>(vx0) - isl.x - margin);
+                        m.y0 = std::max<std::int64_t>(0, static_cast<std::int64_t>(vy0) - isl.y - margin);
+                        m.x1 = std::min<std::int64_t>(
+                            isl.width, static_cast<std::int64_t>(vx0) + vw - isl.x + margin);
+                        m.y1 = std::min<std::int64_t>(
+                            isl.height, static_cast<std::int64_t>(vy0) + vh - isl.y + margin);
+                        if (m.x1 > m.x0 && m.y1 > m.y0) {
+                            m.trees_only = true;
+                            m.replace_any = false;
+                            ghost_covers.push_back(m);
+                        }
+                    }
+                    break;
+                }
+            }
+        };
         auto add_demolish_cover = [&](const anno::render::Scene& sc, std::int32_t x0,
                                       std::int32_t y0, std::uint32_t rw, std::uint32_t rh) {
             for (std::size_t k = 0; k < sc.islands.size(); ++k) {
@@ -7941,12 +8016,16 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                         break;
                     }
                     case anno::app::HePanelActionKind::ToggleBuildStop: {
-                        anno::sim::SetTradeFlagCmd tf;
-                        tf.city = act.city_ref;
-                        tf.mode = 9u;
-                        tf.goods = 42u;
-                        tf.value = (act.int_arg != 0) ? (999u * anno::sim::kTon) : 0u;
-                        driver.submit_command(tf);
+                        // Keep all 4 building materials (Tools, Wood, Bricks, Marble) in sync with
+                        // deny_build_materials aggregation so unlocking always unblocks upgrades.
+                        for (const std::uint32_t bg : {41u, 42u, 43u, 44u}) {
+                            anno::sim::SetTradeFlagCmd tf;
+                            tf.city = act.city_ref;
+                            tf.mode = 9u;
+                            tf.goods = bg;
+                            tf.value = (act.int_arg != 0) ? (999u * anno::sim::kTon) : 0u;
+                            driver.submit_command(tf);
+                        }
                         audio.play_ui_click();
                         break;
                     }
@@ -8469,7 +8548,8 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                     } else {
                                         ui_state.push_toast(
                                             std::string("Cannot build: ") +
-                                                reject_reason_text(bp.verdict),
+                                                field_reject_reason_text(bp.verdict, bp.dry_soil,
+                                                                         bp.climate_mismatch),
                                             now_ms, true);
                                     }
                                 }
@@ -8720,7 +8800,9 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                             ui_state.push_toast(
                                 std::string(anno::ui::is_german() ? "Feld nicht m\xC3\xB6glich: "
                                                                   : "Cannot plant field: ") +
-                                    reject_reason_text(fr.first_refusal),
+                                    field_reject_reason_text(fr.first_refusal,
+                                                             fr.first_refusal_dry_soil,
+                                                             fr.first_refusal_climate),
                                 now_ms, true);
                         }
                     }
@@ -9210,33 +9292,50 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                 }
 
                 std::vector<std::pair<int, int>> placed_ore_badges;
-                for (auto& ore : driver.discovered_ore_markers()) {
-                    if ((cam_rot & 3u) != 0u) {
-                        const auto vt = to_view_tile_xy({ore.x, ore.y});
-                        ore.x = vt.x;
-                        ore.y = vt.y;
-                    }
-                    if (auto pos = ore_badge_position(ui_overlay, pf, ore)) {
-                        // Deterministically stagger adjacent badges (e.g. iron + salt on nearby
-                        // mountain cells) so neither marker obscures the other.
-                        for (int tries = 0; tries < 4; ++tries) {
-                            bool collides = false;
-                            for (const auto& prev : placed_ore_badges) {
-                                if (std::abs(pos->first - prev.first) < 62 &&
-                                    std::abs(pos->second - prev.second) < 28) {
-                                    collides = true;
+                // Hide dense world-space ore text labels when zoomed all the way out to prevent
+                // piling, and cull strictly against the right sidebar / minimap curl bounds.
+                const bool show_ore_badges = !(zoom_group >= 2u && zoom_scale < 0.85);
+                int map_right_px = win_w;
+                int minimap_curl_left_px = 0;
+                int minimap_curl_bottom_px = 0;
+                if (in_game_he && he_hud.ok) {
+                    const auto ht_ore = he_hud.transform(win_w, win_h, ui_state.graphics.ui_scale);
+                    map_right_px = std::max(0, win_w - static_cast<int>(std::lround(245.0 * ht_ore.k)));
+                    minimap_curl_left_px =
+                        std::max(0, win_w - static_cast<int>(std::lround(279.0 * ht_ore.k)));
+                    minimap_curl_bottom_px = static_cast<int>(std::lround(108.0 * ht_ore.k));
+                }
+                if (show_ore_badges) {
+                    for (auto& ore : driver.discovered_ore_markers()) {
+                        if ((cam_rot & 3u) != 0u) {
+                            const auto vt = to_view_tile_xy({ore.x, ore.y});
+                            ore.x = vt.x;
+                            ore.y = vt.y;
+                        }
+                        if (auto pos = ore_badge_position(ui_overlay, pf, ore, map_right_px,
+                                                          minimap_curl_left_px,
+                                                          minimap_curl_bottom_px)) {
+                            // Deterministically stagger adjacent badges using full pill width (~104px)
+                            // so Rock Salt / Marble / Iron labels never pile on top of each other.
+                            for (int tries = 0; tries < 5; ++tries) {
+                                bool collides = false;
+                                for (const auto& prev : placed_ore_badges) {
+                                    if (std::abs(pos->first - prev.first) < 104 &&
+                                        std::abs(pos->second - prev.second) < 28) {
+                                        collides = true;
+                                        break;
+                                    }
+                                }
+                                if (!collides || pos->second <= 48) {
                                     break;
                                 }
+                                pos->second -= 28;
                             }
-                            if (!collides || pos->second <= 48) {
-                                break;
-                            }
-                            pos->second -= 28;
+                            placed_ore_badges.push_back(*pos);
+                            ensure_overlay_copied();
+                            draw_ore_badge_under(ui_overlay, *pos, ore,
+                                                 he_hud.tex_cache ? &*he_hud.tex_cache : nullptr);
                         }
-                        placed_ore_badges.push_back(*pos);
-                        ensure_overlay_copied();
-                        draw_ore_badge_under(ui_overlay, *pos, ore,
-                                             he_hud.tex_cache ? &*he_hud.tex_cache : nullptr);
                     }
                 }
                 if (game_hud.selected_building) {
@@ -9373,7 +9472,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                         if (fp.valid) {
                             emit_view_ghost(fp.placement.type, fp.resolved_rotation,
                                             fp.placement.x, fp.placement.y, fp.height_byte,
-                                            /*depth_clip=*/true);
+                                            /*depth_clip=*/true, /*tree_margin=*/2);
                             const auto* kbt = driver.registry()
                                                   ? driver.registry()->find(fp.placement.type)
                                                   : nullptr;
@@ -9386,6 +9485,9 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                 kontor_rad);
                             anno::app::draw_range_rgba_under(rad_edges, proj, ui_overlay);
                         } else {
+                            if (scene) {
+                                add_tree_hide_cover(*scene, vr.x, vr.y, vr.w, vr.h, 2);
+                            }
                             const auto fp_edges = anno::app::footprint_outline(
                                 {vr.x, vr.y, static_cast<std::uint32_t>(vr.w),
                                  static_cast<std::uint32_t>(vr.h)});
@@ -9402,7 +9504,13 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                                        true);
                         }
                     } else if (armed_build_type) {
-                        const int hide_trees_r = 0;
+                        // Authentic Anno 1503 HE: hide obstructing forest trees within a 2-tile
+                        // Chebyshev halo around armed buildings and roads (keep trees visible when
+                        // planting forest/crop fields themselves).
+                        const bool armed_is_crop_or_tree =
+                            driver.registry() != nullptr &&
+                            driver.registry()->crop_info(*armed_build_type).is_crop_family;
+                        const int hide_trees_r = armed_is_crop_or_tree ? 0 : 2;
                         const auto proj =
                             make_outline_projection(pf, vht, !hover_pick->ground);
                         if (field_dragging && left_down) {
@@ -9455,22 +9563,32 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                     dlbl += " (" + std::to_string(fr.total_gold) + "g)";
                                 }
                                 if (!fr.rejected_cells.empty()) {
-                                    std::vector<std::pair<anno::sim::Reject, std::size_t>> hist;
+                                    struct FieldHistKey {
+                                        anno::sim::Reject reason;
+                                        bool dry_soil;
+                                        bool climate;
+                                        bool operator==(const FieldHistKey&) const = default;
+                                    };
+                                    std::vector<std::pair<FieldHistKey, std::size_t>> hist;
                                     for (const auto& rc : fr.rejected_cells) {
+                                        const FieldHistKey k{rc.reason, rc.dry_soil,
+                                                             rc.climate_mismatch};
                                         auto hit = std::find_if(
                                             hist.begin(), hist.end(),
-                                            [&](const auto& p) { return p.first == rc.reason; });
+                                            [&](const auto& p) { return p.first == k; });
                                         if (hit != hist.end()) {
                                             ++hit->second;
                                         } else {
-                                            hist.emplace_back(rc.reason, 1u);
+                                            hist.emplace_back(k, 1u);
                                         }
                                     }
                                     dlbl += " | ";
                                     for (std::size_t hi = 0; hi < hist.size(); ++hi) {
                                         if (hi > 0u) dlbl += ", ";
                                         dlbl += std::to_string(hist[hi].second) + " " +
-                                                reject_reason_text(hist[hi].first);
+                                                field_reject_reason_text(hist[hi].first.reason,
+                                                                         hist[hi].first.dry_soil,
+                                                                         hist[hi].first.climate);
                                     }
                                 }
                                 anno::ui::UiCanvas dc(ui_overlay);
@@ -9491,9 +9609,15 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                                        *armed_build_type, house_drag_start, ht,
                                                        build_rot)};
                             const auto& hr = frame_house_drag ? *frame_house_drag : *hr_local;
+                            const std::size_t hr_n = hr.valid_records.size();
                             for (const auto& rec : hr.valid_records) {
+                                const int house_tree_r =
+                                    (hr_n <= 16u ||
+                                     std::max(std::abs(rec.x - ht.x), std::abs(rec.y - ht.y)) <= 6)
+                                        ? hide_trees_r
+                                        : 0;
                                 emit_view_ghost(rec.type, rec.rotation, rec.x, rec.y, std::nullopt,
-                                                false, hide_trees_r);
+                                                false, house_tree_r);
                             }
                             // One ring for the last valid house keeps a whole block readable.
                             if (!hr.valid_records.empty() && driver.registry()) {
@@ -9638,6 +9762,11 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                     range_overlay.fp_y0 = vht.y;
                                     range_overlay.fp_x1 = vht.x + 1;
                                     range_overlay.fp_y1 = vht.y + 1;
+                                    // Authentic Anno 1503 HE: hide forest trees in a 2-tile Chebyshev
+                                    // radius (5x5 around cursor) even when hovering blocked road tiles.
+                                    if (scene) {
+                                        add_tree_hide_cover(*scene, vht.x, vht.y, 1, 1, 2);
+                                    }
                                 } else {
                                         const std::size_t draw_n =
                                             std::min(plan.draw_count, bp.records.size());
@@ -9647,9 +9776,18 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                                 (i < bp.record_heights.size())
                                                     ? std::optional<std::uint8_t>{bp.record_heights[i]}
                                                     : std::nullopt;
+                                            // Authentic Anno 1503 HE: hide trees within 2-tile Chebyshev
+                                            // radius along dragged roads (up to 32 tiles, plus endpoints
+                                            // and cursor window on longer drags).
+                                            const int road_tree_r =
+                                                (draw_n <= 32u || i == 0u || i + 1u == draw_n ||
+                                                 std::max(std::abs(rec.x - ht.x),
+                                                          std::abs(rec.y - ht.y)) <= 6)
+                                                    ? 2
+                                                    : 0;
                                             emit_view_ghost(rec.type, rec.rotation, rec.x, rec.y, h_ov,
                                                             rec.type.v == 2529u || rec.type.v == 2509u,
-                                                            hide_trees_r);
+                                                            road_tree_r);
                                         }
                                         // S-04 / HE Audit D-01: Highlight door tiles ONLY for
                                         // buildings that actually use Market/Kontor Layer-3 carts
@@ -9701,13 +9839,43 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                                                     has_mkt &&
                                                                     ti < cart_reach.size() &&
                                                                     cart_reach[ti] != 0u;
+                                                                bool door_has_road = hits_market_road;
+                                                                if (!door_has_road) {
+                                                                    for (const auto& pr : preview_roads) {
+                                                                        if (pr.x == dt.x && pr.y == dt.y) {
+                                                                            door_has_road = true;
+                                                                            break;
+                                                                        }
+                                                                    }
+                                                                    if (!door_has_road) {
+                                                                        const std::uint32_t doid =
+                                                                            isl_rd->tiles.object(ti);
+                                                                        if (const auto* dbt =
+                                                                                doid != 0u
+                                                                                    ? w_rd->types().find(
+                                                                                          anno::sim::TypeId{
+                                                                                              doid})
+                                                                                    : nullptr;
+                                                                            dbt != nullptr &&
+                                                                            (anno::sim::is_land_road(*dbt) ||
+                                                                             anno::sim::is_road_ramp(*dbt) ||
+                                                                             anno::sim::is_road_pier(*dbt) ||
+                                                                             dbt->prodtype == 195u ||
+                                                                             dbt->prodtype == 199u ||
+                                                                             dbt->prodtype == 200u)) {
+                                                                            door_has_road = true;
+                                                                        }
+                                                                    }
+                                                                }
                                                                 const auto vdt =
                                                                     anno::app::world_to_view_tile(
                                                                         dt, world_w, world_h,
                                                                         cam_rot);
                                                                 if (range_overlay.door_tiles.size() < 24u) {
                                                                     range_overlay.door_tiles.push_back(
-                                                                        {vdt.x, vdt.y, hits_market_road});
+                                                                        {vdt.x, vdt.y,
+                                                                         hits_market_road,
+                                                                         door_has_road});
                                                                 }
                                                             }
                                                         }
@@ -9745,12 +9913,17 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                      rec.type.v == 2529u || rec.type.v == 2509u);
                                 if (gs == anno::app::GhostState::Refused) {
                                     // Depth-tested GPU red footprint + diagonal X AND translucent
-                                    // red-tinted building ghost (without suppressing existing trees).
+                                    // red-tinted building ghost; hide only obstructing forest trees
+                                    // in the 2-tile halo (existing buildings/rocks stay visible!).
                                     range_overlay.fp_kind = 2u;
                                     range_overlay.fp_x0 = vr.x;
                                     range_overlay.fp_y0 = vr.y;
                                     range_overlay.fp_x1 = vr.x + vr.w;
                                     range_overlay.fp_y1 = vr.y + vr.h;
+                                    if (hide_trees_r > 0 && scene) {
+                                        add_tree_hide_cover(*scene, vr.x, vr.y, vr.w, vr.h,
+                                                            hide_trees_r);
+                                    }
                                     emit_view_ghost(rec.type, rec.rotation, rec.x, rec.y, h_ov,
                                                     clip_coastal, 0, false, /*ghost_mode=*/2u,
                                                     /*suppress_cover=*/false);
@@ -9953,10 +10126,10 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                     if (!territory_needs_water && armed_build_type.has_value() &&
                         driver.registry()) {
                         if (const auto* abt = driver.registry()->find(*armed_build_type)) {
-                            // Coastal/water buildings (0x3000u + piers/whalers/shipyards/fish)
-                            // keep sea lit; land roads (kRoadFlag = 0x4000u) dim unowned ocean.
+                            // Coastal/water buildings (class 0x2000 + piers/whalers/shipyards/markets)
+                            // keep sea lit; land roads (0x1000/0x4000) & mines (0x3000) stay land-only.
                             territory_needs_water =
-                                ((abt->flags_word & 0x3000u) != 0u) ||
+                                ((abt->flags_word & 0x7000u) == 0x2000u) ||
                                 anno::sim::is_road_pier(*abt) ||
                                 abt->cls == anno::sim::RuntimeClass::Whaler ||
                                 abt->cls == anno::sim::RuntimeClass::Shipyard ||
@@ -10163,6 +10336,17 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                         "Trade Routes (T)", "Chronicle", "Raw Materials",
                                         "Building Materials", "Consumer Goods", "Weapons"};
                                     tip = de ? kInDe[*sk] : kInEn[*sk];
+                                }
+                            } else if (he_hud.tabs->view().name == "options") {
+                                if (he_hud.inside_element("menu_statistics", hrx, hry)) {
+                                    tip = de ? "Statistiken (F2)" : "Statistics (F2)";
+                                } else if (he_hud.inside_element("menu_balance", hrx, hry)) {
+                                    tip = de ? "Bilanz & Finanzen" : "Balance & Finances";
+                                } else if (he_hud.inside_element("menu_help", hrx, hry)) {
+                                    tip = de ? "Steuerung & Hilfe" : "Controls & Help";
+                                } else if (he_hud.inside_element("menu_exit", hrx, hry)) {
+                                    tip = de ? "Hauptmen\xC3\xBC / Beenden (Esc)"
+                                             : "In-Game Menu / Exit (Esc)";
                                 }
                             }
                         }
@@ -10432,7 +10616,24 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                      std::chrono::duration<double, std::milli>(t_st0 - t_live0).count());
             suppressed_anim_tiles.clear();
             if (status_icons && scene) {
-                auto views = driver.status_icon_views();
+                static std::vector<anno::app::StatusIconView> cached_status_views;
+                static std::uint64_t cached_sv_sim_gen = ~std::uint64_t{0};
+                static std::uint64_t cached_sv_bldg_gen = ~std::uint64_t{0};
+                static std::uint64_t cached_sv_tile_gen = ~std::uint64_t{0};
+                static std::uint64_t cached_sv_bucket = ~std::uint64_t{0};
+                const std::uint64_t sv_sim = driver.sim_step_generation();
+                const std::uint64_t sv_bldg = driver.building_generation();
+                const std::uint64_t sv_tile = driver.tile_mutation_generation();
+                const std::uint64_t sv_bucket = now_ms / 150u;
+                if (sv_bldg != cached_sv_bldg_gen || sv_tile != cached_sv_tile_gen ||
+                    (sv_sim != cached_sv_sim_gen && sv_bucket != cached_sv_bucket)) {
+                    cached_status_views = driver.status_icon_views();
+                    cached_sv_sim_gen = sv_sim;
+                    cached_sv_bldg_gen = sv_bldg;
+                    cached_sv_tile_gen = sv_tile;
+                    cached_sv_bucket = sv_bucket;
+                }
+                auto views = cached_status_views;
                 if ((cam_rot & 3u) != 0u) {
                     for (auto& v : views) {
                         const auto vr = anno::app::world_to_view_rect(
@@ -11430,12 +11631,33 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                         if (found_beach) {
                             (void)wptr->apply(
                                 anno::sim::Command{lp, anno::sim::StopCmd{*selected_ship}});
-                            founding_armed_ship = selected_ship;
-                            center_camera_on_tile(smoke.beach_tile.x, smoke.beach_tile.y);
+                            if (auto it = wptr->figures().by_id.find(*selected_ship);
+                                it != wptr->figures().by_id.end()) {
+                                const auto& sf = *wptr->figures().list.slots[it->second];
+                                smoke.ship_coast_tile = {sf.pos.x / 256, sf.pos.y / 256};
+                                center_camera_on_tile(smoke.ship_coast_tile.x,
+                                                      smoke.ship_coast_tile.y);
+                            } else {
+                                center_camera_on_tile(smoke.beach_tile.x, smoke.beach_tile.y);
+                            }
                             he_hud.mark_dirty();
                         }
                     }
                     smoke.wait_frames = 18;
+                    smoke.phase = 75;
+                    break;
+                }
+                case 75: { // Capture selected flagship right off the coast with its coastal selection ring!
+                    smoke.pending_shot = "live_00b_coastal_ship_ring.png";
+                    smoke.wait_frames = 2;
+                    smoke.phase = 76;
+                    break;
+                }
+                case 76: { // Now arm Kontor founding and center on beach tile for live_01_kontor_ghost_rot0.png
+                    founding_armed_ship = selected_ship;
+                    center_camera_on_tile(smoke.beach_tile.x, smoke.beach_tile.y);
+                    he_hud.mark_dirty();
+                    smoke.wait_frames = 10;
                     smoke.phase = 8;
                     break;
                 }
@@ -11503,8 +11725,21 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                     break;
                 }
                 case 12: { // Press 'E' to rotate map camera 90 deg CW!
-                    smoke.saved_tx = cam_tx_d;
-                    smoke.saved_ty = cam_ty_d;
+                    const auto [ox_s, oy_s] = pivot_scene_offset();
+                    const int piv_x = static_cast<int>(std::lround(win_w * 0.5 + ox_s * zoom_scale));
+                    const int piv_y = static_cast<int>(std::lround(win_h * 0.5 + oy_s * zoom_scale));
+                    if (frame_pf) {
+                        if (auto pk = pick_world_point(*frame_pf, piv_x, piv_y)) {
+                            smoke.saved_tx = static_cast<double>(pk->tile.x);
+                            smoke.saved_ty = static_cast<double>(pk->tile.y);
+                        } else {
+                            smoke.saved_tx = cam_tx_d;
+                            smoke.saved_ty = cam_ty_d;
+                        }
+                    } else {
+                        smoke.saved_tx = cam_tx_d;
+                        smoke.saved_ty = cam_ty_d;
+                    }
                     push_key(SDLK_E);
                     smoke.wait_frames = 8;
                     smoke.phase = 13;
@@ -11514,8 +11749,18 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                     if (frames && frames->busy() && smoke.total_frames < 900) {
                         break;
                     }
+                    double cur_px = cam_tx_d, cur_py = cam_ty_d;
+                    const auto [ox_s, oy_s] = pivot_scene_offset();
+                    const int piv_x = static_cast<int>(std::lround(win_w * 0.5 + ox_s * zoom_scale));
+                    const int piv_y = static_cast<int>(std::lround(win_h * 0.5 + oy_s * zoom_scale));
+                    if (frame_pf) {
+                        if (auto pk = pick_world_point(*frame_pf, piv_x, piv_y)) {
+                            cur_px = static_cast<double>(pk->tile.x);
+                            cur_py = static_cast<double>(pk->tile.y);
+                        }
+                    }
                     const double drift =
-                        std::hypot(cam_tx_d - smoke.saved_tx, cam_ty_d - smoke.saved_ty);
+                        std::hypot(cur_px - smoke.saved_tx, cur_py - smoke.saved_ty);
                     smoke.check(cam_rot == 1u && drift < 1.5,
                                 "Key 'E' rotated camera to rot=1 with center drift=" +
                                     std::to_string(drift));
@@ -11560,11 +11805,9 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                     smoke.phase = 16;
                     break;
                 }
-                case 16: { // Find valid 5-tile road segment near Kontor & begin LIVE road drag in cam_rot=1!
+                case 16: { // Find valid 5-tile inland road span through DENSE FOREST in rot=1 view!
                     smoke.check(armed_build_type && armed_build_type->v == 2520u,
                                 "Live HUD click armed Dirt Road (2520)");
-                    // The valid span over the most uneven ground (roads on slopes drew only in
-                    // part): the spread of its tiles' terrain heights.
                     const auto tile_h = [&](anno::sim::TileXY t) -> int {
                         const auto* isl = driver.world() ? driver.world()->island_at(t.x, t.y)
                                                          : nullptr;
@@ -11574,42 +11817,111 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                    ? static_cast<int>(isl->terrain->height[ti])
                                    : 0;
                     };
+                    const auto corridor_trees = [&](anno::sim::TileXY a, anno::sim::TileXY b) -> int {
+                        const auto* wptr = driver.world();
+                        if (wptr == nullptr) return 0;
+                        const auto* isl = wptr->island_at(a.x, a.y);
+                        if (isl == nullptr) return 0;
+                        const int x0 = std::min(a.x, b.x) - 2, x1 = std::max(a.x, b.x) + 2;
+                        const int y0 = std::min(a.y, b.y) - 2, y1 = std::max(a.y, b.y) + 2;
+                        int cnt = 0;
+                        for (int y = y0; y <= y1; ++y) {
+                            for (int x = x0; x <= x1; ++x) {
+                                const auto ti = isl->tile_index(x, y);
+                                if (ti == anno::sim::kNoSlot) continue;
+                                const auto ci = wptr->types().crop_info(
+                                    anno::sim::TypeId{isl->tiles.object(ti)});
+                                if (ci.is_tree) ++cnt;
+                            }
+                        }
+                        return cnt;
+                    };
                     bool found_road = false;
+                    int best_score = -1;
                     int best_spread = -1;
-                    for (int dy = -10; dy <= 10; ++dy) {
-                        for (int dx = -10; dx <= 10; ++dx) {
+                    int best_trees = 0;
+                    for (int dy = -12; dy <= 12; ++dy) {
+                        for (int dx = -12; dx <= 12; ++dx) {
                             const anno::sim::TileXY a{smoke.kontor_tile.x + dx,
                                                       smoke.kontor_tile.y + dy};
-                            const anno::sim::TileXY b{a.x + 4, a.y};
-                            const auto bp = driver.evaluate_build_preview(
-                                anno::sim::TypeId{2520u}, a, b, 0, &road_deck);
-                            if (bp.verdict == anno::sim::Reject::None &&
-                                bp.commit_records.size() >= 4 && tile_to_win(a) && tile_to_win(b)) {
-                                int lo = tile_h(a), hi = lo;
-                                for (int x = a.x + 1; x <= b.x; ++x) {
-                                    lo = std::min(lo, tile_h({x, a.y}));
-                                    hi = std::max(hi, tile_h({x, a.y}));
+                            for (int horiz = 0; horiz < 2; ++horiz) {
+                                const anno::sim::TileXY b = horiz == 0 ? anno::sim::TileXY{a.x + 4, a.y}
+                                                                       : anno::sim::TileXY{a.x, a.y + 4};
+                                const auto bp = driver.evaluate_build_preview(
+                                    anno::sim::TypeId{2520u}, a, b, 0, &road_deck);
+                                if (bp.verdict != anno::sim::Reject::None ||
+                                    bp.commit_records.size() < 5u) {
+                                    continue;
                                 }
-                                if (hi - lo > best_spread) {
+                                bool has_pier = false;
+                                for (const auto& rec : bp.commit_records) {
+                                    if (rec.type.v == 2529u || rec.type.v == 2509u) {
+                                        has_pier = true;
+                                        break;
+                                    }
+                                }
+                                if (has_pier) {
+                                    continue;
+                                }
+                                const int trees = corridor_trees(a, b);
+                                int lo = tile_h(a), hi = lo;
+                                for (int s = 1; s <= 4; ++s) {
+                                    const anno::sim::TileXY pt =
+                                        horiz == 0 ? anno::sim::TileXY{a.x + s, a.y}
+                                                   : anno::sim::TileXY{a.x, a.y + s};
+                                    lo = std::min(lo, tile_h(pt));
+                                    hi = std::max(hi, tile_h(pt));
+                                }
+                                const int score = trees * 100 + (hi - lo);
+                                if (score > best_score) {
+                                    best_score = score;
                                     best_spread = hi - lo;
+                                    best_trees = trees;
                                     smoke.road_start = a;
                                     smoke.road_end = b;
+                                    smoke.forest_bldg_tile = {
+                                        (a.x + b.x) / 2, (a.y + b.y) / 2};
                                     found_road = true;
                                 }
                             }
                         }
                     }
                     smoke.check(found_road, "Found valid road drag span in rot=1 view");
-                    smoke.log("road span terrain height spread " + std::to_string(best_spread));
+                    smoke.log("road span terrain height spread " + std::to_string(best_spread) +
+                              " corridor_trees=" + std::to_string(best_trees));
                     smoke.saved_bldg_count = count_own_tile_objects(2500u, 2535u);
                     if (found_road) {
-                        const auto p0 = *tile_to_win(smoke.road_start);
+                        center_camera_on_tile((smoke.road_start.x + smoke.road_end.x) / 2,
+                                              (smoke.road_start.y + smoke.road_end.y) / 2);
+                        // Temporarily disarm to capture exact BEFORE reference over this forest patch!
+                        armed_build_type.reset();
+                        he_hud.mark_dirty();
+                    }
+                    smoke.wait_frames = 10;
+                    smoke.phase = 165;
+                    break;
+                }
+                case 165: { // Capture dense-forest BEFORE reference, then re-arm Dirt Road & start drag!
+                    if (frames && frames->busy() && smoke.total_frames < 950) {
+                        break;
+                    }
+                    smoke.pending_shot = "live_02_forest_before.png";
+                    smoke.wait_frames = 2;
+                    smoke.phase = 166;
+                    break;
+                }
+                case 166: { // Re-arm Dirt Road (2520) and press mouse on road_start
+                    armed_build_type = anno::sim::TypeId{2520u};
+                    he_hud.construction_open = true;
+                    he_hud.placement_open = true;
+                    he_hud.mark_dirty();
+                    if (auto p0 = tile_to_win(smoke.road_start); p0 && tile_to_win(smoke.road_end)) {
                         const auto p1 = *tile_to_win(smoke.road_end);
-                        smoke.log("road span window px (" + std::to_string(p0.first) + "," +
-                                  std::to_string(p0.second) + ")-(" + std::to_string(p1.first) +
+                        smoke.log("road span window px (" + std::to_string(p0->first) + "," +
+                                  std::to_string(p0->second) + ")-(" + std::to_string(p1.first) +
                                   "," + std::to_string(p1.second) + ")");
-                        push_move(p0.first, p0.second);
-                        push_btn(SDL_BUTTON_LEFT, true, p0.first, p0.second);
+                        push_move(p0->first, p0->second);
+                        push_btn(SDL_BUTTON_LEFT, true, p0->first, p0->second);
                     }
                     smoke.wait_frames = 3;
                     smoke.phase = 17;
@@ -11638,13 +11950,38 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                     smoke.phase = 20;
                     break;
                 }
-                case 20: { // Verify road built, now place a coastal pier (2529) beside Kontor via live drag!
+                case 20: { // Verify road built, hover armed Building over dense forest for tree-hide shot, then pier!
                     const std::size_t now_n = count_own_tile_objects(2500u, 2535u);
                     smoke.check(now_n > smoke.saved_bldg_count,
                                 "Live road drag committed in cam_rot=1 (" +
                                     std::to_string(smoke.saved_bldg_count) + " -> " +
                                     std::to_string(now_n) + " road tiles)");
-                    // Find a shoreline pier tile near Kontor (lo < 48 && mx <= 48) -> auto-pier 2529!
+                    // Hover Pioneer House (501) over dense forest right next to our road to verify
+                    // 2-tile building tree-hiding in live_02c_building_forest_hide.png!
+                    armed_build_type = anno::sim::TypeId{501u};
+                    he_hud.mark_dirty();
+                    if (auto fp = tile_to_win(smoke.forest_bldg_tile)) {
+                        push_move(fp->first, fp->second);
+                    }
+                    smoke.wait_frames = 5;
+                    smoke.phase = 2005;
+                    break;
+                }
+                case 2005: { // Capture armed-building dense-forest tree-hiding shot, then center on Kontor for pier!
+                    smoke.pending_shot = "live_02c_building_forest_hide.png";
+                    smoke.wait_frames = 2;
+                    smoke.phase = 2006;
+                    break;
+                }
+                case 2006: { // Re-arm Dirt Road (2520), center on Kontor, and place coastal pier (2529)
+                    armed_build_type = anno::sim::TypeId{2520u};
+                    he_hud.mark_dirty();
+                    center_camera_on_tile(smoke.kontor_tile.x, smoke.kontor_tile.y);
+                    smoke.wait_frames = 8;
+                    smoke.phase = 2007;
+                    break;
+                }
+                case 2007: { // Find a shoreline pier tile near Kontor whose picked pixel matches cand!
                     bool found_pier = false;
                     if (driver.world() != nullptr) {
                         for (int rad = 1; rad <= 10 && !found_pier; ++rad) {
@@ -11654,10 +11991,17 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                                                  smoke.kontor_tile.y + dy};
                                     const auto bp = driver.evaluate_build_preview(
                                         anno::sim::TypeId{2520u}, cand, cand, 0, &road_deck);
+                                    const auto pp_opt = tile_to_win(cand);
+                                    bool pick_ok = false;
+                                    if (pp_opt && frame_pf) {
+                                        if (const auto pk = pick_world_point(*frame_pf, pp_opt->first,
+                                                                             pp_opt->second)) {
+                                            pick_ok = (pk->tile == cand);
+                                        }
+                                    }
                                     if (bp.verdict == anno::sim::Reject::None &&
                                         !bp.commit_records.empty() &&
-                                        bp.commit_records[0].type.v == 2529u &&
-                                        tile_to_win(cand)) {
+                                        bp.commit_records[0].type.v == 2529u && pick_ok) {
                                         smoke.pier_tile = cand;
                                         found_pier = true;
                                     }
@@ -12082,13 +12426,21 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                 "Maximized 2560x1440 8x compass rotations with Dirt Road armed completed without crash");
                     // Test armed-build GPU Territory Dim Veil accuracy + scrolling smoothness at 2560x1440
                     armed_build_type = anno::sim::TypeId{801u};
+                    he_hud.mark_dirty();
                     center_camera_on_tile(smoke.kontor_tile.x, smoke.kontor_tile.y);
+                    zoom_target = kZoomNativeTileW * 0.65;
+                    zoom_now = zoom_target;
+                    zoom_group = 0u;
+                    zoom_scale = 0.65;
                     smoke.scroll_step = 0;
                     smoke.wait_frames = 3;
                     smoke.phase = 40915;
                     break;
                 }
-                case 40915: { // Verify combined Kontor+Market construction-range dim veil is active when Forester is armed
+                case 40915: { // Wait for 2560x1369 chunks to finish loading, then verify dim veil!
+                    if (frames && frames->busy() && smoke.total_frames < 1800) {
+                        break;
+                    }
                     const std::size_t lit_cnt = static_cast<std::size_t>(std::count(
                         territory_map_cache.tiles.begin(), territory_map_cache.tiles.end(), 1u));
                     const auto kvt = anno::app::world_to_view_tile(
@@ -12132,22 +12484,55 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                         driver.apply_sandbox_resources(10000000, 5000u);
                         anno::sim::TileXY smoke_center = smoke.kontor_tile;
                         bool placed_block = false;
-                        for (int dy = -22; dy <= 22 && !placed_block; ++dy) {
-                            for (int dx = -22; dx <= 22 && !placed_block; ++dx) {
-                                const anno::sim::TileXY a{smoke.kontor_tile.x + dx,
-                                                          smoke.kontor_tile.y + dy};
-                                const anno::sim::TileXY b{a.x + 11, a.y + 7};
-                                const auto hr = driver.evaluate_house_drag_preview(
-                                    anno::sim::TypeId{501u}, a, b, 0u);
-                                if (hr.valid_records.size() >= 4u && hr.city) {
-                                    anno::sim::BuildCmd bc;
-                                    bc.city = *hr.city;
-                                    bc.placements = hr.valid_records;
-                                    driver.submit_command(bc);
-                                    smoke_center = {hr.valid_records[0].x + 4,
-                                                    hr.valid_records[0].y + 3};
-                                    placed_block = true;
+                        auto try_house_block = [&]() {
+                            for (int dy = -32; dy <= 32 && !placed_block; ++dy) {
+                                for (int dx = -32; dx <= 32 && !placed_block; ++dx) {
+                                    const anno::sim::TileXY a{smoke.kontor_tile.x + dx,
+                                                              smoke.kontor_tile.y + dy};
+                                    for (int orient = 0; orient < 2 && !placed_block; ++orient) {
+                                        const anno::sim::TileXY b =
+                                            orient == 0 ? anno::sim::TileXY{a.x + 11, a.y + 7}
+                                                        : anno::sim::TileXY{a.x + 7, a.y + 11};
+                                        const auto hr = driver.evaluate_house_drag_preview(
+                                            anno::sim::TypeId{501u}, a, b, 0u);
+                                        if (hr.valid_records.size() >= 4u && hr.city) {
+                                            anno::sim::BuildCmd bc;
+                                            bc.city = *hr.city;
+                                            bc.placements = hr.valid_records;
+                                            driver.submit_command(bc);
+                                            smoke_center = {hr.valid_records[0].x + 4,
+                                                            hr.valid_records[0].y + 3};
+                                            placed_block = true;
+                                        }
+                                    }
                                 }
+                            }
+                        };
+                        try_house_block();
+                        // If the starter coast's Kontor-only disc lacked a 4-house plateau, place
+                        // one Market Building inland to expand owned flat land and retry.
+                        if (!placed_block) {
+                            bool placed_mkt = false;
+                            for (int rad = 6; rad <= 16 && !placed_mkt; ++rad) {
+                                for (int dy = -rad; dy <= rad && !placed_mkt; ++dy) {
+                                    for (int dx = -rad; dx <= rad && !placed_mkt; ++dx) {
+                                        const anno::sim::TileXY mc{smoke.kontor_tile.x + dx,
+                                                                   smoke.kontor_tile.y + dy};
+                                        const auto mp = driver.evaluate_build_preview(
+                                            anno::sim::TypeId{1301u}, mc, mc, 0u);
+                                        if (mp.verdict == anno::sim::Reject::None &&
+                                            !mp.commit_records.empty() && mp.city) {
+                                            anno::sim::BuildCmd mbc;
+                                            mbc.city = *mp.city;
+                                            mbc.placements = mp.commit_records;
+                                            driver.submit_command(mbc);
+                                            placed_mkt = true;
+                                        }
+                                    }
+                                }
+                            }
+                            if (placed_mkt) {
+                                try_house_block();
                             }
                         }
                         smoke.check(placed_block,

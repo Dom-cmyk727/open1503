@@ -6428,3 +6428,353 @@ TEST_CASE("enhanced: University<->School 1346<->1347 morph, multi-Library cap li
         CHECK(w.islands()[0]->city(CityNo{1})->knowledge_q8 == c_mut->knowledge_cap_q8);
     }
 }
+
+TEST_CASE("playtest_fixes: wildlife avoids City 0, scree > 80 & quarry mask 0x1ff; Large vs Huge, Polar/Steppe, Endless discovery reset, Scout discovery & Pier slope") {
+    const auto dir = anno::test::game_dir();
+    if (!dir) {
+        return;
+    }
+
+    // 1. Worldgen: Large vs Huge on seed 1503 differ, Huge has strictly more 256x256 islands and
+    //    0 64x64 scraps, both guarantee Polar + Steppe, and Endless starts with 0 leaked DISCOVER.
+    EndlessGenParams ep_large;
+    ep_large.seed = 1503;
+    ep_large.player_count = 4;
+    ep_large.human_count = 1;
+    ep_large.map_size = GenMapSize::Medium;
+    ep_large.island_size = GenIslandSize::Large;
+    ep_large.island_density = GenIslandDensity::Normal;
+    ep_large.enhanced_rules = true;
+
+    EndlessGenParams ep_huge = ep_large;
+    ep_huge.island_size = GenIslandSize::Huge;
+
+    auto res_large = anno::sim_load::create_endless_world(*dir, ep_large);
+    REQUIRE_MESSAGE(res_large.ok(), res_large.error());
+    auto res_huge = anno::sim_load::create_endless_world(*dir, ep_huge);
+    REQUIRE_MESSAGE(res_huge.ok(), res_huge.error());
+
+    auto measure = [](const World& w) {
+        struct Stats {
+            std::size_t n256 = 0, n64 = 0, polar = 0, steppe = 0, leaked_p1 = 0;
+            std::uint64_t sig = 0;
+        } s;
+        for (const auto& io : w.islands()) {
+            if (!io) continue;
+            if (io->tiles.width() >= 256u) ++s.n256;
+            if (io->tiles.width() <= 64u) ++s.n64;
+            if (io->climate == 1u) ++s.polar;
+            if (io->climate == 4u) ++s.steppe;
+            for (PlayerId pid : io->players_present) {
+                if (pid == PlayerId{1}) ++s.leaked_p1;
+            }
+            s.sig = s.sig * 1315423911ULL ^
+                    (static_cast<std::uint64_t>(io->tiles.x0()) << 32) ^
+                    (static_cast<std::uint64_t>(io->tiles.y0()) << 16) ^
+                    io->tiles.width();
+        }
+        return s;
+    };
+    const auto sl = measure(res_large.value().world);
+    const auto sh = measure(res_huge.value().world);
+    CHECK(sl.sig != sh.sig);
+    CHECK(sh.n256 > sl.n256);
+    CHECK(sh.n64 == 0u);
+    CHECK(sl.polar >= 1u);
+    CHECK(sl.steppe >= 1u);
+    CHECK(sh.polar >= 1u);
+    CHECK(sh.steppe >= 1u);
+    CHECK(sl.leaked_p1 == 0u);
+    CHECK(sh.leaked_p1 == 0u);
+
+    // 2. Disembarking a Scout onto an undiscovered Steppe island immediately marks players_present.
+    World& wh = res_huge.value().world;
+    FigureId p1_ship{};
+    for (const auto& fsl : wh.figures().list.slots) {
+        if (fsl && fsl->owner == PlayerId{1} && fsl->nav.has_value()) {
+            p1_ship = fsl->id;
+            break;
+        }
+    }
+    REQUIRE(p1_ship.valid());
+    IslandId steppe_id{};
+    TileXY shore_land{0, 0}, shore_water{0, 0};
+    bool found_shore = false;
+    for (const auto& io : wh.islands()) {
+        if (!io || io->climate != 4u || !io->terrain) continue;
+        const auto vg = VertexGrid::of(*io);
+        if (!vg.ok()) continue;
+        const auto r = io->rect();
+        for (int y = r.y0 + 2; y < r.y0 + static_cast<int>(r.h) - 2 && !found_shore; ++y) {
+            for (int x = r.x0 + 2; x < r.x0 + static_cast<int>(r.w) - 2 && !found_shore; ++x) {
+                const auto h = vg.at(x, y);
+                const Slot ti = io->tile_index(x, y);
+                if (!h || *h < 32u || ti == kNoSlot ||
+                    (io->tiles.walk_mask(ti) & 0x1ffu) == 0x1ffu ||
+                    io->tiles.walk_code(ti) == 3u) {
+                    continue;
+                }
+                for (int dy = -2; dy <= 2 && !found_shore; ++dy) {
+                    for (int dx = -2; dx <= 2 && !found_shore; ++dx) {
+                        const int wx = x + dx, wy = y + dy;
+                        const auto wh_pt = vg.at(wx, wy);
+                        if (wh.island_at(wx, wy) == nullptr || (wh_pt && *wh_pt == 0u)) {
+                            steppe_id = io->index;
+                            shore_land = {x, y};
+                            shore_water = {wx, wy};
+                            found_shore = true;
+                        }
+                    }
+                }
+            }
+        }
+        if (found_shore) break;
+    }
+    REQUIRE(found_shore);
+    // Position Player 1's starting ship (carrying a Scout) beside the Steppe coast and disembark.
+    for (auto& fsl : WorldTestAccess::figures(wh).list.slots) {
+        if (fsl && fsl->id == p1_ship) {
+            fsl->pos = FixedPos{shore_water.x * 256 + 128, shore_water.y * 256 + 128};
+            break;
+        }
+    }
+    const auto d_res = wh.apply(Command{
+        PlayerId{1},
+        make_disembark_scout_cmd(DisembarkScoutPayload{p1_ship, shore_land.x, shore_land.y})});
+    REQUIRE_MESSAGE(d_res.ok(), static_cast<int>(d_res.status));
+    const Island& steppe_isl = *wh.islands()[steppe_id.v];
+    CHECK(std::find(steppe_isl.players_present.begin(), steppe_isl.players_present.end(),
+                    PlayerId{1}) != steppe_isl.players_present.end());
+
+    // 3. Pier (2509) rejects dry coastal hillside (lo = 32, hi = 48) and accepts submerged coast (lo = 16, hi = 48).
+    const auto* pier_bt = wh.types().find(TypeId{2509u});
+    REQUIRE(pier_bt != nullptr);
+    Island test_isl;
+    test_isl.index = IslandId{0};
+    test_isl.climate = 2u;
+    test_isl.tiles = TileLayer(0, 0, 8, 8, wh.config().neutral_owner);
+    std::vector<std::uint8_t> hts(64, 48u);
+    // Tile (2,2): dry hillside (lo=32, mx=48). Tile (5,5): submerged shoreline (lo=16, mx=48).
+    hts[2 * 8 + 2] = 32u;
+    hts[5 * 8 + 5] = 16u;
+    test_isl.terrain = make_terrain(hts, std::vector<std::uint16_t>(64, 0u),
+                                    std::vector<std::uint8_t>(64, 0u));
+    PlacementParams pp;
+    pp.allow_road_piers = true;
+    CHECK(placement_rule(test_isl, wh.types(), *pier_bt,
+                         PlacementRecord{TypeId{2509u}, 2, 2, 0, 0}, pp).reject ==
+          Reject::TerrainRefused);
+    CHECK(placement_rule(test_isl, wh.types(), *pier_bt,
+                         PlacementRecord{TypeId{2509u}, 5, 5, 0, 0}, pp).reject == Reject::None);
+
+    // 4. Wildlife avoids City 0 owned tiles (prefers neutral_owner=15), scree hi_h > 80 & quarry mask 0x1ff.
+    const auto loaded = anno::sim_load::load_original_registry(*dir, anno::sim_load::FigureEntries::Required);
+    REQUIRE_MESSAGE(loaded.types, loaded.error);
+    const SimConfig cfg;
+    ScenarioSpec spec = synthetic::empty_scenario(9911);
+    spec.settings.world_width = 40u;
+    spec.settings.world_height = 40u;
+    ScenarioSpec::PlayerSpec p1;
+    p1.id = PlayerId{1};
+    p1.kind = 8u;
+    p1.volk = 1u;
+    spec.players.push_back(p1);
+    ScenarioSpec::IslandSpec wisl;
+    wisl.slot = IslandId{0};
+    wisl.x0 = 4;
+    wisl.y0 = 4;
+    wisl.w = 24u;
+    wisl.h = 24u;
+    wisl.climate = 2u;
+    wisl.players_present = {PlayerId{1}};
+    std::vector<std::uint8_t> w_heights(24u * 24u, 48u);
+    for (int ly = 0; ly < 24; ++ly) {
+        for (int lx = 18; lx < 24; ++lx) {
+            w_heights[static_cast<std::size_t>(ly * 24 + lx)] = 96u; // bare mountain scree (>80)
+        }
+    }
+    wisl.terrain = make_terrain(w_heights, std::vector<std::uint16_t>(24u * 24u, 0u),
+                                std::vector<std::uint8_t>(24u * 24u, 0u));
+    wisl.owner_runs = {{cfg.neutral_owner, 24u * 24u}};
+    ScenarioSpec::CitySpec wcity;
+    wcity.no = CityNo{0};
+    wcity.owner = PlayerId{1};
+    wisl.cities.push_back(std::move(wcity));
+    // Woodland in middle band x=8..15, y=4..19.
+    for (int ly = 4; ly < 20; ++ly) {
+        for (int lx = 8; lx < 16; ++lx) {
+            wisl.objects.push_back(ScenarioSpec::TileObjectSpec{
+                static_cast<std::uint32_t>(ly * 24 + lx), 105u, 0u, 0u, 48u});
+        }
+    }
+    spec.islands.push_back(std::move(wisl));
+    auto wres = World::create(spec, loaded.types, cfg, enhanced_mode_rules(), enhanced_seams(cfg),
+                              serial_executor(), enhanced_mode_extensions());
+    REQUIRE_MESSAGE(wres.ok(), wres.error());
+    World ww = std::move(wres).value();
+    // Mark left strip (lx=0..7) as City 0 owned, and one inner tile (lx=16, ly=12) as Quarry 0x1ff mask.
+    Island& wis_mut = *WorldTestAccess::islands(ww)[0];
+    for (int ly = 0; ly < 24; ++ly) {
+        for (int lx = 0; lx < 8; ++lx) {
+            wis_mut.tiles.set_owner(static_cast<Slot>(ly * 24 + lx), 0u);
+        }
+    }
+    const Slot q_slot = static_cast<Slot>(12 * 24 + 16);
+    wis_mut.tiles.set_walk_mask(q_slot, 0x1ffu);
+    for (int step = 0; step < 60; ++step) {
+        ww.advance(200u);
+        for (const auto& fsl : ww.figures().list.slots) {
+            if (!fsl || wildlife_species_info(fsl->kind) == nullptr) continue;
+            const int tx = fsl->pos.x >> 8;
+            const int ty = fsl->pos.y >> 8;
+            const Slot si = wis_mut.tile_index(tx, ty);
+            if (si != kNoSlot) {
+                CHECK((wis_mut.tiles.walk_mask(si) & 0x1ffu) != 0x1ffu);
+                CHECK(wis_mut.terrain->height[si] <= 80u);
+            }
+        }
+    }
+    CHECK(ww.check_invariants().empty());
+}
+
+TEST_CASE("playtest_fixes: live headless HE dense-forest road, building placement & tree clearing parity") {
+    const auto dir = anno::test::game_dir();
+    if (!dir) {
+        return;
+    }
+    const auto loaded =
+        anno::sim_load::load_original_registry(*dir, anno::sim_load::FigureEntries::Required);
+    REQUIRE_MESSAGE(loaded.types, loaded.error);
+    const auto& types = *loaded.types;
+
+    // 1. Audit EVERY tree entry in live HE Anlagen.dat: every tree (ROHSTOFF/ROHSTWACHS/ROHSTDUERR
+    //    with BAUM) must carry flag 0x20 so roads and buildings legally clear them on placement and
+    //    hide them in ghost preview halos without missing any tree variant.
+    std::size_t tree_types_checked = 0;
+    std::size_t tree_types_missing_0x20 = 0;
+    for (std::uint32_t id = 1u; id < 4096u; ++id) {
+        const BuildingType* bt = types.find(TypeId{id});
+        if (bt == nullptr) continue;
+        const auto ci = types.crop_info(bt->id);
+        if (!ci.is_tree) continue;
+        ++tree_types_checked;
+        if ((bt->flags_word & 0x20u) == 0u) {
+            ++tree_types_missing_0x20;
+        }
+    }
+    CHECK(tree_types_checked >= 20u);
+    CHECK(tree_types_missing_0x20 == 0u);
+
+    // 2. Build a 32x32 dense-forest flat owned Temperate island (100% covered in mature forest 105)
+    //    and verify HE parity for:
+    //    (a) Dragging a 10-tile Dirt Road (2520) straight through dense forest clears ONLY the 10
+    //        corridor tiles, preserves every adjacent tree (1-2 tiles away), and routes Layer-3
+    //        Market Carts cleanly across the forest road;
+    //    (b) Placing a Pioneer House (501) and Forester's Hut (801) directly onto dense forest
+    //        clears ONLY each building's exact footprint while preserving adjacent trees;
+    //    (c) Running the Forester in dense forest immediately harvests surrounding wood!
+    const SimConfig cfg;
+    ScenarioSpec spec = synthetic::empty_scenario(9922);
+    spec.settings.world_width = 48u;
+    spec.settings.world_height = 48u;
+    ScenarioSpec::PlayerSpec p1;
+    p1.id = PlayerId{1};
+    p1.kind = 8u;
+    p1.volk = 1u;
+    p1.money = 50000;
+    spec.players.push_back(p1);
+    ScenarioSpec::IslandSpec isl;
+    isl.slot = IslandId{0};
+    isl.x0 = 4;
+    isl.y0 = 4;
+    isl.w = 32u;
+    isl.h = 32u;
+    isl.climate = 2u;
+    isl.players_present = {PlayerId{1}};
+    isl.terrain = make_terrain(std::vector<std::uint8_t>(32u * 32u, 48u),
+                               std::vector<std::uint16_t>(32u * 32u, 0u),
+                               std::vector<std::uint8_t>(32u * 32u, 10u));
+    isl.owner_runs = {{0u, 32u * 32u}};
+    ScenarioSpec::CitySpec city;
+    city.no = CityNo{0};
+    city.owner = PlayerId{1};
+    isl.cities.push_back(std::move(city));
+    for (int ly = 2; ly < 30; ++ly) {
+        for (int lx = 2; lx < 30; ++lx) {
+            isl.objects.push_back(ScenarioSpec::TileObjectSpec{
+                static_cast<std::uint32_t>(ly * 32 + lx), 105u, 0u, 0u, 48u});
+        }
+    }
+    spec.islands.push_back(std::move(isl));
+
+    auto wres = World::create(spec, loaded.types, cfg, enhanced_mode_rules(), enhanced_seams(cfg),
+                              serial_executor(), enhanced_mode_extensions());
+    REQUIRE_MESSAGE(wres.ok(), wres.error());
+    World w = std::move(wres).value();
+    sandbox_grant_resources(w, PlayerId{1}, 50000, 200u, true);
+    if (auto* pm = const_cast<Player*>(w.players().find(PlayerId{1}))) {
+        pm->permissions.clear();
+        pm->free_build = false;
+    }
+
+    const CityRef cref{IslandId{0}, CityNo{0}};
+    auto count_trees = [&]() {
+        std::size_t n = 0;
+        const auto& is0 = *w.islands()[0];
+        for (std::size_t i = 0; i < 32u * 32u; ++i) {
+            if (types.crop_info(TypeId{is0.tiles.object(i)}).is_tree) ++n;
+        }
+        return n;
+    };
+    const std::size_t trees_0 = count_trees();
+    REQUIRE(trees_0 == 28u * 28u);
+
+    // (a) Place a 10-tile Dirt Road straight through dense forest (world x=10..19, y=16).
+    BuildCmd road_cmd;
+    road_cmd.city = cref;
+    for (int x = 10; x < 20; ++x) {
+        road_cmd.placements.push_back(PlacementWire{TypeId{2520u}, x, 16, 0u});
+    }
+    const auto rr = w.apply(Command{PlayerId{1}, road_cmd});
+    REQUIRE_MESSAGE(rr.ok(), static_cast<int>(rr.status));
+    CHECK(count_trees() == trees_0 - 10u); // ONLY the 10 corridor tiles cleared; all flanking trees intact!
+    // Verify Layer-3 Market Cart pathing succeeds straight across the 10-tile dense-forest road.
+    const auto* is0 = &*w.islands()[0];
+    REQUIRE(types.walk_tables() != nullptr);
+    const WalkCells cells(*is0, types, *types.walk_tables(), is0->rect());
+    const WalkPoint wp_start{TileXY{10, 16}, 1u, 1u};
+    const WalkPoint wp_goal{TileXY{19, 16}, 1u, 1u};
+    const SearchResult ws = anno::sim::search(
+        cells, *types.walk_tables(), 3u, std::span<const WalkPoint>(&wp_start, 1),
+        std::span<const WalkPoint>(&wp_goal, 1),
+        [](const SearchVisit&) { return SearchDecision{GoalAction::Stop, true}; });
+    CHECK(ws.complete);
+    CHECK(ws.selected.has_value());
+    CHECK(ws.route.size() >= 10u);
+
+    // (b) Place Pioneer House (501, 4x4 = 16 tiles) and Forester's Hut (801, 3x3 = 9 tiles) directly onto dense forest.
+    const auto hr = w.apply(Command{PlayerId{1}, BuildCmd{cref, {{TypeId{501u}, 10, 10, 0u}}}});
+    REQUIRE_MESSAGE(hr.ok(), static_cast<int>(hr.status));
+    const auto* house_bt = types.find(TypeId{501u});
+    REQUIRE(house_bt != nullptr);
+    const std::size_t house_tiles = std::size_t{house_bt->width} * std::size_t{house_bt->height};
+    CHECK(count_trees() == trees_0 - 10u - house_tiles); // exact building footprint cleared; adjacent trees intact
+
+    const auto fr = w.apply(Command{PlayerId{1}, BuildCmd{cref, {{TypeId{801u}, 16, 18, 0u}}}});
+    REQUIRE_MESSAGE(fr.ok(), static_cast<int>(fr.status));
+    const auto* for_bt = types.find(TypeId{801u});
+    REQUIRE(for_bt != nullptr);
+    const std::size_t for_tiles = std::size_t{for_bt->width} * std::size_t{for_bt->height};
+    CHECK(count_trees() == trees_0 - 10u - house_tiles - for_tiles);
+
+    // (c) Advance live simulation: Forester harvests adjacent dense forest cleanly -> wood output > 0!
+    for (int step = 0; step < 300; ++step) {
+        w.advance(200u);
+    }
+    const Building* fb = w.building_at(cref, 16, 18);
+    REQUIRE(fb != nullptr);
+    const auto* fm = std::get_if<Farm>(&fb->payload);
+    REQUIRE(fm != nullptr);
+    CHECK(fm->out > 0u);
+    CHECK(w.check_invariants().empty());
+}

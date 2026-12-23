@@ -2089,7 +2089,11 @@ fn sprite_fs(in: SpriteOut) -> @location(0) vec4<f32> {
         if t != 0xFFFFu {
             let lq8 = i32(round(256.0 * frame.raise / 32.0));
             let h_ref64 = i32((flags >> 8u) & 0xFFu) * 64;
-            let dh64 = clamp(i32(t) - h_ref64, -16384, 16384);
+            let raw_dh64 = i32(t) - h_ref64;
+            if abs(raw_dh64) > 2304 {
+                discard;
+            }
+            let dh64 = clamp(raw_dh64, -2304, 2304);
             let q14 = dh64 * lq8;
             local.y = local.y + (q14 >> 14u);
             frac = u32((q14 >> 10u) & 15);
@@ -2135,6 +2139,22 @@ fn sprite_fs(in: SpriteOut) -> @location(0) vec4<f32> {
         // Ships & boats in enhanced water: also adds translucent foam under the keel;
         // fall through so depth-tested water units still occlude against obj_depth_view.
         c = ship_in_water(c, in, local);
+    }
+    if (flags & 0x8000u) != 0u && c.a > 0.0 {
+        // Underwater marine wildlife (whales/orcas/dolphins/fish): tint toward ocean color and
+        // attenuate opacity with gentle wave caustics so creatures swim beneath the sea surface.
+        let vp_m = vec2<i32>(floor(in.pos.xy));
+        let under_w = textureLoad(under_tex, vp_m, 0).rgb;
+        let lum = dot(c.rgb, vec3<f32>(0.299, 0.587, 0.114));
+        let depth_tint =
+            select(vec3<f32>(0.06, 0.22, 0.36), under_w * 0.88, frame.enhanced != 0u);
+        let t_m = frame.time_ms * 0.0022;
+        let caustic =
+            0.5 + 0.5 * sin(in.pos.x * 0.08 + t_m + sin(in.pos.y * 0.09 - t_m * 0.7));
+        let sub_k = mix(0.62, 0.42, smoothstep(0.55, 0.95, lum));
+        var rgb_m = mix(c.rgb, depth_tint, sub_k);
+        rgb_m = mix(rgb_m, vec3<f32>(0.55, 0.78, 0.92), 0.12 * caustic);
+        c = vec4<f32>(rgb_m, c.a * mix(0.56, 0.72, smoothstep(0.60, 0.95, lum)));
     }
     if c.a == 0.0 {
         discard;
@@ -2219,12 +2239,13 @@ fn sprite_fs(in: SpriteOut) -> @location(0) vec4<f32> {
         return vec4<f32>(0.0, 0.0, 0.0, 96.0 / 255.0);
     }
     if (flags & 2u) != 0u {
-        // Placement preview ghost: bit 1 = valid translucent ghost (72% alpha),
-        // bit 1 + bit 7 (disjoint from bit 3 anim Z) = refused red-tinted ghost.
+        // Placement preview ghost: bit 1 = valid translucent ghost (72% alpha; 90% for draped
+        // roads matching HE's crisp Feldweg preview), bit 1 + bit 7 = refused red-tinted ghost.
         if (flags & 128u) != 0u {
             return vec4<f32>(mix(c.rgb, vec3<f32>(1.0, 0.20, 0.16), 0.52), c.a * 0.65);
         }
-        return vec4<f32>(c.rgb, c.a * 0.72);
+        let ghost_a = select(0.72, 0.90, (flags & 64u) != 0u);
+        return vec4<f32>(c.rgb, c.a * ghost_a);
     }
     return c;
 }
@@ -2578,8 +2599,11 @@ fn range_veil_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
                 let on_edge = tf.x < edge_w || (1.0 - tf.x) < edge_w ||
                               tf.y < edge_w || (1.0 - tf.y) < edge_w;
                 if on_edge {
-                    if d.z != 0 {
+                    if d.z == 1 {
                         return vec4<f32>(0.188, 0.941, 0.282, 0.95);
+                    }
+                    if d.z == 2 {
+                        return vec4<f32>(0.980, 0.540, 0.140, 0.95);
                     }
                     return vec4<f32>(0.941, 0.753, 0.220, 0.95);
                 }
@@ -2623,50 +2647,74 @@ fn range_veil_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
             return vec4<f32>(0.094, 0.071, 0.031, 0.75);
         }
     }
+    let has_world = frame.world_size.x > 0.0 && frame.world_size.y > 0.0;
+    let th_here = textureLoad(terrain_view, vp, 0).r;
+    let is_water_here = has_world && (th_here == 0xFFFFu || th_here <= 2048u);
     if range_u.has_disc != 0u {
         let rad_i = i32(min(range_u.radius, 64u)) + 1;
         let near_disc = ti.x >= range_u.cx0 - rad_i && ti.x <= range_u.cx1 + rad_i &&
                         ti.y >= range_u.cy0 - rad_i && ti.y <= range_u.cy1 + rad_i;
         if near_disc {
-            let id = range_in_disc(ti);
+            let id = !is_water_here && range_in_disc(ti);
             if !stroke_occluded {
-                // Screen-space 4-neighbor disc-membership contour stays 100% unbroken and
-                // uniform-thickness across steep mountain cliffs without tile-space gaps/jags.
+                // Screen-space 4-neighbor disc-membership contour stays 100% unbroken across
+                // cliffs and stops cleanly at the island shoreline (never floating over open sea).
                 let dims = vec2<i32>(textureDimensions(terrain_view));
                 let vp_l = vec2<i32>(max(vp.x - 1, 0), vp.y);
                 let vp_r = vec2<i32>(min(vp.x + 1, dims.x - 1), vp.y);
                 let vp_u = vec2<i32>(vp.x, max(vp.y - 1, 0));
                 let vp_d = vec2<i32>(vp.x, min(vp.y + 1, dims.y - 1));
-                let in_l = range_in_disc(vec2<i32>(range_tile_at(vp_l, vec2<f32>(f32(vp_l.x) + 0.5, f32(vp_l.y) + 0.5)).xy));
-                let in_r = range_in_disc(vec2<i32>(range_tile_at(vp_r, vec2<f32>(f32(vp_r.x) + 0.5, f32(vp_r.y) + 0.5)).xy));
-                let in_u = range_in_disc(vec2<i32>(range_tile_at(vp_u, vec2<f32>(f32(vp_u.x) + 0.5, f32(vp_u.y) + 0.5)).xy));
-                let in_d = range_in_disc(vec2<i32>(range_tile_at(vp_d, vec2<f32>(f32(vp_d.x) + 0.5, f32(vp_d.y) + 0.5)).xy));
+                let th_l = textureLoad(terrain_view, vp_l, 0).r;
+                let th_r = textureLoad(terrain_view, vp_r, 0).r;
+                let th_u = textureLoad(terrain_view, vp_u, 0).r;
+                let th_d = textureLoad(terrain_view, vp_d, 0).r;
+                let in_l = !(has_world && (th_l == 0xFFFFu || th_l <= 2048u)) &&
+                           range_in_disc(vec2<i32>(range_tile_at(vp_l, vec2<f32>(f32(vp_l.x) + 0.5, f32(vp_l.y) + 0.5)).xy));
+                let in_r = !(has_world && (th_r == 0xFFFFu || th_r <= 2048u)) &&
+                           range_in_disc(vec2<i32>(range_tile_at(vp_r, vec2<f32>(f32(vp_r.x) + 0.5, f32(vp_r.y) + 0.5)).xy));
+                let in_u = !(has_world && (th_u == 0xFFFFu || th_u <= 2048u)) &&
+                           range_in_disc(vec2<i32>(range_tile_at(vp_u, vec2<f32>(f32(vp_u.x) + 0.5, f32(vp_u.y) + 0.5)).xy));
+                let in_d = !(has_world && (th_d == 0xFFFFu || th_d <= 2048u)) &&
+                           range_in_disc(vec2<i32>(range_tile_at(vp_d, vec2<f32>(f32(vp_d.x) + 0.5, f32(vp_d.y) + 0.5)).xy));
                 if id && (!in_l || !in_r || !in_u || !in_d) {
                     return vec4<f32>(0.659, 1.0, 1.0, 0.93);
                 }
-                if !id && (in_l || in_r || in_u || in_d) {
+                if !id && !is_water_here && (in_l || in_r || in_u || in_d) {
                     return vec4<f32>(0.063, 0.188, 0.267, 0.82);
                 }
             }
             if range_u.dim_mode == 2u {
+                if is_water_here {
+                    discard;
+                }
                 if !id {
+                    // Keep upright tree canopies standing inside the focus disc un-bisected.
+                    if stroke_occluded &&
+                       (range_in_disc(ti + vec2<i32>(1, 1)) || range_in_disc(ti + vec2<i32>(2, 2))) {
+                        discard;
+                    }
                     return vec4<f32>(0.0, 0.0, 0.0, 102.0 / 255.0);
                 }
                 discard;
             }
         } else if range_u.dim_mode == 2u {
+            if is_water_here {
+                discard;
+            }
             return vec4<f32>(0.0, 0.0, 0.0, 102.0 / 255.0);
         }
     }
     if range_u.dim_mode != 0u {
-        var lit = range_is_lit(ti);
-        if lit && range_u.dim_mode == 1u && range_u.land_only != 0u {
-            let th = textureLoad(terrain_view, vp, 0).r;
-            if th == 0xFFFFu || th <= 2048u {
-                lit = false;
-            }
+        // Never darken ocean water/coastal surf; protect overhanging tree canopies standing
+        // inside lit territory while still dimming wilderness forests outside territory.
+        if is_water_here {
+            discard;
         }
-        if !lit {
+        if !range_is_lit(ti) {
+            if stroke_occluded &&
+               (range_is_lit(ti + vec2<i32>(1, 1)) || range_is_lit(ti + vec2<i32>(2, 2))) {
+                discard;
+            }
             return vec4<f32>(0.0, 0.0, 0.0, 102.0 / 255.0);
         }
     }
@@ -3122,7 +3170,11 @@ fn chunk_build_cs(@builtin(global_invocation_id) gid: vec3<u32>) {
             var frac = 0u;
             if th != CB_NO_TERRAIN {
                 let h_ref64 = i32(64u * ((flags >> 8u) & 0xFFu));
-                let dh64 = clamp(i32(th) - h_ref64, -16384, 16384);
+                let raw_dh64 = i32(th) - h_ref64;
+                if abs(raw_dh64) > 2304 {
+                    continue;
+                }
+                let dh64 = clamp(raw_dh64, -2304, 2304);
                 let q14 = dh64 * cb.lift_q8;
                 ly0 = ly0 + (q14 >> 14u);
                 frac = u32((q14 >> 10u) & 15);

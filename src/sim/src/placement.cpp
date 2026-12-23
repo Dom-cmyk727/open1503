@@ -436,7 +436,9 @@ PlacementResult placement_rule(const Island& island, const TypeRegistry& types,
         // plateau (mx == 48) or within 3 tiles of dry shore and orthogonally connected to dry
         // shore, an existing pier/road, or a coastal building (e.g. Kontor).
         constexpr std::uint32_t kCoastalPlateau = 48u;
-        if (win->lo >= kCoastalPlateau || win->mx > kCoastalPlateau) {
+        // Require at least one submerged/shoreline corner (< sea level 32) so dry coastal hills
+        // (lo in 32..47) never convert roads into 3D quay/pier blocks sticking out of cliffs.
+        if (win->lo >= 32u || win->mx > kCoastalPlateau) {
             return {Reject::TerrainRefused, 0};
         }
         bool anchored = (win->mx >= kCoastalPlateau);

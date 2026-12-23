@@ -756,3 +756,65 @@ TEST_CASE("he road audit: cart-road filter, Layer-0 consumer/input rules, bridge
     CHECK(app::format_building_display_name(1302u, "Kontor", true) == "Kontor I");
     CHECK(app::format_building_display_name(808u, "Rinderfarm", true) == "Rinderfarm");
 }
+
+TEST_CASE("playtest_fixes: building_door_has_any_road separates physical road contact from Market cart range") {
+    sim::TypeRegistry::Builder b;
+    b.add_market(sim::TypeId{1301}, 220u, 1u, 6u, 2u, 2u)
+        .entrances(sim::TypeId{1301}, {sim::EntrancePoint{7u, 11u}})
+        .add_workshop(sim::TypeId{1001}, "STOFFE", "WOLLE", 6u, 11u, 5u)
+        .footprint(sim::TypeId{1001}, 2u, 2u)
+        .entrances(sim::TypeId{1001}, {sim::EntrancePoint{7u, 11u}})
+        .add_plain(sim::TypeId{2500}, 195u); // Layer-3 road/marketplace tile
+    auto reg_res = b.build();
+    REQUIRE_MESSAGE(reg_res.ok(), reg_res.error());
+    auto reg = reg_res.value();
+
+    sim::ScenarioSpec spec = syn::basic_scenario();
+    spec.islands[0].w = 32u;
+    spec.islands[0].h = 32u;
+    spec.islands[0].objects.clear();
+    spec.islands[0].owner_runs = {{0u, 32u * 32u}};
+    spec.islands[0].terrain =
+        sim::make_terrain(std::vector<std::uint8_t>(32u * 32u, 48u), {},
+                          std::vector<std::uint8_t>(32u * 32u, 10u));
+
+    sim::Workshop ws = sim::make_workshop(reg->find(sim::TypeId{1001})->prod);
+    ws.switched_on = true;
+    spec.islands[0].cities[0].buildings = {
+        place(sim::TypeId{1301}, 102, 102, sim::Payload{sim::Market{}}),
+        place(sim::TypeId{1001}, 122, 122, sim::Payload{ws}),
+    };
+    // Road touches Workshop door at (123, 124), completely disconnected from Market (102, 102).
+    const auto idx_at = [](int x, int y) {
+        return static_cast<std::uint32_t>((y - 100) * 32 + (x - 100));
+    };
+    spec.islands[0].objects.push_back({idx_at(123, 124), 2500u, 0u});
+
+    auto wres = sim::World::create(spec, reg);
+    REQUIRE_MESSAGE(wres.ok(), wres.error());
+    const sim::World& w = wres.value();
+    const auto& isl = *w.islands()[0];
+    const auto* city = isl.city(sim::CityNo{0});
+    REQUIRE(city != nullptr);
+    bool has_mkt = false;
+    const auto reach = app::build_city_cart_road_reach(isl, *city, w.types(), has_mkt);
+    CHECK(has_mkt);
+
+    const sim::Building* ws_b = w.building_at(sim::CityRef{sim::IslandId{0}, sim::CityNo{0}}, 122, 122);
+    REQUIRE(ws_b != nullptr);
+    const sim::BuildingType* ws_bt = w.types().find(ws_b->type);
+    REQUIRE(ws_bt != nullptr);
+
+    CHECK(app::building_door_has_any_road(isl, w.types(), *ws_b, *ws_bt));
+    CHECK_FALSE(app::building_connected_to_road(isl, reach, *ws_b, *ws_bt));
+
+    // Remove the road -> neither helper reports road contact.
+    spec.islands[0].objects.clear();
+    auto wres2 = sim::World::create(spec, reg);
+    REQUIRE(wres2.ok());
+    const auto& isl2 = *wres2.value().islands()[0];
+    const sim::Building* ws_b2 =
+        wres2.value().building_at(sim::CityRef{sim::IslandId{0}, sim::CityNo{0}}, 122, 122);
+    REQUIRE(ws_b2 != nullptr);
+    CHECK_FALSE(app::building_door_has_any_road(isl2, wres2.value().types(), *ws_b2, *ws_bt));
+}

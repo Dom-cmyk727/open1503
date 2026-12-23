@@ -1055,7 +1055,7 @@ GameSessionDriver::commit_scene_updates_islands(render::FrameRenderer* frames_ro
 }
 
 void GameSessionDriver::check_scene_dirty() {
-    if (!world_ || !with_scene_) {
+    if (!world_) {
         return;
     }
     const auto& islands = world_->islands();
@@ -1067,10 +1067,28 @@ void GameSessionDriver::check_scene_dirty() {
     if (buildings_changed) {
         seen_building_rev_.assign(islands.size(), 0u);
     }
+    std::uint64_t disc_hash = 14695981039346656037ULL;
     for (std::size_t i = 0; i < islands.size(); ++i) {
         const std::uint64_t ow = islands[i].has_value() ? islands[i]->tiles.owner_writes() : 0u;
         const std::uint64_t br =
             islands[i].has_value() ? islands[i]->cache.building_revision : 0u;
+        if (islands[i].has_value()) {
+            disc_hash ^= (i + 1u);
+            disc_hash *= 1099511628211ULL;
+            for (const sim::PlayerId pid : islands[i]->players_present) {
+                disc_hash ^= pid.v;
+                disc_hash *= 1099511628211ULL;
+            }
+            for (const auto& c_opt : islands[i]->cities) {
+                if (!c_opt) continue;
+                disc_hash ^= (std::uint64_t{c_opt->number.v} << 8) ^ 0x5Au;
+                disc_hash *= 1099511628211ULL;
+                for (const sim::PlayerId pid : c_opt->player_mask) {
+                    disc_hash ^= pid.v;
+                    disc_hash *= 1099511628211ULL;
+                }
+            }
+        }
         if (seen_owner_writes_[i] != ow) {
             seen_owner_writes_[i] = ow;
             owners_changed = true;
@@ -1080,10 +1098,11 @@ void GameSessionDriver::check_scene_dirty() {
             buildings_changed = true;
         }
     }
-    if (owners_changed) {
+    if (owners_changed || disc_hash != seen_discovery_hash_) {
+        seen_discovery_hash_ = disc_hash;
         territory_dirty_ = true;
     }
-    if (!picture_) {
+    if (!with_scene_ || !picture_) {
         return;
     }
     // Periodic equivalence cross-check every 256 calls (F3) catches any unexpected non-indexed change.
@@ -2510,15 +2529,9 @@ GameSessionDriver::BuildPreviewResult GameSessionDriver::evaluate_build_preview(
                 if (v00 && v10 && v01 && v11) {
                     const unsigned lo = std::min({*v00, *v10, *v01, *v11});
                     const unsigned mx = std::max({*v00, *v10, *v01, *v11});
-                    bool near_water = (lo < 32u);
-                    for (int wy = -2; wy <= 3 && !near_water; ++wy) {
-                        for (int wx = -2; wx <= 3 && !near_water; ++wx) {
-                            if (const auto wv = vgrid.at(pw.x + wx, pw.y + wy); wv && *wv < 32u) {
-                                near_water = true;
-                            }
-                        }
-                    }
-                    if (lo < 48u && mx <= 48u && near_water) {
+                    // Only convert road to coastal pier/quay (2509/2529) when the tile itself touches
+                    // water (lo < 32), never on dry coastal cliff slopes (32 <= lo < 48).
+                    if (lo < 32u && mx <= 48u) {
                         pw.type = pier_id;
                         if (path.size() > 1) {
                             const std::size_t ref = i > 0 ? i - 1 : 1;
@@ -2890,6 +2903,22 @@ GameSessionDriver::BuildPreviewResult GameSessionDriver::evaluate_build_preview(
             }
         }
     }
+    // Keep single-tile hover preview in sync with field-drag commit: check soil dryness / climate
+    // for agricultural crops & trees (prodtype 226) using the growing type `*eff_bt` (not *ripe).
+    if (!forest_tree_blocked &&
+        (best_verdict == sim::Reject::None || best_verdict == sim::Reject::CannotAfford) &&
+        eff_bt != nullptr && eff_bt->prodtype == 226u &&
+        res.city->island.v < w.islands().size() && w.islands()[res.city->island.v]) {
+        const sim::Island& isl = *w.islands()[res.city->island.v];
+        if (sim::site::crop_dry(isl, w.types(), best_rec.x, best_rec.y, *eff_bt)) {
+            const bool climate_ok =
+                eff_bt->head_raw.size() <= 0x13u || eff_bt->head_raw[0x13] == 0u ||
+                (isl.climate < 8u && (eff_bt->head_raw[0x13] & (1u << isl.climate)) != 0u);
+            res.dry_soil = climate_ok;
+            res.climate_mismatch = !climate_ok;
+            best_verdict = sim::Reject::TerrainRefused;
+        }
+    }
     if (!forest_tree_blocked && best_verdict != sim::Reject::None &&
         best_verdict != sim::Reject::CannotAfford && eff_type != type) {
         eff_type = type;
@@ -3010,17 +3039,17 @@ GameSessionDriver::BuildPreviewResult GameSessionDriver::evaluate_build_preview(
             const bool is_forester = (field_type && field_type->v == 104u);
             if (is_forester) {
                 for (const std::uint32_t base_id : {104u, 201u, 404u}) {
-                    const auto* rbt = w.types().find(sim::TypeId{base_id + 1u});
-                    if (rbt != nullptr && rbt->head_raw.size() > 0x13u && isl.climate < 8u &&
-                        (rbt->head_raw[0x13] & (1u << isl.climate)) != 0u) {
-                        ripe_fbt = rbt;
+                    const auto* gbt = w.types().find(sim::TypeId{base_id});
+                    if (gbt != nullptr && gbt->head_raw.size() > 0x13u && isl.climate < 8u &&
+                        (gbt->head_raw[0x13] & (1u << isl.climate)) != 0u) {
+                        ripe_fbt = gbt;
                         break;
                     }
                 }
             } else if (field_type) {
-                ripe_fbt = w.types().find(sim::TypeId{field_type->v + 1u});
+                ripe_fbt = w.types().find(*field_type);
                 if (ripe_fbt == nullptr) {
-                    ripe_fbt = w.types().find(*field_type);
+                    ripe_fbt = w.types().find(sim::TypeId{field_type->v + 1u});
                 }
             }
             const bool is_grass_pasture =
@@ -3545,18 +3574,41 @@ GameSessionDriver::FieldRectPreviewResult GameSessionDriver::evaluate_field_rect
             out.rejected_cells.push_back({t, r});
             continue;
         }
-        // The commit plants no crop/tree on a dry or unsuitable tile (sim apply place,
-        // ; OQ-733): neither shown nor charged here so the ghost matches commit.
-        if (const auto* ripe = w.types().find(sim::TypeId{pw.type.v + 1u});
-            ripe != nullptr && sim::site::crop_dry(*isl, w.types(), t.x, t.y, *ripe)) {
-            if (out.first_refusal == sim::Reject::None) {
-                out.first_refusal = sim::Reject::TerrainRefused;
+        // Reject steep riverbank slopes dipping into river channels (corners < 32 or >16 slope).
+        if (const auto vg = sim::VertexGrid::of(*isl); vg.ok()) {
+            const auto v00 = vg.at(t.x, t.y);
+            const auto v10 = vg.at(t.x + 1, t.y);
+            const auto v01 = vg.at(t.x, t.y + 1);
+            const auto v11 = vg.at(t.x + 1, t.y + 1);
+            if (v00 && v10 && v01 && v11) {
+                const unsigned lo = std::min({*v00, *v10, *v01, *v11});
+                const unsigned hi = std::max({*v00, *v10, *v01, *v11});
+                if (lo < 32u || (hi - lo) > 16u) {
+                    if (out.first_refusal == sim::Reject::None) {
+                        out.first_refusal = sim::Reject::TerrainRefused;
+                    }
+                    out.rejected_cells.push_back({t, sim::Reject::TerrainRefused, false, false});
+                    continue;
+                }
             }
-            out.rejected_cells.push_back({t, sim::Reject::TerrainRefused});
-            continue;
         }
         const auto* eff_bt = w.types().find(pw.type);
         const auto* cost_bt = eff_bt != nullptr ? eff_bt : bt;
+        // Pass the growing type `cost_bt` (not `*ripe`) to match HE climate/fertility checks,
+        // and distinguish dry/barren soil & climate mismatch from geometric TerrainRefused.
+        if (cost_bt != nullptr && sim::site::crop_dry(*isl, w.types(), t.x, t.y, *cost_bt)) {
+            const bool climate_ok =
+                cost_bt->head_raw.size() <= 0x13u || cost_bt->head_raw[0x13] == 0u ||
+                (isl->climate < 8u && (cost_bt->head_raw[0x13] & (1u << isl->climate)) != 0u);
+            if (out.first_refusal == sim::Reject::None) {
+                out.first_refusal = sim::Reject::TerrainRefused;
+                out.first_refusal_dry_soil = climate_ok;
+                out.first_refusal_climate = !climate_ok;
+            }
+            out.rejected_cells.push_back(
+                {t, sim::Reject::TerrainRefused, climate_ok, !climate_ok});
+            continue;
+        }
         if (!free_build) {
             bool can_afford = (rem_gold >= static_cast<std::int64_t>(cost_bt->cost_gold));
             if (can_afford) {
@@ -4167,6 +4219,21 @@ GameSessionDriver::plan_auto_plant_fields(sim::BuildingId building_id) const {
             ++plan.occupied;
             continue;
         }
+        // Keep auto-planted trees/crops off steep riverbanks dipping below sea level or >16 slope.
+        if (const auto vg = sim::VertexGrid::of(*isl); vg.ok()) {
+            const auto v00 = vg.at(t.x, t.y);
+            const auto v10 = vg.at(t.x + 1, t.y);
+            const auto v01 = vg.at(t.x, t.y + 1);
+            const auto v11 = vg.at(t.x + 1, t.y + 1);
+            if (v00 && v10 && v01 && v11) {
+                const unsigned lo = std::min({*v00, *v10, *v01, *v11});
+                const unsigned hi = std::max({*v00, *v10, *v01, *v11});
+                if (lo < 32u || (hi - lo) > 16u) {
+                    ++plan.occupied;
+                    continue;
+                }
+            }
+        }
         // Skip tiles the crop test calls dry or climate-incompatible: planting there pays for a
         // dead field (or no tree). Pass the growing type `cost_bt` (not `*ripe`) to match HE
         // 6 climate checks.
@@ -4204,31 +4271,31 @@ GameSessionDriver::plan_auto_plant_fields(sim::BuildingId building_id) const {
     }
 
     if (plan.placements.empty()) {
+        const bool climate_ok =
+            plan.preserved_same_or_tree > 0u || fbt == nullptr || fbt->head_raw.size() <= 0x13u ||
+            fbt->head_raw[0x13] == 0u ||
+            (isl->climate < 8u && (fbt->head_raw[0x13] & (1u << isl->climate)) != 0u);
         if (plan.pending_command) {
             plan.summary_reason = de ? "Pflanzauftrag ist bereits in Bearbeitung"
                                      : "Planting order is already pending";
         } else if (plan.insufficient_funds > 0u) {
             plan.summary_reason = de ? "Nicht genug Gold oder Baumaterial f\xC3\xBCr neue Felder"
                                      : "Not enough gold or materials to plant fields";
-        } else if (plan.dry_or_incompatible > 0u &&
-                   plan.dry_or_incompatible >= plan.preserved_same_or_tree &&
-                   plan.dry_or_incompatible >= plan.occupied) {
-            plan.summary_reason = de ? "Boden zu trocken oder Klima ungeeignet im Arbeitsbereich"
-                                     : "Soil too dry or incompatible climate in working radius";
-        } else if (plan.preserved_same_or_tree > 0u &&
-                   plan.preserved_same_or_tree >= plan.occupied &&
-                   plan.preserved_same_or_tree >= plan.outside_ownership) {
+        } else if (!climate_ok && plan.dry_or_incompatible > 0u) {
+            plan.summary_reason = de ? "Klima auf dieser Insel f\xC3\xBCr diese Pflanze ungeeignet"
+                                     : "Incompatible island climate for this crop";
+        } else if (plan.preserved_same_or_tree > 0u) {
             plan.summary_reason =
                 plan.is_forester
-                    ? (de ? "Arbeitsbereich bereits mit B\xC3\xA4umen bepflanzt"
-                          : "Working radius is already planted with trees")
-                    : (de ? "Arbeitsbereich bereits mit Feldern bepflanzt"
-                          : "Working radius is already planted with fields");
+                    ? (de ? "Alle fruchtbaren Fl\xC3\xA4""chen bereits bewaldet"
+                          : "All fertile tiles in radius are already forested")
+                    : (de ? "Alle fruchtbaren Fl\xC3\xA4""chen bereits bepflanzt"
+                          : "All fertile tiles in radius are already planted");
             if (plan.dry_or_incompatible > 0u || plan.preserved_pasture > 0u) {
                 std::string detail;
                 if (plan.dry_or_incompatible > 0u) {
                     detail += std::to_string(plan.dry_or_incompatible) +
-                              (de ? " trocken" : " dry");
+                              (de ? " karg/trocken" : " barren/dry");
                 }
                 if (plan.preserved_pasture > 0u) {
                     if (!detail.empty()) detail += ", ";
@@ -4237,6 +4304,10 @@ GameSessionDriver::plan_auto_plant_fields(sim::BuildingId building_id) const {
                 }
                 plan.summary_reason += " (" + detail + ")";
             }
+        } else if (plan.dry_or_incompatible > 0u &&
+                   plan.dry_or_incompatible >= plan.occupied) {
+            plan.summary_reason = de ? "Verbleibende Fl\xC3\xA4""chen zu trocken/karg (Brunnen bauen)"
+                                     : "Remaining open tiles are barren/too dry (try a Well nearby)";
         } else if (plan.preserved_other_crop > 0u || plan.preserved_pasture > 0u) {
             plan.summary_reason = de ? "Freie Fl\xC3\xA4""chen durch Nachbarfelder oder Weide belegt"
                                      : "Open tiles reserved by nearby crops or active pasture";
@@ -4897,7 +4968,7 @@ void GameSessionDriver::refresh_territory_cache() const {
             changed = !(land_same && p.index == ti.index && p.x0 == ti.x0 && p.y0 == ti.y0 &&
                         p.w == ti.w && p.h == ti.h && p.cities == ti.cities &&
                         p.climate == ti.climate && p.discovered_by == ti.discovered_by &&
-                        p.terrain_digest == ti.terrain_digest);
+                        p.crops == ti.crops && p.terrain_digest == ti.terrain_digest);
         }
         next.islands.push_back(std::move(ti));
     }
@@ -6689,6 +6760,7 @@ ui::GameHudView GameSessionDriver::build_game_hud_view(
                         auto_plant_cache_.plan = plan_auto_plant_fields(b->id);
                     }
                     const AutoPlantPlan& ap = auto_plant_cache_.plan;
+                    bi.auto_plant_is_forester = ap.is_forester;
                     bi.auto_plant_count = static_cast<std::uint32_t>(ap.placements.size());
                     bi.auto_plant_cost_gold = ap.total_gold;
                     bi.auto_plant_tooltip = ap.tooltip;
@@ -7076,12 +7148,27 @@ ui::GameHudView GameSessionDriver::build_game_hud_view(
                 bi.has_production = true;
                 bi.can_toggle_pause = true;
                 bi.production_paused = !ws->switched_on;
-                const bool running = ws->switched_on && !ws->suspended;
+                const bool running = ws->switched_on && !ws->suspended && !ws->blocked;
                 const std::uint32_t act = ws->activity.empty() ? 0u : ws->activity[0];
                 bi.efficiency_pct =
                     (bt != nullptr && bt->has_prod)
                         ? sim::production_efficiency_pct(bt->prod, act, running, 0u)
                         : 0;
+                std::string ws_full_badge = "Storage Full";
+                if (ws->blocked && ws->status.code == sim::Status::StorageFull && bt != nullptr &&
+                    building_city != nullptr) {
+                    if (const sim::Island* b_isl = w.island_at(b->x, b->y); b_isl != nullptr) {
+                        bool has_mkt = false;
+                        const auto reach =
+                            build_city_cart_road_reach(*b_isl, *building_city, w.types(), has_mkt);
+                        if (!(has_mkt && building_connected_to_road(*b_isl, reach, *b, *bt))) {
+                            ws_full_badge =
+                                building_door_has_any_road(*b_isl, w.types(), *b, *bt)
+                                    ? "Outside Market Range"
+                                    : "No Road at Entrance";
+                        }
+                    }
+                }
                 bi.status_badge = !ws->switched_on
                                       ? "Paused"
                                       : (ws->suspended
@@ -7089,7 +7176,7 @@ ui::GameHudView GameSessionDriver::build_game_hud_view(
                                              : (ws->blocked && ws->status.code == sim::Status::MissingInput
                                                     ? "Missing Input"
                                                     : (ws->blocked && ws->status.code == sim::Status::StorageFull
-                                                           ? "Storage Full"
+                                                           ? ws_full_badge
                                                            : "Active")));
                 if (bt != nullptr && !bt->output_goods.empty()) {
                     bi.toggle_goods = bt->output_goods[0];
@@ -7317,7 +7404,11 @@ ui::GameHudView GameSessionDriver::build_game_hud_view(
                                building_city->stock.stock[g] >= building_city->stock.capacity;
                     };
                     if (!door_has_road && !tavern_in_range) {
-                        sf_full_badge = "No Road at Entrance";
+                        sf_full_badge =
+                            (b_isl != nullptr &&
+                             building_door_has_any_road(*b_isl, w.types(), *b, *bt))
+                                ? "Outside Market Range"
+                                : "No Road at Entrance";
                     } else if ((line0_full && wh_full_for(0u) && (!line1_full || wh_full_for(1u))) ||
                                (line1_full && wh_full_for(1u) && !line0_full)) {
                         sf_full_badge = "Warehouse Full";

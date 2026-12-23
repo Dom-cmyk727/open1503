@@ -738,11 +738,17 @@ void draw_ship_panel(assets::Rgba& canvas, int dx, UiTexCache& cache, const ui::
         if (lay.max_u <= 4u) {
             // Extra breathing room when ship has <=4 crew slots: show location/trade status cleanly
             const int info_y = lay.unit_y0 + 58;
+            const bool de = ui::is_german();
             const std::string loc =
                 sh.nearby_kontor.has_value()
-                    ? ((ui::is_german() ? "Bei " : "At ") +
+                    ? ((de ? "Bei " : "At ") +
                        (sh.nearby_city_name.empty() ? std::string("Kontor") : sh.nearby_city_name))
-                    : trs(sh.has_order ? "Sailing" : "Anchored at sea");
+                    : (sh.has_order
+                           ? std::string(trs("Sailing"))
+                           : ((sh.can_found || sh.nearby_island.has_value())
+                                  ? std::string(de ? "Vor K\xC3\xBCste verankert"
+                                                   : "Anchored off coast")
+                                  : std::string(trs("Anchored at sea"))));
             draw_ui_text_rgba(
                 canvas, cache,
                 sh.has_freight_route
@@ -752,11 +758,17 @@ void draw_ship_panel(assets::Rgba& canvas, int dx, UiTexCache& cache, const ui::
                     : loc,
                 806 + dx, info_y, true, 206, sh.nearby_kontor.has_value() ? kGreen : kMuted);
             if (lay.max_u > 0u) {
+                const char* unit_hint =
+                    sh.crew_units.empty()
+                        ? (de ? " [G] An Bord" : " [G] Board")
+                        : (sh.crew_units.size() >= lay.max_u
+                               ? (de ? " [G] An Land" : " [G] Land")
+                               : (de ? " [G] Bord/Land" : " [G] Board/Land"));
                 draw_ui_text_in_rect_rgba(
                     canvas, cache,
-                    (ui::is_german() ? "Truppen: " : "Units: ") +
+                    (de ? "Truppen: " : "Units: ") +
                         std::to_string(sh.crew_units.size()) + "/" + std::to_string(lay.max_u) +
-                        (ui::is_german() ? " [G] Land" : " [G] Board"),
+                        unit_hint,
                     806 + dx, info_y + 20, 206, 20, kGold);
             }
         }
@@ -1570,8 +1582,9 @@ void draw_building_panel(assets::Rgba& canvas, int dx, int ui_h, UiTexCache& cac
         draw_panel_bottom_separator(canvas, dx, ui_h);
         return;
     }
-    // Authentic ADDON_FELDERBAUEN (1578) auto-plant fields / forest button right of preview box
-    // Placed at x=970 (7px right margin clear of window edge) with hover/pressed/disabled/pending cues.
+    // Authentic ADDON_FELDERBAUEN (1578) auto-plant fields / forest button right of preview box.
+    // Use alpha-masked sprite dimming (!enabled) so the button never draws an opaque dark box
+    // over the stone sidebar background.
     if (bi.is_own && bi.can_auto_plant_fields) {
         const int sx = 970 + dx;
         const int sy = 444;
@@ -1579,9 +1592,18 @@ void draw_building_panel(assets::Rgba& canvas, int dx, int ui_h, UiTexCache& cac
         const int sh = 79;
         const bool enabled = (bi.auto_plant_count > 0u) && !bi.auto_plant_pending;
         const int press_dy = (sel_state.sheaf_pressed && enabled) ? 1 : 0;
-        blit_tex(canvas, cache, kFenster, kTexAutoPlantFields, sx, sy + press_dy);
-        if (!enabled) {
-            fill_rect_rgba(canvas, sx, sy, sw, sh, 16, 12, 10, bi.auto_plant_pending ? 88 : 132);
+        if (bi.auto_plant_is_forester) {
+            blit_tex_scaled(canvas, cache, kFenster, kTexSlotEmpty, sx + 1, sy + press_dy + 17, 45,
+                            45, !enabled);
+            if (const auto wood_tid = goods_icon_tex_id(42u)) {
+                blit_tex_scaled(canvas, cache, kFenster, *wood_tid, sx + 7, sy + press_dy + 23, 33,
+                                33, !enabled);
+            }
+            blit_tex_scaled(canvas, cache, kFenster, kTexWarenRahmen, sx + 1, sy + press_dy + 17,
+                            45, 45, !enabled);
+        } else {
+            blit_tex_scaled(canvas, cache, kFenster, kTexAutoPlantFields, sx, sy + press_dy, sw, sh,
+                            !enabled);
         }
         if (bi.auto_plant_pending) {
             fill_rect_rgba(canvas, sx, sy, sw, 2, 232, 178, 64, 240);

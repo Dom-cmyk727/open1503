@@ -69,7 +69,7 @@ const char* island_size_name(sim::GenIslandSize s) {
     case sim::GenIslandSize::Large:
         return "Large";
     case sim::GenIslandSize::Huge:
-        return "Huge (Mega)";
+        return "Huge";
     }
     return "Medium";
 }
@@ -1217,11 +1217,12 @@ void render_ingame_menu(UiCanvas& c, UiState& st, const GameHudView& game, const
                         const UiInput& in, UiRenderResult& out) {
     const int W = c.width();
     const int H = c.height();
-    c.fill_rect(Rect{0, 0, W, H}, theme::kBackdrop);
-
     const int mw = std::min(W - 40, 840);
     const int mh = std::min(H - 40, 560);
     const Rect p = draggable_panel(c, st, in, {(W - mw) / 2, (H - mh) / 2, mw, mh});
+    // Use a tight drop shadow around the modal rather than a full-screen 3.69M-pixel CPU fill so
+    // opening the In-Game Menu doesn't force full-framebuffer copy/hash/upload every frame.
+    c.fill_rect(Rect{p.x - 10, p.y - 8, p.w + 20, p.h + 18}, Color{10, 8, 6, 155});
     const bool in_game = (st.screen == AppScreen::InGame);
     c.draw_parchment_panel(p, in_game ? "OPEN 1503  -  IN-GAME MENU" : "OPEN 1503  -  SETTINGS");
 

@@ -611,3 +611,82 @@ TEST_CASE(
     REQUIRE(hidden_upgrade.size() == 1);
     CHECK(scene->island_lists(0).other[hidden_upgrade[0]].first.anlage == kRock);
 }
+
+TEST_CASE("playtest_fixes: trees_only 2-tile halo hides mature, sapling & withered trees while preserving grass, crops, rocks & buildings") {
+    constexpr std::uint16_t kSapling = 104;
+    constexpr std::uint16_t kMature = 105;
+    constexpr std::uint16_t kWithered = 107; // ROHSTDUERR -> base id-2 = 105 (BAUM)
+    constexpr std::uint16_t kGrass = 101;
+    constexpr std::uint16_t kCrop = 713;
+    constexpr std::uint16_t kRock = 150;
+
+    auto add_str_rec = [](anno::formats::figuren::Entry& e, std::string_view tag,
+                          std::string_view val,
+                          std::vector<std::vector<std::uint8_t>>& storage) {
+        storage.emplace_back(val.begin(), val.end());
+        anno::formats::chunk::Chunk rec;
+        for (std::size_t i = 0; i < tag.size() && i < rec.name_field.size(); ++i) {
+            rec.name_field[i] = static_cast<std::uint8_t>(tag[i]);
+        }
+        rec.payload = storage.back();
+        e.records.push_back(rec);
+    };
+
+    auto backing = std::make_shared<std::vector<std::vector<std::uint8_t>>>();
+    std::vector<std::vector<std::uint8_t>> str_backing;
+    str_backing.reserve(24);
+    std::vector<std::uint8_t> h_sap, h_mat, h_with, h_grass, h_crop, h_rock;
+    anno::formats::anlagen::AnlagenFile anlagen;
+    anlagen.entries.push_back(make_anlagen_entry(kSapling, h_sap, 1, 1, 0x0029));
+    add_str_rec(anlagen.entries.back(), "PRODTYPE", "ROHSTWACHS", str_backing);
+    anlagen.entries.push_back(make_anlagen_entry(kMature, h_mat, 1, 1, 0x0029));
+    add_str_rec(anlagen.entries.back(), "PRODTYPE", "ROHSTOFF", str_backing);
+    add_str_rec(anlagen.entries.back(), "WARE", "BAUM", str_backing);
+    anlagen.entries.push_back(make_anlagen_entry(kWithered, h_with, 1, 1, 0x0029));
+    add_str_rec(anlagen.entries.back(), "PRODTYPE", "ROHSTDUERR", str_backing);
+    anlagen.entries.push_back(make_anlagen_entry(kGrass, h_grass, 1, 1, 0x0029));
+    add_str_rec(anlagen.entries.back(), "PRODTYPE", "ROHSTOFF", str_backing);
+    add_str_rec(anlagen.entries.back(), "WARE", "GRAS", str_backing);
+    anlagen.entries.push_back(make_anlagen_entry(kCrop, h_crop, 1, 1, 0x0029));
+    add_str_rec(anlagen.entries.back(), "PRODTYPE", "ROHSTOFF", str_backing);
+    add_str_rec(anlagen.entries.back(), "WARE", "GETREIDE", str_backing);
+    anlagen.entries.push_back(make_anlagen_entry(kRock, h_rock, 1, 1, 0x8018));
+
+    backing->push_back(std::vector<std::uint8_t>(64, 0));
+    backing->push_back(make_gelaende_payload(
+        0, 0, 20, 20,
+        {{kSapling, 4, 4},
+         {kMature, 6, 5},
+         {kWithered, 5, 7},
+         {kGrass, 5, 4},
+         {kCrop, 6, 6},
+         {kRock, 4, 6},
+         {kMature, 11, 11}}));
+    anno::formats::insel::Island island;
+    island.head = (*backing)[0];
+    island.number = 1;
+    island.x = 1000;
+    island.y = 400;
+    island.width = 20;
+    island.height = 20;
+    anno::formats::chunk::Chunk gel;
+    gel.name_field = {'G', 'E', 'L', 'A', 'E', 'N', 'D', 'E', 0, 0, 0, 0};
+    gel.payload = (*backing)[1];
+    island.records.push_back(gel);
+
+    auto scene = anno::render::Scene::create(
+        "tree-halo", {island}, anno::assets::island::GroundTextures{}, std::move(anlagen),
+        anno::render::kHeightLift, backing);
+    REQUIRE(scene->island_lists(0).other.size() == 7);
+
+    // 2-tile Chebyshev halo around a 1x1 hovered tile at (5, 5) -> [3, 8) x [3, 8), trees_only=true.
+    app::Cover halo{3, 3, 8, 8, false, /*trees_only=*/true, false, false};
+    const auto hidden = app::collect_suppressed_object_indices(*scene, 0, {&halo, 1});
+    REQUIRE(hidden.size() == 3);
+    std::vector<std::uint16_t> ids;
+    for (std::size_t idx : hidden) {
+        ids.push_back(scene->island_lists(0).other[idx].first.anlage);
+    }
+    std::sort(ids.begin(), ids.end());
+    CHECK(ids == std::vector<std::uint16_t>{kSapling, kMature, kWithered});
+}

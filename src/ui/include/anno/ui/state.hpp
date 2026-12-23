@@ -275,6 +275,7 @@ struct BuildingHudInfo {
     bool has_production = false;
     bool is_market_stand = false;
     bool can_auto_plant_fields = false;
+    bool auto_plant_is_forester = false;
     std::uint32_t auto_plant_count = 0;
     std::int64_t auto_plant_cost_gold = 0;
     std::string auto_plant_tooltip;

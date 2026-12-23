@@ -1912,9 +1912,6 @@ bool try_plant_farm_crops(const CityCensus& cc, const TickContext& tc, const Ser
         BuildCmd bc;
         bc.city = cc.ref;
         std::int64_t spend = 0;
-        // The crop test on the ripe id + 1: a dry tile would only yield a dead field (or no
-        // tree), so the AI leaves it, as CompLogic does.
-        const BuildingType* ripe = tc.types.find(TypeId{crop_tid + 1u});
         const auto limit = plot ? std::min(kPlantBatch, target_crops - have_crops) : kPlantBatch;
         for (std::int32_t r = 2; r <= rad && bc.placements.size() < limit; ++r) {
             for (std::int32_t dy = -r; dy <= r && bc.placements.size() < limit; ++dy) {
@@ -1970,8 +1967,22 @@ bool try_plant_farm_crops(const CityCensus& cc, const TickContext& tc, const Ser
                         pl.money < spend + static_cast<std::int64_t>(cbt->cost_gold) + 200) {
                         break;
                     }
-                    if (ripe != nullptr && site::crop_dry(*cc.island, tc.types, wx, wy, *ripe)) {
+                    if (cbt != nullptr && site::crop_dry(*cc.island, tc.types, wx, wy, *cbt)) {
                         continue;
+                    }
+                    // Keep AI saplings/crops off steep riverbanks dipping into river channels.
+                    if (const auto vg = VertexGrid::of(*cc.island); vg.ok()) {
+                        const auto a = vg.at(wx, wy);
+                        const auto b = vg.at(wx + 1, wy);
+                        const auto c = vg.at(wx, wy + 1);
+                        const auto d = vg.at(wx + 1, wy + 1);
+                        if (a && b && c && d) {
+                            const std::uint8_t lo = std::min({*a, *b, *c, *d});
+                            const std::uint8_t hi = std::max({*a, *b, *c, *d});
+                            if (lo < 32u || static_cast<unsigned>(hi - lo) > 16u) {
+                                continue;
+                            }
+                        }
                     }
                     if (site_valid_for_build(*cc.island, *cc.city, tc, *cbt, wx, wy, 0)) {
                         bc.placements.push_back(PlacementWire{TypeId{crop_tid}, wx, wy, 0});

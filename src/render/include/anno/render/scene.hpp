@@ -214,6 +214,8 @@ struct UnitSprite {
     std::uint64_t figure_id = 0;
     /// Ambient creatures, particles and attachments must not count as independent bodies.
     bool decorative = false;
+    /// Underwater marine wildlife (whales/orcas/dolphins/fish): shaded beneath the water surface.
+    bool submerged_marine = false;
 
     /// Scene screen point of the frame anchor at `group`.
     [[nodiscard]] std::pair<int, int> anchor(std::size_t group, Lift lift) const;

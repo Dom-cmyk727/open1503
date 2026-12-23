@@ -372,6 +372,21 @@ std::vector<std::size_t> collect_suppressed_object_indices(const render::Scene& 
                 }
                 return false;
             }
+            if (*pt == "ROHSTDUERR") {
+                if (const auto w = e->record_str("WARE"); w && !w->empty()) {
+                    return *w == "BAUM";
+                }
+                for (std::uint32_t back : {2u, 3u}) {
+                    if (anlage_id >= back) {
+                        if (const auto* base = scene.anlagen.entry(anlage_id - back)) {
+                            if (const auto w = base->record_str("WARE"); w && *w == "BAUM") {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                return false;
+            }
         }
         return false;
     };

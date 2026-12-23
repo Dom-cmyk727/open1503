@@ -110,6 +110,11 @@ create_endless_world(const fs::path& game_dir, const sim::EndlessGenParams& para
     if (auto err = sim::place_island_links(gen.value().loaded, res.value(), views, *reg.types, cfg)) {
         return *err;
     }
+    // Clear editor-authored DISCOVER bits carried inside shipped .scp templates so Endless worlds
+    // never pre-discover arbitrary islands before the player's ships or scouts visit them.
+    for (auto& isl : gen.value().loaded.spec.islands) {
+        isl.players_present.clear();
+    }
     if (params.resources == sim::GenResources::Plenty) {
         for (auto& isl : gen.value().loaded.spec.islands) {
             if (isl.climate < cfg.links.raw_climate_mask.size()) {

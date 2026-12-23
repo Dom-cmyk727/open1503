@@ -274,6 +274,10 @@ void blit_draped_road(Canvas& into, const Rgba& image, const formats::figuren::F
             int ly0 = y - oy;
             std::uint32_t frac = 0U;
             if (th_px != kNoTerrain) {
+                const std::int32_t raw_dh = std::int32_t{th_px} - h_ref64;
+                if (raw_dh < -2304 || raw_dh > 2304) {
+                    continue;
+                }
                 const auto [dy0, f4] = drape_shift_q14(th_px, h_ref64, lq8);
                 ly0 += dy0;
                 frac = f4;

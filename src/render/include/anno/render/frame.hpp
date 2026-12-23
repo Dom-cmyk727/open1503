@@ -458,6 +458,7 @@ struct RangeOverlaySpec {
         std::int32_t vx = 0;
         std::int32_t vy = 0;
         bool connected = false;
+        bool has_road = false;
     };
     std::vector<DoorHintTile> door_tiles;
 

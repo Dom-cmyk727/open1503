@@ -4194,7 +4194,8 @@ struct GpuFrame::Impl {
             // waterline clip/foam (bit 17); synthetic UI/wake/VFX overlays skip keel scanning.
             const bool is_synthetic_overlay =
                 u->frames[base]->id.known && u->frames[base]->id.figure >= 0xFFF0u;
-            const bool ship_water = !u->z && !u->decorative && !is_synthetic_overlay;
+            const bool ship_water =
+                !u->z && !u->decorative && !u->submerged_marine && !is_synthetic_overlay;
             // Selection rings (0xFFFE) and wake foams (0xFFFC) sit flat on the ground/water plane.
             const bool is_flat_deco =
                 u->frames[base]->id.known &&
@@ -4203,6 +4204,7 @@ struct GpuFrame::Impl {
                 std::clamp<int>(u->frames[base]->frame.anchor_y, 0, (1 << 14) - 1));
             const std::uint32_t frame_flags =
                 (ship_water ? (1U << 17) : 0U) |
+                (u->submerged_marine ? 0x8000U : 0U) |
                 (fig_depth ? ((1U << 2) | 64U | (fig_h << 8) | (is_flat_deco ? 16U : 0U)) : 0U) |
                 ((ship_water || fig_depth) ? (anchor_y << 18) : 0U);
             add(*u, *u->frames[base], at, frame_flags, fig_h64);
@@ -6002,7 +6004,7 @@ GpuStats GpuFrame::render(FrameRenderer& frames, const Scene& scene, Rect view, 
             if (i < door_n) {
                 ru.i32(ro.door_tiles[i].vx);
                 ru.i32(ro.door_tiles[i].vy);
-                ru.i32(ro.door_tiles[i].connected ? 1 : 0);
+                ru.i32(ro.door_tiles[i].connected ? 1 : (ro.door_tiles[i].has_road ? 2 : 0));
                 ru.i32(0);
             } else {
                 ru.i32(0);

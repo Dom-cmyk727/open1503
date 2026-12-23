@@ -3245,12 +3245,16 @@ void enhanced_ai_pass(void* ctx, const TickContext& tc, const SerialWorld& sw,
             }
         }
     }
-    // 2. Moving/sailing ships discover islands within radius 14 tiles (
-    //    flags=5, radius=14: reveals crop fertilities & cities, never unprospected mountain ores).
+    // 2. Ships and disembarked Scouts discover islands within radius 14 tiles
+    //    (reveals crop fertilities & cities, never unprospected mountain ores).
     if ((tc.tick % 500u) == 0u) {
         for (const auto& fslot : sw.figures().list.slots) {
-            if (!fslot || !fslot->nav.has_value() || fslot->parent.valid() ||
-                fslot->expiry_stamp.has_value()) {
+            if (!fslot || fslot->parent.valid() || fslot->expiry_stamp.has_value()) {
+                continue;
+            }
+            const bool is_discoverer =
+                fslot->nav.has_value() || fslot->kind == 717u || fslot->job == kJobScoutPatrol;
+            if (!is_discoverer) {
                 continue;
             }
             const std::int32_t sx = tile_of_q8(fslot->pos.x);
@@ -5659,6 +5663,22 @@ struct EnhancedCommands {
                 std::vector<TileXY> landing_tiles;
                 landing_tiles.push_back(*land_spot);
                 if (const Island* lisl = w.island_at(land_spot->x, land_spot->y); lisl != nullptr) {
+                    if (lisl->index.v < w.islands_.size() && w.islands_[lisl->index.v].has_value()) {
+                        Island& mut_isl = *w.islands_[lisl->index.v];
+                        auto pit = std::lower_bound(mut_isl.players_present.begin(),
+                                                    mut_isl.players_present.end(), cmd.issuer);
+                        if (pit == mut_isl.players_present.end() || *pit != cmd.issuer) {
+                            mut_isl.players_present.insert(pit, cmd.issuer);
+                        }
+                        for (auto& c_opt : mut_isl.cities) {
+                            if (!c_opt) continue;
+                            auto cit = std::lower_bound(c_opt->player_mask.begin(),
+                                                        c_opt->player_mask.end(), cmd.issuer);
+                            if (cit == c_opt->player_mask.end() || *cit != cmd.issuer) {
+                                c_opt->player_mask.insert(cit, cmd.issuer);
+                            }
+                        }
+                    }
                     for (int rad = 1; rad <= 4 && landing_tiles.size() < embarked_soldiers.size(); ++rad) {
                         for (int dy = -rad; dy <= rad && landing_tiles.size() < embarked_soldiers.size(); ++dy) {
                             for (int dx = -rad; dx <= rad && landing_tiles.size() < embarked_soldiers.size(); ++dx) {

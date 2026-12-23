@@ -60,7 +60,8 @@ struct TerritoryIsland {
             a.land == b.land || (a.land != nullptr && b.land != nullptr && *a.land == *b.land);
         return land_same && a.index == b.index && a.x0 == b.x0 && a.y0 == b.y0 && a.w == b.w &&
                a.h == b.h && a.owner == b.owner && a.cities == b.cities && a.climate == b.climate &&
-               a.discovered_by == b.discovered_by && a.terrain_digest == b.terrain_digest;
+               a.discovered_by == b.discovered_by && a.crops == b.crops &&
+               a.terrain_digest == b.terrain_digest;
     }
 };
 

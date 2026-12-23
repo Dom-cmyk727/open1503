@@ -206,6 +206,8 @@ class GameSessionDriver {
         std::size_t affordable_count = 0;
         bool is_road = false;
         bool snapped_in_place_upgrade = false;
+        bool dry_soil = false;
+        bool climate_mismatch = false;
         std::uint8_t resolved_rotation = 0;
         std::uint32_t action_radius = 0;
         std::uint32_t footprint_w = 1;
@@ -228,12 +230,16 @@ class GameSessionDriver {
         struct RejectedCell {
             sim::TileXY tile;
             sim::Reject reason = sim::Reject::None;
+            bool dry_soil = false;
+            bool climate_mismatch = false;
         };
         FieldDragRect rect;
         std::optional<sim::CityRef> city;
         std::vector<sim::PlacementWire> valid_records;
         std::vector<RejectedCell> rejected_cells;
         sim::Reject first_refusal = sim::Reject::None;
+        bool first_refusal_dry_soil = false;
+        bool first_refusal_climate = false;
         std::uint32_t total_gold = 0;
         std::uint32_t total_tools = 0;
         std::uint32_t total_wood = 0;
@@ -429,6 +435,7 @@ class GameSessionDriver {
     /// F3: per-island building_revision and owner_writes stamps last synced into ScenePicture.
     std::vector<std::uint64_t> seen_building_rev_;
     std::vector<std::uint64_t> seen_owner_writes_;
+    std::uint64_t seen_discovery_hash_ = 0;
     std::uint64_t scene_dirty_checks_ = 0;
     struct TileScan {
         std::uint64_t seen = 0; // TileLayer::writes() at the last look

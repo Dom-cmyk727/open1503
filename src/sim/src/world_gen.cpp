@@ -37,19 +37,19 @@ std::uint8_t climate_for_y(std::uint32_t y_center, std::uint32_t edge, SplitMix&
     const std::uint32_t permille = (y_center * 1000u) / std::max(edge, 1u);
     const int jitter = static_cast<int>(rng.range(90)) - 45;
     const int pos = std::clamp(static_cast<int>(permille) + jitter, 0, 999);
-    if (pos < 130) {
+    if (pos < 160) {
         return 0; // Polar
     }
-    if (pos < 240) {
+    if (pos < 260) {
         return 1; // Tundra
     }
     if (pos < 520) {
         return 2; // Nord
     }
-    if (pos < 680) {
+    if (pos < 660) {
         return 3; // Prairie
     }
-    if (pos < 850) {
+    if (pos < 800) {
         return 4; // Jungle
     }
     return 5; // Steppe
@@ -148,7 +148,9 @@ generate_endless_world(const EndlessGenParams& params, const TypeRegistry& types
     const std::uint32_t edge = scaled_world_edge(params.player_count, params.map_size);
     SplitMix rng((static_cast<std::uint64_t>(params.seed) << 16) ^
                  (static_cast<std::uint64_t>(params.player_count) << 8) ^
-                 static_cast<std::uint64_t>(params.map_size));
+                 (static_cast<std::uint64_t>(params.map_size) << 4) ^
+                 (static_cast<std::uint64_t>(params.island_size) << 2) ^
+                 static_cast<std::uint64_t>(params.island_density));
 
     GeneratedEndlessSpec out;
     out.world_edge = edge;
@@ -176,23 +178,23 @@ generate_endless_world(const EndlessGenParams& params, const TypeRegistry& types
     sizes.reserve(target_links);
     std::uint32_t n256 = 0, n128 = 0, n80 = 0;
     if (params.island_size == GenIslandSize::Huge) {
-        n256 = std::max<std::uint32_t>(std::max<std::uint32_t>(5u, params.player_count),
-                                       (target_links * 35u) / 100u);
-        n128 = (target_links * 40u) / 100u;
-        n80 = (target_links * 15u) / 100u;
+        // Maximize 256x256 islands with zero tiny 64x64 scraps so Huge feels unmistakably larger than Large.
+        n256 = std::max<std::uint32_t>(std::max<std::uint32_t>(8u, params.player_count + 3u),
+                                       (target_links * 58u) / 100u);
+        n128 = (target_links * 36u) / 100u;
+        n80 = target_links > (n256 + n128) ? (target_links - n256 - n128) : 0u;
     } else if (params.island_size == GenIslandSize::Large) {
-        n256 = std::max<std::uint32_t>(std::max<std::uint32_t>(4u, params.player_count),
-                                       (target_links * 28u) / 100u);
-        n128 = (target_links * 38u) / 100u;
+        n256 = std::max<std::uint32_t>(3u, (target_links * 20u) / 100u);
+        n128 = (target_links * 46u) / 100u;
         n80 = (target_links * 24u) / 100u;
     } else if (params.island_size == GenIslandSize::Medium) {
-        n256 = std::max<std::uint32_t>(2, target_links / 10);
-        n128 = (target_links * 42u) / 100u;
+        n256 = std::max<std::uint32_t>(2u, target_links / 10u);
+        n128 = (target_links * 40u) / 100u;
         n80 = (target_links * 35u) / 100u;
     } else {
         n256 = 0;
-        n128 = (target_links * 28u) / 100u;
-        n80 = (target_links * 45u) / 100u;
+        n128 = (target_links * 22u) / 100u;
+        n80 = (target_links * 48u) / 100u;
     }
     for (std::uint32_t i = 0; i < n256 && sizes.size() < target_links; ++i) {
         sizes.push_back(256);
@@ -204,12 +206,12 @@ generate_endless_world(const EndlessGenParams& params, const TypeRegistry& types
         sizes.push_back(80);
     }
     while (sizes.size() < target_links) {
-        sizes.push_back(64);
+        sizes.push_back(params.island_size == GenIslandSize::Huge ? 80u : 64u);
     }
 
     // 2. Place non-overlapping 8-tile aligned islands with open sea channels between them.
-    const std::uint32_t kSeaMargin = 24;
-    const std::uint32_t kEdgeMargin = 24;
+    const std::uint32_t kSeaMargin = params.island_size == GenIslandSize::Huge ? 12u : 24u;
+    const std::uint32_t kEdgeMargin = params.island_size == GenIslandSize::Huge ? 16u : 24u;
     std::vector<IslandRect> placed;
     placed.reserve(target_links);
 
@@ -256,8 +258,8 @@ generate_endless_world(const EndlessGenParams& params, const TypeRegistry& types
     // On Large & Huge island sizes, allow 256x256 Nord starter islands; when a starter needs
     // 128/80 (e.g. Medium/Small or Prairie), consume a matching slot from `sizes` rather than
     // demoting the front 256 slots so Large/Medium never lose their 256x256 islands.
-    const bool large_or_huge =
-        params.island_size == GenIslandSize::Large || params.island_size == GenIslandSize::Huge;
+    const bool huge_islands = params.island_size == GenIslandSize::Huge;
+    const bool large_islands = params.island_size == GenIslandSize::Large;
     auto take_size_slot = [&](std::uint32_t want) -> std::uint32_t {
         if (sizes.empty()) {
             return want;
@@ -275,10 +277,10 @@ generate_endless_world(const EndlessGenParams& params, const TypeRegistry& types
         return std::min(chosen, want);
     };
     for (std::uint32_t p = 0; p < params.player_count && !sizes.empty(); ++p) {
+        const bool big_starter = huge_islands || (large_islands && (p % 2u == 0u));
         const std::uint8_t starter_climate =
-            large_or_huge ? std::uint8_t{2}
-                          : static_cast<std::uint8_t>((p % 2 == 0) ? 2 : 3);
-        const std::uint32_t want_sz = large_or_huge ? 256u : 128u;
+            big_starter ? std::uint8_t{2} : static_cast<std::uint8_t>((p % 2u == 0u) ? 2 : 3);
+        const std::uint32_t want_sz = big_starter ? 256u : 128u;
         const std::uint32_t sz = take_size_slot(want_sz);
         if (!try_place(sz, starter_climate, 240, 680) &&
             !(sz == 256u && try_place(128u, starter_climate, 240, 680)) &&
@@ -286,10 +288,27 @@ generate_endless_world(const EndlessGenParams& params, const TypeRegistry& types
             (void)try_place(80u, starter_climate, 60, 920);
         }
     }
+    // Reserve dedicated Polar (north) and Steppe (south) slots so huge mid-band islands never
+    // crowd out northern/southern climate zones.
+    if (sizes.size() >= 2u) {
+        const std::uint32_t polar_sz = take_size_slot(128u);
+        if (!try_place(polar_sz, std::uint8_t{0}, 16, 180)) {
+            (void)try_place(80u, std::uint8_t{0}, 16, 200);
+        }
+        const std::uint32_t steppe_want = huge_islands ? 256u : (large_islands ? 128u : 80u);
+        const std::uint32_t steppe_sz = take_size_slot(steppe_want);
+        if (!try_place(steppe_sz, std::uint8_t{5}, 720, 984) &&
+            !(steppe_sz == 256u && try_place(128u, std::uint8_t{5}, 760, 984))) {
+            (void)try_place(80u, std::uint8_t{5}, 780, 984);
+        }
+    }
     for (const std::uint32_t sz : sizes) {
         if (!try_place(sz, std::nullopt, 20, 980)) {
-            if (sz > 80) {
-                (void)try_place(80, std::nullopt, 20, 980);
+            if (sz >= 256u && try_place(128u, std::nullopt, 20, 980)) {
+                continue;
+            }
+            if (sz > 80u) {
+                (void)try_place(80u, std::nullopt, 20, 980);
             }
         }
     }

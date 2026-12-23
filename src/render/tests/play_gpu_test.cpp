@@ -344,11 +344,36 @@ TEST_CASE("unit movement on draped hill roads and terrace ramps: sim routing and
 
     for (const auto& cref : cities) {
         const auto& isl = *driver.world()->islands()[cref.island.v];
-        if (isl.tiles.contains(hill_c.x, hill_c.y)) {
-            hill_cref = cref;
-            has_hill_site = true;
-        }
         const auto ir = isl.rect();
+        // Dynamically locate a rolling-hill cross site (non-zero terrain height variance, 0 ramps).
+        for (int y = ir.y0 + 8; y < ir.y0 + static_cast<int>(ir.h) - 8 && !has_hill_site; y += 2) {
+            for (int x = ir.x0 + 8; x < ir.x0 + static_cast<int>(ir.w) - 8 && !has_hill_site; x += 2) {
+                const auto ti = isl.tile_index(x, y);
+                if (ti == anno::sim::kNoSlot || !isl.terrain || isl.terrain->height[ti] < 52u) {
+                    continue;
+                }
+                const auto bph = driver.evaluate_build_preview(
+                    anno::sim::TypeId{2500u}, {x - 3, y}, {x + 3, y}, 0u);
+                const auto bpv = driver.evaluate_build_preview(
+                    anno::sim::TypeId{2500u}, {x, y - 3}, {x, y + 3}, 0u);
+                if (bph.verdict != anno::sim::Reject::None || bph.commit_records.size() < 7u ||
+                    bpv.verdict != anno::sim::Reject::None || bpv.commit_records.size() < 7u) {
+                    continue;
+                }
+                bool any_ramp = false;
+                for (const auto& rec : bph.records) {
+                    if (rec.type.v == 2514u || rec.type.v == 2515u) any_ramp = true;
+                }
+                for (const auto& rec : bpv.records) {
+                    if (rec.type.v == 2514u || rec.type.v == 2515u) any_ramp = true;
+                }
+                if (!any_ramp) {
+                    hill_cref = cref;
+                    hill_c = {x, y};
+                    has_hill_site = true;
+                }
+            }
+        }
         for (int y = ir.y0 + 6; y < ir.y0 + static_cast<int>(ir.h) - 10 && !has_ramp_site; ++y) {
             for (int x = ir.x0 + 6; x < ir.x0 + static_cast<int>(ir.w) - 10 && !has_ramp_site; ++x) {
                 if (has_hill_site && cref.island == hill_cref.island &&

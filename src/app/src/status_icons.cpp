@@ -181,6 +181,53 @@ bool building_connected_to_road(const sim::Island& island, const std::vector<std
     return false;
 }
 
+bool building_door_has_any_road(const sim::Island& island, const sim::TypeRegistry& types,
+                                const sim::Building& b, const sim::BuildingType& bt) {
+    auto is_road_at = [&](std::int32_t wx, std::int32_t wy) -> bool {
+        const auto ti = island.tile_index(wx, wy);
+        if (ti == sim::kNoSlot) {
+            return false;
+        }
+        const std::uint32_t oid = island.tiles.object(ti);
+        if (oid == 0u) {
+            return false;
+        }
+        const sim::BuildingType* obt = types.find(sim::TypeId{oid});
+        if (obt == nullptr) {
+            return false;
+        }
+        return obt->walk_class == 1u || (obt->flags_word & sim::kRoadFlag) != 0u ||
+               sim::is_land_road(*obt) || sim::is_road_ramp(*obt) || sim::is_road_pier(*obt) ||
+               obt->prodtype == 195u || obt->prodtype == 198u || obt->prodtype == 199u ||
+               obt->prodtype == 200u || obt->cls == sim::RuntimeClass::Market ||
+               obt->cls == sim::RuntimeClass::MarketCombi;
+    };
+    const auto doors = sim::collect_door_tiles(bt, b.x, b.y, b.rotation);
+    if (!doors.empty()) {
+        for (const sim::TileXY& dt : doors) {
+            if (is_road_at(dt.x, dt.y)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    static constexpr int kDx[5] = {0, 1, -1, 0, 0};
+    static constexpr int kDy[5] = {0, 0, 0, 1, -1};
+    const auto [fw, fh] = sim::footprint(bt, b.rotation);
+    for (std::uint32_t dy = 0; dy < fh; ++dy) {
+        for (std::uint32_t dx = 0; dx < fw; ++dx) {
+            const std::int32_t wx = b.x + static_cast<std::int32_t>(dx);
+            const std::int32_t wy = b.y + static_cast<std::int32_t>(dy);
+            for (int d = 0; d < 5; ++d) {
+                if (is_road_at(wx + kDx[d], wy + kDy[d])) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
 std::vector<std::uint8_t>
 build_city_cart_road_reach(const sim::Island& island, const sim::City& city,
                            const sim::TypeRegistry& types, bool& has_market,

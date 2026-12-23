@@ -1724,10 +1724,11 @@ std::string draw_live_screen_rgba_into(
         const bool short_res = show_cost && *have < cost;
         const assets::Rgba have_img_raw =
             render_info_text(*digit_font, have_txt, short_res ? kCostShort : kCostOkMat);
-        // Keep wide abbreviated/3-digit material stocks (e.g. "5k", "150") strictly inside their
-        // 28px column so they never overlap the neighboring Wood/Bricks/Marble icons (M-3), while
-        // preserving exact unscaled .zei pixels whenever the string fits naturally.
-        const int max_have_w = is_gold ? mw : std::max(1, mw - 1);
+        // Keep material stocks cleanly padded inside their 28px column so 1..3-digit counts
+        // ("0", "114", "140") never touch the neighboring Wood/Bricks/Marble icons.
+        const int pad_l = is_gold ? 0 : 3;
+        const int pad_r = is_gold ? 0 : 4;
+        const int max_have_w = is_gold ? mw : std::max(1, mw - pad_l - pad_r);
         const assets::Rgba have_img =
             (!is_gold && static_cast<int>(have_img_raw.width) > max_have_w)
                 ? preview_placeholder_fit(have_img_raw, static_cast<unsigned>(max_have_w),
@@ -1737,10 +1738,10 @@ std::string draw_live_screen_rgba_into(
             (have_img.height != have_img_raw.height)
                 ? (my + (mh - static_cast<int>(have_img.height)) / 2)
                 : base_y;
-        // Preserve exact original left-aligned placement when idle; right-align inside the
-        // reserved column when quoting costs so 0..6-digit numbers stay crisp and aligned.
         const int have_x =
-            dual_cost ? std::max(mx, mx + mw - static_cast<int>(have_img.width)) : mx;
+            dual_cost
+                ? std::max(mx + pad_l, mx + mw - pad_r - static_cast<int>(have_img.width))
+                : (mx + pad_l);
         blit_rgba_over(canvas, have_img, have_x, have_y);
         if (show_cost) {
             const std::string cost_txt =

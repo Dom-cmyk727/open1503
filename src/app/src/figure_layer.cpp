@@ -44,10 +44,10 @@ constexpr std::uint32_t kJobFurTrapper = 0x0Du;
 render::UnitFrame make_ring_frame(std::size_t group, std::uint32_t rgb, bool compact = false) {
     const auto [tw, th] = render::kTile[group];
     const int rx = compact ? std::max(4, static_cast<int>(tw * 3 / 10))
-                           : std::max(5, static_cast<int>(tw * 3 / 4));
+                           : std::max(5, static_cast<int>(tw * 4 / 5));
     const int ry = compact ? std::max(2, static_cast<int>(th * 3 / 10))
-                           : std::max(3, static_cast<int>(th * 3 / 4));
-    const int thick = std::max(1, static_cast<int>(tw / (compact ? 28 : 36)));
+                           : std::max(3, static_cast<int>(th * 4 / 5));
+    const int thick = std::max(1, static_cast<int>(tw / (compact ? 28 : 24)));
     const int w = 2 * rx + 3, h = 2 * ry + 3;
     auto img = std::make_shared<render::Rgba>();
     img->width = static_cast<std::uint16_t>(w);
@@ -2576,7 +2576,7 @@ void FigureLayer::append_ambient_marine_wildlife(std::vector<render::UnitSprite>
     if (view_box) {
         const double span =
             std::max((*view_box)[2] - (*view_box)[0], (*view_box)[3] - (*view_box)[1]);
-        if (span > 280.0) {
+        if (span > 900.0) {
             return;
         }
     }
@@ -2669,6 +2669,7 @@ void FigureLayer::append_ambient_marine_wildlife(std::vector<render::UnitSprite>
             sp.y = static_cast<float>(vmy);
             sp.z = std::nullopt;
             sp.depth_test = true;
+            sp.submerged_marine = true;
             out.push_back(std::move(sp));
         }
     }
@@ -2958,7 +2959,7 @@ FigureLayer::build_sprites(const std::vector<LiveFigureSnapshot>& figs,
             ring.x = x;
             ring.y = y;
             ring.z = ground_z;
-            ring.depth_test = f.is_ship;
+            ring.depth_test = false;
             ring.decorative = true;
             out.push_back(std::move(ring));
         }

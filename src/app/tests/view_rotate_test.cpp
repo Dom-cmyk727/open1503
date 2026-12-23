@@ -5371,3 +5371,135 @@ TEST_CASE("feedback 06: Shipyard aligned controls, Ship upkeep, House pop boxes,
     }
     anno::ui::set_active_language(anno::ui::UiLanguage::English);
 }
+
+TEST_CASE("playtest_fixes: Steppe discovery cache refresh, dry-soil preview, road-to-pier guard & Forester wood icon") {
+    const auto game_dir = anno::test::game_dir();
+    if (!game_dir) {
+        return;
+    }
+    anno::ui::set_active_language(anno::ui::UiLanguage::English);
+    anno::app::GameSessionDriver driver(*game_dir);
+    anno::sim::EndlessGenParams ep;
+    ep.seed = 1503;
+    ep.player_count = 4;
+    ep.human_count = 1;
+    ep.map_size = anno::sim::GenMapSize::Medium;
+    ep.island_size = anno::sim::GenIslandSize::Large;
+    ep.island_density = anno::sim::GenIslandDensity::Normal;
+    ep.enhanced_rules = true;
+    REQUIRE_MESSAGE(driver.start_endless(ep, /*with_scene=*/false).ok(), "start_endless failed");
+
+    auto* w = driver.world_mut();
+    REQUIRE(w != nullptr);
+
+    // 1. Steppe island starts undiscovered; discovering it refreshes territory_view() immediately
+    //    even without any owner_writes change (fixes Video 7 zero Steppe fertilities).
+    std::size_t steppe_idx = static_cast<std::size_t>(-1);
+    for (std::size_t i = 0; i < w->islands().size(); ++i) {
+        if (w->islands()[i] && w->islands()[i]->climate == 4u) {
+            steppe_idx = i;
+            break;
+        }
+    }
+    REQUIRE(steppe_idx != static_cast<std::size_t>(-1));
+    auto tv_has_p1 = [&](std::size_t idx) {
+        for (const auto& ti : driver.territory_view().islands) {
+            if (ti.index == idx) {
+                return std::find(ti.discovered_by.begin(), ti.discovered_by.end(), 1u) !=
+                       ti.discovered_by.end();
+            }
+        }
+        return false;
+    };
+    CHECK_FALSE(tv_has_p1(steppe_idx));
+    {
+        auto& is_mut =
+            *const_cast<std::vector<std::optional<anno::sim::Island>>&>(w->islands())[steppe_idx];
+        is_mut.players_present.push_back(anno::sim::PlayerId{1});
+    }
+    std::string notice;
+    (void)driver.pump(50u, notice);
+    (void)driver.pump(150u, notice);
+    CHECK(tv_has_p1(steppe_idx));
+    CHECK(driver.verify_territory_cache());
+
+    // 2. Dry-soil single-tile preview sets dry_soil=true, Auto-plant with barren tiles never blames
+    //    climate when a crop already grows, Forester HUD marks auto_plant_is_forester=true, and
+    //    road preview on dry coastal hillside (lo=32, mx=48) never converts to pier 2509.
+    auto& islands_mut = const_cast<std::vector<std::optional<anno::sim::Island>>&>(w->islands());
+    std::size_t first_idx = static_cast<std::size_t>(-1);
+    for (std::size_t i = 0; i < islands_mut.size(); ++i) {
+        if (islands_mut[i].has_value() && islands_mut[i]->terrain != nullptr) {
+            first_idx = i;
+            break;
+        }
+    }
+    REQUIRE(first_idx != static_cast<std::size_t>(-1));
+    anno::sim::Island& is0 = *islands_mut[first_idx];
+    const auto r = is0.rect();
+    // Create a clean flat 20x20 owned Temperate plateau patch in the island's interior.
+    const int bx = r.x0 + 8;
+    const int by = r.y0 + 8;
+    is0.climate = 2u;
+    is0.players_present = {anno::sim::PlayerId{1u}};
+    if (is0.cities.empty()) {
+        is0.cities.resize(1);
+    }
+    if (!is0.cities[0]) {
+        is0.cities[0] = anno::sim::City{};
+    }
+    is0.cities[0]->number = anno::sim::CityNo{0u};
+    is0.cities[0]->owner = anno::sim::PlayerId{1u};
+    is0.cities[0]->index.lists.resize(w->config().layout.lists.size());
+    auto* mut_terrain = const_cast<anno::sim::Terrain*>(is0.terrain.get());
+    REQUIRE(mut_terrain != nullptr);
+    for (int dy = 0; dy < 20; ++dy) {
+        for (int dx = 0; dx < 20; ++dx) {
+            const auto ti = is0.tile_index(bx + dx, by + dy);
+            REQUIRE(ti != anno::sim::kNoSlot);
+            is0.tiles.set_owner(ti, 0u);
+            is0.tiles.set_object(ti, 0u);
+            is0.tiles.set_walk_code(ti, 4u);
+            is0.tiles.set_walk_mask(ti, 0u);
+            mut_terrain->height[ti] = 48u;
+            mut_terrain->fertility[ti] = 255u;
+        }
+    }
+    // Make tile (bx+14, by+14) dry/barren (fertility = 0) and (bx+16, by+16) dry coastal slope (lo=32, mx=48).
+    mut_terrain->fertility[is0.tile_index(bx + 14, by + 14)] = 0u;
+    mut_terrain->height[is0.tile_index(bx + 16, by + 16)] = 32u;
+    anno::sim::rebuild_island_index(is0, w->config(), w->types());
+    anno::sim::sandbox_grant_resources(*w, anno::sim::PlayerId{1u}, 50000, 200u, true);
+    if (auto* pl_m = const_cast<anno::sim::Player*>(w->players().find(anno::sim::PlayerId{1u}))) {
+        pl_m->permissions.clear();
+        pl_m->free_build = false;
+    }
+
+    // Dry-soil crop preview (SmallFarm 809 growing crop -> dry_soil=true, NOT generic TerrainRefused).
+    const auto* sf_bt = w->types().find(anno::sim::TypeId{809u});
+    REQUIRE(sf_bt != nullptr);
+    const auto potato_field = driver.auto_plant_field_type(*sf_bt);
+    REQUIRE(potato_field.has_value());
+    const auto crop_prev = driver.evaluate_build_preview(
+        *potato_field, {bx + 14, by + 14}, {bx + 14, by + 14}, 0u);
+    CHECK(crop_prev.dry_soil);
+
+    // Road preview on dry hillside (lo=32, mx=48) must NOT convert to Pier 2509.
+    const auto road_prev =
+        driver.evaluate_build_preview(anno::sim::TypeId{2500u}, {bx + 16, by + 16}, {bx + 16, by + 16}, 0u);
+    for (const auto& rec : road_prev.records) {
+        CHECK(rec.type.v != 2509u);
+        CHECK(rec.type.v != 2529u);
+    }
+
+    // Forester HUD sets auto_plant_is_forester == true.
+    anno::sim::BuildCmd build_for;
+    build_for.city = anno::sim::CityRef{is0.index, anno::sim::CityNo{0u}};
+    build_for.placements.push_back(anno::sim::PlacementWire{anno::sim::TypeId{801u}, bx + 4, by + 4, 0u});
+    driver.submit_command(build_for);
+    const auto* fb = w->building_at(build_for.city, bx + 4, by + 4);
+    REQUIRE(fb != nullptr);
+    const auto hud = driver.build_game_hud_view(std::nullopt, 0, 60.0, true, true, fb->id);
+    REQUIRE(hud.selected_building.has_value());
+    CHECK(hud.selected_building->auto_plant_is_forester);
+}
