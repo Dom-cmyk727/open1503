@@ -23,6 +23,7 @@
 #include <utility>
 #include <vector>
 
+#include <anno/app/burning_building.hpp>
 #include <anno/app/dev_tool.hpp>
 #include <anno/app/opening_ui.hpp>
 #include <anno/assets/unit.hpp>
@@ -127,6 +128,11 @@ class FigureLayer {
     /// Enqueues world-space naval combat VFX events (broadside muzzle flash, smoke, parabolic
     /// cannonballs, hull impacts, water splashes, and ship-sink bursts).
     void push_combat_vfx(std::span<const sim::CombatVfxEvent> events, std::uint64_t sim_ms);
+
+    /// Takes the loop every burning building shows from its sheet, data/effects/building_fire.png.
+    /// False (and the original's fire stays) when the sheet does not have the expected size.
+    bool set_building_fire(const assets::Rgba& sheet);
+    [[nodiscard]] bool has_building_fire() const { return !building_fire_[0].empty(); }
 
     /// Interactive nonblocking mode (Option B): when true, build_sprites() never performs
     /// synchronous volume reads, animation decodes, or thread joins on the calling thread;
@@ -347,6 +353,26 @@ class FigureLayer {
     std::vector<render::UnitSprite> vfx_splashes_;
     std::vector<render::UnitSprite> vfx_fire_flames_;
     std::vector<render::UnitSprite> vfx_fire_smokes_;
+    /// The loop: full size, the same without smoke, half size, the same without smoke.
+    std::array<std::vector<render::UnitSprite>, 4> building_fire_;
+    std::vector<std::uint8_t> fire_light_; ///< per frame: how bright it burns, 1 .. kFireLights - 1
+    /// A building that burns or still bears the marks of it.
+    struct BurningBuilding {
+        sim::TypeId type;
+        std::int32_t x = 0, y = 0;
+        /// How it looks: the stage of its fire and its turn in the view.
+        using Look = std::pair<int, std::uint8_t>;
+        std::optional<Look> look;
+        BurntBuilding picture; ///< for `look`
+        Look next_look;
+        std::future<BurntBuilding> next; ///< being painted for `next_look`
+        std::uint64_t seen_ms = 0;
+    };
+    std::map<sim::BuildingId, BurningBuilding> burning_;
+    std::uint32_t burnt_pictures_ = 0; ///< the next free number for burn_building
+    void append_burning_buildings(std::vector<render::UnitSprite>& out, std::uint64_t ambient_ms,
+                                  const render::Scene* scene, const sim::World& world,
+                                  std::uint8_t cam_rot);
     struct ActiveCombatVfx {
         sim::CombatVfxEvent ev;
         std::uint64_t start_ms = 0;

@@ -189,9 +189,39 @@ std::optional<ColonyTarget> select_colony_target(const TickContext& tc, const Se
             }
             score += kAiColonySupplyScore;
         } else if (want_good == 0u) {
+            // Measure visible flat buildable land (stride 2), visible mountains (h >= 64 for
+            // Quarries/Bricks), and rivers (2701..2707) — 100% fair fog-of-war terrain inspection.
+            std::uint32_t flat_buildable_est = 0u;
+            bool has_river = false;
+            if (isl->terrain != nullptr && isl->terrain->height.size() >=
+                                               static_cast<std::size_t>(r.w) * r.h) {
+                const auto& hv = isl->terrain->height;
+                for (std::uint32_t ly = 1u; ly + 1u < r.h; ly += 2u) {
+                    for (std::uint32_t lx = 1u; lx + 1u < r.w; lx += 2u) {
+                        const std::size_t i00 = static_cast<std::size_t>(ly) * r.w + lx;
+                        const std::uint8_t h0 = hv[i00];
+                        if (h0 >= 32u && h0 <= 64u && (h0 & 15u) == 0u && hv[i00 + 1u] == h0 &&
+                            hv[i00 + r.w] == h0 && hv[i00 + r.w + 1u] == h0) {
+                            flat_buildable_est += 4u;
+                        }
+                        if (!has_river) {
+                            const std::uint32_t oid =
+                                isl->tiles.object(static_cast<Slot>(i00));
+                            if (oid >= 2701u && oid <= 2707u) {
+                                has_river = true;
+                            }
+                        }
+                    }
+                }
+            } else {
+                flat_buildable_est = (r.w * r.h) / 3u;
+            }
+            const bool has_mountain = island_has_mountain(*isl);
             if (tc.ai_improved) {
                 // Fair play (Phase A.9): pick only from islands this player has seen; while early
-                // exploration is active, hold out for a temperate or prairie capital island.
+                // exploration is active, hold out for a large temperate/prairie island with real
+                // buildable flat space and mountains (never settle a tiny mountainless islet next
+                // to huge empty temperate islands).
                 if (!std::binary_search(isl->players_present.begin(), isl->players_present.end(),
                                         pl.index)) {
                     continue;
@@ -200,14 +230,13 @@ std::optional<ColonyTarget> select_colony_target(const TickContext& tc, const Se
                     isl->climate != kAiPrairieClimate) {
                     continue;
                 }
-                // Hold out for a capital-sized island (>= 96x96 on full-size maps) during early
-                // exploration so ship-start AIs do not maroon themselves on 80x80 islets (Baron P2).
                 if (prefer_temperate && tc.settings.world_width >= 512u &&
-                    (r.w < 96u || r.h < 96u)) {
+                    (r.w < 128u || r.h < 128u || flat_buildable_est < 1800u || !has_mountain)) {
                     continue;
                 }
             }
-            // Capital island: strongly prefer temperate Nord (2) / Prairie (3), large size, ores
+            // Capital island: strongly prefer temperate Nord (2) / Prairie (3), ample flat buildable
+            // area (uncapped past 256 so Huge islands rank highest), mountains, and rivers.
             if (isl->climate == 2u) {
                 score += 1200;
             } else if (isl->climate == 3u) {
@@ -219,7 +248,17 @@ std::optional<ColonyTarget> select_colony_target(const TickContext& tc, const Se
             } else {
                 score -= 1200; // Polar / Steppe / Desert poor for capital
             }
-            score += static_cast<std::int64_t>(std::min<std::uint32_t>(r.w, 256u)) * 6;
+            score += static_cast<std::int64_t>(std::min<std::uint32_t>(r.w, 512u)) * 5;
+            score += static_cast<std::int64_t>(std::min<std::uint32_t>(flat_buildable_est, 40000u)) /
+                     10;
+            if (has_mountain) {
+                score += 900;
+            } else {
+                score -= 700;
+            }
+            if (has_river) {
+                score += 200;
+            }
             if (!tc.ai_improved) {
                 if (island_has_ore(*isl, tc.types, true)) {
                     score += 250;
@@ -259,7 +298,7 @@ std::optional<ColonyTarget> select_colony_target(const TickContext& tc, const Se
         const std::int64_t cy = r.y0 + static_cast<std::int64_t>(r.h / 2);
         const std::int64_t dist =
             std::abs(cx - (ship.pos.x >> 8)) + std::abs(cy - (ship.pos.y >> 8));
-        score -= dist * 3;
+        score -= (want_good == 0u) ? dist : (dist * 3);
 
         // Avoid racing a closer rival ship to the exact same island at game start
         if (want_good == 0u) {
@@ -1573,10 +1612,10 @@ bool run_ai_fleet_and_colonies(const TickContext& tc, const SerialWorld& sw,
         return true;
     }
 
-    // Improved mode: any genuinely idle empty non-freight ship charts unseen islands (discovers
-    // new colony sites and rival governors on Spread-start Endless maps, AI-LOG-1).
+    // Improved mode: any genuinely idle empty non-freight ship charts unseen islands right from
+    // Pioneer tier (discovers colony/mountain sites and rivals instead of parking idle at dock).
     if (tc.ai_improved && free_colony_ship != nullptr && free_ship_empty &&
-        !free_colony_ship->nav->order.has_value() && capital.tier >= 1u) {
+        !free_colony_ship->nav->order.has_value()) {
         (void)run_exploration(tc, sw, wts, pl, *free_colony_ship, cities, memory, out, trace);
     }
 

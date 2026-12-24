@@ -4,6 +4,7 @@
 #include <cmath>
 #include <fstream>
 #include <iterator>
+#include <numeric>
 
 #include <anno/app/figure_layer.hpp>
 #include <anno/app/loader.hpp>
@@ -32,9 +33,26 @@ constexpr std::uint32_t kVfxSmokeFigId = 0xFFF9u;
 constexpr std::uint32_t kVfxSplashFigId = 0xFFF8u;
 constexpr std::uint32_t kVfxFireFlameFigId = 0xFFF7u;
 constexpr std::uint32_t kVfxFireSmokeFigId = 0xFFF6u;
+constexpr std::uint32_t kBuildingFireFigId = 0xFFF5u;
+// The sheet of tools/fire_showcase/capture.py game: these numbers are the ones it is made with.
+constexpr int kFireFrames = 60;
+constexpr int kFireColumns = 10;
+constexpr int kFireCellW = 252, kFireCellH = 420; // for tiles kTile[0].w wide
+constexpr int kFireFootX = 84, kFireFootY = 392;  // the foot of the flames in a cell
+// Its sizes, by tile width: one per zoom step and one more for the small flames of the last.
+constexpr std::array<int, render::kGroups + 1> kFireTiles{84, 42, 20, 10};
+constexpr std::uint64_t kFireFrameMs = 50;
+// The damage from which on the fire has got to stage 1, 2 .. (kBurnStages).
+constexpr std::array<float, kBurnStages - 1> kStageDamage{0.04f, 0.15f, 0.30f, 0.45f, 0.60f, 0.80f};
 constexpr std::uint32_t kShipCannonballFigKind = 1539u; // EffekteKanonenkugel
 constexpr std::uint32_t kShipMuzzleFigKind = 1580u;     // EffektSchiffskanone01
 constexpr std::uint32_t kHunterArrowFigKind = 1586u;    // JAEGER (108) bow arrow projectile
+constexpr std::uint32_t kFireFlameLargeFigKind = 1596u; // EffektFeuer01 (30 frames)
+constexpr std::uint32_t kFireFlameSmallFigKind = 1598u; // EffektFeuer02 (30 frames)
+constexpr std::uint32_t kFireSmokeFigKind = 1610u;      // Effekt_Feuerrauch01 (32 frames)
+constexpr std::uint32_t kFireWaterSplashFigKind = 1613u;// Effekt_Feuerwehrwasser01 (12 frames)
+constexpr std::uint32_t kFireWaterJetFigKind = 1614u;   // Effekt_Feuerwehrwasser02 (12 frames)
+constexpr std::uint32_t kJobFirefighter = 0x20u;        // Authentic ROUTETYPE::LOESCH (FIG 145)
 constexpr std::uint32_t kJobWhalerBoat = 0x3Fu;
 constexpr std::uint32_t kJobWildlife = 0x3Eu;
 constexpr std::uint32_t kJobHunterPatrol = 0x3Du;
@@ -462,6 +480,17 @@ std::optional<FigureAction> figure_visible_action(const sim::Figure& f,
         default:
             return FigureAction::Idle;
         }
+    }
+    if (f.job == kJobFirefighter) {
+        if (f.transport.step == sim::TransportStep::Load) {
+            return FigureAction::Shoot; // Authentic FIG 145 action 0x0c pumping/dousing animation!
+        }
+        if ((f.transport.step == sim::TransportStep::ToSource ||
+             f.transport.step == sim::TransportStep::ToHome) &&
+            !f.transport.route.empty()) {
+            return FigureAction::Walk;
+        }
+        return FigureAction::Idle;
     }
     if (f.job == kJobWhalerBoat) {
         if (f.transport.step == sim::TransportStep::ToSource && !f.transport.route.empty()) {
@@ -1574,6 +1603,50 @@ FigureLayer::decode_anim(const Key& key, const assets::unit::VolumeReader& read)
             for (std::uint32_t g = 0; g < render::kGroups; ++g) {
                 sp.frames[g] = decode_group_frame(set->frame_sets, g, raw_idx, false);
             }
+            // Cross-group scale sanity guard: if a Figure asset stores an anomalous unscaled
+            // bitmap in group 1/2 (>1.35x expected ratio vs group 0), downsample it cleanly so no
+            // figure ever pops at 2x-3x giant scale at medium/far zoom.
+            if (sp.frames[0] && sp.frames[0]->image && sp.frames[0]->frame.height >= 12u) {
+                const int h0 = static_cast<int>(sp.frames[0]->frame.height);
+                for (std::uint32_t g = 1u; g < render::kGroups; ++g) {
+                    if (!sp.frames[g] || !sp.frames[g]->image) {
+                        continue;
+                    }
+                    const double ratio = static_cast<double>(render::kTile[g].h) /
+                                         static_cast<double>(render::kTile[0].h);
+                    const int hg = static_cast<int>(sp.frames[g]->frame.height);
+                    if (hg > static_cast<int>(std::lround(h0 * ratio * 1.35)) && hg > 8) {
+                        const auto& src = *sp.frames[g]->image;
+                        const double scale = (h0 * ratio) / static_cast<double>(hg);
+                        const int nw = std::max(1, static_cast<int>(std::lround(src.width * scale)));
+                        const int nh = std::max(1, static_cast<int>(std::lround(src.height * scale)));
+                        auto dst = std::make_shared<render::Rgba>();
+                        dst->width = static_cast<std::uint16_t>(nw);
+                        dst->height = static_cast<std::uint16_t>(nh);
+                        dst->pixels.assign(static_cast<std::size_t>(nw) * nh * 4u, 0u);
+                        for (int y = 0; y < nh; ++y) {
+                            const int sy = std::min(static_cast<int>(src.height) - 1,
+                                                    (y * static_cast<int>(src.height)) / nh);
+                            for (int x = 0; x < nw; ++x) {
+                                const int sx = std::min(static_cast<int>(src.width) - 1,
+                                                        (x * static_cast<int>(src.width)) / nw);
+                                const std::size_t si =
+                                    (static_cast<std::size_t>(sy) * src.width + sx) * 4u;
+                                const std::size_t di =
+                                    (static_cast<std::size_t>(y) * nw + x) * 4u;
+                                std::copy_n(&src.pixels[si], 4, &dst->pixels[di]);
+                            }
+                        }
+                        sp.frames[g]->frame.width = dst->width;
+                        sp.frames[g]->frame.height = dst->height;
+                        sp.frames[g]->frame.anchor_x = static_cast<std::int16_t>(
+                            std::lround(sp.frames[g]->frame.anchor_x * scale));
+                        sp.frames[g]->frame.anchor_y = static_cast<std::int16_t>(
+                            std::lround(sp.frames[g]->frame.anchor_y * scale));
+                        sp.frames[g]->image = std::move(dst);
+                    }
+                }
+            }
             anim.frames[slot_idx] = std::move(sp);
         }
     }
@@ -1918,6 +1991,217 @@ void FigureLayer::ensure_combat_vfx_sprites() {
     }
 }
 
+bool FigureLayer::set_building_fire(const assets::Rgba& sheet) {
+    constexpr int kRows = kFireFrames / kFireColumns;
+    const auto scaled = [](int px, int tile) { return px * tile / kFireTiles[0]; };
+    int height = 0;
+    for (const int tile : kFireTiles) {
+        height += kRows * scaled(kFireCellH, tile);
+    }
+    const std::size_t stride = std::size_t{sheet.width} * 4u;
+    if (sheet.width != kFireCellW * kFireColumns || sheet.height != height ||
+        sheet.pixels.size() != stride * sheet.height) {
+        return false;
+    }
+    for (auto& set : building_fire_) {
+        set.assign(kFireFrames, {});
+    }
+    std::array<double, kFireFrames> glare{};
+    int top = 0;
+    for (std::size_t size = 0; size < kFireTiles.size(); ++size) {
+        const int tile = kFireTiles[size];
+        const int w = scaled(kFireCellW, tile), h = scaled(kFireCellH, tile);
+        for (int i = 0; i < kFireFrames; ++i) {
+            const std::size_t row0 = static_cast<std::size_t>(top + i / kFireColumns * h);
+            const std::size_t col0 = static_cast<std::size_t>(i % kFireColumns * w);
+            const std::uint8_t* cell = sheet.pixels.data() + row0 * stride + col0 * 4u;
+            // Only the covered part of a cell takes room in the sprite atlas.
+            int x0 = w, y0 = h, x1 = 0, y1 = 0;
+            for (int y = 0; y < h; ++y) {
+                for (int x = 0; x < w; ++x) {
+                    const std::uint8_t* px = cell + static_cast<std::size_t>(y) * stride +
+                                             static_cast<std::size_t>(x) * 4u;
+                    if (px[3] != 0) {
+                        x0 = std::min(x0, x);
+                        y0 = std::min(y0, y);
+                        x1 = std::max(x1, x + 1);
+                        y1 = std::max(y1, y + 1);
+                    }
+                    if (size == 0 && px[0] > 200) {
+                        glare[static_cast<std::size_t>(i)] += px[0] * px[3];
+                    }
+                }
+            }
+            formats::figuren::Frame frame;
+            std::array<std::shared_ptr<render::Rgba>, 2> images; // with and without smoke
+            if (x0 < x1) {
+                auto img = std::make_shared<render::Rgba>();
+                img->width = static_cast<std::uint16_t>(x1 - x0);
+                img->height = static_cast<std::uint16_t>(y1 - y0);
+                for (int y = y0; y < y1; ++y) {
+                    const std::uint8_t* row = cell + static_cast<std::size_t>(y) * stride;
+                    img->pixels.insert(img->pixels.end(), row + x0 * 4, row + x1 * 4);
+                }
+                frame.width = img->width;
+                frame.height = img->height;
+                frame.anchor_x = static_cast<std::int16_t>(scaled(kFireFootX, tile) - x0);
+                frame.anchor_y = static_cast<std::int16_t>(scaled(kFireFootY, tile) - y0);
+                auto clear = std::make_shared<render::Rgba>(*img);
+                for (std::size_t p = 0; p < clear->pixels.size(); p += 4) {
+                    std::uint8_t* px = &clear->pixels[p];
+                    // Flames are orange, smoke is grey.
+                    const float orange = static_cast<float>(px[0] - px[2]) /
+                                         static_cast<float>(std::max<int>(px[0], 1));
+                    px[3] = static_cast<std::uint8_t>(
+                        static_cast<float>(px[3]) *
+                            std::clamp((orange - 0.12f) / 0.33f, 0.0f, 1.0f) +
+                        0.5f);
+                }
+                images = {std::move(img), std::move(clear)};
+            }
+            for (std::uint32_t set = 0; set < building_fire_.size(); ++set) {
+                // Half-size flames are the pictures of the next size.
+                if (size < set / 2 || size - set / 2 >= render::kGroups) {
+                    continue;
+                }
+                auto& f = building_fire_[set][static_cast<std::size_t>(i)].frames.emplace_back();
+                if (images[set % 2]) {
+                    f = render::UnitFrame{
+                        frame, images[set % 2],
+                        render::UnitFrameId{true, kBuildingFireFigId,
+                                            set * kFireFrames + static_cast<std::uint32_t>(i), 0u}};
+                }
+            }
+        }
+        top += kRows * h;
+    }
+    // The house flickers with its flames: as many frames in each brightness step.
+    std::array<std::size_t, kFireFrames> by_glare{};
+    std::iota(by_glare.begin(), by_glare.end(), std::size_t{0});
+    std::stable_sort(by_glare.begin(), by_glare.end(),
+                     [&](std::size_t a, std::size_t b) { return glare[a] < glare[b]; });
+    fire_light_.resize(kFireFrames);
+    for (std::size_t rank = 0; rank < by_glare.size(); ++rank) {
+        fire_light_[by_glare[rank]] =
+            static_cast<std::uint8_t>(1 + rank * (kFireLights - 1) / by_glare.size());
+    }
+    return true;
+}
+
+/// The buildings that burn or have burned: each in its burnt picture, then for every hole in it the
+/// flames and what stands in front of them.
+void FigureLayer::append_burning_buildings(std::vector<render::UnitSprite>& out,
+                                           std::uint64_t ambient_ms, const render::Scene* scene,
+                                           const sim::World& world, std::uint8_t cam_rot) {
+    using namespace std::chrono_literals;
+    constexpr std::ptrdiff_t kPainters = 3;      // pictures painted at the same time
+    constexpr std::uint64_t kForgetMs = 10'000u; // out of view this long, a picture is dropped
+    const auto& fires = world.extension_rules().fires;
+    for (const sim::BuildingFire& f : fires.fires) {
+        if (const sim::Building* b = world.find_building(f.building)) {
+            if (const auto [at, fresh] = burning_.try_emplace(f.building); fresh) {
+                at->second.type = b->type;
+                at->second.x = b->x;
+                at->second.y = b->y;
+            }
+        }
+    }
+    for (auto it = burning_.begin(); it != burning_.end();) {
+        BurningBuilding& e = it->second;
+        const sim::Building* b = world.find_building(it->first);
+        const sim::BuildingFire* fire = fires.find(it->first);
+        const bool busy = e.next.valid() && e.next.wait_for(0s) == std::future_status::timeout;
+        // Gone, another building by now or as good as new. Erasing waits for the painter, so never
+        // while it is at work.
+        if (b == nullptr || e.type != b->type || e.x != b->x || e.y != b->y ||
+            (fire == nullptr && b->byte0e >= 127u)) {
+            it = busy ? std::next(it) : burning_.erase(it);
+            continue;
+        }
+        ++it;
+        const auto centre =
+            world_to_view_pt(b->x + 1.0, b->y + 1.0, static_cast<int>(world.settings().world_width),
+                             static_cast<int>(world.settings().world_height), cam_rot);
+        if (view_box &&
+            (centre.first < (*view_box)[0] - 8.0 || centre.first > (*view_box)[2] + 8.0 ||
+             centre.second < (*view_box)[1] - 8.0 || centre.second > (*view_box)[3] + 8.0)) {
+            if (e.look && ambient_ms > e.seen_ms + kForgetMs) {
+                e.look.reset();
+                e.picture = {};
+            }
+            continue;
+        }
+        e.seen_ms = ambient_ms;
+
+        const float damage =
+            b->byte0e >= 127u ? 0.0f : 1.0f - static_cast<float>(b->byte0e) / 127.0f;
+        const BurningBuilding::Look look{
+            static_cast<int>(std::upper_bound(kStageDamage.begin(), kStageDamage.end(), damage) -
+                             kStageDamage.begin()),
+            world_to_view_rot4(b->rotation, cam_rot)};
+        const std::uint32_t seed = (static_cast<std::uint32_t>(b->x) * 73856093u ^
+                                    static_cast<std::uint32_t>(b->y) * 19349663u) *
+                                       2654435761u >>
+                                   12;
+        if (e.look != look && !e.next.valid() &&
+            std::count_if(burning_.begin(), burning_.end(),
+                          [](const auto& o) { return o.second.next.valid(); }) < kPainters) {
+            if (auto view = view_building(*b, world, scene, cam_rot)) {
+                e.next_look = look;
+                e.next =
+                    std::async(async_only_ ? std::launch::async : std::launch::deferred,
+                               burn_building, *std::move(view), seed, look.first, burnt_pictures_);
+                burnt_pictures_ += kBurntPictureIds;
+            }
+        }
+        if (e.next.valid() && e.next.wait_for(0s) != std::future_status::timeout) {
+            e.picture = e.next.get();
+            e.look = e.next_look;
+        }
+        if (!e.look || e.look->second != look.second) {
+            continue; // its first picture from this side is still being painted
+        }
+
+        // Each building starts elsewhere in the loop, so neighbours never burn in step.
+        const std::size_t frame = (ambient_ms / kFireFrameMs + seed) % kFireFrames;
+        const bool dying = fire != nullptr && fire->intensity < 50u;
+        const std::size_t light = fire == nullptr ? 0u : dying ? 1u : fire_light_[frame];
+        const auto show = [&](const render::UnitSprite& sprite) {
+            if (!sprite.frames.empty()) {
+                out.push_back(sprite);
+            }
+        };
+        show(e.picture.skin[light]);
+        if (fire == nullptr) {
+            continue;
+        }
+        // The smoke leaves through one hole, a large one if there is any.
+        const auto& seats = e.picture.seats;
+        const auto large = std::find_if(seats.begin(), seats.end(),
+                                        [](const FireSeat& seat) { return !seat.small; });
+        const std::size_t chimney =
+            large == seats.end() ? 0u : static_cast<std::size_t>(large - seats.begin());
+        for (std::size_t i = 0; i < seats.size(); ++i) {
+            const FireSeat& seat = seats[i];
+            const std::size_t set = (seat.small || dying ? 2u : 0u) + (i == chimney ? 0u : 1u);
+            render::UnitSprite flames = building_fire_[set][(frame + i * 23u) % kFireFrames];
+            flames.x = seat.x;
+            flames.y = seat.y;
+            flames.z = static_cast<float>(b->byte0f);
+            flames.depth_test = true;
+            for (std::size_t g = 0; g < render::kGroups; ++g) {
+                if (flames.frames[g]) {
+                    auto& at = flames.frames[g]->frame;
+                    at.anchor_x = static_cast<std::int16_t>(at.anchor_x + seat.foot[g].first);
+                    at.anchor_y = static_cast<std::int16_t>(at.anchor_y + seat.foot[g].second);
+                }
+            }
+            show(flames);
+            show(seat.front[light]);
+        }
+    }
+}
+
 void FigureLayer::append_combat_vfx(std::vector<render::UnitSprite>& out, std::uint64_t ambient_ms,
                                     const render::Scene* scene, const sim::World* world,
                                     std::uint8_t cam_rot) {
@@ -1949,12 +2233,12 @@ void FigureLayer::append_combat_vfx(std::vector<render::UnitSprite>& out, std::u
         return {static_cast<float>(wx), static_cast<float>(wy)};
     };
     auto emit_lifted = [&](render::UnitSprite sp, float x, float y, float lift_g0_px,
-                           bool depth_test) {
+                           bool depth_test, bool decorative = true) {
         sp.x = x;
         sp.y = y;
         sp.z = (scene != nullptr) ? scene->walkable_height(x, y) : std::nullopt;
         sp.depth_test = depth_test;
-        sp.decorative = true;
+        sp.decorative = decorative;
         for (std::size_t g = 0; g < sp.frames.size() && g < render::kGroups; ++g) {
             if (!sp.frames[g]) {
                 continue;
@@ -1967,10 +2251,23 @@ void FigureLayer::append_combat_vfx(std::vector<render::UnitSprite>& out, std::u
         }
         out.push_back(std::move(sp));
     };
-    // Opportunistically load authentic Anno 1503 cannonball (1539), muzzle flash (1580) & arrow (1586).
+    // Opportunistically load authentic Anno 1503 VFX sprites from FigurenHeader.dat:
+    // cannonball (1539), muzzle (1580), arrow (1586), building fires (1596/1598), fire smoke
+    // (1610), and firefighter water splash/stream (1613/1614).
     const AnimSet* auth_ball = ensure_loaded(kShipCannonballFigKind, FigureAction::Idle, 0u, 0u);
     const AnimSet* auth_muzzle = ensure_loaded(kShipMuzzleFigKind, FigureAction::Idle, 0u, 0u);
     const AnimSet* auth_arrow = ensure_loaded(kHunterArrowFigKind, FigureAction::Idle, 0u, 0u);
+    const bool original_fire = has_fires && !has_building_fire();
+    const AnimSet* auth_fire_lg =
+        original_fire ? ensure_loaded(kFireFlameLargeFigKind, FigureAction::Idle, 0u, 0u) : nullptr;
+    const AnimSet* auth_fire_sm =
+        original_fire ? ensure_loaded(kFireFlameSmallFigKind, FigureAction::Idle, 0u, 0u) : nullptr;
+    const AnimSet* auth_fire_smoke =
+        original_fire ? ensure_loaded(kFireSmokeFigKind, FigureAction::Idle, 0u, 0u) : nullptr;
+    const AnimSet* auth_water_splash =
+        has_fires ? ensure_loaded(kFireWaterSplashFigKind, FigureAction::Idle, 0u, 0u) : nullptr;
+    const AnimSet* auth_water_jet =
+        has_fires ? ensure_loaded(kFireWaterJetFigKind, FigureAction::Idle, 0u, 0u) : nullptr;
     constexpr double kPi = 3.14159265358979323846;
 
     for (const ActiveCombatVfx& entry : combat_vfx_) {
@@ -2176,16 +2473,22 @@ void FigureLayer::append_combat_vfx(std::vector<render::UnitSprite>& out, std::u
             }
         }
     }
-    if (has_fires && !vfx_fire_flames_.empty() && !vfx_fire_smokes_.empty()) {
-        // Non-collinear roof cluster offsets (dx, dy, base_lift_g0_px) so flames form one organic
-        // roaring roof blaze instead of a rigid horizontal row of separated spikes.
-        static constexpr std::array<std::array<float, 3>, 4> kTongues = {{
-            {0.0f, 0.0f, 24.0f},
-            {-0.18f, -0.22f, 28.0f},
-            {0.20f, 0.14f, 18.0f},
-            {-0.14f, 0.18f, 20.0f},
-        }};
+    if (has_fires) {
+        auto splitmix64 = [](std::uint64_t x) -> std::uint64_t {
+            x += 0x9E3779B97F4A7C15ULL;
+            x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+            x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+            return x ^ (x >> 31);
+        };
+        const bool have_auth_fire =
+            (auth_fire_lg != nullptr && !auth_fire_lg->frames.empty()) &&
+            (auth_fire_sm != nullptr && !auth_fire_sm->frames.empty());
+        const bool have_auth_smoke =
+            (auth_fire_smoke != nullptr && !auth_fire_smoke->frames.empty());
         for (const auto& bf : world->extension_rules().fires.fires) {
+            if (!original_fire) {
+                break; // append_burning_buildings draws them
+            }
             const sim::Building* b = world->find_building(bf.building);
             if (b == nullptr) {
                 continue;
@@ -2198,25 +2501,117 @@ void FigureLayer::append_combat_vfx(std::vector<render::UnitSprite>& out, std::u
                 static_cast<std::int32_t>(b->x * 256 + static_cast<int>(fw) * 128),
                 static_cast<std::int32_t>(b->y * 256 + static_cast<int>(fh) * 128)};
             const auto [cx, cy] = to_view(center_fp);
-            const std::uint64_t seed = static_cast<std::uint64_t>(bf.building.v) * 197u;
-            // Thick billowing dark charcoal soot column (4 staggered rising plumes curling downwind)
-            for (std::size_t si = 0; si < 4u; ++si) {
-                const std::uint64_t cycle = (ambient_ms + seed + si * 450u) % 1800u;
-                const std::size_t frame_i =
-                    std::min<std::size_t>(vfx_fire_smokes_.size() - 1, cycle / 450u);
-                const float u = static_cast<float>(cycle) / 1800.0f;
-                const float drift_x = u * 0.42f + (si % 2u == 0u ? -0.10f : 0.12f);
-                const float drift_y = -u * 0.28f;
-                emit_lifted(vfx_fire_smokes_[frame_i], cx + drift_x, cy + drift_y,
-                            42.0f + u * 72.0f, false);
+            if (view_box && (cx < (*view_box)[0] - 8.0 || cx > (*view_box)[2] + 8.0 ||
+                             cy < (*view_box)[1] - 8.0 || cy > (*view_box)[3] + 8.0)) {
+                continue;
             }
-            // 4 overlapping flickering roof flame tongues
-            for (std::size_t ti = 0; ti < kTongues.size(); ++ti) {
-                const std::uint64_t f_ms = ambient_ms + seed + ti * 137u;
-                const std::size_t fi = (f_ms / 115u) % vfx_fire_flames_.size();
-                const float bob = static_cast<float>((f_ms / 75u) % 4u) * 1.4f;
-                emit_lifted(vfx_fire_flames_[fi], cx + kTongues[ti][0], cy + kTongues[ti][1],
-                            kTongues[ti][2] + bob, false);
+            const std::uint64_t h0 = splitmix64(
+                bf.building.v ^ (static_cast<std::uint64_t>(b->x) * 73856093ULL) ^
+                (static_cast<std::uint64_t>(b->y) * 19349663ULL));
+            const float inten = std::clamp(static_cast<float>(bf.intensity) / 100.0f, 0.25f, 1.0f);
+            const float spread_x = std::min(0.65f, static_cast<float>(fw) * 0.16f);
+            const float spread_y = std::min(0.65f, static_cast<float>(fh) * 0.16f);
+
+            // 1. Billowing smoke strictly BEHIND flames (negative x+y bias so pack_ships sorts
+            //    smoke behind flames and never blinks flames out; decorative=false avoids hot
+            //    atlas eviction dropouts).
+            if (have_auth_smoke) {
+                const std::size_t n_sm = auth_fire_smoke->frames.size();
+                const std::uint64_t sm_step = 65u + (h0 % 25u); // 65..89 ms/frame per building
+                const std::size_t sm_idx =
+                    static_cast<std::size_t>(((ambient_ms + (h0 >> 12)) / sm_step) % n_sm);
+                emit_lifted(auth_fire_smoke->frames[sm_idx], cx - 0.18f, cy - 0.18f, 22.0f, false,
+                            /*decorative=*/false);
+            } else if (!vfx_fire_smokes_.empty()) {
+                const std::uint64_t sm_period = 1550u + (h0 % 550u);
+                for (std::size_t si = 0; si < 3u; ++si) {
+                    const std::uint64_t cycle =
+                        (ambient_ms + (h0 >> 8) + si * (sm_period / 3u)) % sm_period;
+                    const std::size_t fi = std::min<std::size_t>(
+                        vfx_fire_smokes_.size() - 1, (cycle * vfx_fire_smokes_.size()) / sm_period);
+                    const float u = static_cast<float>(cycle) / static_cast<float>(sm_period);
+                    emit_lifted(vfx_fire_smokes_[fi], cx - 0.20f - u * 0.10f,
+                                cy - 0.20f - u * 0.10f, 36.0f + u * 64.0f, false,
+                                /*decorative=*/false);
+                }
+            }
+
+            // 2. Authentic Anno 1503 fire animations (1596 large + 1598 smaller tongues) with
+            //    per-building de-synced phase, speed, and footprint-aware offsets!
+            if (have_auth_fire) {
+                const std::size_t n_lg = auth_fire_lg->frames.size();
+                const std::size_t n_sm = auth_fire_sm->frames.size();
+                const std::uint64_t lg_step = 55u + ((h0 >> 4) % 22u);
+                const std::size_t lg_idx =
+                    static_cast<std::size_t>(((ambient_ms + (h0 >> 16)) / lg_step) % n_lg);
+                emit_lifted(auth_fire_lg->frames[lg_idx], cx + 0.04f, cy + 0.04f, 12.0f, false,
+                            /*decorative=*/false);
+                const int extra_tongues = (fw >= 3u || fh >= 3u) ? (inten > 0.55f ? 2 : 1) : 1;
+                for (int ti = 0; ti < extra_tongues; ++ti) {
+                    const std::uint64_t ht = splitmix64(h0 + static_cast<std::uint64_t>(ti + 1) * 31u);
+                    const float ox = (ti == 0 ? -spread_x : spread_x) * (0.6f + 0.4f * static_cast<float>(ht & 7u) / 7.0f);
+                    const float oy = (ti == 0 ? spread_y * 0.7f : -spread_y * 0.5f);
+                    const std::uint64_t sm_step = 50u + ((ht >> 6) % 24u);
+                    const std::size_t sm_idx =
+                        static_cast<std::size_t>(((ambient_ms + (ht >> 14)) / sm_step) % n_sm);
+                    emit_lifted(auth_fire_sm->frames[sm_idx], cx + ox + 0.08f, cy + oy + 0.08f,
+                                10.0f + static_cast<float>(ti) * 4.0f, false, /*decorative=*/false);
+                }
+            } else if (!vfx_fire_flames_.empty()) {
+                for (int ti = 0; ti < 3; ++ti) {
+                    const std::uint64_t ht = splitmix64(h0 + static_cast<std::uint64_t>(ti) * 19u);
+                    const std::uint64_t f_step = 95u + (ht % 45u);
+                    const std::size_t fi =
+                        static_cast<std::size_t>(((ambient_ms + (ht >> 10)) / f_step) %
+                                                 vfx_fire_flames_.size());
+                    const float ox = (ti == 0 ? 0.04f : (ti == 1 ? -spread_x : spread_x));
+                    const float oy = (ti == 0 ? 0.04f : (ti == 1 ? spread_y * 0.6f : -spread_y * 0.4f));
+                    const float sway =
+                        2.0f * static_cast<float>(std::sin(static_cast<double>(ambient_ms + (ht & 1023u)) * 0.008));
+                    emit_lifted(vfx_fire_flames_[fi], cx + ox, cy + oy, 18.0f + sway, false,
+                                /*decorative=*/false);
+                }
+            }
+        }
+
+        // 3. Authentic Firefighter water stream (1614) & splash (1613) arc from every actively
+        //    dousing kJobFirefighter (TransportStep::Load) onto its target burning building!
+        for (const auto& fslot : world->figures().list.slots) {
+            if (!fslot || fslot->expiry_stamp || fslot->job != kJobFirefighter ||
+                fslot->transport.step != sim::TransportStep::Load ||
+                !fslot->transport.target.valid()) {
+                continue;
+            }
+            const sim::Building* tb = world->find_building(fslot->transport.target);
+            if (tb == nullptr || world->extension_rules().fires.find(tb->id) == nullptr) {
+                continue;
+            }
+            const auto* tbt = world->types().find(tb->type);
+            const auto [tfw, tfh] = tbt != nullptr
+                                        ? sim::footprint(*tbt, tb->rotation)
+                                        : std::pair<std::uint32_t, std::uint32_t>{2u, 2u};
+            const auto [fx, fy] = to_view(fslot->pos);
+            const auto [tx, ty] = to_view(sim::FixedPos{
+                static_cast<std::int32_t>(tb->x * 256 + static_cast<int>(tfw) * 128),
+                static_cast<std::int32_t>(tb->y * 256 + static_cast<int>(tfh) * 128)});
+            if (auth_water_jet != nullptr && !auth_water_jet->frames.empty()) {
+                const std::size_t nj = auth_water_jet->frames.size();
+                for (int k = 0; k < 4; ++k) {
+                    const float u = static_cast<float>((ambient_ms / 40u + static_cast<std::uint64_t>(k) * 3u) % 12u) / 12.0f;
+                    const float wx = fx + (tx - fx) * u;
+                    const float wy = fy + (ty - fy) * u;
+                    const float arc = 14.0f + 22.0f * 4.0f * u * (1.0f - u);
+                    const std::size_t ji =
+                        static_cast<std::size_t>((ambient_ms / 55u + static_cast<std::uint64_t>(k)) % nj);
+                    emit_lifted(auth_water_jet->frames[ji], wx + 0.12f, wy + 0.12f, arc, false,
+                                /*decorative=*/false);
+                }
+            }
+            if (auth_water_splash != nullptr && !auth_water_splash->frames.empty()) {
+                const std::size_t si =
+                    static_cast<std::size_t>((ambient_ms / 70u) % auth_water_splash->frames.size());
+                emit_lifted(auth_water_splash->frames[si], tx + 0.14f, ty + 0.14f, 18.0f, false,
+                            /*decorative=*/false);
             }
         }
     }
@@ -3314,6 +3709,9 @@ FigureLayer::build_sprites(const std::vector<LiveFigureSnapshot>& figs,
     }
     append_ambient_marine_wildlife(out, scene, world, ambient_ms, cam_rot);
     append_ambient_birds(out, scene, world, ambient_ms, cam_rot);
+    if (world != nullptr && has_building_fire()) {
+        append_burning_buildings(out, ambient_ms, scene, *world, cam_rot);
+    }
     append_combat_vfx(out, ambient_ms, scene, world, cam_rot);
     for (auto i = first_ambient; i < out.size(); ++i) {
         out[i].decorative = true;

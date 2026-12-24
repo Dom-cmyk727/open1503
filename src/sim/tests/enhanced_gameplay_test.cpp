@@ -4919,15 +4919,16 @@ TEST_CASE("wildlife: HE species/predator tables, predator kill, respawn slot & I
     }
     CHECK(saw_released_slot);
     if (saw_released_slot && original_kind != 0u) {
-        // Advance past 40 s predator respawn cooldown + 2 s sweep so the slot repopulates.
-        for (int s = 0; s < 240; ++s) {
-            w.advance(200u);
-        }
+        // Advance past 40 s predator respawn cooldown + 2 s sweep; observe respawn promptly so
+        // a second predator kill later in the 96 s window does not mask the verified respawn.
         bool respawned_same_species = false;
-        for (const auto& sp : w.extension_rules().wildlife.spawns) {
-            if (sp.x == released_x && sp.y == released_y && sp.figure.valid()) {
-                if (const Figure* f = find_figure(w.figures(), sp.figure)) {
-                    respawned_same_species = (f->kind == original_kind);
+        for (int s = 0; s < 240 && !respawned_same_species; ++s) {
+            w.advance(200u);
+            for (const auto& sp : w.extension_rules().wildlife.spawns) {
+                if (sp.x == released_x && sp.y == released_y && sp.figure.valid()) {
+                    if (const Figure* f = find_figure(w.figures(), sp.figure)) {
+                        respawned_same_species = (f->kind == original_kind);
+                    }
                 }
             }
         }

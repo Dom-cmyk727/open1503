@@ -12,6 +12,8 @@
 #include <anno/sim_load/original_registry.hpp>
 #include <anno/sim_load/world_gen_load.hpp>
 
+#include "procedural_island.hpp"
+
 namespace anno::sim_load {
 
 namespace fs = std::filesystem;
@@ -84,27 +86,111 @@ create_endless_world(const fs::path& game_dir, const sim::EndlessGenParams& para
         return std::string("no island templates found under Scenes/Islands in ") + game_dir.string();
     }
 
+    // Enhanced Mode supports procedural island dimensions beyond shipped .scp templates (e.g.
+    // 352x352 Huge continents and 256x256 Prairie islands). Clamp sizes strictly during
+    // resolve_scenario_links so raw/ore/treasure budgets and palette sources resolve cleanly,
+    // then restore exact target dimensions before synthesis.
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> orig_link_dims;
+    orig_link_dims.reserve(gen.value().loaded.links.size());
+    for (auto& lk : gen.value().loaded.links) {
+        orig_link_dims.emplace_back(lk.w, lk.h);
+        if (params.enhanced_rules) {
+            if (lk.w > 256u) {
+                lk.w = 256u;
+                lk.h = 256u;
+            }
+            if ((lk.climate == 0u || lk.climate == 3u) && lk.w >= 256u) {
+                lk.w = 128u;
+                lk.h = 128u;
+            }
+            if (lk.climate == 1u && lk.w < 80u) {
+                lk.w = 80u;
+                lk.h = 80u;
+            }
+        }
+    }
+
     auto res = sim::resolve_scenario_links(gen.value().loaded, templates.summaries, cfg, rules);
     if (!res) {
         return res.error();
+    }
+    for (std::size_t i = 0; i < gen.value().loaded.links.size() && i < orig_link_dims.size(); ++i) {
+        gen.value().loaded.links[i].w = orig_link_dims[i].first;
+        gen.value().loaded.links[i].h = orig_link_dims[i].second;
+    }
+
+    // Extract climate palettes once when Enhanced procedural islands are active.
+    std::optional<ProceduralPaletteSet> proc_palettes;
+    std::uint32_t iron_ore_default = 1560u;
+    if (params.enhanced_rules) {
+        proc_palettes = extract_climate_palettes(templates, *reg.types);
+        for (const sim::FigureType& ft : reg.types->figure_types()) {
+            if (ft.bewohntype == 145u && ft.ware == "EISENERZ") {
+                iron_ore_default = ft.id;
+                break;
+            }
+        }
     }
 
     std::vector<std::vector<std::uint8_t>> buffers(gen.value().loaded.links.size());
     std::vector<formats::Bytes> views(gen.value().loaded.links.size());
     std::vector<std::pair<std::uint32_t, fs::path>> template_paths;
+    std::vector<std::pair<std::uint32_t, std::vector<std::uint8_t>>> inline_bytes;
+    std::uint32_t kept_native_templates = 0u;
     for (std::size_t i = 0; i < res.value().links.size(); ++i) {
         const auto c = res.value().links[i].candidate;
         if (!c.has_value()) {
             continue;
         }
+        const auto& lk = gen.value().loaded.links[i];
         const fs::path& p = templates.files[*c];
         auto b = read_all(p);
         if (!b) {
             return "cannot read island template: " + p.string();
         }
-        buffers[i] = std::move(*b);
+        bool keep_native_scp = false;
+        // Preserve up to 4 authentic native-settlement templates (non-starter, <=256) so Native
+        // Tribes still spawn with complete native villages and trade Kontors in Endless Mode.
+        if (params.enhanced_rules && kept_native_templates < 4u && i >= params.player_count &&
+            lk.w <= 256u && lk.w == templates.summaries[*c].w && lk.h == templates.summaries[*c].h) {
+            if (auto pi = formats::insel::islands(*b); pi.ok() && !pi.value().empty()) {
+                if (auto pr2 = pi.value().front().objects("PROD2"); pr2.ok()) {
+                    for (const auto& po : pr2.value()) {
+                        if (po.anlage >= 3000u && po.anlage < 4000u) {
+                            keep_native_scp = true;
+                            ++kept_native_templates;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if (params.enhanced_rules && !keep_native_scp && proc_palettes) {
+            std::uint32_t ore_marks = 0u;
+            for (const std::uint8_t om : res.value().links[i].ore_marks) {
+                ore_marks += (om != 0u) ? 1u : 0u;
+            }
+            ProceduralIslandRequest req;
+            req.seed = params.seed;
+            req.link_number = lk.number;
+            req.width = static_cast<std::uint16_t>(lk.w);
+            req.height = static_cast<std::uint16_t>(lk.h);
+            req.climate = static_cast<std::uint8_t>(lk.climate);
+            req.min_ore_slots = std::max<std::uint32_t>(ore_marks, (i < params.player_count) ? 2u : 1u);
+            req.default_ore_type = iron_ore_default;
+            req.prefer_river = (lk.climate != 0u && lk.w >= 128u);
+            req.starter_island = (i < params.player_count);
+            if (auto synth = synthesize_procedural_island(req, *proc_palettes, *reg.types)) {
+                buffers[i] = std::move(*synth);
+                inline_bytes.emplace_back(lk.number, buffers[i]);
+            } else {
+                buffers[i] = std::move(*b);
+            }
+        } else {
+            buffers[i] = std::move(*b);
+        }
         views[i] = formats::Bytes(buffers[i]);
-        template_paths.emplace_back(gen.value().loaded.links[i].number, p);
+        template_paths.emplace_back(lk.number, p);
     }
 
     if (auto err = sim::place_island_links(gen.value().loaded, res.value(), views, *reg.types, cfg)) {
@@ -664,7 +750,7 @@ create_endless_world(const fs::path& game_dir, const sim::EndlessGenParams& para
 
     return ResolvedEndlessWorld{std::move(world).value(), std::move(reg.types),
                                 std::move(gen).value(), std::move(res).value(),
-                                std::move(template_paths)};
+                                std::move(template_paths), std::move(inline_bytes)};
 }
 
 } // namespace anno::sim_load

@@ -4,6 +4,7 @@
 add_library(anno_app_core
   src/balance_rows.cpp
   src/building_delta.cpp
+  src/burning_building.cpp
   src/command_outcome.cpp
   src/commands_file.cpp
   src/construction_menu.cpp
@@ -103,6 +104,7 @@ endif()
 if(ANNO_BUILD_TESTS)
   add_executable(anno_app_tests tests/main.cpp tests/app_test.cpp tests/play_test.cpp
     tests/building_delta_test.cpp tests/building_mailbox_test.cpp tests/commands_file_test.cpp
+    tests/burning_building_test.cpp
     tests/play_load_test.cpp tests/input_test.cpp tests/scene_probe_test.cpp
     tests/scene_picture_test.cpp tests/scene_backing_test.cpp
     tests/scene_picture_recovery_test.cpp tests/scene_picture_ownership_test.cpp

@@ -18,6 +18,14 @@
 
 namespace anno::app {
 
+// Shared geometry for the ADDON_FELDERBAUEN (1578) auto-plant button right of the 135x135
+// building portrait frame (834..969) in the 1024x768 reference right column: slightly compact
+// and shifted right so it clears the stone portrait bezel with clean margin.
+inline constexpr int kAutoPlantBtnX = 978;
+inline constexpr int kAutoPlantBtnY = 450;
+inline constexpr int kAutoPlantBtnW = 40;
+inline constexpr int kAutoPlantBtnH = 68;
+
 struct HeSelectionState {
     int ship_subtab = 0;                 // 0..7 (VIEWINFOSCHIFFTAB_ADD)
     int city_subtab = 0;                 // 0..7 (VIEWINFOSTADTTAB)

@@ -4095,8 +4095,11 @@ struct GpuFrame::Impl {
                 order.push_back(&u);
             }
         }
-        std::stable_sort(order.begin(), order.end(), [](const UnitSprite* a, const UnitSprite* b) {
-            return total_less(a->x + a->y, b->x + b->y);
+        const auto sort_key = [](const UnitSprite* u) {
+            return u->on_building ? -1.0e9F : u->x + u->y;
+        };
+        std::stable_sort(order.begin(), order.end(), [&](const UnitSprite* a, const UnitSprite* b) {
+            return total_less(sort_key(a), sort_key(b));
         });
         std::uint32_t n = 0;
         auto add = [&](const UnitSprite& u, const UnitFrame& f, std::pair<int, int> at,
@@ -4176,9 +4179,11 @@ struct GpuFrame::Impl {
             // ships, fishing boats, and walkers cleanly behind foreground roofs without slope bias.
             const bool fig_depth = !derived && u->depth_test && scene.depth_test;
             const float raw_hf = u->z.has_value() ? *u->z : static_cast<float>(kSeaLevel);
+            // Clamp packed integer height in bits 8..14 to 0..127 so bit 15 stays exclusively
+            // reserved for submerged_marine (exact 1/64 height lives in fig_h64 / src.x >> 16).
             const std::uint32_t fig_h =
                 fig_depth ? static_cast<std::uint32_t>(
-                                std::clamp(static_cast<int>(std::lround(raw_hf)), 0, 255))
+                                std::clamp(static_cast<int>(std::lround(raw_hf)), 0, 127))
                           : 0U;
             const std::uint32_t fig_h64 =
                 fig_depth ? static_cast<std::uint32_t>(
@@ -4202,10 +4207,13 @@ struct GpuFrame::Impl {
                 (u->frames[base]->id.figure == 0xFFFEu || u->frames[base]->id.figure == 0xFFFCu);
             const auto anchor_y = static_cast<std::uint32_t>(
                 std::clamp<int>(u->frames[base]->frame.anchor_y, 0, (1 << 14) - 1));
+            // A picture on a building is tested as pack_animated_sprite_one's Class::Z frames are.
+            const std::uint32_t depth_bits =
+                u->on_building ? (8U | 128U) : ((1U << 2) | 64U | (is_flat_deco ? 16U : 0U));
             const std::uint32_t frame_flags =
                 (ship_water ? (1U << 17) : 0U) |
                 (u->submerged_marine ? 0x8000U : 0U) |
-                (fig_depth ? ((1U << 2) | 64U | (fig_h << 8) | (is_flat_deco ? 16U : 0U)) : 0U) |
+                (fig_depth ? (depth_bits | (fig_h << 8)) : 0U) |
                 ((ship_water || fig_depth) ? (anchor_y << 18) : 0U);
             add(*u, *u->frames[base], at, frame_flags, fig_h64);
         };
@@ -4239,7 +4247,7 @@ struct GpuFrame::Impl {
             for (std::size_t i = 0; i < order.size(); ++i) {
                 const UnitSprite* u = order[i];
                 if (u->depth_test) {
-                    interleaved.push_back(SortItem{u->x + u->y, true, i});
+                    interleaved.push_back(SortItem{sort_key(u), true, i});
                 } else {
                     floating.push_back(u);
                 }
@@ -6584,21 +6592,10 @@ GpuStats GpuFrame::render(FrameRenderer& frames, const Scene& scene, Rect view, 
                 wgpuRenderPassEncoderSetBindGroup(p, 0, pass2.get(), 0, nullptr);
             }
         }
-        // Animated building/scenery overlays interleaved with depth-sorted ships & live figures.
-        const std::uint32_t n_anim_and_ships = n_anim + n_ships;
-        if (m.instances && atlas != nullptr && n_anim_and_ships > 0) {
-            wgpuRenderPassEncoderSetPipeline(p, m.sprite_pipe.get());
-            wgpuRenderPassEncoderSetBindGroup(p, 1, m.empty_bind.get(), 0, nullptr);
-            wgpuRenderPassEncoderSetBindGroup(p, 2, atlas, 0, nullptr);
-            wgpuRenderPassEncoderSetVertexBuffer(
-                p, 0, m.instances.get(), std::uint64_t{n_below + n_above} * kInstanceBytes,
-                WGPU_WHOLE_SIZE);
-            wgpuRenderPassEncoderDraw(p, 6, n_anim_and_ships, 0, 0);
-            ++draw_calls;
-            bind_group_sets += 2;
-        }
-        // Pass 2c: Pixel-exact Range Veil + analytic cyan range border + yellow selected footprint
-        // (runs in scene space before resample and before placement ghosts so ghosts stay bright).
+        // Pass 2c: Pixel-exact Range Veil + analytic cyan range border + yellow selected footprint,
+        // followed by Pass 2d in-range building highlights — drawn BEFORE animated overlays, live
+        // figures, and floating fire/smoke/status VFX (matching the CPU path so selecting a
+        // building never hides fires, smoke plumes, flags, or walkers).
         if (range_active && m.range_bind) {
             wgpuRenderPassEncoderSetPipeline(p, m.range_veil_pipe.get());
             wgpuRenderPassEncoderSetBindGroup(p, 1, m.empty_bind.get(), 0, nullptr);
@@ -6620,6 +6617,20 @@ GpuStats GpuFrame::render(FrameRenderer& frames, const Scene& scene, Rect view, 
                 ++draw_calls;
                 bind_group_sets += 3;
             }
+        }
+        // Animated building/scenery overlays interleaved with depth-sorted ships, live figures,
+        // and fire/combat/status VFX.
+        const std::uint32_t n_anim_and_ships = n_anim + n_ships;
+        if (m.instances && atlas != nullptr && n_anim_and_ships > 0) {
+            wgpuRenderPassEncoderSetPipeline(p, m.sprite_pipe.get());
+            wgpuRenderPassEncoderSetBindGroup(p, 1, m.empty_bind.get(), 0, nullptr);
+            wgpuRenderPassEncoderSetBindGroup(p, 2, atlas, 0, nullptr);
+            wgpuRenderPassEncoderSetVertexBuffer(
+                p, 0, m.instances.get(), std::uint64_t{n_below + n_above} * kInstanceBytes,
+                WGPU_WHOLE_SIZE);
+            wgpuRenderPassEncoderDraw(p, 6, n_anim_and_ships, 0, 0);
+            ++draw_calls;
+            bind_group_sets += 2;
         }
         if (m.instances && atlas != nullptr && n_overlay > 0) {
             wgpuRenderPassEncoderSetPipeline(p, m.sprite_pipe.get());

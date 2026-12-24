@@ -409,7 +409,14 @@ choose_source(const SerialWorld& world, const TypeRegistry& types, std::uint32_t
 [[nodiscard]] std::optional<std::vector<TileXY>>
 path_home(const Island& island, const TypeRegistry& types, const Building& home,
           const BuildingType& home_type, FixedPos from, std::uint32_t layer,
-          WalkPoint* end = nullptr, bool fisher = false, bool resident_enhanced = false);
+          WalkPoint* end = nullptr, bool fisher = false, bool resident_enhanced = false,
+          bool fisher_enhanced = false);
+
+/// Enhanced-mode open walkable-water perimeter tiles bordering a Fisher's Hut (excluding other
+/// coastal buildings like adjacent Warehouse piers) for clean launch and return docking.
+[[nodiscard]] std::vector<WalkPoint>
+fisher_seaward_dock_points(const Island& island, const TypeRegistry& types, const Building& home,
+                           const BuildingType& home_type);
 
 // ---- shared walk helpers (the transport body's own, exported for the harvest body, MAP-ECON-1 E3)
 

@@ -131,6 +131,197 @@ TEST_CASE("figure_layer: naval combat VFX emits muzzle flash, smoke, cannonballs
     CHECK(expired.empty());
 }
 
+namespace {
+/// A sheet for set_building_fire: 60 cells, 10 a row, for tiles 84, 42, 20 and 10 wide. Cell i
+/// holds a block with red = i + 1, whose left top corner is the foot of the flames and whose last
+/// row is grey like smoke.
+anno::assets::Rgba toy_fire_sheet() {
+    anno::assets::Rgba sheet;
+    sheet.width = 2520;
+    sheet.height = 6 * (420 + 210 + 100 + 50);
+    sheet.pixels.resize(std::size_t{sheet.width} * sheet.height * 4u);
+    int top = 0;
+    for (const int tile : {84, 42, 20, 10}) {
+        const int w = 252 * tile / 84, h = 420 * tile / 84;
+        for (int i = 0; i < 60; ++i) {
+            for (int y = 0; y < 3; ++y) {
+                for (int x = 0; x < 2; ++x) {
+                    const int px = i % 10 * w + 84 * tile / 84 + x;
+                    const int py = top + i / 10 * h + 392 * tile / 84 + y;
+                    std::uint8_t* p = &sheet.pixels[static_cast<std::size_t>(py * 2520 + px) * 4u];
+                    p[0] = static_cast<std::uint8_t>(i + 1);
+                    p[1] = p[2] = y == 2 ? p[0] : 0;
+                    p[3] = 200;
+                }
+            }
+        }
+        top += 6 * h;
+    }
+    return sheet;
+}
+
+/// The sprites of one figure id.
+std::vector<anno::render::UnitSprite> only(std::vector<anno::render::UnitSprite> sprites,
+                                           std::uint32_t figure) {
+    std::erase_if(sprites, [&](const auto& s) {
+        return s.frames.empty() || !s.frames[0] || s.frames[0]->id.figure != figure;
+    });
+    return sprites;
+}
+} // namespace
+
+TEST_CASE("figure_layer: a burning building shows the loop of the building fire sheet") {
+    namespace sim = anno::sim;
+    const auto t = sim::synthetic::make_synthetic_types();
+    REQUIRE(t.ok());
+    auto spec = sim::synthetic::basic_scenario();
+    sim::ScenarioSpec::BuildingSpec house;
+    house.type = t.value().weaver;
+    house.x = 110;
+    house.y = 110;
+    spec.islands[0].cities[0].buildings = {house, house};
+    spec.islands[0].cities[0].buildings[1].x = 118;
+    auto created = sim::World::create(spec, t.value().registry);
+    REQUIRE_MESSAGE(created.ok(), (created.ok() ? std::string() : created.error()));
+    sim::World world = std::move(created).value();
+    const sim::City* city = world.islands()[0]->city(sim::CityNo{0});
+    REQUIRE(city != nullptr);
+    std::vector<sim::BuildingId> ids;
+    for (const auto& list : city->index.lists) {
+        for (const auto& slot : list.slots) {
+            if (slot) {
+                ids.push_back(slot->id);
+            }
+        }
+    }
+    REQUIRE(ids.size() == 2u);
+    REQUIRE(sim::sandbox_ignite_building(world, ids[0], 100u));
+
+    FigureLayer layer(std::filesystem::path{});
+    const auto fires_at = [&](std::uint64_t ms) {
+        return only(layer.build_sprites({}, std::nullopt, sim::PlayerId{0}, nullptr, ms, &world),
+                    0xFFF5u);
+    };
+
+    const anno::assets::Rgba sheet = toy_fire_sheet();
+    CHECK(fires_at(0).empty()); // no sheet: the other fire is drawn
+    anno::assets::Rgba wrong = sheet;
+    wrong.height -= 1;
+    CHECK_FALSE(layer.set_building_fire(wrong));
+    CHECK_FALSE(layer.has_building_fire());
+    REQUIRE(layer.set_building_fire(sheet));
+
+    std::set<int> seen;
+    for (std::uint64_t ms = 0; ms < 3000; ms += 50) {
+        const auto fires = fires_at(ms);
+        REQUIRE(fires.size() == 1u);
+        REQUIRE(fires[0].frames.size() == anno::render::kGroups);
+        const int cell = fires[0].frames[0]->image->pixels[0] - 1;
+        seen.insert(cell);
+        for (const auto& f : fires[0].frames) {
+            REQUIRE(f);
+            CHECK(f->image->width == 2);
+            CHECK(f->image->height == 3);
+            CHECK(f->image->pixels[0] == cell + 1);
+            CHECK(f->frame.anchor_x == 0);
+        }
+        CHECK(fires[0].frames[0]->frame.anchor_y == 40); // no picture of the house to measure
+    }
+    CHECK(seen.size() == 60u);
+    CHECK(fires_at(3000)[0].frames[0]->image->pixels[0] ==
+          fires_at(0)[0].frames[0]->image->pixels[0]);
+
+    // A fire that is nearly out has the flames of half the size: the third set of 60 pictures.
+    REQUIRE(sim::sandbox_ignite_building(world, ids[1], 30u));
+    const auto both = fires_at(0);
+    REQUIRE(both.size() == 2u);
+    CHECK(both[0].frames[0]->id.index / 60u == 0u);
+    CHECK(both[1].frames[0]->id.index / 60u == 2u);
+}
+
+TEST_CASE(
+    "figure_layer: a building burns out of its own picture and keeps the marks (game files)") {
+    namespace sim = anno::sim;
+    const auto dir = anno::test::game_dir();
+    if (!dir) {
+        MESSAGE("skipping: ANNO1503_GAME_DIR not set");
+        return;
+    }
+    GameSessionDriver driver(*dir);
+    sim::EndlessGenParams ep;
+    ep.seed = 42u;
+    ep.player_count = 1;
+    ep.human_count = 1;
+    ep.map_size = sim::GenMapSize::Small;
+    REQUIRE(driver.start_endless(ep).ok());
+    sim::World* world = driver.world_mut();
+    REQUIRE(world != nullptr);
+    REQUIRE(driver.scene() != nullptr);
+
+    // A house of settlers on the first island.
+    auto& islands = const_cast<std::vector<std::optional<sim::Island>>&>(world->islands());
+    const auto isl = std::find_if(islands.begin(), islands.end(), [](const auto& i) {
+        return i && i->tiles.width() >= 20u && i->tiles.height() >= 20u;
+    });
+    REQUIRE(isl != islands.end());
+    sim::Building house;
+    house.id = sim::make_building_id(
+        sim::IslandId{static_cast<std::uint32_t>(isl - islands.begin())}, 9001u);
+    house.type = sim::TypeId{501u};
+    house.x = (*isl)->tiles.x0() + 8;
+    house.y = (*isl)->tiles.y0() + 8;
+    house.payload = sim::Inert{};
+    sim::City city = sim::make_city(sim::CityNo{0u}, sim::PlayerId{1u}, world->config());
+    city.index.lists.resize(1u);
+    city.index.lists[0].slots.push_back(house);
+    (*isl)->cities.resize(1u);
+    (*isl)->cities[0] = std::move(city);
+    sim::rebuild_island_index(**isl, world->config(), world->types());
+    REQUIRE(world->find_building(house.id) != nullptr);
+    auto& b = const_cast<sim::Building&>(*world->find_building(house.id));
+
+    FigureLayer layer(*dir);
+    REQUIRE(layer.set_building_fire(toy_fire_sheet()));
+    const auto draw = [&] {
+        return layer.build_sprites({}, std::nullopt, sim::PlayerId{0}, driver.scene().get(), 1000u,
+                                   world);
+    };
+    constexpr std::uint32_t kFlames = 0xFFF5u;
+    b.byte0e = 126;
+    CHECK(only(draw(), anno::app::kBurntBuildingFigId).empty()); // damaged, but not by fire
+
+    REQUIRE(sim::sandbox_ignite_building(*world, house.id, 100u));
+    std::size_t holes = 0;
+    for (const int health : {134, 60, 20}) {
+        CAPTURE(health);
+        b.byte0e = static_cast<std::uint8_t>(health);
+        const auto all = draw();
+        const auto burnt = only(all, anno::app::kBurntBuildingFigId), flames = only(all, kFlames);
+        REQUIRE_FALSE(burnt.empty());
+        CHECK(burnt[0].on_building);
+        CHECK(std::count_if(burnt.begin(), burnt.end(),
+                            [](const auto& s) { return s.on_building; }) == 1);
+        CHECK(burnt[0].x == static_cast<float>(b.x) + 2.0f);
+        CHECK(burnt[0].y == static_cast<float>(b.y) + 2.0f);
+        CHECK(flames.size() > holes); // the more it is damaged, the more holes burn
+        holes = flames.size();
+        // One of them lets the smoke out, none comes from the others.
+        int smoke = 0;
+        for (const auto& s : flames) {
+            CHECK(s.frames[0]->image->pixels[3] == 200);
+            smoke += s.frames[0]->image->pixels[(2 * 2 + 1) * 4 + 3];
+        }
+        CHECK(smoke == 200);
+    }
+
+    REQUIRE(const_cast<sim::FireState&>(world->extension_rules().fires).extinguish(house.id));
+    const auto after = draw();
+    CHECK(only(after, kFlames).empty());
+    CHECK(only(after, anno::app::kBurntBuildingFigId).size() == 1u); // it still looks burnt
+    b.byte0e = 127;
+    CHECK(only(draw(), anno::app::kBurntBuildingFigId).empty()); // repaired
+}
+
 TEST_CASE("mp_play_driver: Kontor preview height_byte=32 and Pioneer house variants diversify") {
     const auto game_dir = anno::test::game_dir();
     if (!game_dir) {
@@ -5451,6 +5642,15 @@ TEST_CASE("playtest_fixes: Steppe discovery cache refresh, dry-soil preview, roa
     is0.cities[0]->number = anno::sim::CityNo{0u};
     is0.cities[0]->owner = anno::sim::PlayerId{1u};
     is0.cities[0]->index.lists.resize(w->config().layout.lists.size());
+    if (is0.cities[0]->stock.stock.size() < w->config().warehouse_goods) {
+        is0.cities[0]->stock.stock.resize(w->config().warehouse_goods, 0u);
+    }
+    if (is0.cities[0]->build_goods.size() < w->config().build_goods_count) {
+        is0.cities[0]->build_goods.resize(w->config().build_goods_count);
+    }
+    if (is0.cities[0]->stock.capacity < 250u * anno::sim::kTon) {
+        is0.cities[0]->stock.capacity = 250u * anno::sim::kTon;
+    }
     auto* mut_terrain = const_cast<anno::sim::Terrain*>(is0.terrain.get());
     REQUIRE(mut_terrain != nullptr);
     for (int dy = 0; dy < 20; ++dy) {
@@ -5475,14 +5675,23 @@ TEST_CASE("playtest_fixes: Steppe discovery cache refresh, dry-soil preview, roa
         pl_m->free_build = false;
     }
 
-    // Dry-soil crop preview (SmallFarm 809 growing crop -> dry_soil=true, NOT generic TerrainRefused).
+    // Dry-soil crop preview: fertility-sensitive Grain Farm (811) -> dry_soil=true on barren tile,
+    // while Small Farm (809) potatoes (KARTOFFEL 68) are fertility-independent -> dry_soil=false!
+    const auto* gf_bt = w->types().find(anno::sim::TypeId{811u});
+    REQUIRE(gf_bt != nullptr);
+    const auto grain_field = driver.auto_plant_field_type(*gf_bt);
+    REQUIRE(grain_field.has_value());
+    const auto crop_prev = driver.evaluate_build_preview(
+        *grain_field, {bx + 14, by + 14}, {bx + 14, by + 14}, 0u);
+    CHECK(crop_prev.dry_soil);
+
     const auto* sf_bt = w->types().find(anno::sim::TypeId{809u});
     REQUIRE(sf_bt != nullptr);
     const auto potato_field = driver.auto_plant_field_type(*sf_bt);
     REQUIRE(potato_field.has_value());
-    const auto crop_prev = driver.evaluate_build_preview(
+    const auto potato_prev = driver.evaluate_build_preview(
         *potato_field, {bx + 14, by + 14}, {bx + 14, by + 14}, 0u);
-    CHECK(crop_prev.dry_soil);
+    CHECK_FALSE(potato_prev.dry_soil);
 
     // Road preview on dry hillside (lo=32, mx=48) must NOT convert to Pier 2509.
     const auto road_prev =
@@ -5496,7 +5705,8 @@ TEST_CASE("playtest_fixes: Steppe discovery cache refresh, dry-soil preview, roa
     anno::sim::BuildCmd build_for;
     build_for.city = anno::sim::CityRef{is0.index, anno::sim::CityNo{0u}};
     build_for.placements.push_back(anno::sim::PlacementWire{anno::sim::TypeId{801u}, bx + 4, by + 4, 0u});
-    driver.submit_command(build_for);
+    const auto b_out = w->apply(anno::sim::Command{anno::sim::PlayerId{1u}, build_for});
+    CAPTURE(static_cast<int>(b_out.status));
     const auto* fb = w->building_at(build_for.city, bx + 4, by + 4);
     REQUIRE(fb != nullptr);
     const auto hud = driver.build_game_hud_view(std::nullopt, 0, 60.0, true, true, fb->id);

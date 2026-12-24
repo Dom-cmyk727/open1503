@@ -2590,12 +2590,18 @@ fn range_veil_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     // Clip ground-plane footprint, door-hint, and radius strokes cleanly behind upright 3D roofs
     // and lower building walls/fences (4 * 16 = 64 D256 units above terrain).
     let stroke_occluded = range_u.depth_on != 0u && textureLoad(obj_depth_view, vp, 0).r > 4u;
+    let has_world = frame.world_size.x > 0.0 && frame.world_size.y > 0.0;
+    let th_here = textureLoad(terrain_view, vp, 0).r;
+    let is_water_here = has_world && (th_here == 0xFFFFu || th_here <= 2048u);
 
     if !stroke_occluded && range_u.door_count > 0u {
         let dn = min(range_u.door_count, 24u);
         for (var di: u32 = 0u; di < dn; di = di + 1u) {
             let d = range_u.doors[di];
             if ti.x == d.x && ti.y == d.y {
+                if d.z == 0 && is_water_here {
+                    continue;
+                }
                 let on_edge = tf.x < edge_w || (1.0 - tf.x) < edge_w ||
                               tf.y < edge_w || (1.0 - tf.y) < edge_w;
                 if on_edge {
@@ -2647,9 +2653,6 @@ fn range_veil_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
             return vec4<f32>(0.094, 0.071, 0.031, 0.75);
         }
     }
-    let has_world = frame.world_size.x > 0.0 && frame.world_size.y > 0.0;
-    let th_here = textureLoad(terrain_view, vp, 0).r;
-    let is_water_here = has_world && (th_here == 0xFFFFu || th_here <= 2048u);
     if range_u.has_disc != 0u {
         let rad_i = i32(min(range_u.radius, 64u)) + 1;
         let near_disc = ti.x >= range_u.cx0 - rad_i && ti.x <= range_u.cx1 + rad_i &&
@@ -2800,17 +2803,17 @@ fn building_hl_fs(in: BuildingHlOut) -> @location(0) vec4<f32> {
         }
         return vec4<f32>(0.0, 0.0, 0.0, (102.0 / 255.0) * texel.a);
     }
-    // InRange: uniform highlight for EVERY in-range building (full un-dimmed sprite + warm lift +
-    // crisp 1px silhouette rim, zero bisected roofs).
+    // InRange: clear warm golden-ivory highlight for public service buildings serving a selected
+    // house so Tavern/Chapel/Church/School/etc. stand out cleanly even in dense cities.
     let is_rim =
         (lx <= 0 || textureLoad(atlas, ac + vec2<i32>(-1, 0), layer, 0).a < 0.25) ||
         (lx + 1 >= sw || textureLoad(atlas, ac + vec2<i32>(1, 0), layer, 0).a < 0.25) ||
         (ly <= 0 || textureLoad(atlas, ac + vec2<i32>(0, -1), layer, 0).a < 0.25) ||
         (ly + 1 >= sh || textureLoad(atlas, ac + vec2<i32>(0, 1), layer, 0).a < 0.25);
     if is_rim {
-        return vec4<f32>(mix(texel.rgb, vec3<f32>(1.0, 0.933, 0.580), 0.72), max(texel.a, 0.92));
+        return vec4<f32>(mix(texel.rgb, vec3<f32>(1.0, 0.933, 0.520), 0.82), max(texel.a, 0.95));
     }
-    return vec4<f32>(mix(texel.rgb, vec3<f32>(1.0, 0.961, 0.851), 0.14), texel.a);
+    return vec4<f32>(mix(texel.rgb, vec3<f32>(1.0, 0.961, 0.800), 0.24), texel.a);
 }
 
 // ---- Derived zoom levels: the 2x reduction of a chunk (chunk_reduce.hpp) ----

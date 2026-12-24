@@ -184,7 +184,7 @@ struct HarvestBody {
         const Island* hi = world.island(island_of(home->id));
         WalkPoint end;
         const auto path = hi != nullptr ? path_home(*hi, ctx.types, *home, *home_type, fig.pos,
-                                                    ft.layer, &end, fisher)
+                                                    ft.layer, &end, fisher, false, hygiene)
                                         : std::nullopt;
         if (!path) {
             h.step = HarvestStep::Done; // figure slot +0xcc found no path
@@ -276,13 +276,26 @@ struct HarvestBody {
         if (!tables) {
             return std::nullopt;
         }
+        const auto [hfw, hfh] = footprint(*home_type, home->rotation);
+        const std::optional<TileRect> home_rect =
+            (fisher && hygiene) ? std::optional<TileRect>{TileRect{home->x, home->y, hfw, hfh}}
+                                : std::nullopt;
+        const WalkCellMode wmode =
+            fisher ? (hygiene ? WalkCellMode::FisherSeaEnhanced : WalkCellMode::FisherSea)
+                   : WalkCellMode::Land;
         WalkCells cells(*island, ctx.types, *tables, sq, 4,
-                        fisher ? std::nullopt : std::optional<SearchArea>{area},
-                        fisher ? WalkCellMode::FisherSea : WalkCellMode::Land);
+                        fisher ? std::nullopt : std::optional<SearchArea>{area}, wmode,
+                        kFisherWaterThreshold, home_rect);
         std::vector<WalkPoint> starts{walk_point_of(fig.pos)};
         if (fisher &&
-            tile_in_footprint(*home, *home_type, tile_of_q8(fig.pos.x), tile_of_q8(fig.pos.y)))
-            starts = entrance_walk_points(*home, *home_type);
+            tile_in_footprint(*home, *home_type, tile_of_q8(fig.pos.x), tile_of_q8(fig.pos.y))) {
+            if (hygiene) {
+                const auto docks = fisher_seaward_dock_points(*island, ctx.types, *home, *home_type);
+                starts = !docks.empty() ? docks : entrance_walk_points(*home, *home_type);
+            } else {
+                starts = entrance_walk_points(*home, *home_type);
+            }
+        }
         std::optional<TileXY> chosen;
         const SearchResult found =
             anno::sim::search(cells, *tables, ft.layer, starts, goals, [&](const SearchVisit& v) {

@@ -13,6 +13,7 @@
 
 #include <anno/sim/driver.hpp>
 #include <anno/sim/inn.hpp>
+#include <anno/sim/placement.hpp>
 #include <anno/sim/transport.hpp>
 #include <anno/sim/walk_search.hpp>
 
@@ -659,10 +660,60 @@ std::optional<SourceChoice> choose_source(const SerialWorld& world, const TypeRe
     return choice;
 }
 
+std::vector<WalkPoint> fisher_seaward_dock_points(const Island& island, const TypeRegistry& types,
+                                                  const Building& home,
+                                                  const BuildingType& home_type) {
+    std::vector<WalkPoint> out;
+    if (!island.terrain) {
+        return out;
+    }
+    const auto [fw, fh] = footprint(home_type, home.rotation);
+    const TileRect ir = island.rect();
+    for (std::int32_t ty = home.y - 1; ty <= home.y + static_cast<std::int32_t>(fh); ++ty) {
+        for (std::int32_t tx = home.x - 1; tx <= home.x + static_cast<std::int32_t>(fw); ++tx) {
+            const bool on_edge =
+                (tx == home.x - 1 || tx == home.x + static_cast<std::int32_t>(fw) ||
+                 ty == home.y - 1 || ty == home.y + static_cast<std::int32_t>(fh));
+            const bool is_corner =
+                (tx == home.x - 1 || tx == home.x + static_cast<std::int32_t>(fw)) &&
+                (ty == home.y - 1 || ty == home.y + static_cast<std::int32_t>(fh));
+            if (!on_edge || is_corner || tx < ir.x0 || ty < ir.y0 ||
+                tx >= ir.x0 + static_cast<std::int32_t>(ir.w) ||
+                ty >= ir.y0 + static_cast<std::int32_t>(ir.h)) {
+                continue;
+            }
+            const auto cell = fisher_cell_at(
+                island.terrain->height, island.tiles.width(), island.tiles.height(),
+                static_cast<std::uint32_t>(tx - ir.x0), static_cast<std::uint32_t>(ty - ir.y0));
+            if (!cell || !cell->walkable_water) {
+                continue;
+            }
+            const Slot ti = island.tile_index(tx, ty);
+            if (ti != kNoSlot) {
+                const std::uint32_t oid = island.tiles.object(ti);
+                if (oid != 0u) {
+                    if (const BuildingType* obt = types.find(TypeId{oid});
+                        obt != nullptr &&
+                        (is_road_pier(*obt) || (obt->flags_word & 0x7000u) == 0x2000u ||
+                         obt->cls == RuntimeClass::Market ||
+                         obt->cls == RuntimeClass::MarketCombi ||
+                         obt->cls == RuntimeClass::Shipyard || obt->cls == RuntimeClass::Whaler ||
+                         obt->cls == RuntimeClass::Farm)) {
+                        continue;
+                    }
+                }
+            }
+            out.push_back(WalkPoint{TileXY{tx, ty}, 1u, 1u});
+        }
+    }
+    return out;
+}
+
 std::optional<std::vector<TileXY>> path_home(const Island& island, const TypeRegistry& types,
                                              const Building& home, const BuildingType& home_type,
                                              FixedPos from, std::uint32_t layer, WalkPoint* end,
-                                             bool fisher, bool resident_enhanced) {
+                                             bool fisher, bool resident_enhanced,
+                                             bool fisher_enhanced) {
     const SearchArea area = search_area(home, home_type, resident_enhanced);
     const auto& tables = types.walk_tables();
     if (!tables) {
@@ -670,13 +721,21 @@ std::optional<std::vector<TileXY>> path_home(const Island& island, const TypeReg
     }
     const std::array starts{walk_point(from)};
     const std::vector<WalkPoint> goals = entrance_points(home, home_type);
-    auto run = [&](WalkCellMode wmode) -> std::optional<std::vector<TileXY>> {
+    const auto [hfw, hfh] = footprint(home_type, home.rotation);
+    const std::optional<TileRect> home_rect =
+        (fisher && fisher_enhanced) ? std::optional<TileRect>{TileRect{home.x, home.y, hfw, hfh}}
+                                    : std::nullopt;
+    auto run = [&](WalkCellMode wmode,
+                   const std::vector<WalkPoint>& use_goals) -> std::optional<std::vector<TileXY>> {
+        if (use_goals.empty()) {
+            return std::nullopt;
+        }
         WalkCells cells(island, types, *tables,
                         fisher ? fisher_search_area(home, home_type) : area.square(), 4,
                         fisher ? std::optional<SearchArea>{} : std::optional<SearchArea>{area},
-                        wmode);
+                        wmode, kFisherWaterThreshold, home_rect);
         const SearchResult found =
-            search(cells, *tables, layer, starts, goals, [](const SearchVisit&) {
+            search(cells, *tables, layer, starts, use_goals, [](const SearchVisit&) {
                 return SearchDecision{GoalAction::Stop, true};
             });
         if (!found.complete || !found.selected || found.route.empty()) {
@@ -688,14 +747,23 @@ std::optional<std::vector<TileXY>> path_home(const Island& island, const TypeReg
         return found.route;
     };
     if (fisher) {
-        return run(WalkCellMode::FisherSea);
+        if (fisher_enhanced) {
+            if (auto r = run(WalkCellMode::FisherSeaEnhanced, goals)) {
+                return r;
+            }
+            // Closed coastal entrances (terrain mean >= 32): sail cleanly back to the open
+            // seaward dock water tile bordering the Fisher's Hut instead of popping out!
+            const auto docks = fisher_seaward_dock_points(island, types, home, home_type);
+            return run(WalkCellMode::FisherSeaEnhanced, docks);
+        }
+        return run(WalkCellMode::FisherSea, goals);
     }
     if (!resident_enhanced) {
-        return run(WalkCellMode::Land);
+        return run(WalkCellMode::Land, goals);
     }
     // Citizens walk naturally along yard seams between houses (matching original Anno 1503) while
     // MarketStall and enterable service buildings block through-transit in WalkCells::chunk().
-    return run(WalkCellMode::ResidentEnhanced);
+    return run(WalkCellMode::ResidentEnhanced, goals);
 }
 
 namespace {

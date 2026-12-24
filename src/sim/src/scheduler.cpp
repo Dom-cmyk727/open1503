@@ -1092,20 +1092,77 @@ void Scheduler::merge(World& w, Effects& fx, std::uint64_t tick, std::uint32_t t
                 const std::uint32_t cur_hp = building_current_hp(tb, *w.types_);
                 const PlayerId def_owner = c->owner;
                 if (cur_hp <= ce.amount) {
+                    const bool was_fire =
+                        !ce.attacker.valid() &&
+                        w.extensions_.fires.find(ce.target_building) != nullptr;
+                    const std::int32_t bx = tb.x;
+                    const std::int32_t by = tb.y;
+                    const auto [bfw, bfh] = footprint(*tbt, tb.rotation);
+                    const std::uint8_t b_height = tb.byte0f;
+                    const std::uint64_t b_id_seed = tb.id.v;
+                    const bool had_rubble = (tbt->rubble != 0u) || was_fire;
                     w.extensions_.fires.extinguish(ce.target_building);
-                    if (remove_building(w.config_, w.rules_, *w.types_, w.players_, *iopt, key,
-                                        std::nullopt, false) &&
-                        w.extensions_.storage_rules.enabled &&
+                    const bool removed =
+                        remove_building(w.config_, w.rules_, *w.types_, w.players_, *iopt, key,
+                                        std::nullopt, false);
+                    if (removed && w.extensions_.storage_rules.enabled &&
                         key.list == w.config_.layout.roles.market_list) {
                         if (City* c_upd = iopt->city(key.city.city); c_upd != nullptr) {
                             update_market_storage(*c_upd, w.config_, *w.types_, false);
+                        }
+                    }
+                    // Leave authentic overbuildable 1x1 RUINE (PRODTYPE 385, flag 0x20) rubble
+                    // tiles across the destroyed building's footprint instead of bare grass.
+                    if (removed && had_rubble) {
+                        static constexpr std::array<std::uint32_t, 12> kRuinIds = {
+                            2214u, 2201u, 2202u, 2203u, 2204u, 2205u,
+                            2206u, 2208u, 2209u, 2210u, 1410u, 2232u};
+                        std::vector<const BuildingType*> ruin_pool;
+                        for (const std::uint32_t rid : kRuinIds) {
+                            if (const BuildingType* rbt = w.types_->find(TypeId{rid});
+                                rbt != nullptr && rbt->prodtype == 385u && rbt->width == 1u &&
+                                rbt->height == 1u && (rbt->flags_word & 0x20u) != 0u) {
+                                ruin_pool.push_back(rbt);
+                            }
+                        }
+                        if (!ruin_pool.empty()) {
+                            bool placed_any = false;
+                            for (std::uint32_t dy = 0; dy < bfh; ++dy) {
+                                for (std::uint32_t dx = 0; dx < bfw; ++dx) {
+                                    // Scatter rubble naturally (~55% coverage, always >= 1 tile).
+                                    const std::uint64_t h =
+                                        (b_id_seed * 0x9E3779B97F4A7C15ULL) ^
+                                        (static_cast<std::uint64_t>(dx + 1u) * 0xBF58476D1CE4E5B9ULL) ^
+                                        (static_cast<std::uint64_t>(dy + 1u) * 0x94D049BB133111EBULL);
+                                    if ((dx > 0u || dy > 0u) && ((h >> 16) % 100u) >= 58u) {
+                                        continue;
+                                    }
+                                    const std::int32_t rx = bx + static_cast<std::int32_t>(dx);
+                                    const std::int32_t ry = by + static_cast<std::int32_t>(dy);
+                                    const Slot rti = iopt->tile_index(rx, ry);
+                                    if (rti == kNoSlot || iopt->tiles.object(rti) != 0u) {
+                                        continue;
+                                    }
+                                    const BuildingType* rbt =
+                                        ruin_pool[static_cast<std::size_t>(h % ruin_pool.size())];
+                                    const std::uint8_t rot = static_cast<std::uint8_t>((h >> 8) & 3u);
+                                    (void)place_object_record(iopt->tiles, *w.types_, *rbt, rx, ry,
+                                                              rot, 0u, b_height);
+                                    placed_any = true;
+                                }
+                            }
+                            if (placed_any) {
+                                ++iopt->cache.building_revision;
+                            }
                         }
                     }
                     SimEvent ev;
                     ev.kind = SimEventKind::Notice;
                     ev.tick = tick;
                     ev.player = def_owner;
-                    ev.code = 0x514Cu;
+                    ev.x = bx;
+                    ev.y = by;
+                    ev.code = was_fire ? 0xF1AFu : (ce.attacker.valid() ? 0x514Du : 0x514Cu);
                     if (in_advance) {
                         w.out_.events.push_back(ev);
                     }

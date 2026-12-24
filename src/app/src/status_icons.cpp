@@ -416,6 +416,27 @@ FarmLiveDiagnostic diagnose_farm_live(const sim::World& world, const sim::Island
     if (cap > 0u && fm.out >= cap) {
         out.kind = FarmDiagKind::StorageFull;
         out.status_badge = "Storage Full";
+        if (island != nullptr && building_uses_market_cart_road(bt)) {
+            if (!building_door_has_any_road(*island, world.types(), b, bt)) {
+                out.status_badge = "No Road at Entrance";
+            } else {
+                const sim::City* city = nullptr;
+                for (const auto& c : island->cities) {
+                    if (c && c->find_building(*island, b.id) != nullptr) {
+                        city = &*c;
+                        break;
+                    }
+                }
+                if (city != nullptr) {
+                    bool has_mkt = false;
+                    const auto reach =
+                        build_city_cart_road_reach(*island, *city, world.types(), has_mkt);
+                    if (!has_mkt || !building_connected_to_road(*island, reach, b, bt)) {
+                        out.status_badge = "Outside Market Range";
+                    }
+                }
+            }
+        }
         if (icons_allowed) {
             const std::uint16_t elapsed = static_cast<std::uint16_t>(
                 static_cast<std::uint16_t>(world.clock().tick()) - fm.status.time);
@@ -885,8 +906,11 @@ std::vector<StatusIconView> collect_status_icons(const sim::World& world, sim::P
                                                                   city_has_market);
                                 road_mask_built = true;
                             }
+                            // Only show "No Road" (1571) when the entrance actually lacks a road;
+                            // a road-connected building outside Market cart range keeps StorageFull.
                             if (city_has_market &&
-                                !building_connected_to_road(*island, road_reach, *b, *t)) {
+                                !building_connected_to_road(*island, road_reach, *b, *t) &&
+                                !building_door_has_any_road(*island, world.types(), *b, *t)) {
                                 icon = StatusIcon::NoRoad;
                             }
                         }

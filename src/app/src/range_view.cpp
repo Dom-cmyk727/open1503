@@ -252,67 +252,16 @@ std::vector<std::uint8_t> build_territory_tile_map(const TerritoryView& tv,
 bool building_affected_by_range(const sim::BuildingType& selected,
                                 const sim::BuildingType& candidate) {
     using RC = sim::RuntimeClass;
-    // Residential houses (Pionier..Aristokrat): highlight only the public service buildings,
-    // market stalls, markets/kontors, and fire brigades that serve this house.
-    if (selected.cls == RC::House) {
-        return candidate.cls == RC::Inn || candidate.cls == RC::Doctor ||
-               candidate.cls == RC::School || candidate.cls == RC::PublicService ||
-               candidate.cls == RC::Castle || candidate.cls == RC::MarketStall ||
-               candidate.cls == RC::Market || candidate.cls == RC::MarketCombi ||
-               candidate.cls == RC::FireBrigade ||
-               (candidate.prodtype >= 66u && candidate.prodtype <= 79u) ||
-               candidate.prodtype == 161u;
-    }
-    // Wells (BRUNNEN, 65): irrigate crop fields & support Fire Brigades / agricultural farms.
-    if (selected.prodtype == 65u) {
-        return candidate.cls == RC::Farm || candidate.cls == RC::SmallFarm ||
-               candidate.cls == RC::FireBrigade;
-    }
-    // Fire Brigade (77) and Courthouse (GERICHT, 76): protect all own buildings in range.
-    if (selected.cls == RC::FireBrigade || selected.prodtype == 77u || selected.prodtype == 76u) {
-        return true;
-    }
-    // Citizen-service public buildings (Tavern, Chapel, Church, Bathhouse, Theater, Doctor,
-    // School, University, Castle, Gallows, Library, Pavilion) & Market Stands -> Houses only.
-    if (selected.cls == RC::Inn || selected.cls == RC::Doctor || selected.cls == RC::School ||
-        selected.cls == RC::PublicService || selected.cls == RC::Castle ||
-        selected.cls == RC::MarketStall ||
-        (selected.prodtype >= 66u && selected.prodtype <= 79u) || selected.prodtype == 161u) {
-        return candidate.cls == RC::House;
-    }
-    // Markets & Kontors serve every own building in range.
-    if (selected.cls == RC::Market || selected.cls == RC::MarketCombi) {
-        return true;
-    }
-    // Stonemasons (STEINMETZ, 8) quarry from Quarries (STEINBRUCH).
-    if (selected.prodtype == 8u) {
-        return candidate.cls == RC::Quarry;
-    }
-    // Workshops / WeaponsWorkshops / Cannonworks fetch inputs from Markets or direct suppliers.
-    if (selected.cls == RC::Workshop || selected.cls == RC::DualWorkshop ||
-        selected.cls == RC::WeaponsWorkshop || selected.cls == RC::Cannonworks) {
-        if (candidate.cls == RC::Market || candidate.cls == RC::MarketCombi) {
-            return true;
-        }
-        for (const sim::GoodsId need : selected.input_goods) {
-            if (need == 0u) {
-                continue;
-            }
-            for (const sim::GoodsId out : candidate.output_goods) {
-                if (out == need) {
-                    return true;
-                }
-            }
-        }
+    // Highlight ONLY relevant public service buildings (Tavern, Chapel, Church, School, Doctor,
+    // Bathhouse, Theater, University, Library, Pavilion, Fire Brigade, Courthouse, Castle) when
+    // inspecting a residential house — never Markets, Market Stands, production, or other buildings.
+    if (selected.cls != RC::House) {
         return false;
     }
-    // Field/forest/pasture/ocean/deposit gatherers work tile/water/ore targets, not buildings.
-    if (selected.cls == RC::Farm || selected.cls == RC::SmallFarm || selected.cls == RC::Hunter ||
-        selected.cls == RC::FurTrapper || selected.cls == RC::Whaler || selected.cls == RC::Mine ||
-        selected.cls == RC::Quarry) {
-        return false;
-    }
-    return true;
+    return candidate.cls == RC::Inn || candidate.cls == RC::Doctor ||
+           candidate.cls == RC::School || candidate.cls == RC::PublicService ||
+           candidate.cls == RC::Castle || candidate.cls == RC::FireBrigade ||
+           (candidate.prodtype >= 66u && candidate.prodtype <= 79u);
 }
 
 std::vector<render::HighlightedBuilding>

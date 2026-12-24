@@ -7561,6 +7561,32 @@ TEST_CASE("GPU land figure depth_test occludes behind upright buildings but stay
         CHECK(gf > 150);
         CHECK(rf < 80);
     }
+    // 7) A blue picture on the building: its own depths hide it pixel by pixel, and figures are
+    //    drawn over it even where they stand farther back than its centre.
+    {
+        auto img = std::make_shared<render::Rgba>(*wimg);
+        img->z.resize(std::size_t{16} * 24);
+        for (std::size_t i = 0; i < img->z.size(); ++i) {
+            img->pixels[i * 4 + 1] = 30;
+            img->pixels[i * 4 + 2] = 230;
+            img->z[i] = i % 16 < 8 ? 156 : 100; // -100: before the building, 100: behind it
+        }
+        auto skin = make_walker(230, 292, true);
+        skin.on_building = true;
+        skin.frames[kGroup] =
+            render::UnitFrame{wf, img, render::UnitFrameId{true, 1502u, 0u, 0u}};
+        const std::array units{make_walker(230, 288, true), skin};
+        const auto draw = [&](std::size_t first) {
+            static_cast<void>(g.render(fr, *es.scene, view, kGroup, 0, render::WaterStyle::Original,
+                                       rt.second.get(), nullptr, {},
+                                       std::span(units).subspan(first)));
+            return g.read_back(rt.first.get(), kSide, kSide);
+        };
+        const auto alone = draw(1);
+        CHECK(sample_px(alone, 225, 275)[2] > 200);
+        CHECK(sample_px(alone, 234, 275)[0] > 200);
+        CHECK(sample_px(draw(0), 225, 275)[1] > 200);
+    }
     CHECK(g.errors() == 0);
 }
 

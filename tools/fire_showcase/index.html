@@ -1,0 +1,982 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>OPEN1503 fire showcase</title>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later
+     Real-time 3D building fire: a GPU combustion simulation drawn as a lit volume.
+     Every pixel is generated here; no Anno 1503 data is read or embedded (see CONTRIBUTING.md). -->
+<style>
+  html, body { margin: 0; height: 100%; background: #14110e; overflow: hidden; font: 14px/1.4 system-ui, sans-serif; color: #f0e6d2; }
+  canvas { position: fixed; inset: 0; width: 100%; height: 100%; touch-action: none; cursor: grab; }
+  canvas:active { cursor: grabbing; }
+  #bar { position: fixed; left: 50%; bottom: 16px; transform: translateX(-50%); display: flex; flex-wrap: wrap; gap: 8px 18px;
+         justify-content: center; align-items: center; max-width: calc(100vw - 32px); box-sizing: border-box; padding: 10px 16px;
+         background: #1d1813e6; border: 1px solid #6b573a; border-radius: 6px; }
+  fieldset { border: 0; margin: 0; padding: 0; display: flex; align-items: center; gap: 4px; }
+  legend { float: left; padding: 0 6px 0 0; color: #c9b48c; }
+  label.opt { position: relative; }
+  label.opt input { position: absolute; opacity: 0; inset: 0; margin: 0; cursor: pointer; }
+  label.opt span { display: block; padding: 4px 10px; border: 1px solid #6b573a; border-radius: 4px; }
+  label.opt input:checked + span { background: #d98a2b; border-color: #d98a2b; color: #1a1209; }
+  label.opt input:focus-visible + span, input[type=range]:focus-visible { outline: 2px solid #ffd27a; outline-offset: 2px; }
+  input[type=range] { width: 110px; accent-color: #d98a2b; }
+  #hint { position: fixed; left: 16px; top: 12px; color: #f0e6d2; text-shadow: 0 1px 3px #000; }
+  #msg { position: fixed; inset: 0; display: none; place-content: center; padding: 24px; text-align: center; font-size: 17px; background: #14110e; }
+</style>
+<canvas id="c" tabindex="0" aria-label="3D view of a burning half-timbered house"></canvas>
+<div id="hint"></div>
+<form id="bar">
+  <fieldset><legend>View</legend>
+    <label class="opt"><input type="radio" name="view" value="orbit" checked><span>Close-up</span></label>
+    <label class="opt"><input type="radio" name="view" value="game"><span>In game</span></label></fieldset>
+  <fieldset><legend>Fire</legend>
+    <label class="opt"><input type="radio" name="size" value="small"><span>Small</span></label>
+    <label class="opt"><input type="radio" name="size" value="medium"><span>Medium</span></label>
+    <label class="opt"><input type="radio" name="size" value="large" checked><span>Large</span></label></fieldset>
+  <fieldset><legend>Light</legend>
+    <label class="opt"><input type="radio" name="light" value="day" checked><span>Day</span></label>
+    <label class="opt"><input type="radio" name="light" value="dusk"><span>Dusk</span></label></fieldset>
+  <label>Wind <input type="range" name="wind" min="0" max="5" step="0.1" value="2.4"></label>
+</form>
+<div id="msg" role="alert"></div>
+
+<script id="common" type="x-shader">
+struct Params {
+  cam: vec4f,    // xyz position, w: half view height in metres when orthographic, 0 = perspective
+  right: vec4f,  // w: aspect ratio
+  up: vec4f,     // w: tan(half vertical fov)
+  fwd: vec4f,    // w: seconds
+  sun: vec4f,    // xyz direction to the sun, w: strength
+  sky: vec4f,    // rgb ambient, w: exposure
+  res: vec4f,    // xy pixels, z: fire only, on 1 = green, 2 = black, 3 = grey, w: frame number
+  fire: vec4f,   // x: hole radius in metres, y: 0 small .. 1 large, z: fuel, w: smoke
+  wind: vec4f,   // xyz metres per second, w: time step
+  grid: vec4f,   // cells x, y, z, w: cell size in metres
+};
+@group(0) @binding(0) var<uniform> U: Params;
+
+const TILE = 4.0;          // metres per map tile; a house is 2 x 2 tiles
+const RIDGE = 8.3;
+const EAVE = 3.7;
+const HALF_SPAN = 3.7;
+const FINE_LO = vec3f(-2.9, 4.2, -4.9);   // the box around the flames that has its own finer grid
+const FINE_W = 9.6;        // its width in metres
+const LIGHT_LO = vec3f(-24.0, 0.0, -24.0);
+const LIGHT_SIZE = vec3f(48.0, 30.0, 48.0);
+
+fn gridSize() -> vec3f { return U.grid.xyz * U.grid.w; }
+fn gridLo() -> vec3f { return vec3f(2.0 - 0.5 * U.grid.x * U.grid.w, 0.0, -2.0 - 0.5 * U.grid.z * U.grid.w); }   // shifted downwind
+// Smoke thins out before it reaches the sides and top of the simulated box.
+fn thin(uvw: vec3f) -> f32 {
+  let e = min(min(uvw.x, 1.0 - uvw.x), min(uvw.z, 1.0 - uvw.z));
+  return U.fire.w * smoothstep(0.0, 0.16, e) * smoothstep(1.0, 0.62, uvw.y);
+}
+
+fn hash1(p: vec3f) -> f32 {
+  var q = fract(p * vec3f(0.1031, 0.1030, 0.0973));
+  q += dot(q, q.yzx + 33.33);
+  return fract((q.x + q.y) * q.z);
+}
+fn hash3(p: vec3f) -> vec3f { return vec3f(hash1(p), hash1(p + 17.3), hash1(p + 41.7)); }
+fn noise(p: vec3f) -> f32 {
+  let i = floor(p); let f = fract(p); let u = f * f * (3.0 - 2.0 * f);
+  return mix(mix(mix(hash1(i), hash1(i + vec3f(1,0,0)), u.x), mix(hash1(i + vec3f(0,1,0)), hash1(i + vec3f(1,1,0)), u.x), u.y),
+             mix(mix(hash1(i + vec3f(0,0,1)), hash1(i + vec3f(1,0,1)), u.x), mix(hash1(i + vec3f(0,1,1)), hash1(i + vec3f(1,1,1)), u.x), u.y), u.z);
+}
+fn fbm(p: vec3f) -> f32 { return noise(p) * 0.55 + noise(p * 2.1 + 7.0) * 0.28 + noise(p * 4.3 + 3.0) * 0.17; }
+
+// ---- the burning house and its town, as one distance field (metres) ----
+fn windowFire() -> f32 { return max(0.0, 2.0 * U.fire.y - 1.0); }   // only a large fire reaches the gable window
+fn holeCentre() -> vec3f { return mix(vec3f(2.0, 6.0, 0.9), vec3f(0.9, 7.0, 0.3), U.fire.y); }
+// Signed distance to the burnt-through part of the roof; negative inside.
+fn holeDist(q: vec3f) -> f32 {
+  return length((q - holeCentre()) * vec3f(1.0, 0.8, 0.85)) - U.fire.x + (noise(q * 1.7) - 0.5) * 1.1 + (noise(q * 5.0) - 0.5) * 0.35;
+}
+var<private> battens = false;   // the smoke grid is too coarse for them
+fn box(p: vec3f, b: vec3f) -> f32 { let q = abs(p) - b; return length(max(q, vec3f(0.0))) + min(max(q.x, max(q.y, q.z)), 0.0); }
+fn join(a: vec2f, d: f32, m: f32) -> vec2f { if (d < a.x) { return vec2f(d, m); } return a; }
+
+// materials: 1 ground, 2 timber frame, 3 shingles, 4 bare wood, 5 brick, 6 window, 7 stone, 8 door
+fn house(q: vec3f, burning: bool) -> vec2f {
+  let a = abs(q);
+  var stone = box(q - vec3f(0.0, 1.2, 0.0), vec3f(2.75, 1.2, 3.25));
+  stone = max(stone, -box(vec3f(a.x - 2.75, q.y - 1.35, a.z - 1.6), vec3f(0.14, 0.42, 0.34)));
+  stone = max(stone, -box(vec3f(q.x, q.y - 0.95, a.z - 3.25), vec3f(0.55, 0.95, 0.14)));
+  var frame = box(q - vec3f(0.0, 3.3, 0.0), vec3f(3.0, 0.95, 3.5));
+  frame = max(frame, -box(vec3f(a.x - 3.0, q.y - 3.35, a.z - 1.6), vec3f(0.13, 0.46, 0.35)));
+  frame = max(frame, -box(vec3f(a.x - 1.6, q.y - 3.35, a.z - 3.5), vec3f(0.35, 0.46, 0.13)));
+  let n = normalize(vec2f(RIDGE - EAVE, HALF_SPAN));
+  let s = dot(vec2f(a.x, q.y - RIDGE), n);
+  var gable = max(max(s + 0.18, abs(a.z - 3.4) - 0.1), 4.2 - q.y);
+  gable = max(gable, -box(vec3f(q.x, q.y - 5.6, a.z - 3.5), vec3f(0.36, 0.46, 0.3)));
+  var roof = max(max(max(s, -(s + 0.2)), a.z - 3.95), EAVE - 0.2 - q.y);
+  let zr = (fract(q.z / 0.85) - 0.5) * 0.85;
+  var rafter = max(max(max(s + 0.2, -(s + 0.42)), abs(zr) - 0.08), max(a.z - 3.3, 4.2 - q.y));
+  if (burning) {
+    var hd = length(q - holeCentre()) - U.fire.x;
+    if (hd < 2.0) { hd = holeDist(q); }
+    // Shingles burn through one by one; the battens and rafters under them last longer.
+    let v = (RIDGE - q.y) * 1.283 / 0.3; let row = floor(v); let z = q.z / 0.24 + 0.5 * (row % 2.0);
+    let gone = hd + (hash1(vec3f(row, floor(z), sign(q.x) + 6.0)) - 0.5) * 0.9;
+    let rim = min(0.5 - abs(fract(v) - 0.5), 0.5 - abs(fract(z) - 0.5)) * 0.24 + 0.012;
+    roof = max(roof, select(-gone * 0.7, min(-gone * 0.7, rim), gone < 0.0 && gone > -1.2));
+    let bay = q.z / 0.85; let left = hash1(vec3f(floor(bay), sign(q.x), 3.0));
+    rafter = max(rafter, -(hd + 0.9 + 1.2 * left) * 0.7);
+    if (battens && hd < 2.0) {
+      let k = hash1(vec3f(floor(bay), sign(q.x), floor(v + 0.5)));
+      let lath = max(max(abs(s + 0.225) - 0.025, abs(fract(v + 0.5) - 0.5) * 0.3 - 0.028), max(a.z - 3.3, 4.2 - q.y));
+      rafter = min(rafter, max(lath, min(-(hd + 0.25 + 1.3 * k) * 0.7, (0.5 - abs(fract(bay) - 0.5)) * 0.85 + 0.02)));
+    }
+  }
+  var r = vec2f(stone, 7.0);
+  r = join(r, frame, 2.0);
+  r = join(r, gable, 2.0);
+  r = join(r, roof, 3.0);
+  r = join(r, rafter, 4.0);
+  r = join(r, box(q - vec3f(-1.5, 7.9, -2.2), vec3f(0.42, 1.5, 0.42)), 5.0);
+  r = join(r, box(vec3f(a.x - 2.62, q.y - 1.35, a.z - 1.6), vec3f(0.03, 0.42, 0.34)), 6.0);
+  r = join(r, box(vec3f(a.x - 2.88, q.y - 3.35, a.z - 1.6), vec3f(0.02, 0.46, 0.35)), 6.0);
+  r = join(r, box(vec3f(a.x - 1.6, q.y - 3.35, a.z - 3.38), vec3f(0.35, 0.46, 0.02)), 6.0);
+  r = join(r, box(vec3f(q.x, q.y - 0.95, a.z - 3.14), vec3f(0.55, 0.95, 0.03)), 8.0);
+  return r;
+}
+
+const LOT = 12.0;          // 2 tiles of house + 1 tile of road
+struct Lot { q: vec3f, id: vec2f, burning: bool, empty: bool, turned: bool };
+fn lotAt(p: vec3f) -> Lot {
+  let id = round(p.xz / LOT);
+  var l: Lot;
+  l.id = id;
+  l.q = vec3f(p.x - id.x * LOT, p.y, p.z - id.y * LOT);
+  l.burning = all(id == vec2f(0.0));
+  let h = hash1(vec3f(id, 5.0));
+  l.empty = !l.burning && (h < 0.12 || (id.x >= 0.0 && id.y >= 0.0 && id.x + id.y < 3.0));   // a square in front of the fire
+  l.turned = !l.burning && h > 0.55;
+  if (l.turned) { l.q = vec3f(l.q.z, l.q.y, -l.q.x); }
+  return l;
+}
+fn scene(p: vec3f) -> vec2f {
+  var r = vec2f(p.y, 1.0);
+  if (p.y > 11.0) { return vec2f(p.y - 10.0, 0.0); }
+  let l = lotAt(p);
+  // Never step past the next lot's nearest wall: the field only knows this lot.
+  let edge = 0.5 * LOT - max(abs(l.q.x), abs(l.q.z)) + 1.95;
+  if (!l.empty) {
+    let bound = box(l.q - vec3f(0.0, 4.7, 0.0), vec3f(4.0, 4.7, 4.0));
+    if (bound > 1.0) { r = join(r, bound, 0.0); } else { let h = house(l.q, l.burning); r = join(r, h.x, h.y); }
+  }
+  return join(r, max(edge, 0.05), 0.0);
+}
+
+// Radiance per metre of flame at temperature t (1 = the hottest, freshly burning gas).
+fn flame(t: f32) -> vec3f {
+  let x = clamp((t - 0.13) / 0.87, 0.0, 1.25);
+  return vec3f(1.0, 0.045 + 0.235 * x, 0.001 + 0.014 * x * x) * (0.14 * x + 10.5 * x * x * x * x);
+}
+fn flameDensity(t: f32) -> f32 { return 4.2 * smoothstep(0.24, 0.72, t); }
+
+// The same for the fine flame grid, whose hottest threads should burn out to yellow on camera.
+fn fire(t: f32) -> vec3f {
+  let x = clamp((t - 0.18) / 0.82, 0.0, 1.35);
+  return vec3f(1.0, 0.052 + 0.158 * x, 0.001 + 0.022 * x * x) * (2.6 * x + 20.0 * x * x * x * x * x);
+}
+fn fireDensity(t: f32) -> f32 { let x = smoothstep(0.38, 0.80, t); return 13.0 * x * sqrt(x); }
+
+struct Ray { o: vec3f, d: vec3f };
+fn cameraRay(px: vec2f) -> Ray {
+  let ndc = (px / U.res.xy * 2.0 - 1.0) * vec2f(U.right.w, -1.0);
+  if (U.cam.w > 0.0) { return Ray(U.cam.xyz + (U.right.xyz * ndc.x + U.up.xyz * ndc.y) * U.cam.w, U.fwd.xyz); }
+  return Ray(U.cam.xyz, normalize(U.fwd.xyz + (U.right.xyz * ndc.x + U.up.xyz * ndc.y) * U.up.w));
+}
+fn boxHit(o: vec3f, d: vec3f, lo: vec3f, hi: vec3f) -> vec2f {
+  let a = (lo - o) / d; let b = (hi - o) / d;
+  let n = min(a, b); let f = max(a, b);
+  return vec2f(max(max(n.x, n.y), n.z), min(min(f.x, f.y), f.z));
+}
+@vertex fn fullscreen(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+  return vec4f(f32(i & 1u) * 4.0 - 1.0, f32(i >> 1u) * 4.0 - 1.0, 0.0, 1.0);
+}
+</script>
+
+<script id="voxelize" type="x-shader">
+override FINE: bool = false;
+@compute @workgroup_size(8,8,4) fn main(@builtin(global_invocation_id) id: vec3u) {
+  let n = textureDimensions(outSolid);
+  if (any(id >= n)) { return; }
+  battens = FINE;
+  let p = select(gridLo() + (vec3f(id) + 0.5) * U.grid.w, FINE_LO + (vec3f(id) + 0.5) * FINE_W / f32(n.x), FINE);
+  textureStore(outSolid, id, vec4f(scene(p).x));
+}
+</script>
+
+<script id="curl" type="x-shader">
+fn vel(c: vec3i) -> vec3f { return textureLoad(V, clamp(c, vec3i(0), vec3i(U.grid.xyz) - 1), 0).xyz; }
+@compute @workgroup_size(8,8,4) fn main(@builtin(global_invocation_id) id: vec3u) {
+  if (any(id >= vec3u(U.grid.xyz))) { return; }
+  let c = vec3i(id);
+  let x = vel(c + vec3i(1,0,0)) - vel(c - vec3i(1,0,0));
+  let y = vel(c + vec3i(0,1,0)) - vel(c - vec3i(0,1,0));
+  let z = vel(c + vec3i(0,0,1)) - vel(c - vec3i(0,0,1));
+  let w = vec3f(y.z - z.y, z.x - x.z, x.y - y.x) / (2.0 * U.grid.w);
+  textureStore(outCurl, id, vec4f(w, length(w)));
+}
+</script>
+
+<script id="trace" type="x-shader">
+fn back(x: vec3f, s: f32) -> vec3f {   // midpoint trace, in cells
+  let k = s * U.wind.w / U.grid.w;
+  let mid = x - 0.5 * k * textureSampleLevel(V, smp, x / U.grid.xyz, 0.0).xyz;
+  return x - k * textureSampleLevel(V, smp, mid / U.grid.xyz, 0.0).xyz;
+}
+</script>
+
+<script id="advect" type="x-shader">
+@compute @workgroup_size(8,8,4) fn main(@builtin(global_invocation_id) id: vec3u) {
+  if (any(id >= vec3u(U.grid.xyz))) { return; }
+  let uvw = back(vec3f(id) + 0.5, 1.0) / U.grid.xyz;
+  textureStore(outV, id, textureSampleLevel(V, smp, uvw, 0.0));
+  textureStore(outS, id, textureSampleLevel(S, smp, uvw, 0.0));
+}
+</script>
+
+<!-- S = (temperature, fuel, fresh dark soot, aged light smoke) -->
+<script id="react" type="x-shader">
+@compute @workgroup_size(8,8,4) fn main(@builtin(global_invocation_id) id: vec3u) {
+  if (any(id >= vec3u(U.grid.xyz))) { return; }
+  let c = vec3i(id); let x = vec3f(id) + 0.5; let n = vec3i(U.grid.xyz);
+  let h = U.grid.w; let dt = U.wind.w; let time = U.fwd.w;
+  let sd = textureLoad(SD, c, 0).x;
+  if (sd < 0.0) { textureStore(outV, id, vec4f(0.0)); textureStore(outS, id, vec4f(0.0)); return; }
+
+  // MacCormack: undo the first-order blur of the advection pass, limited to the source cells' range.
+  let bx = back(x, 1.0); let fx = back(x, -1.0) / U.grid.xyz;
+  var v = textureLoad(VT, c, 0).xyz + 0.5 * (textureLoad(V, c, 0).xyz - textureSampleLevel(VT, smp, fx, 0.0).xyz);
+  var s = textureLoad(ST, c, 0) + 0.5 * (textureLoad(S, c, 0) - textureSampleLevel(ST, smp, fx, 0.0));
+  let b = vec3i(floor(bx - 0.5));
+  var vlo = vec3f(1e9); var vhi = vec3f(-1e9); var slo = vec4f(1e9); var shi = vec4f(-1e9);
+  for (var i = 0; i < 8; i++) {
+    let k = clamp(b + vec3i(i & 1, (i >> 1) & 1, i >> 2), vec3i(0), n - 1);
+    let kv = textureLoad(V, k, 0).xyz; let ks = textureLoad(S, k, 0);
+    vlo = min(vlo, kv); vhi = max(vhi, kv); slo = min(slo, ks); shi = max(shi, ks);
+  }
+  v = clamp(v, vlo, vhi); s = clamp(s, slo, shi);
+
+  // Fuel vapour: from charred wood inside the hole, and from the gable window of a large fire.
+  let p = gridLo() + x * h;
+  let hc = holeCentre();
+  if (sd < 2.2 * h && p.y > 4.1) {
+    let near = 1.0 - smoothstep(0.75, 1.1, length((p - hc) * vec3f(1.0, 0.7, 0.85)) / U.fire.x);
+    let window = windowFire() * (1.0 - smoothstep(0.35, 0.6, length(p - vec3f(0.0, 5.5, 3.45))));
+    let src = max(near, window);
+    if (src > 0.0) {
+      let flicker = smoothstep(0.34, 0.68, fbm(vec3f(p.x, p.y - time * 1.6, p.z) * 1.5 + vec3f(0.0, 0.0, time * 0.9)));
+      let rate = src * (0.15 + 1.5 * flicker) * U.fire.z * dt;
+      s.y = min(s.y + 9.0 * rate, 1.4);
+      s.x = min(s.x + 8.0 * rate, 1.0);
+      v += vec3f(0.0, 9.0, 22.0 * step(0.01, window)) * rate;
+    }
+  }
+
+  // Burn, heat, cool. The T^4 term is what gives flame tips a sharp end.
+  let burn = min(s.y, s.y * 3.4 * smoothstep(0.08, 0.3, s.x) * dt);
+  s.y -= burn;
+  s.x += burn * 1.2;
+  s.z += burn * 0.42;
+  s.x = max(0.0, s.x - dt * (1.7 * s.x * s.x * s.x * s.x + 1.25 * s.x + 0.05));
+  let aged = s.z * dt * mix(16.0, 0.35, smoothstep(0.28, 0.55, s.x));
+  s.z = max(0.0, s.z - aged - 0.01 * dt);
+  s.w = max(0.0, s.w + aged * 0.9 - s.w * 0.20 * dt - 0.004 * dt);
+
+  // Buoyancy and vorticity confinement.
+  v += dt * (vec3f(0.0, 19.0, 0.0) + U.wind.xyz * 3.2) * s.x;   // crosswind leans the flames, as in the original
+  let g = vec3f(textureLoad(C, min(c + vec3i(1,0,0), n - 1), 0).w - textureLoad(C, max(c - vec3i(1,0,0), vec3i(0)), 0).w,
+                textureLoad(C, min(c + vec3i(0,1,0), n - 1), 0).w - textureLoad(C, max(c - vec3i(0,1,0), vec3i(0)), 0).w,
+                textureLoad(C, min(c + vec3i(0,0,1), n - 1), 0).w - textureLoad(C, max(c - vec3i(0,0,1), vec3i(0)), 0).w);
+  v += dt * 5.0 * h * cross(g / (length(g) + 1e-3), textureLoad(C, c, 0).xyz);
+
+  // Wind drives the cold air; the outer cells are held at wind speed and let smoke fade out.
+  let wind = U.wind.xyz * (0.55 + 0.45 * smoothstep(3.0, 14.0, p.y)) * (0.8 + 0.4 * noise(vec3f(time * 0.35, p.y * 0.1, 2.0)));
+  let edge = min(min(min(x.x, U.grid.x - x.x), min(x.z, U.grid.z - x.z)), U.grid.y - x.y);
+  let rim = 1.0 - smoothstep(1.0, 6.0, edge);
+  v = mix(v, wind, max(rim * 0.5, dt * 0.35 * (1.0 - smoothstep(0.02, 0.2, s.x))));
+  s *= 1.0 - 0.12 * (1.0 - smoothstep(0.0, 14.0, edge));
+
+  let sp = length(v);
+  v *= min(1.0, 24.0 / max(sp, 1e-3));
+  textureStore(outV, id, vec4f(v, 0.0));
+  textureStore(outS, id, s);
+}
+</script>
+
+<!-- The flames themselves, on a grid 2.6 times finer. The coarse gas above carries them; swirls smaller than its cells
+     come from a divergence-free noise that drifts up with the gas. Fuel burns only where it meets air, which draws out
+     bright threads around darker, fuel-rich tongues. Nothing here feeds back, so the smoke does not depend on it. -->
+<script id="swirl" type="x-shader">
+fn corner(i: vec3i, s: f32) -> f32 { return hash1(vec3f((i % 16 + 16) % 16) + s); }
+fn wave(p: vec3f, s: f32) -> f32 {   // repeats every 16
+  let i = vec3i(floor(p)); let f = fract(p); let u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+  return mix(mix(mix(corner(i, s), corner(i + vec3i(1,0,0), s), u.x), mix(corner(i + vec3i(0,1,0), s), corner(i + vec3i(1,1,0), s), u.x), u.y),
+             mix(mix(corner(i + vec3i(0,0,1), s), corner(i + vec3i(1,0,1), s), u.x), mix(corner(i + vec3i(0,1,1), s), corner(i + vec3i(1,1,1), s), u.x), u.y), u.z);
+}
+fn slope(p: vec3f, d: vec3f, s: f32) -> f32 { return (wave(p + d, s) - wave(p - d, s)) * 4.0; }
+@compute @workgroup_size(4,4,4) fn main(@builtin(global_invocation_id) id: vec3u) {
+  _ = U.res;   // keeps the shared uniform in this pipeline's layout
+  let p = (vec3f(id) + 0.5) / 4.0; let x = vec3f(0.25, 0.0, 0.0); let y = x.yxy; let z = x.yyx;
+  textureStore(outW, id, vec4f(slope(p, y, 71.0) - slope(p, z, 37.0), slope(p, z, 11.0) - slope(p, x, 71.0), slope(p, x, 37.0) - slope(p, y, 11.0), 0.0));
+}
+</script>
+<script id="fineTrace" type="x-shader">
+fn cell() -> f32 { return FINE_W / f32(textureDimensions(Sf).x); }
+// Whether anything burns within reach of p in one step; the rest of the box is skipped.
+fn busy(p: vec3f) -> bool { return textureSampleLevel(H, smp, (p - gridLo()) / gridSize(), 0.0).w > 0.0; }
+fn at(p: vec3f) -> vec3f { return (p - FINE_LO) / (cell() * vec3f(textureDimensions(Sf))); }
+fn trace(p: vec3f, dt: f32) -> vec3f {
+  let mid = p - 0.5 * dt * textureSampleLevel(V, smp, (p - gridLo()) / gridSize(), 0.0).xyz;
+  let uvw = (mid - gridLo()) / gridSize();
+  var gas = textureSampleLevel(V, smp, uvw, 0.0).xyz;
+  if (mid.z > 3.55) { gas.y = max(gas.y, 3.5); }   // flames from the window climb the wall; the coarse cells miss that
+  let spin = clamp(textureSampleLevel(C, smp, uvw, 0.0).w * 0.09, 0.15, 1.3) * smoothstep(0.5, 4.0, length(gas));
+  let q = mid - vec3f(U.wind.x * 0.6, 4.5, U.wind.z * 0.6) * U.fwd.w;
+  let eddy = textureSampleLevel(W, wrap, q / 6.7, 0.0).xyz * 0.80 + textureSampleLevel(W, wrap, q / 3.1 + 0.37, 0.0).xyz * 0.85
+           + textureSampleLevel(W, wrap, q / 1.45 + 0.71, 0.0).xyz * 0.85;
+  return p - dt * (gas + eddy * spin);
+}
+</script>
+<script id="fineAdvect" type="x-shader">
+@compute @workgroup_size(8,8,4) fn main(@builtin(global_invocation_id) id: vec3u) {
+  if (any(id >= textureDimensions(Sf))) { return; }
+  let p = FINE_LO + (vec3f(id) + 0.5) * cell();
+  if (!busy(p)) { textureStore(outS, id, vec4f(0.0)); return; }
+  textureStore(outS, id, textureSampleLevel(Sf, smp, at(trace(p, U.wind.w)), 0.0));
+}
+</script>
+<!-- (temperature, fuel) -->
+<script id="fineReact" type="x-shader">
+@compute @workgroup_size(8,8,4) fn main(@builtin(global_invocation_id) id: vec3u) {
+  let n = vec3i(textureDimensions(Sf)); let c = vec3i(id);
+  if (any(c >= n)) { return; }
+  let sd = textureLoad(SDf, c, 0).x;
+  let p = FINE_LO + (vec3f(id) + 0.5) * cell();
+  if (sd < 0.0 || (sd > 0.24 && !busy(p))) { textureStore(outS, id, vec4f(0.0)); return; }
+  let dt = U.wind.w; let time = U.fwd.w;
+  var s = textureLoad(ST, c, 0) + 0.5 * (textureLoad(Sf, c, 0) - textureSampleLevel(ST, smp, at(trace(p, -dt)), 0.0));
+  let b = vec3i(floor(at(trace(p, dt)) * vec3f(n) - 0.5));
+  var lo = vec4f(1e9); var hi = vec4f(-1e9);
+  for (var i = 0; i < 8; i++) {
+    let k = textureLoad(Sf, clamp(b + vec3i(i & 1, (i >> 1) & 1, i >> 2), vec3i(0), n - 1), 0); lo = min(lo, k); hi = max(hi, k);
+  }
+  s = clamp(s, lo, hi);
+
+  // Fuel vapour seeps from the burning wood: the hole and its rim, the gable window, and small fires creeping over the shingles.
+  if (sd < 0.24) {
+    let r = length((p - holeCentre()) * vec3f(1.0, 0.7, 0.85)) / U.fire.x;
+    let window = windowFire() * (1.0 - smoothstep(0.35, 0.6, length(p - vec3f(0.0, 5.5, 3.45))));
+    let creep = 0.6 * smoothstep(0.56, 0.70, fbm(vec3f(p.x, p.y - time * 0.5, p.z) * 3.1 + vec3f(3.0, 0.0, time * 0.35))) * (1.0 - smoothstep(1.05, 1.4, r));
+    let src = max(max(1.0 - smoothstep(0.7, 1.0, r), window), creep);
+    if (src > 0.0) {
+      let puff = smoothstep(0.34, 0.66, fbm(vec3f(p.x, p.y - time * 1.6, p.z) * 1.5 + vec3f(0.0, 0.0, time * 0.9)) * 0.7
+                                      + fbm(vec3f(p.x, p.y - time * 3.0, p.z) * 5.0) * 0.3);
+      let rate = src * (0.08 + 1.4 * puff) * U.fire.z * dt;
+      s.y = min(s.y + 14.0 * rate, max(s.y, 1.15));
+      s.x = min(s.x + 9.0 * rate, max(s.x, 0.62));
+    }
+  }
+  let air = 1.0 - smoothstep(0.30, 0.95, s.y);
+  let burn = min(s.y, s.y * (2.2 + 8.0 * air) * smoothstep(0.08, 0.3, s.x) * dt);
+  s.y -= burn;
+  s.x += burn * 1.75;
+  s.x = max(0.0, s.x - dt * (2.6 * s.x * s.x * s.x * s.x + 1.8 * s.x + 0.55));
+  let e = min(min(min(p.x - FINE_LO.x, FINE_LO.x + FINE_W - p.x), min(p.z - FINE_LO.z, FINE_LO.z + FINE_W - p.z)), p.y - FINE_LO.y);
+  s *= smoothstep(0.0, 0.25, e);   // nothing may pile up at the sides of the box
+  textureStore(outS, id, vec4f(s.xy, 0.0, 0.0));
+}
+</script>
+
+<!-- D = (h^2 * divergence, bit mask of solid neighbours: +x -x +y -y +z -z, 64 = this cell) -->
+<script id="diverge" type="x-shader">
+fn vel(c: vec3i) -> vec3f { return textureLoad(V, clamp(c, vec3i(0), vec3i(U.grid.xyz) - 1), 0).xyz; }
+fn solid(c: vec3i) -> bool { return c.y < 0 || textureLoad(SD, clamp(c, vec3i(0), vec3i(U.grid.xyz) - 1), 0).x < 0.0; }
+@compute @workgroup_size(8,8,4) fn main(@builtin(global_invocation_id) id: vec3u) {
+  if (any(id >= vec3u(U.grid.xyz))) { return; }
+  let c = vec3i(id);
+  let d = vel(c + vec3i(1,0,0)).x - vel(c - vec3i(1,0,0)).x + vel(c + vec3i(0,1,0)).y - vel(c - vec3i(0,1,0)).y
+        + vel(c + vec3i(0,0,1)).z - vel(c - vec3i(0,0,1)).z;
+  let m = select(0, 1, solid(c + vec3i(1,0,0))) + select(0, 2, solid(c - vec3i(1,0,0))) + select(0, 4, solid(c + vec3i(0,1,0)))
+        + select(0, 8, solid(c - vec3i(0,1,0))) + select(0, 16, solid(c + vec3i(0,0,1))) + select(0, 32, solid(c - vec3i(0,0,1)))
+        + select(0, 64, solid(c));
+  let s = textureLoad(S, c, 0);
+  let swell = 4.2 * s.y * smoothstep(0.08, 0.3, s.x);   // burning gas expands: this is what makes it billow
+  textureStore(outD, id, vec4f((d / (2.0 * U.grid.w) - swell) * U.grid.w * U.grid.w, f32(m), 0.0, 0.0));
+}
+</script>
+
+<!-- Red-black SOR in place. Border cells stay 0: open air. -->
+<script id="pressure" type="x-shader">
+override COLOR: u32 = 0u;
+@compute @workgroup_size(4,8,8) fn main(@builtin(global_invocation_id) id: vec3u) {
+  let c = vec3i(i32(id.x * 2u + ((id.y + id.z + COLOR) & 1u)), i32(id.y), i32(id.z));
+  let n = vec3i(U.grid.xyz);
+  if (any(c >= n - 1) || c.x == 0 || c.z == 0) { return; }
+  let d = textureLoad(D, c, 0).xy; let m = u32(d.y);
+  if ((m & 64u) != 0u) { return; }
+  var sum = 0.0; var k = 0.0;
+  if ((m & 1u) == 0u) { sum += textureLoad(rwP, c + vec3i(1,0,0)).x; k += 1.0; }
+  if ((m & 2u) == 0u) { sum += textureLoad(rwP, c - vec3i(1,0,0)).x; k += 1.0; }
+  if ((m & 4u) == 0u) { sum += textureLoad(rwP, c + vec3i(0,1,0)).x; k += 1.0; }
+  if ((m & 8u) == 0u) { sum += textureLoad(rwP, c - vec3i(0,1,0)).x; k += 1.0; }
+  if ((m & 16u) == 0u) { sum += textureLoad(rwP, c + vec3i(0,0,1)).x; k += 1.0; }
+  if ((m & 32u) == 0u) { sum += textureLoad(rwP, c - vec3i(0,0,1)).x; k += 1.0; }
+  if (k == 0.0) { return; }
+  textureStore(rwP, c, vec4f(mix(textureLoad(rwP, c).x, (sum - d.x) / k, 1.75)));
+}
+</script>
+
+<script id="project" type="x-shader">
+fn vel(c: vec3i) -> vec3f { return textureLoad(V, clamp(c, vec3i(0), vec3i(U.grid.xyz) - 1), 0).xyz; }
+@compute @workgroup_size(8,8,4) fn main(@builtin(global_invocation_id) id: vec3u) {
+  if (any(id >= vec3u(U.grid.xyz))) { return; }
+  let c = vec3i(id); let hi = vec3i(U.grid.xyz) - 1;
+  let m = u32(textureLoad(D, c, 0).y);
+  if ((m & 64u) != 0u) { textureStore(outV, id, vec4f(0.0)); return; }
+  let p = textureLoad(P, c, 0).x;
+  let xr = select(textureLoad(P, min(c + vec3i(1,0,0), hi), 0).x, p, (m & 1u) != 0u);
+  let xl = select(textureLoad(P, max(c - vec3i(1,0,0), vec3i(0)), 0).x, p, (m & 2u) != 0u);
+  let yr = select(textureLoad(P, min(c + vec3i(0,1,0), hi), 0).x, p, (m & 4u) != 0u);
+  let yl = select(textureLoad(P, max(c - vec3i(0,1,0), vec3i(0)), 0).x, p, (m & 8u) != 0u);
+  let zr = select(textureLoad(P, min(c + vec3i(0,0,1), hi), 0).x, p, (m & 16u) != 0u);
+  let zl = select(textureLoad(P, max(c - vec3i(0,0,1), vec3i(0)), 0).x, p, (m & 32u) != 0u);
+  var v = vel(c);
+  // Central differences cannot see cell-to-cell zigzags, which would show as stripes; this removes only those.
+  var zigzag = 18.0 * v;
+  for (var i = 0; i < 3; i++) {
+    let a = vec3i(select(0, 1, i == 0), select(0, 1, i == 1), select(0, 1, i == 2));
+    zigzag += vel(c + 2 * a) + vel(c - 2 * a) - 4.0 * (vel(c + a) + vel(c - a));
+  }
+  v -= zigzag * 0.015 + vec3f(xr - xl, yr - yl, zr - zl) / (2.0 * U.grid.w);
+  textureStore(outV, id, vec4f(v, 0.0));
+}
+</script>
+
+<!-- Average flame light of each 16^3 block, then the light every point of the town gets from all blocks. -->
+<script id="blocks" type="x-shader">
+@group(0) @binding(9) var<storage, read_write> E: array<vec4f>;
+@compute @workgroup_size(4,4,4) fn main(@builtin(global_invocation_id) id: vec3u) {
+  let n = vec3u(U.grid.xyz) / 16u;
+  if (any(id >= n)) { return; }
+  var e = vec3f(0.0);
+  for (var i = 0u; i < 512u; i++) {
+    let q = vec3f(id * 16u) + vec3f(vec3u(i & 7u, (i >> 3u) & 7u, i >> 6u)) * 2.0 + 1.0;
+    e += flame(textureSampleLevel(S, smp, q / U.grid.xyz, 0.0).x);
+  }
+  E[id.x + n.x * (id.y + n.y * id.z)] = vec4f(e / 512.0, 0.0);
+}
+</script>
+<script id="spread" type="x-shader">
+@group(0) @binding(9) var<storage, read> E: array<vec4f>;
+@compute @workgroup_size(4,4,4) fn main(@builtin(global_invocation_id) id: vec3u) {
+  let p = LIGHT_LO + (vec3f(id) + 0.5) / 32.0 * LIGHT_SIZE;
+  let n = vec3u(U.grid.xyz) / 16u; let side = 16.0 * U.grid.w;
+  var sum = vec3f(0.0); var dir = vec3f(0.0);
+  for (var z = 0u; z < n.z; z++) { for (var y = 0u; y < n.y; y++) { for (var x = 0u; x < n.x; x++) {
+    let e = E[x + n.x * (y + n.y * z)].rgb;
+    if (e.r < 1e-4) { continue; }
+    let d = gridLo() + (vec3f(vec3u(x, y, z)) + 0.5) * side - p;
+    let r2 = dot(d, d) + 1.2;
+    let w = e * side * side * side / (12.57 * r2);
+    sum += w; dir += d / sqrt(r2) * w.r;
+  } } }
+  textureStore(outL, id, vec4f(sum, 0.0));
+  textureStore(outLd, id, vec4f(dir / max(sum.r, 1e-4), 0.0));
+}
+</script>
+
+<!-- (sunlight, skylight) that reaches each quarter-resolution cell through the smoke -->
+<script id="shade" type="x-shader">
+fn through(p: vec3f, d: vec3f) -> f32 {
+  var tau = 0.0; let ds = 0.55;
+  for (var i = 0; i < 20; i++) {
+    let uvw = (p + d * (f32(i) + 0.6) * ds - gridLo()) / gridSize();
+    if (any(uvw < vec3f(0.0)) || any(uvw > vec3f(1.0))) { break; }
+    let s = textureSampleLevel(S, smp, uvw, 0.0);
+    tau += (s.z * 0.45 + s.w * 0.24) * thin(uvw) * ds;
+  }
+  return exp(-tau);
+}
+@compute @workgroup_size(4,4,4) fn main(@builtin(global_invocation_id) id: vec3u) {
+  if (any(id >= vec3u(U.grid.xyz) / 4u)) { return; }
+  let p = gridLo() + (vec3f(id) + 0.5) * 4.0 * U.grid.w;
+  let size = FINE_W / f32(textureDimensions(Sf).x) * vec3f(textureDimensions(Sf)); var hot = 0.0; var reach = 0.0;
+  for (var i = 0; i < 125; i++) {
+    let o = vec3f(vec3i(i % 5, (i / 5) % 5, i / 25)) - 2.0;
+    let q = (p + o * 1.4 * U.grid.w - FINE_LO) / size;
+    if (all(q > vec3f(0.0)) && all(q < vec3f(1.0))) {
+      let s = textureSampleLevel(Sf, smp, q, 0.0).xy; reach = max(reach, max(s.x, s.y) - 0.01);
+      if (all(abs(o) < vec3f(1.5))) { hot = max(hot, s.x); }
+    }
+  }
+  textureStore(outH, id, vec4f(through(p, U.sun.xyz), through(p, vec3f(0.0, 1.0, 0.0)), hot, reach));
+}
+</script>
+
+<script id="town" type="x-shader">
+fn skyColor(d: vec3f) -> vec3f {
+  let up = max(d.y, 0.0);
+  return mix(U.sky.rgb * vec3f(1.5, 1.35, 1.15), U.sky.rgb * vec3f(0.55, 0.8, 1.35), pow(up, 0.45));
+}
+fn line(x: f32, w: f32) -> f32 { return abs(x) - w; }
+// Timber frame pattern on a wall: u along the wall, y height; negative on a beam.
+fn beams(u: f32, y: f32) -> f32 {
+  let a = abs(u); var d = 1e3;
+  if (y < 4.25) {
+    d = line((fract(a / 1.17 + 0.5) - 0.5) * 1.17, 0.085);
+    d = min(d, min(line(y - 2.48, 0.11), line(y - 4.12, 0.12)));
+    d = min(d, line(y - 2.84, 0.05));
+    let k = a / 1.17; let f = fract(k); let lift = (y - 2.55) / 1.55;
+    if (k > 2.0) { d = min(d, line((f - lift) * 0.93, 0.075)); }
+    if (k < 1.0) { d = min(d, line((f - 1.0 + lift) * 0.93, 0.075)); }
+  } else {
+    d = line((fract(a / 1.17) - 0.5) * 1.17, 0.08);
+    d = min(d, min(line(y - 5.02, 0.07), line(y - 6.2, 0.07)));
+  }
+  return d;
+}
+struct Surf { albedo: vec3f, height: f32, glow: vec3f };
+fn surface(q: vec3f, n: vec3f, m: f32, id: vec2f, burning: bool) -> Surf {
+  var s: Surf; s.glow = vec3f(0.0);
+  let tint = hash1(vec3f(id, 9.0)); let grime = fbm(q * 1.3 + tint * 50.0);
+  let u = select(q.z, q.x, abs(n.z) > abs(n.x));
+  if (m < 1.5) {
+    let w = vec3f(q.x, 0.0, q.z);
+    let road = 1.0 - smoothstep(2.0, 2.25, 6.0 - max(abs(q.x), abs(q.z)) + (noise(w * 2.0) - 0.5) * 0.5);
+    let cell = q.xz / 0.34; var best = 9.0; var tone = 0.0;
+    for (var i = -1; i <= 1; i++) { for (var j = -1; j <= 1; j++) {
+      let g = floor(cell) + vec2f(f32(i), f32(j)); let r = hash3(vec3f(g + id * 31.0, 1.0));
+      let d = length(g + 0.5 + (r.xy - 0.5) * 0.6 - cell); if (d < best) { best = d; tone = r.z; }
+    } }
+    let stone = mix(vec3f(0.07, 0.055, 0.04), vec3f(0.21, 0.18, 0.145) * (0.7 + 0.6 * tone), smoothstep(0.62, 0.42, best));
+    let blades = noise(w * 9.0) * 0.6 + noise(w * 27.0) * 0.4;
+    let grass = mix(vec3f(0.035, 0.065, 0.010), vec3f(0.115, 0.175, 0.026), blades) * (0.75 + 0.5 * fbm(w * 0.5 + 9.0));
+    s.albedo = mix(grass, stone, road);
+    s.height = mix(blades * 0.05, smoothstep(0.62, 0.2, best) * 0.05, road);
+  } else if (m < 2.5) {
+    let b = beams(u, q.y); let on = smoothstep(0.015, -0.015, b);
+    let plaster = mix(vec3f(0.62, 0.55, 0.43), vec3f(0.74, 0.69, 0.58), tint) * (0.72 + 0.45 * grime);
+    let wood = vec3f(0.115, 0.07, 0.042) * (0.7 + 0.7 * noise(q * vec3f(9.0, 2.0, 9.0)));
+    s.albedo = mix(plaster, wood, on); s.height = on * 0.03 + grime * 0.02;
+  } else if (m < 3.5) {
+    let v = (RIDGE - q.y) * 1.283 / 0.3; let row = floor(v);
+    let z = q.z / 0.24 + 0.5 * (row % 2.0) + 0.25 * hash1(vec3f(row, id)); let t = hash3(vec3f(row, floor(z), tint * 9.0));
+    let slate = vec3f(0.135, 0.118, 0.105); let brown = vec3f(0.17, 0.10, 0.06); let tile = vec3f(0.27, 0.092, 0.046);
+    var base = mix(slate, brown, smoothstep(0.35, 0.45, tint)); base = mix(base, tile, smoothstep(0.7, 0.75, tint));
+    if (burning) { base = vec3f(0.18, 0.105, 0.062); }
+    let gap = smoothstep(0.0, 0.09, abs(fract(z) - 0.5) * -1.0 + 0.5);
+    s.albedo = base * (0.6 + 0.75 * t.x) * (0.75 + 0.5 * grime) * mix(0.35, 1.0, gap) * mix(0.45, 1.0, smoothstep(0.0, 0.16, fract(v)));
+    s.height = fract(v) * 0.055 + gap * 0.02 + t.y * 0.02;
+  } else if (m < 4.5) {
+    s.albedo = vec3f(0.10, 0.06, 0.035) * (0.7 + 0.6 * noise(q * vec3f(4.0, 12.0, 12.0))); s.height = 0.0;
+  } else if (m < 5.5 || (m > 6.5 && m < 7.5)) {
+    let brick = m < 5.5; let rh = select(0.34, 0.14, brick); let rw = select(0.62, 0.3, brick);
+    let r = q.y / rh; let k = u / rw + 0.5 * (floor(r) % 2.0); let t = hash1(vec3f(floor(r), floor(k), 4.0));
+    let mortar = smoothstep(0.0, 0.1, min(0.5 - abs(fract(r) - 0.5), (0.5 - abs(fract(k) - 0.5)) * rw / rh));
+    let c = select(vec3f(0.33, 0.30, 0.26), vec3f(0.33, 0.15, 0.10), brick);
+    s.albedo = mix(vec3f(0.27, 0.25, 0.21), c * (0.7 + 0.6 * t), mortar) * (0.7 + 0.5 * grime); s.height = mortar * 0.03 + grime * 0.02;
+  } else if (m < 6.5) {
+    let g = min(abs(fract(q.y / 0.31 + 0.2) - 0.5) * 0.31, abs(fract(u / 0.23) - 0.5) * 0.23);
+    s.albedo = mix(vec3f(0.10, 0.06, 0.04), vec3f(0.03, 0.035, 0.04), smoothstep(0.012, 0.022, g)); s.height = 0.0;
+    if (burning && q.y > 2.5) { s.glow = vec3f(2.2, 0.62, 0.10) * U.fire.z * U.fire.y * smoothstep(0.012, 0.022, g) * (0.5 + fbm(vec3f(q.xz * 2.0, U.fwd.w * 2.5))); }
+  } else {
+    s.albedo = vec3f(0.14, 0.08, 0.045) * (0.6 + 0.7 * smoothstep(0.0, 0.08, abs(fract(u / 0.18) - 0.5))); s.height = 0.0;
+  }
+  if (burning && m > 1.5) {
+    // Charred black around the hole, with embers creeping along its edge and soot on the wall above windows.
+    let hd = length(q - holeCentre()) - U.fire.x + (fbm(q * 1.4) - 0.5) * 1.6;
+    let char = 1.0 - smoothstep(0.4, 2.6, hd);
+    s.albedo = mix(s.albedo, vec3f(0.012, 0.010, 0.009), char * 0.96);
+    let vein = smoothstep(0.55, 0.78, fbm(q * 4.5 + vec3f(0.0, U.fwd.w * 0.12, 0.0))) * smoothstep(0.9, -0.1, hd);
+    s.glow += vec3f(3.4, 0.62, 0.06) * vein * U.fire.z * (0.6 + 0.4 * noise(vec3f(q.xz * 1.5, U.fwd.w * 3.0)));
+    let soot = windowFire() * smoothstep(1.0, 0.2, abs(q.x)) * smoothstep(5.6, 6.0, q.y) * step(3.2, q.z);
+    s.albedo *= 1.0 - 0.85 * soot;
+  }
+  return s;
+}
+fn march(o: vec3f, d: vec3f, far: f32, steps: i32) -> vec2f {
+  var t = 0.0;
+  for (var i = 0; i < steps; i++) {
+    let r = scene(o + d * t);
+    if (r.x < 0.0025 + t * 0.0004 && r.y > 0.5) { return vec2f(t, r.y); }
+    t += max(r.x, 0.004); if (t > far) { break; }
+  }
+  return vec2f(-1.0, 0.0);
+}
+fn shadow(o: vec3f, d: vec3f, far: f32, k: f32) -> f32 {
+  var t = 0.06; var res = 1.0;
+  for (var i = 0; i < 48; i++) {
+    let r = scene(o + d * t);
+    if (r.y > 0.5) { res = min(res, k * r.x / t); }
+    if (res < 0.01) { return 0.0; }
+    t += clamp(r.x, 0.04, 2.5); if (t > far) { break; }
+  }
+  return res * res * (3.0 - 2.0 * res);
+}
+@fragment fn main(@builtin(position) px: vec4f) -> @location(0) vec4f {
+  if (U.res.z > 1.5) { return vec4f(vec3f(0.18) * (U.res.z - 2.0), 900.0); }
+  if (U.res.z > 0.5) { return vec4f(0.062, 0.115, 0.045, 900.0); }
+  battens = true;
+  let ray = cameraRay(px.xy);
+  let sky = skyColor(ray.d);
+  let hit = march(ray.o, ray.d, 800.0, 260);
+  if (hit.x < 0.0) { return vec4f(sky, 900.0); }
+  let p = ray.o + ray.d * hit.x; let e = 0.002 + hit.x * 0.0002;
+  let k = vec2f(1.0, -1.0);
+  var n = normalize(k.xyy * scene(p + k.xyy * e).x + k.yyx * scene(p + k.yyx * e).x + k.yxy * scene(p + k.yxy * e).x + k.xxx * scene(p + k.xxx * e).x);
+  let l = lotAt(p);
+  let nl = select(n, vec3f(n.z, n.y, -n.x), l.turned);
+  let s = surface(l.q, nl, hit.y, l.id, l.burning);
+  // Relief from the height pattern, faded with distance.
+  let be = 0.012 + hit.x * 0.0006;
+  let gx = surface(l.q + vec3f(be, 0.0, 0.0), nl, hit.y, l.id, false).height; let gy = surface(l.q + vec3f(0.0, be, 0.0), nl, hit.y, l.id, false).height;
+  let gz = surface(l.q + vec3f(0.0, 0.0, be), nl, hit.y, l.id, false).height; let h0 = surface(l.q, nl, hit.y, l.id, false).height;
+  var g = vec3f(gx - h0, gy - h0, gz - h0) / be;
+  if (l.turned) { g = vec3f(-g.z, g.y, g.x); }
+  n = normalize(n - (g - n * dot(g, n)) * 0.75);
+
+  var ao = 1.0;
+  for (var i = 1; i <= 4; i++) { let r = 0.16 * f32(i * i); ao -= max(0.0, r - scene(p + n * r).x) / r * 0.2; }
+  let q = p + n * 0.03;
+  // Smoke between this point and the sun.
+  let bh = boxHit(q, U.sun.xyz, gridLo(), gridLo() + gridSize()); var haze = vec2f(1.0);
+  if (bh.y > max(bh.x, 0.0)) { haze = textureSampleLevel(H, smp, (q + U.sun.xyz * (max(bh.x, 0.0) + 0.3) - gridLo()) / gridSize(), 0.0).xy; }
+  let ndl = max(dot(n, U.sun.xyz), 0.0);
+  var light = vec3f(1.0, 0.93, 0.82) * U.sun.w * ndl * haze.x;
+  if (ndl > 0.0) { light *= shadow(q, U.sun.xyz, 40.0, 14.0); }
+  light += U.sky.rgb * (0.62 + 0.38 * n.y) * max(ao, 0.0) * haze.y;
+  light += U.sky.rgb * vec3f(0.25, 0.27, 0.16) * max(-n.y * 0.5 + 0.5, 0.0) * max(ao, 0.0);
+  // Firelight.
+  let luv = (q - LIGHT_LO) / LIGHT_SIZE;
+  if (all(luv.xz > vec2f(0.0)) && all(luv.xz < vec2f(1.0))) {
+    let fl = textureSampleLevel(L, smp, luv, 0.0).rgb; let fd = textureSampleLevel(Ld, smp, luv, 0.0).xyz;
+    let len = length(fd); let dir = fd / max(len, 1e-3);
+    let vis = mix(0.25, 1.0, shadow(p + n * 0.2, dir, 7.0, 2.0));
+    let fade = smoothstep(0.5, 0.36, max(abs(luv.x - 0.5), abs(luv.z - 0.5)));
+    light += fl * 2.6 * fade * mix(0.5, max(dot(n, dir), 0.0) * 1.3, len) * vis * mix(0.5, 1.0, max(ao, 0.0));
+  }
+  var col = s.albedo * light + s.glow;
+  if (U.cam.w == 0.0) { col = mix(sky, col, exp(-max(hit.x - 35.0, 0.0) * 0.007)); }
+  return vec4f(col, hit.x);
+}
+</script>
+
+<script id="volume" type="x-shader">
+@fragment fn main(@builtin(position) px: vec4f) -> @location(0) vec4f {
+  let back = textureLoad(T, vec2i(px.xy), 0);
+  let ray = cameraRay(px.xy); let size = gridSize(); let lo = gridLo();
+  let hit = boxHit(ray.o, ray.d, lo, lo + size);
+  let far = min(hit.y, back.a);
+  // Interleaved gradient noise hides the step pattern.
+  let j = fract(52.9829189 * fract(dot(px.xy + 5.588238 * (U.res.w % 64.0), vec2f(0.06711056, 0.00583715))));
+  let coarse = U.grid.w * 0.62; let fine = FINE_W / f32(textureDimensions(Sf).x); let box = fine * vec3f(textureDimensions(Sf));
+  var t = max(hit.x, 0.0) + j * coarse; var sum = vec3f(0.0); var tr = 1.0;
+  let mu = dot(ray.d, U.sun.xyz); let phase = 0.75 + 0.9 * pow(max(mu, 0.0), 6.0);
+  loop {
+    if (t >= far || tr < 0.008) { break; }
+    let p = ray.o + ray.d * t; let uvw = (p - lo) / size;
+    let s = textureSampleLevel(S, smp, uvw, 0.0); let sh = textureSampleLevel(H, smp, uvw, 0.0).xyz;
+    // Inside the flame box the fine grid decides what burns; strong wind can push flames out of it into the coarse one.
+    let q = (p - FINE_LO) / box; let e = min(min(min(q.x, 1.0 - q.x), min(q.z, 1.0 - q.z)), 1.0 - q.y);
+    let inside = smoothstep(0.0, 0.08, e); let near = inside > 0.0 && sh.z > 0.02;
+    var hot = (s.x - 0.1) * (1.0 - inside) * smoothstep(0.8, 0.5, q.y);
+    if (near) { hot += textureSampleLevel(Sf, smp, q, 0.0).x * inside; }
+    let ds = select(coarse, fine * 0.7, near);
+    let kf = fireDensity(hot); var fade = thin(uvw) * (1.0 - 0.3 * smoothstep(0.40, 0.70, s.x));   // soot inside the fire glows instead
+    if (U.res.z > 1.5) { fade *= 1.0 - smoothstep(1.8, 2.6, p.z) * smoothstep(8.0, 7.0, p.y); }   // what leaks from the gable of a house that is not drawn
+     let ks = s.z * 1.3 * fade; let kw = s.w * 0.27 * fade;
+    let k = kf + ks + kw;
+    if (k < 0.004) { t += select(ds * 2.0, ds, near); continue; }
+    let glow = textureSampleLevel(L, smp, (p - LIGHT_LO) / LIGHT_SIZE, 0.0).rgb;
+    let amb = vec3f(1.0, 0.94, 0.86) * U.sun.w * 0.34 * phase * sh.x + U.sky.rgb * (0.35 + 0.65 * sh.y);
+    let scatter = (amb + glow * 0.12) * (vec3f(0.075, 0.068, 0.062) * ks + vec3f(0.80, 0.79, 0.77) * kw);
+    let a = 1.0 - exp(-k * min(ds, far - t));
+    sum += tr * a * (fire(hot) * kf * 0.33 + scatter) / k;
+    tr *= 1.0 - a; t += ds;
+  }
+  return vec4f(sum + back.rgb * tr, 1.0);
+}
+</script>
+
+<script id="sparkCommon" type="x-shader">
+struct Spark { p: vec3f, life: f32, v: vec3f, seed: f32 };
+</script>
+<script id="sparkMove" type="x-shader">
+@group(0) @binding(9) var<storage, read_write> K: array<Spark>;
+@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id: vec3u) {
+  if (id.x >= arrayLength(&K)) { return; }
+  var k = K[id.x]; let dt = U.wind.w;
+  if (k.life <= 0.0) {
+    let r = hash3(vec3f(f32(id.x), U.res.w, 7.0)); let r2 = hash1(vec3f(f32(id.x), U.res.w, 19.0));
+    let p = holeCentre() + (r - vec3f(0.5, 0.3, 0.5)) * vec3f(2.2, 2.4, 2.2) * U.fire.x;
+    let t = textureSampleLevel(S, smp, (p - gridLo()) / gridSize(), 0.0).x;
+    if (t > 0.5 && r2 < 0.004) { k.p = p; k.v = textureSampleLevel(V, smp, (p - gridLo()) / gridSize(), 0.0).xyz; k.life = 0.4 + 2.4 * r.x * r.y; k.seed = r.z; }
+  } else {
+    let air = textureSampleLevel(V, smp, (k.p - gridLo()) / gridSize(), 0.0).xyz;
+    let kick = hash3(vec3f(floor(U.fwd.w * 9.0), f32(id.x), k.seed * 90.0)) - 0.5;
+    k.v += (air - k.v) * min(1.0, dt * 5.0) + (kick * 60.0 - vec3f(0.0, 1.6, 0.0)) * dt;
+    k.p += k.v * dt; k.life -= dt;
+    if (k.p.y < 0.05) { k.life = 0.0; }
+  }
+  K[id.x] = k;
+}
+</script>
+<script id="sparkDraw" type="x-shader">
+@group(0) @binding(9) var<storage, read> K: array<Spark>;
+struct Out { @builtin(position) pos: vec4f, @location(0) uv: vec2f, @location(1) @interpolate(flat) heat: f32, @location(2) @interpolate(flat) depth: f32 };
+fn screen(p: vec3f) -> vec3f {   // ndc xy, depth along the ray
+  let d = p - U.cam.xyz; let z = dot(d, U.fwd.xyz);
+  let s = select(1.0 / max(z * U.up.w, 1e-3), 1.0 / U.cam.w, U.cam.w > 0.0);
+  return vec3f(dot(d, U.right.xyz) * s / U.right.w, dot(d, U.up.xyz) * s, select(length(d), z, U.cam.w > 0.0));
+}
+@vertex fn vert(@builtin(vertex_index) i: u32, @builtin(instance_index) n: u32) -> Out {
+  let k = K[n]; var o: Out; o.pos = vec4f(9.0, 9.0, 0.0, 1.0);
+  if (k.life <= 0.0) { return o; }
+  let a = screen(k.p); let b = screen(k.p - k.v * 0.009); let half = U.res.xy * 0.5;
+  if (dot(k.p - U.cam.xyz, U.fwd.xyz) < 0.3) { return o; }
+  var along = (a.xy - b.xy) * half; let len = length(along); along = select(vec2f(0.0, 1.0), along / max(len, 1e-3), len > 0.01);
+  let metre = select(half.y / max(a.z * U.up.w, 1e-3), half.y / U.cam.w, U.cam.w > 0.0);
+  let r = 0.004 * (1.0 + 2.5 * pow(k.seed, 6.0)) * metre * 2.0; let w = max(r, 0.6);
+  let c = vec2f(f32(i & 1u), f32((i >> 1u) & 1u)) * 2.0 - 1.0;
+  let at = mix(b.xy, a.xy, c.y * 0.5 + 0.5) * half + along * c.y * w + vec2f(-along.y, along.x) * c.x * w;
+  o.pos = vec4f(at / half, 0.0, 1.0); o.uv = c; o.depth = a.z;
+  o.heat = min(1.0, k.life * 1.6) * min(1.0, r / w) * (0.6 + 0.4 * hash1(vec3f(f32(n), floor(U.fwd.w * 24.0), 1.0)));
+  return o;
+}
+@fragment fn main(o: Out) -> @location(0) vec4f {
+  if (textureLoad(T, vec2i(o.pos.xy), 0).a < o.depth) { discard; }
+  let f = max(0.0, 1.0 - abs(o.uv.x)) * max(0.0, 1.0 - o.uv.y * o.uv.y);
+  return vec4f(vec3f(9.0, 3.1, 0.55) * o.heat * f, 0.0);
+}
+</script>
+
+<script id="down" type="x-shader">
+@fragment fn main(@builtin(position) px: vec4f) -> @location(0) vec4f {
+  _ = U.res;   // keeps the shared uniform in this pipeline's layout
+  let d = 1.0 / vec2f(textureDimensions(T)); let uv = px.xy * 2.0 * d; var c = vec3f(0.0);
+  for (var i = 0; i < 4; i++) { c += textureSampleLevel(T, smp, uv + (vec2f(f32(i & 1), f32(i >> 1)) * 2.0 - 1.0) * d, 0.0).rgb; }
+  return vec4f(min(c * 0.25, vec3f(24.0)), 1.0);
+}
+</script>
+<script id="up" type="x-shader">
+@fragment fn main(@builtin(position) px: vec4f) -> @location(0) vec4f {
+  _ = U.res;   // keeps the shared uniform in this pipeline's layout
+  let d = 1.0 / vec2f(textureDimensions(T)); let uv = px.xy * 0.5 * d; var c = vec3f(0.0);
+  for (var y = -1; y <= 1; y++) { for (var x = -1; x <= 1; x++) {
+    c += textureSampleLevel(T, smp, uv + vec2f(f32(x), f32(y)) * d, 0.0).rgb * f32((2 - abs(x)) * (2 - abs(y))) / 16.0;
+  } }
+  return vec4f(c * 0.8, 1.0);
+}
+</script>
+<script id="final" type="x-shader">
+fn film(x: vec3f) -> vec3f { return clamp(x * (2.51 * x + 0.03) / (x * (2.43 * x + 0.59) + 0.14), vec3f(0.0), vec3f(1.0)); }
+@fragment fn main(@builtin(position) px: vec4f) -> @location(0) vec4f {
+  let uv = px.xy / U.res.xy;
+  let bloom = select(0.045, 0.0, U.res.z > 0.5);
+  let c = (textureLoad(T, vec2i(px.xy), 0).rgb + textureSampleLevel(B, smp, uv, 0.0).rgb * bloom) * U.sky.w;
+  let g = pow(film(c), vec3f(1.0 / 2.2));
+  return vec4f(g + (hash1(vec3f(px.xy, 0.0)) - 0.5) / 255.0, 1.0);
+}
+</script>
+
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const canvas = $('c'), query = new URLSearchParams(location.hash.slice(1));
+const capture = query.has('capture');   // capture.py steps the page itself
+const state = { view: 'orbit', size: 'large', light: 'day', wind: 2.4, yaw: 0.98, pitch: 0.2, dist: 29, turn: 0, tile: 84, flat: false };
+const TILE = 4, DT = 1 / 60;
+
+function fail(text) { $('msg').textContent = text; $('msg').style.display = 'grid'; $('bar').hidden = true; throw Error(text); }
+
+async function main() {
+  if (!navigator.gpu) fail('This page needs WebGPU. Please open it in a current Chrome or Edge.');
+  const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+  if (!adapter) fail('No WebGPU graphics card was found. Check that hardware acceleration is on in the browser settings.');
+  const dev = await adapter.requestDevice();
+  dev.addEventListener('uncapturederror', e => console.error(e.error.message));
+  dev.lost.then(i => { if (i.reason !== 'destroyed') fail('The graphics card stopped responding. Reload the page, or add #grid=128 to its address for a lighter version.'); });
+
+  // Grid: 18 m x 27 m x 18 m. A multiple of 16, for the light blocks.
+  const nx = Math.max(64, Math.min(320, Math.round((+query.get('grid') || 160) / 32) * 32)), N = [nx, nx * 1.5, nx], h = 18 / nx;
+  const params = new Float32Array(40);
+  const ubo = dev.createBuffer({ size: params.byteLength, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+  const smp = dev.createSampler({ magFilter: 'linear', minFilter: 'linear' });
+  const wrap = dev.createSampler({ magFilter: 'linear', minFilter: 'linear', addressModeU: 'repeat', addressModeV: 'repeat', addressModeW: 'repeat' });
+  const tex3 = (size, format) => dev.createTexture({ size, format, dimension: '3d', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING });
+  const F = 'rgba16float';
+  let V = tex3(N, F), V1 = tex3(N, F), VT = tex3(N, F), S = tex3(N, F), S1 = tex3(N, F), ST = tex3(N, F);
+  const C = tex3(N, F), SD = tex3(N, 'r32float'), D = tex3(N, 'rg32float'), P = tex3(N, 'r32float');
+  const L = tex3([32, 32, 32], F), Ld = tex3([32, 32, 32], F), H = tex3(N.map(n => n / 4), F);
+  const mx = Math.round(nx * 1.4 / 32) * 32, M = [mx, Math.round(mx * 1.43 / 32) * 32, mx], W = tex3([64, 64, 64], F), SDf = tex3(M, 'r32float');
+  let Sf = tex3(M, F), Sf1 = tex3(M, F), STf = tex3(M, F);
+  const blockBuf = dev.createBuffer({ size: N.reduce((a, n) => a * n / 16, 1) * 16, usage: GPUBufferUsage.STORAGE });
+  const SPARKS = 1400, sparkBuf = dev.createBuffer({ size: SPARKS * 32, usage: GPUBufferUsage.STORAGE });
+
+  // Shader source and bindings: 0 uniforms, 1 sampler, 2.. inputs then outputs, 10 the repeating sampler and 9 the storage buffer if any.
+  const source = (ids, ins, outs = {}, dim = '3d') => {
+    const body = ids.map(i => $(i).textContent).join('\n'); let b = 2, head = '';
+    if (body.includes('smp')) head += '@group(0) @binding(1) var smp: sampler;\n';
+    if (body.includes('wrap')) head += '@group(0) @binding(10) var wrap: sampler;\n';
+    for (const n of ins) head += `@group(0) @binding(${b++}) var ${n}: texture_${n === 'T' || n === 'B' ? '2d' : '3d'}<f32>;\n`;
+    for (const [n, f] of Object.entries(outs)) head += `@group(0) @binding(${b++}) var ${n}: texture_storage_3d<${f}, ${n.startsWith('rw') ? 'read_write' : 'write'}>;\n`;
+    return dev.createShaderModule({ label: ids.at(-1), code: $('common').textContent + head + body });
+  };
+  const group = (pipe, texs, { sampler = true, buffer, repeat } = {}) => dev.createBindGroup({ layout: pipe.getBindGroupLayout(0), entries: [
+    { binding: 0, resource: { buffer: ubo } }, ...(sampler ? [{ binding: 1, resource: smp }] : []),
+    ...texs.map((t, i) => ({ binding: 2 + i, resource: t.createView ? t.createView() : t })), ...(buffer ? [{ binding: 9, resource: { buffer } }] : []),
+    ...(repeat ? [{ binding: 10, resource: wrap }] : [])] });
+  const compute = (module, constants) => dev.createComputePipeline({ layout: 'auto', compute: { module, entryPoint: 'main', constants } });
+  const k = {
+    voxelize: compute(source(['voxelize'], [], { outSolid: 'r32float' }), { FINE: 0 }),
+    voxelizeFine: compute(source(['voxelize'], [], { outSolid: 'r32float' }), { FINE: 1 }),
+    swirl: compute(source(['swirl'], [], { outW: F })),
+    fineAdvect: compute(source(['fineTrace', 'fineAdvect'], ['V', 'C', 'W', 'H', 'Sf'], { outS: F })),
+    fineReact: compute(source(['fineTrace', 'fineReact'], ['V', 'C', 'W', 'H', 'Sf', 'ST', 'SDf'], { outS: F })),
+    curl: compute(source(['curl'], ['V'], { outCurl: F })),
+    advect: compute(source(['trace', 'advect'], ['V', 'S'], { outV: F, outS: F })),
+    react: compute(source(['trace', 'react'], ['V', 'S', 'VT', 'ST', 'C', 'SD'], { outV: F, outS: F })),
+    diverge: compute(source(['diverge'], ['V', 'S', 'SD'], { outD: 'rg32float' })),
+    red: compute(source(['pressure'], ['D'], { rwP: 'r32float' }), { COLOR: 0 }),
+    black: compute(source(['pressure'], ['D'], { rwP: 'r32float' }), { COLOR: 1 }),
+    project: compute(source(['project'], ['V', 'P', 'D'], { outV: F })),
+    blocks: compute(source(['blocks'], ['S'])),
+    spread: compute(source(['spread'], [], { outL: F, outLd: F })),
+    shade: compute(source(['shade'], ['S', 'Sf'], { outH: F })),
+    sparkMove: compute(source(['sparkCommon', 'sparkMove'], ['V', 'S'])),
+  };
+  const screenFormat = navigator.gpu.getPreferredCanvasFormat();
+  const draw = (module, format = F, extra = {}) => dev.createRenderPipeline({ layout: 'auto', vertex: { module, entryPoint: extra.vert || 'fullscreen' },
+    fragment: { module, entryPoint: 'main', targets: [{ format, blend: extra.add && { color: { srcFactor: 'one', dstFactor: 'one' }, alpha: { srcFactor: 'zero', dstFactor: 'one' } } }] },
+    primitive: { topology: extra.vert ? 'triangle-strip' : 'triangle-list' } });
+  const r = {
+    town: draw(source(['town'], ['H', 'L', 'Ld'])), volume: draw(source(['volume'], ['T', 'S', 'H', 'L', 'Sf'])),
+    spark: draw(source(['sparkCommon', 'sparkDraw'], ['T']), F, { vert: 'vert', add: true }),
+    down: draw(source(['down'], ['T'])), up: draw(source(['up'], ['T']), F, { add: true }), final: draw(source(['final'], ['T', 'B']), screenFormat),
+  };
+
+  const ctx = canvas.getContext('webgpu');
+  ctx.configure({ device: dev, format: screenFormat, alphaMode: 'opaque' });
+  let town, hdr, bloom;
+  function resize(w, hgt) {
+    canvas.width = w; canvas.height = hgt;
+    for (const t of [town, hdr, bloom]) t?.destroy();
+    const make = (size, mips = 1) => dev.createTexture({ size, format: F, mipLevelCount: mips, usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT });
+    town = make([w, hgt]); hdr = make([w, hgt]);
+    bloom = make([Math.max(64, w >> 1), Math.max(64, hgt >> 1)], 6);
+  }
+  const fit = () => { const s = Math.min(devicePixelRatio, 1920 / innerWidth); resize(Math.max(1, Math.round(innerWidth * s)), Math.max(1, Math.round(innerHeight * s))); };
+
+  let time = 0, frameNo = 0, heat = 0, big = 1, solidFor = '';
+  function write() {
+    const day = state.light === 'day', game = state.view === 'game';
+    const yaw = game ? Math.PI / 4 + state.turn * Math.PI / 2 : state.yaw, pitch = game ? Math.PI / 6 : state.pitch;   // 2:1 tiles = 30 degrees
+    const out = [Math.sin(yaw) * Math.cos(pitch), Math.sin(pitch), Math.cos(yaw) * Math.cos(pitch)];
+    const right = [Math.cos(yaw), 0, -Math.sin(yaw)], up = [-Math.sin(yaw) * Math.sin(pitch), Math.cos(pitch), -Math.cos(yaw) * Math.sin(pitch)];
+        // A tile's diamond is `tile` pixels wide, so its edge is tile / sqrt 2 pixels.
+    const scale = capture ? 1 : canvas.width / innerWidth, half = game ? canvas.height / 2 / (state.tile * scale / Math.SQRT2 / TILE) : 0;
+    const target = game ? [0, state.flat ? 9 : 5, 0] : [0, 8.6, 0], dist = game ? 60 + 2 * half : state.dist;
+    const sun = day ? [-0.42, 0.74, 0.52] : [-0.80, 0.16, 0.58], sl = Math.hypot(...sun);
+    params.set([...target.map((t, i) => t + out[i] * dist), half, ...right, canvas.width / canvas.height, ...up, Math.tan(0.36), ...out.map(x => -x), time,
+      ...sun.map(x => x / sl), day ? 3.0 : 0.22, ...(day ? [0.42, 0.50, 0.62] : [0.060, 0.075, 0.125]), day ? 0.62 : 0.8,
+      canvas.width, canvas.height, +state.flat, frameNo, 1.05 + 1.5 * big, big, heat, 0.6,
+      state.wind * Math.SQRT1_2, 0, -state.wind * Math.SQRT1_2, DT, ...N, h]);
+    dev.queue.writeBuffer(ubo, 0, params);
+  }
+  const groups3 = (n, g) => n.map((x, i) => Math.ceil(x / g[i]));
+  function run(pass, pipe, bind, count) { pass.setPipeline(pipe); pass.setBindGroup(0, bind); pass.dispatchWorkgroups(...count); }
+  const all = groups3(N, [8, 8, 4]), allFine = groups3(M, [8, 8, 4]);
+
+  function step() {
+    // The hole follows the chosen size; a new fire takes a few seconds to catch.
+    const want = { small: 0, medium: 0.5, large: 1 }[state.size]; time += DT; frameNo++;
+    if (want !== big) { big = want; heat = Math.min(heat, 0.35); }
+    heat += (1 - heat) * DT * 0.9;
+    write();
+    const enc = dev.createCommandEncoder(), pass = enc.beginComputePass();
+    if (!solidFor) run(pass, k.swirl, group(k.swirl, [W], { sampler: false }), [16, 16, 16]);
+    if (solidFor !== state.size) {
+      solidFor = state.size;
+      run(pass, k.voxelize, group(k.voxelize, [SD], { sampler: false }), all);
+      run(pass, k.voxelizeFine, group(k.voxelizeFine, [SDf], { sampler: false }), allFine);
+    }
+    run(pass, k.curl, group(k.curl, [V, C], { sampler: false }), all);
+    run(pass, k.advect, group(k.advect, [V, S, VT, ST]), all);
+    run(pass, k.react, group(k.react, [V, S, VT, ST, C, SD, V1, S1]), all);
+    run(pass, k.diverge, group(k.diverge, [V1, S1, SD, D], { sampler: false }), all);
+    const half = groups3([N[0] / 2, N[1], N[2]], [4, 8, 8]), red = group(k.red, [D, P], { sampler: false }), black = group(k.black, [D, P], { sampler: false });
+    for (let i = 0; i < 10; i++) { run(pass, k.red, red, half); run(pass, k.black, black, half); }
+    run(pass, k.project, group(k.project, [V1, P, D, V], { sampler: false }), all);
+    [S, S1] = [S1, S];
+    run(pass, k.fineAdvect, group(k.fineAdvect, [V, C, W, H, Sf, STf], { repeat: true }), allFine);
+    run(pass, k.fineReact, group(k.fineReact, [V, C, W, H, Sf, STf, SDf, Sf1], { repeat: true }), allFine);
+    [Sf, Sf1] = [Sf1, Sf];
+    run(pass, k.blocks, group(k.blocks, [S], { buffer: blockBuf }), groups3(N.map(n => n / 16), [4, 4, 4]));
+    run(pass, k.spread, group(k.spread, [L, Ld], { sampler: false, buffer: blockBuf }), [8, 8, 8]);
+    run(pass, k.shade, group(k.shade, [S, Sf, H]), groups3(N.map(n => n / 4), [4, 4, 4]));
+    run(pass, k.sparkMove, group(k.sparkMove, [V, S], { buffer: sparkBuf }), [Math.ceil(SPARKS / 64)]);
+    pass.end(); dev.queue.submit([enc.finish()]);
+  }
+
+  function render() {
+    write();
+    const enc = dev.createCommandEncoder();
+    const paint = (view, pipe, bind, loadOp = 'clear', verts = 3, count = 1) => {
+      const p = enc.beginRenderPass({ colorAttachments: [{ view, loadOp, storeOp: 'store' }] });
+      p.setPipeline(pipe); p.setBindGroup(0, bind); p.draw(verts, count); p.end();
+    };
+    paint(town.createView(), r.town, group(r.town, [H, L, Ld]));
+    paint(hdr.createView(), r.volume, group(r.volume, [town, S, H, L, Sf]));
+    paint(hdr.createView(), r.spark, group(r.spark, [town], { sampler: false, buffer: sparkBuf }), 'load', 4, SPARKS);
+    const mip = i => bloom.createView({ baseMipLevel: i, mipLevelCount: 1 });
+    for (let i = 0; i < 6; i++) paint(mip(i), r.down, group(r.down, [i ? mip(i - 1) : hdr]));
+    for (let i = 4; i >= 0; i--) paint(mip(i), r.up, group(r.up, [mip(i + 1)]), 'load');
+    paint(ctx.getCurrentTexture().createView(), r.final, group(r.final, [hdr, mip(0)]));
+    dev.queue.submit([enc.finish()]);
+  }
+
+  // ---- controls ----
+  const bar = $('bar');
+  const hint = () => { $('hint').textContent = state.view === 'game' ? 'Mouse wheel: zoom. Q and E: turn the map, as in the game.' : 'Drag to look around. Mouse wheel: zoom.'; };
+  bar.addEventListener('submit', e => e.preventDefault());
+  bar.addEventListener('input', () => { const f = new FormData(bar); for (const n of ['view', 'size', 'light']) state[n] = f.get(n); state.wind = +f.get('wind'); hint(); });
+  canvas.addEventListener('pointerdown', e => canvas.setPointerCapture(e.pointerId));
+  canvas.addEventListener('pointermove', e => {
+    if (!e.buttons || state.view === 'game') return;
+    state.yaw -= e.movementX * 0.006; state.pitch = Math.max(0.02, Math.min(1.4, state.pitch + e.movementY * 0.005));
+  });
+  const zooms = [20, 42, 84, 168, 336];   // the game's three tile widths, then two enlarged ones
+  canvas.addEventListener('wheel', e => {
+    e.preventDefault();
+    if (state.view === 'game') state.tile = zooms[Math.max(0, Math.min(zooms.length - 1, zooms.indexOf(state.tile) - Math.sign(e.deltaY)))];
+    else state.dist = Math.max(11, Math.min(60, state.dist * Math.exp(e.deltaY * 0.001)));
+  }, { passive: false });
+  addEventListener('keydown', e => {
+    const d = { q: -1, e: 1 }[e.key.toLowerCase()]; if (!d) return;
+    if (state.view === 'game') state.turn += d; else state.yaw += d * 0.2;
+  });
+  hint();
+
+  if (capture) {
+    $('bar').hidden = $('hint').hidden = true; $('bar').style.display = 'none';
+    window.fire = { state, resize, step: n => { while (n--) step(); }, draw: render, wait: () => dev.queue.onSubmittedWorkDone(),
+      shot: (type = 'image/png') => { render(); return canvas.toDataURL(type, 0.95); } };
+    return;
+  }
+  addEventListener('resize', fit); fit();
+  let last = performance.now(), owed = 0;
+  requestAnimationFrame(function tick(now) {
+    owed = Math.min(owed + (now - last) / 1000, 2 * DT); last = now;
+    if (owed >= DT) { while (owed >= DT) { step(); owed -= DT; } render(); }   // nothing new to show between steps
+    requestAnimationFrame(tick);
+  });
+}
+main().catch(e => { console.error(e); if ($('msg').style.display !== 'grid') { $('msg').textContent = 'The showcase could not start: ' + e.message; $('msg').style.display = 'grid'; } });
+</script>
+</html>

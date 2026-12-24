@@ -181,9 +181,13 @@ void draw_world_preview_panel(UiCanvas& c, Rect panel, const sim::EndlessGenPara
         {214, 188, 114, 255}, // 6 Desert
     };
     std::uint32_t huge_cnt = 0;
+    std::uint32_t giant_cnt = 0;
     if (has_cache && cached_spec.world_edge > 0) {
         const double inv = 1.0 / static_cast<double>(cached_spec.world_edge);
         for (const auto& lk : cached_spec.loaded.links) {
+            if (lk.w >= 320u) {
+                ++giant_cnt;
+            }
             if (lk.w >= 256u) {
                 ++huge_cnt;
             }
@@ -215,9 +219,17 @@ void draw_world_preview_panel(UiCanvas& c, Rect panel, const sim::EndlessGenPara
                   has_cache ? cached_spec.world_edge : 1024u);
     c.draw_text(ix, iy, sbuf, theme::kInk);
     iy += 18;
-    std::snprintf(sbuf, sizeof(sbuf),
-                  is_german() ? "Inseln: %zu (%u Riesig)" : "Islands: %zu (%u Huge)",
-                  has_cache ? cached_spec.loaded.links.size() : std::size_t{0}, huge_cnt);
+    if (giant_cnt > 0u) {
+        std::snprintf(sbuf, sizeof(sbuf),
+                      is_german() ? "Inseln: %zu (%u Riesig, %u Gro\xC3\x9F)"
+                                  : "Islands: %zu (%u Huge, %u Large)",
+                      has_cache ? cached_spec.loaded.links.size() : std::size_t{0}, giant_cnt,
+                      huge_cnt - giant_cnt);
+    } else {
+        std::snprintf(sbuf, sizeof(sbuf),
+                      is_german() ? "Inseln: %zu (%u Gro\xC3\x9F)" : "Islands: %zu (%u Large)",
+                      has_cache ? cached_spec.loaded.links.size() : std::size_t{0}, huge_cnt);
+    }
     c.draw_text(ix, iy, sbuf, theme::kInk);
     iy += 18;
     const char* rshort =
@@ -3544,84 +3556,384 @@ void render_research_panel(UiCanvas& c, UiState& st, const GameHudView& game, co
     const int W = c.width();
     const int H = c.height();
     const bool de = is_german();
-    const int pw = std::min(W - 32, 740);
-    const Rect p = draggable_panel(c, st, in, {(W - pw) / 2, std::max(44, (H - 520) / 2), pw, 520});
-    c.draw_parchment_panel(p, "SCHOOL & UNIVERSITY  -  TECHNOLOGY RESEARCH TREE");
+    const int pw = std::min(W - 32, 960);
+    const int ph = std::min(H - 60, 580);
+    const Rect p = draggable_panel(c, st, in, {(W - pw) / 2, std::max(36, (H - ph) / 2), pw, ph});
+    c.draw_parchment_panel(p, de ? "SCHULE & HOCHSCHULE  -  FORSCHUNGSBAUM"
+                                 : "SCHOOL & UNIVERSITY  -  TECHNOLOGY RESEARCH TREE");
 
-    const int x = p.x + 20;
-    const int bw = p.w - 40;
-    int y = p.y + 44;
+    const int x = p.x + 18;
+    const int bw = p.w - 36;
+    int y = p.y + 42;
 
     char st_hdr[224];
-    std::snprintf(st_hdr, sizeof(st_hdr),
-                  de ? "Wissen: %lld/%lld  |  Schule: %s  |  Hochschule: %s  |  Fertig: %u/%zu  |  Gold: %lld"
-                     : "Knowledge: %lld/%lld  |  School: %s  |  Univ: %s  |  Done: %u/%zu  |  Gold: %lld",
-                  static_cast<long long>(game.active_knowledge),
-                  static_cast<long long>(game.active_knowledge_cap),
-                  game.has_school ? (de ? "Ja" : "Yes") : (de ? "Nein" : "No"),
-                  game.has_university ? (de ? "Ja" : "Yes") : (de ? "Nein" : "No"),
-                  game.researched_count, game.research_items.size(),
-                  static_cast<long long>(game.gold));
+    std::snprintf(
+        st_hdr, sizeof(st_hdr),
+        de ? "Wissen: %lld/%lld  |  Schule: %s  |  Hochschule: %s  |  Fertig: %u/%zu  |  Gold: %lld"
+           : "Knowledge: %lld/%lld  |  School: %s  |  Univ: %s  |  Done: %u/%zu  |  Gold: %lld",
+        static_cast<long long>(game.active_knowledge),
+        static_cast<long long>(game.active_knowledge_cap),
+        game.has_school ? (de ? "Ja" : "Yes") : (de ? "Nein" : "No"),
+        game.has_university ? (de ? "Ja" : "Yes") : (de ? "Nein" : "No"), game.researched_count,
+        game.research_items.size(), static_cast<long long>(game.gold));
     c.draw_text(x, y, st_hdr, theme::kInk);
     y += 22;
 
-    static constexpr const char* kTechTabs[4] = {"Weapons", "Military", "Maritime", "Civilian"};
+    static constexpr const char* kTechTabsEn[4] = {"Weapons", "Military", "Maritime", "Civilian"};
+    static constexpr const char* kTechTabsDe[4] = {"Waffen", "Milit\xC3\xA4r", "Seefahrt",
+                                                   "Zivil"};
     const std::uint8_t cur_tab = st.research_category % 4u;
     const int tw = bw / 4;
     for (std::uint8_t ti = 0; ti < 4; ++ti) {
-        if (c.tab_button(Rect{x + ti * tw, y, tw - 4, 26}, kTechTabs[ti], cur_tab == ti, in)) {
+        if (c.tab_button(Rect{x + ti * tw, y, tw - 4, 26},
+                         de ? kTechTabsDe[ti] : kTechTabsEn[ti], cur_tab == ti, in)) {
             st.research_category = ti;
         }
     }
     y += 32;
 
-    for (const auto& item : game.research_items) {
-        if (item.category != cur_tab) {
-            continue;
-        }
-        if (y + 26 > p.bottom() - 44) {
-            break;
-        }
-        const Rect row{x, y, bw, 26};
-        c.fill_rect(row, item.researched
-                             ? Color{208, 224, 196, 248}
-                             : (item.in_progress ? Color{226, 218, 184, 248} : theme::kParchmentDark));
-        c.stroke_rect(row, item.researched ? theme::kAccentGreen : theme::kTimberLight, 1);
+    // Visual branching decision-tree area + bottom detail strip.
+    const Rect tree_box{x, y, bw, p.bottom() - 96 - y};
+    c.fill_rect(tree_box, Color{216, 204, 178, 225});
+    c.stroke_rect(tree_box, theme::kTimberLight, 1);
 
-        c.draw_text(row.x + 8, row.y + 6, item.name, theme::kInk);
+    struct TreeNode {
+        const ResearchItemInfo* item = nullptr;
+        int col = 0;
+        int row = 0;
+        Rect rect{};
+    };
+    std::vector<TreeNode> nodes;
+    for (const auto& item : game.research_items) {
+        if (item.category == cur_tab) {
+            nodes.push_back(TreeNode{&item, 0, 0, {}});
+        }
+    }
+    auto find_node = [&](std::uint32_t tid) -> const TreeNode* {
+        for (const auto& n : nodes) {
+            if (n.item->id == tid) {
+                return &n;
+            }
+        }
+        return nullptr;
+    };
+
+    // Assign clean explicit tree grid slots (col, row) per category so every branch, fork, and
+    // downstream unlock reads left-to-right like a classic Anno 1503 research tree with zero
+    // overlapping lines. Unknown/modded IDs fall back automatically by prerequisite depth.
+    int max_cols = 4;
+    int max_rows = 4;
+    if (cur_tab == 0u) {
+        // Weapons (13 techs): root 1 branches into Siege (2->5), Cavalry (3->6), and Ranged
+        // (4->7 -> Fire Arrows 11 + Feathered 8->Crossbow 9->Range 10->Musket 12->Wheellock 13).
+        max_cols = 6;
+        max_rows = 4;
+        for (auto& n : nodes) {
+            switch (n.item->id) {
+            case 1:  n.col = 0; n.row = 1; break;
+            case 2:  n.col = 1; n.row = 0; break;
+            case 5:  n.col = 2; n.row = 0; break;
+            case 3:  n.col = 1; n.row = 1; break;
+            case 6:  n.col = 2; n.row = 1; break;
+            case 4:  n.col = 1; n.row = 2; break;
+            case 7:  n.col = 2; n.row = 2; break;
+            case 11: n.col = 3; n.row = 1; break;
+            case 8:  n.col = 1; n.row = 3; break;
+            case 9:  n.col = 2; n.row = 3; break;
+            case 10: n.col = 3; n.row = 3; break;
+            case 12: n.col = 4; n.row = 3; break;
+            case 13: n.col = 5; n.row = 3; break;
+            default: n.col = 4; n.row = 0; break;
+            }
+        }
+    } else if (cur_tab == 1u) {
+        // Military (9 techs): 3 branches (Infantry Armor, Cavalry Armor, Field Cannon -> Cal/Mortar)
+        max_cols = 4;
+        max_rows = 4;
+        for (auto& n : nodes) {
+            switch (n.item->id) {
+            case 17: n.col = 0; n.row = 0; break;
+            case 19: n.col = 1; n.row = 0; break;
+            case 18: n.col = 0; n.row = 1; break;
+            case 20: n.col = 1; n.row = 1; break;
+            case 21: n.col = 0; n.row = 2; break;
+            case 22: n.col = 1; n.row = 2; break;
+            case 23: n.col = 1; n.row = 3; break;
+            case 24: n.col = 2; n.row = 3; break;
+            case 25: n.col = 3; n.row = 3; break;
+            default: n.col = 3; n.row = 0; break;
+            }
+        }
+    } else if (cur_tab == 2u) {
+        // Maritime (6 techs): 2 clean 3-stage shipbuilding chains
+        max_cols = 3;
+        max_rows = 2;
+        for (auto& n : nodes) {
+            switch (n.item->id) {
+            case 33: n.col = 0; n.row = 0; break;
+            case 35: n.col = 1; n.row = 0; break;
+            case 37: n.col = 2; n.row = 0; break;
+            case 38: n.col = 0; n.row = 1; break;
+            case 34: n.col = 1; n.row = 1; break;
+            case 36: n.col = 2; n.row = 1; break;
+            default: n.col = 2; n.row = 1; break;
+            }
+        }
+    } else {
+        // Civilian (10 techs): left side shows branching trees (Well -> Fire Brigade / Deep Well;
+        // Medicus -> Rapid Healing); right side packs standalone civil unlocks cleanly.
+        max_cols = 4;
+        max_rows = 3;
+        for (auto& n : nodes) {
+            switch (n.item->id) {
+            case 49: n.col = 0; n.row = 0; break; // Well
+            case 51: n.col = 1; n.row = 0; break; // Fire Brigade
+            case 52: n.col = 1; n.row = 1; break; // Deep Well [U]
+            case 54: n.col = 0; n.row = 2; break; // Medicus
+            case 56: n.col = 1; n.row = 2; break; // Rapid Healing [U]
+            case 50: n.col = 2; n.row = 0; break; // Large Weaver's Hut
+            case 53: n.col = 3; n.row = 0; break; // Stone Bridge
+            case 57: n.col = 2; n.row = 1; break; // Deep Ore Mine
+            case 55: n.col = 3; n.row = 1; break; // Library [U]
+            case 58: n.col = 2; n.row = 2; break; // Courthouse [U]
+            default: n.col = 3; n.row = 2; break;
+            }
+        }
+    }
+
+    // Fallback placement for any unmapped/synthetic tech IDs so two unknown IDs never overlap.
+    {
+        std::vector<bool> occ(static_cast<std::size_t>(max_cols * max_rows), false);
+        for (auto& n : nodes) {
+            if (n.col >= 0 && n.col < max_cols && n.row >= 0 && n.row < max_rows) {
+                const std::size_t slot = static_cast<std::size_t>(n.row * max_cols + n.col);
+                if (!occ[slot]) {
+                    occ[slot] = true;
+                } else {
+                    for (int r = 0; r < max_rows; ++r) {
+                        for (int col = 0; col < max_cols; ++col) {
+                            const std::size_t alt = static_cast<std::size_t>(r * max_cols + col);
+                            if (!occ[alt]) {
+                                n.col = col;
+                                n.row = r;
+                                occ[alt] = true;
+                                r = max_rows;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    const int pad_x = 12;
+    const int pad_y = (cur_tab == 3u) ? 24 : 14;
+    const int col_gap = (max_cols >= 6) ? 14 : 26;
+    const int row_gap = (max_rows >= 4) ? 16 : 24;
+    const int cell_w = std::max(108, (tree_box.w - 2 * pad_x - (max_cols - 1) * col_gap) / max_cols);
+    const int cell_h =
+        std::clamp((tree_box.h - pad_y - 12 - (max_rows - 1) * row_gap) / max_rows, 62, 92);
+    const int grid_total_h = max_rows * cell_h + (max_rows - 1) * row_gap;
+    const int top_y = tree_box.y + pad_y + std::max(0, (tree_box.h - pad_y - 12 - grid_total_h) / 2);
+
+    if (cur_tab == 3u) {
+        const int sep_x = tree_box.x + pad_x + 2 * cell_w + col_gap + col_gap / 2;
+        c.draw_line(sep_x, tree_box.y + 8, sep_x, tree_box.bottom() - 8, Color{150, 134, 108, 180});
+        c.draw_text(tree_box.x + pad_x, tree_box.y + 6,
+                    de ? "Abh\xC3\xA4ngige Zweige" : "Research Branches", theme::kInkMuted);
+        c.draw_text(sep_x + 12, tree_box.y + 6,
+                    de ? "Einzeltechnologien" : "Standalone Unlocks", theme::kInkMuted);
+    }
+
+    for (auto& n : nodes) {
+        n.rect = Rect{tree_box.x + pad_x + n.col * (cell_w + col_gap),
+                      top_y + n.row * (cell_h + row_gap), cell_w, cell_h};
+    }
+
+    // 1. Draw branch connector lines BEFORE cards so cards sit cleanly on top.
+    auto draw_thick_line = [&](int x0, int y0, int x1, int y1, Color col) {
+        c.draw_line(x0, y0, x1, y1, col);
+        if (y0 == y1) {
+            c.draw_line(x0, y0 + 1, x1, y1 + 1, col);
+        } else {
+            c.draw_line(x0 + 1, y0, x1 + 1, y1, col);
+        }
+    };
+    auto draw_arrow_right = [&](int tx, int ty, Color col) {
+        c.draw_line(tx - 5, ty - 4, tx, ty, col);
+        c.draw_line(tx - 5, ty + 4, tx, ty, col);
+        c.draw_line(tx - 5, ty - 3, tx - 1, ty, col);
+        c.draw_line(tx - 5, ty + 3, tx - 1, ty, col);
+    };
+    for (const auto& child : nodes) {
+        for (const std::uint8_t pid : {child.item->pre1, child.item->pre2}) {
+            if (pid == 0u) {
+                continue;
+            }
+            const TreeNode* parent = find_node(pid);
+            if (parent == nullptr) {
+                continue;
+            }
+            const Color lcol = parent->item->researched
+                                   ? (child.item->researched ? theme::kAccentGreen
+                                                             : Color{66, 128, 72, 255})
+                                   : (parent->item->in_progress ? Color{186, 134, 32, 255}
+                                                                : Color{122, 108, 88, 220});
+            const int cy = child.rect.y + child.rect.h / 2;
+            const int py = parent->rect.y + parent->rect.h / 2;
+            if (child.col > parent->col) {
+                const int px = parent->rect.right();
+                const int cx = child.rect.x;
+                const int mid_x = px + (cx - px) / 2;
+                draw_thick_line(px, py, mid_x, py, lcol);
+                if (py != cy) {
+                    draw_thick_line(mid_x, py, mid_x, cy, lcol);
+                }
+                draw_thick_line(mid_x, cy, cx - 2, cy, lcol);
+                draw_arrow_right(cx - 1, cy, lcol);
+            } else {
+                // Row-wrapped continuation (e.g. Weapons 7 Hardened Arrowheads -> 8 Feathered Shafts)
+                const int px = parent->rect.x + parent->rect.w / 2;
+                const int py_bot = parent->rect.bottom();
+                const int mid_y = py_bot + (child.rect.y - py_bot) / 2;
+                const int entry_x = child.rect.x - std::min(10, col_gap / 2);
+                draw_thick_line(px, py_bot, px, mid_y, lcol);
+                draw_thick_line(px, mid_y, entry_x, mid_y, lcol);
+                draw_thick_line(entry_x, mid_y, entry_x, cy, lcol);
+                draw_thick_line(entry_x, cy, child.rect.x - 2, cy, lcol);
+                draw_arrow_right(child.rect.x - 1, cy, lcol);
+            }
+        }
+    }
+
+    // 2. Render interactive tech cards & track hovered card for the bottom detail strip.
+    const ResearchItemInfo* hovered = nullptr;
+    for (const auto& n : nodes) {
+        const auto& item = *n.item;
+        const Rect& r = n.rect;
+        const bool is_hov = r.contains(in.mouse_x, in.mouse_y);
+        if (is_hov) {
+            hovered = &item;
+        }
         const bool has_bldg =
             item.requires_university ? game.has_university : (game.has_school || game.has_university);
-        if (!item.prereqs_met && !item.prereq_name.empty()) {
-            c.draw_text(row.x + 260, row.y + 6,
-                        (de ? "Ben\xC3\xB6tigt: " : "Needs: ") + item.prereq_name, theme::kAccentRed);
-        } else {
-            const char* req = item.requires_university ? (de ? "Hochschule" : "University")
-                                                       : (de ? "Schule" : "School");
-            c.draw_text(row.x + 260, row.y + 6, req, has_bldg ? theme::kInkMuted : theme::kAccentRed);
+        const Color bg = item.researched
+                             ? Color{200, 224, 188, 252}
+                             : (item.in_progress
+                                    ? Color{234, 220, 176, 252}
+                                    : (item.can_research ? Color{238, 228, 204, 252}
+                                                         : Color{196, 186, 166, 245}));
+        const Color bd = is_hov ? Color{214, 164, 48, 255}
+                                : (item.researched ? theme::kAccentGreen
+                                                   : (item.in_progress ? theme::kAccentBlue
+                                                                       : theme::kTimberLight));
+        c.fill_rect(r, bg);
+        c.stroke_rect(r, bd, is_hov ? 2 : 1);
+
+        // Compact [U] / [S] badge at top-right so University requirement is NEVER hidden!
+        const char* bldg_tag = item.requires_university ? (de ? "HS" : "U") : (de ? "S" : "S");
+        const Rect tag_r{r.right() - 22, r.y + 4, 18, 14};
+        c.fill_rect(tag_r, has_bldg ? Color{72, 114, 72, 230} : Color{154, 56, 46, 235});
+        c.draw_text_centered(tag_r, bldg_tag, Color{255, 248, 232, 255}, 1, false);
+
+        // Tech name wrapped cleanly up to 2 lines inside card width (leaving space for badge).
+        const int name_max_w = r.w - 30;
+        std::string line1 = item.name;
+        std::string line2;
+        if (c.measure_text(line1) > name_max_w) {
+            std::size_t best_sp = std::string::npos;
+            for (std::size_t i = 0; i < line1.size(); ++i) {
+                if (line1[i] == ' ' && c.measure_text(line1.substr(0, i)) <= name_max_w) {
+                    best_sp = i;
+                }
+            }
+            if (best_sp != std::string::npos) {
+                line2 = line1.substr(best_sp + 1);
+                line1 = line1.substr(0, best_sp);
+            }
+        }
+        c.draw_text(r.x + 6, r.y + 5, line1, theme::kInk);
+        if (!line2.empty()) {
+            c.draw_text(r.x + 6, r.y + 18, line2, theme::kInk);
         }
 
+        // Bottom strip inside card: status / progress bar / clickable research button.
+        const Rect act_r{r.x + 6, r.bottom() - 24, r.w - 12, 19};
         if (item.researched) {
-            c.draw_text(row.right() - 122, row.y + 6, de ? "ERFORSCHT" : "RESEARCHED",
-                        theme::kAccentGreen);
+            c.fill_rect(act_r, Color{172, 206, 158, 230});
+            c.draw_text_centered(act_r, de ? "ERFORSCHT" : "RESEARCHED", theme::kAccentGreen);
         } else if (item.in_progress) {
-            char plbl[40];
-            std::snprintf(plbl, sizeof(plbl), de ? "Erforscht %d%%" : "Researching %d%%",
-                          item.progress_pct);
-            c.draw_text(row.right() - 150, row.y + 6, plbl, theme::kAccentBlue);
+            c.fill_rect(act_r, Color{184, 174, 146, 255});
+            const int fill_w = (act_r.w * std::clamp(item.progress_pct, 0, 100)) / 100;
+            if (fill_w > 0) {
+                c.fill_rect(Rect{act_r.x, act_r.y, fill_w, act_r.h}, Color{72, 132, 186, 235});
+            }
+            c.stroke_rect(act_r, theme::kAccentBlue, 1);
+            char plbl[32];
+            std::snprintf(plbl, sizeof(plbl), "%d%%", item.progress_pct);
+            c.draw_text_centered(act_r, plbl, Color{255, 250, 238, 255}, 1, true);
         } else {
-            char blbl[48];
-            std::snprintf(blbl, sizeof(blbl), de ? "%uW / %ug" : "%uK / %ug",
-                          item.cost_knowledge, item.cost_gold);
-            const bool can_res = item.can_research;
-            if (c.button(Rect{row.right() - 146, row.y + 2, 140, 22}, blbl, in, can_res,
-                         theme::kAccentBlue)) {
+            char blbl[40];
+            std::snprintf(blbl, sizeof(blbl), de ? "%uW / %ug" : "%uK / %ug", item.cost_knowledge,
+                          item.cost_gold);
+            if (c.button(act_r, blbl, in, item.can_research, theme::kAccentBlue)) {
                 out.actions.push_back(ActSimCommand{sim::make_research_cmd({item.id})});
             }
         }
-        y += 28;
     }
 
-    if (c.button(Rect{p.right() - 142, p.bottom() - 38, 124, 26}, "Close (U)", in)) {
+    // 3. Bottom detail bar: shows FULL prerequisites (tech + School/University) & downstream
+    // unlocks for the hovered tech (or legend when nothing is hovered).
+    const Rect info_r{x, p.bottom() - 88, bw, 44};
+    c.fill_rect(info_r, theme::kParchmentDark);
+    c.stroke_rect(info_r, theme::kTimberLight, 1);
+    if (hovered != nullptr) {
+        std::string reqs;
+        if (!hovered->prereq_name.empty()) {
+            reqs = hovered->prereq_name;
+        }
+        const char* fac = hovered->requires_university ? (de ? "Hochschule" : "University")
+                                                       : (de ? "Schule" : "School");
+        if (!reqs.empty()) {
+            reqs += " + ";
+        }
+        reqs += fac;
+
+        std::string unlocks;
+        for (const auto& other : game.research_items) {
+            if (other.pre1 == hovered->id || other.pre2 == hovered->id) {
+                if (!unlocks.empty()) {
+                    unlocks += ", ";
+                }
+                unlocks += other.name;
+            }
+        }
+        if (unlocks.empty()) {
+            unlocks = de ? "Endstufe dieses Zweigs" : "Branch capstone";
+        }
+        char line_top[256];
+        std::snprintf(line_top, sizeof(line_top),
+                      de ? "%s  —  Kosten: %u Wissen, %u Gold  |  Ben\xC3\xB6tigt: %s"
+                         : "%s  —  Cost: %u Knowledge, %u Gold  |  Requires: %s",
+                      hovered->name.c_str(), hovered->cost_knowledge, hovered->cost_gold,
+                      reqs.c_str());
+        c.draw_text(info_r.x + 10, info_r.y + 6, line_top, theme::kInk);
+        c.draw_text(info_r.x + 10, info_r.y + 23,
+                    (de ? "Schaltet frei: " : "Unlocks: ") + unlocks,
+                    hovered->researched ? theme::kAccentGreen : theme::kInkMuted);
+    } else {
+        c.draw_text(info_r.x + 10, info_r.y + 6,
+                    de ? "Fahre \xC3\xBC""ber eine Technologie f\xC3\xBCr Voraussetzungen und Folge-Freischaltungen."
+                       : "Hover any technology node to inspect prerequisites and what it unlocks.",
+                    theme::kInkMuted);
+        c.draw_text(info_r.x + 10, info_r.y + 23,
+                    de ? "Abzeichen: [S] = Schule  |  [HS] = Hochschule (gr\xC3\xBCn = vorhanden, rot = fehlt)"
+                       : "Badges: [S] = School  |  [U] = University (green = built, red = required)",
+                    theme::kInkMuted);
+    }
+
+    if (c.button(Rect{p.right() - 142, p.bottom() - 36, 124, 26}, "Close (U)", in)) {
         st.overlay = InGameOverlay::None;
     }
 }

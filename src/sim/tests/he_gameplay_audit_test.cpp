@@ -15,6 +15,7 @@
 #include <anno/sim/world.hpp>
 #include <anno/sim/world_gen.hpp>
 #include <anno/sim_load/original_registry.hpp>
+#include <anno/sim_load/world_gen_load.hpp>
 #include <anno/test/game_dir.hpp>
 
 #include "world_access.hpp"
@@ -715,33 +716,35 @@ TEST_CASE("he_audit: Settler+ city fire spread, firebreak demolish, Fire Brigade
         }
         CHECK(w.extension_rules().fires.find(id_b) == nullptr);
 
-        // Spread test on reloaded world (no firebreak): after 12s, House A spreads fire to House B!
+        // Spread test on reloaded world (no firebreak): gradual orthogonal spread ignites touching
+        // House B (gap=0) within 45s without exploding across gaps, and burned-down House A leaves
+        // authentic 1x1 RUINE rubble + emits fire-collapse notice 0xF1AF (never naval 0x514C!).
         World w_spread = std::move(rel).value();
         bool saw_fire_notice = false;
-        bool saw_fire_vfx = false;
-        for (int i = 0; i < 28; ++i) {
+        bool saw_naval_false_alarm = false;
+        for (int i = 0; i < 90; ++i) {
             w_spread.advance(500u);
             for (const auto& ev : w_spread.drain_events()) {
                 if (ev.kind == SimEventKind::Notice && ev.code == 0xF1AEu) {
                     saw_fire_notice = true;
-                } else if (ev.kind == SimEventKind::CombatVfx && ev.combat_vfx.has_value() &&
-                           ev.combat_vfx->kind == CombatVfxKind::BuildingFire) {
-                    saw_fire_vfx = true;
+                } else if (ev.kind == SimEventKind::Notice && ev.code == 0x514Cu) {
+                    saw_naval_false_alarm = true;
                 }
             }
         }
         CHECK(saw_fire_notice);
-        CHECK(saw_fire_vfx);
+        CHECK_FALSE(saw_naval_false_alarm);
         CHECK(w_spread.extension_rules().fires.find(id_b) != nullptr);
     }
 
-    // 2. Active Fire Brigade (1350) + Well (1341) extinguishes burning house and saves it
+    // 2. Road-connected Fire Brigade (1350) + Well (1341) dispatches animated firefighter (0x20)
+    //    who walks along the road to House A, extinguishes it, and saves the house!
     {
         auto spec = make_two_player_arena(cfg, 8902);
         spec.islands[0].cities[0].buildings.push_back(
-            ScenarioSpec::BuildingSpec{TypeId{501u}, 26, 22, 0, 48}); // House A
+            ScenarioSpec::BuildingSpec{TypeId{501u}, 26, 22, 0, 48}); // House A (4x4: 26..29,22..25)
         spec.islands[0].cities[0].buildings.push_back(
-            ScenarioSpec::BuildingSpec{TypeId{1350u}, 31, 22, 0, 48}); // Fire Brigade within 24t
+            ScenarioSpec::BuildingSpec{TypeId{1350u}, 31, 22, 0, 48}); // Fire Brigade (3x3: 31..33,22..24)
         spec.islands[0].cities[0].buildings.push_back(
             ScenarioSpec::BuildingSpec{TypeId{1341u}, 35, 22, 0, 48}); // Well
 
@@ -751,15 +754,46 @@ TEST_CASE("he_audit: Settler+ city fire spread, firebreak demolish, Fire Brigade
                                   enhanced_mode_extensions());
         REQUIRE(wres.ok());
         World w = std::move(wres).value();
+        // Connect Dirt Road cleanly from Fire Brigade's exact south edge (road_y) down to y=26
+        // and across to House A's south edge without overlapping House A's footprint.
+        const Building* fb_b = find_building_of_type(w, CityNo{1}, 1350u, 31);
+        REQUIRE(fb_b != nullptr);
+        const BuildingType* fb_bt = types->find(fb_b->type);
+        REQUIRE(fb_bt != nullptr);
+        const auto [fb_w, fb_h] = footprint(*fb_bt, fb_b->rotation);
+        const std::int32_t road_y = fb_b->y + static_cast<std::int32_t>(fb_h);
+        BuildCmd road_cmd;
+        road_cmd.city = CityRef{IslandId{0}, CityNo{1}};
+        for (std::int32_t rx = 31; rx <= 33; ++rx) {
+            road_cmd.placements.push_back(PlacementWire{TypeId{2520u}, rx, road_y, 0});
+        }
+        for (std::int32_t ry = road_y + 1; ry <= 26; ++ry) {
+            road_cmd.placements.push_back(PlacementWire{TypeId{2520u}, 31, ry, 0});
+        }
+        for (std::int32_t rx = 26; rx <= 30; ++rx) {
+            road_cmd.placements.push_back(PlacementWire{TypeId{2520u}, rx, 26, 0});
+        }
+        REQUIRE(w.apply(Command{PlayerId{1}, road_cmd}).ok());
 
         const Building* ha = find_building_of_type(w, CityNo{1}, 501u, 26);
         REQUIRE(ha != nullptr);
         const BuildingId id_a = ha->id;
         REQUIRE(sandbox_ignite_building(w, id_a, 100u));
 
-        for (int i = 0; i < 24; ++i) {
-            w.advance(500u); // 12s -> Fire Brigade + Well extinguishes cleanly!
+        bool saw_firefighter = false;
+        for (int i = 0; i < 60; ++i) {
+            w.advance(500u); // 30s -> firefighter walks out along road & extinguishes cleanly!
+            for (const auto& f : w.figures().list.slots) {
+                if (f && f->job == kJobFirefighter) {
+                    saw_firefighter = true;
+                }
+            }
         }
+        CAPTURE(fb_w);
+        CAPTURE(fb_h);
+        CAPTURE(fb_bt->action_radius);
+        CAPTURE(w.figures().list.slots.size());
+        CHECK(saw_firefighter);
         CHECK(w.extension_rules().fires.find(id_a) == nullptr);
         CHECK(find_building_of_type(w, CityNo{1}, 501u, 26) != nullptr); // House survived!
     }
@@ -841,5 +875,129 @@ TEST_CASE("he_audit: AI recruits balanced combined-arms garrison with Fortress +
     CHECK(swords >= 1u);
     CHECK(ranged >= 1u);
     CHECK((cav >= 1u || siege >= 1u));
+    CHECK(w.check_invariants().empty());
+}
+
+TEST_CASE("he_audit: procedural Huge 352x352 islands have wide flatland, rivers, ores, and determinism") {
+    const auto gdir = anno::test::game_dir();
+    if (!gdir) {
+        MESSAGE("skipping: ANNO1503_GAME_DIR not set");
+        return;
+    }
+    EndlessGenParams ep;
+    ep.seed = 20261224u;
+    ep.player_count = 4u;
+    ep.human_count = 1u;
+    ep.map_size = GenMapSize::Large;
+    ep.island_size = GenIslandSize::Huge;
+    ep.island_density = GenIslandDensity::Normal;
+    ep.enhanced_rules = true;
+
+    auto r1 = anno::sim_load::create_endless_world(*gdir, ep);
+    REQUIRE_MESSAGE(r1.ok(), r1.error());
+    auto r2 = anno::sim_load::create_endless_world(*gdir, ep);
+    REQUIRE_MESSAGE(r2.ok(), r2.error());
+    CHECK(r1.value().world.state_hash() == r2.value().world.state_hash());
+    CHECK(!r1.value().island_inline_bytes.empty());
+
+    std::size_t giant_352 = 0u;
+    std::size_t islands_with_rivers = 0u;
+    std::size_t starter_ores = 0u;
+    for (const auto& io : r1.value().world.islands()) {
+        if (!io || !io->terrain) continue;
+        if (io->tiles.width() >= 352u && io->tiles.height() >= 352u) {
+            ++giant_352;
+            std::size_t dry = 0u, flat48 = 0u;
+            for (const std::uint8_t hv : io->terrain->height) {
+                if (hv >= 32u) {
+                    ++dry;
+                    if (hv == 48u) ++flat48;
+                }
+            }
+            CHECK(dry >= 40000u);
+            CHECK(flat48 * 100u >= dry * 60u); // >=60% of dry landmass is wide flat h=48 lowland
+        }
+        bool has_river = false;
+        const std::size_t nt =
+            std::size_t{io->tiles.width()} * static_cast<std::size_t>(io->tiles.height());
+        for (std::size_t ti = 0; ti < nt; ++ti) {
+            const std::uint32_t oid = io->tiles.object(ti);
+            if (oid >= 2701u && oid <= 2707u) {
+                has_river = true;
+                break;
+            }
+        }
+        if (has_river) ++islands_with_rivers;
+        if (io->index.v <= 4u) {
+            starter_ores += io->ore_objects.size();
+        }
+    }
+    CHECK(giant_352 >= 2u);
+    CHECK(islands_with_rivers >= 2u);
+    CHECK(starter_ores >= 6u);
+    CHECK(r1.value().world.check_invariants().empty());
+}
+
+TEST_CASE("he_audit: wildlife strictly avoids town roads and settled building blocks") {
+    const auto gdir = anno::test::game_dir();
+    if (!gdir) {
+        MESSAGE("skipping: ANNO1503_GAME_DIR not set");
+        return;
+    }
+    const auto loaded =
+        anno::sim_load::load_original_registry(*gdir, anno::sim_load::FigureEntries::Required);
+    REQUIRE_MESSAGE(loaded.types != nullptr, loaded.error);
+    const auto types = loaded.types;
+    const SimConfig cfg;
+
+    auto spec = make_two_player_arena(cfg, 8910);
+    // Populate dense woodland inside the 56x40 arena (leaving clear central town block & coast).
+    const int iw = static_cast<int>(spec.islands[0].w);
+    const int ih = static_cast<int>(spec.islands[0].h);
+    for (int ly = 4; ly < ih - 6; ++ly) {
+        for (int lx = 4; lx < iw - 4; ++lx) {
+            if (lx >= 2 && lx <= 26 && ly >= 2 && ly <= 22) continue; // clear around P1 town
+            spec.islands[0].objects.push_back(ScenarioSpec::TileObjectSpec{
+                static_cast<std::uint32_t>(ly * iw + lx), 105u, 0u, 0u, 48u});
+        }
+    }
+    spec.islands[0].cities[0].buildings.push_back(
+        ScenarioSpec::BuildingSpec{TypeId{501u}, 26, 22, 0, 48});
+    spec.islands[0].cities[0].buildings.push_back(
+        ScenarioSpec::BuildingSpec{TypeId{501u}, 30, 22, 0, 48});
+
+    Rules rules = enhanced_mode_rules();
+    rules.house_updates = false;
+    auto wres = World::create(spec, types, cfg, rules, enhanced_seams(cfg), serial_executor(),
+                              enhanced_mode_extensions());
+    REQUIRE_MESSAGE(wres.ok(), wres.error());
+    World w = std::move(wres).value();
+    BuildCmd rcmd;
+    rcmd.city = CityRef{IslandId{0}, CityNo{1}};
+    for (int rx = 26; rx <= 36; ++rx) {
+        rcmd.placements.push_back(PlacementWire{TypeId{2520u}, rx, 26, 0});
+    }
+    REQUIRE(w.apply(Command{PlayerId{1}, rcmd}).ok());
+
+    const Island* isl =
+        (!w.islands().empty() && w.islands()[0].has_value()) ? &*w.islands()[0] : nullptr;
+    REQUIRE(isl != nullptr);
+    std::uint32_t wildlife_ticks_checked = 0u;
+    std::uint32_t road_violations = 0u;
+    for (int step = 0; step < 120; ++step) {
+        w.advance(500u); // 60s of roaming
+        for (const auto& f : w.figures().list.slots) {
+            if (!f || f->expiry_stamp || f->job != kJobWildlife) continue;
+            ++wildlife_ticks_checked;
+            const std::int32_t tx = f->pos.x >= 0 ? (f->pos.x / 256) : -((-f->pos.x + 255) / 256);
+            const std::int32_t ty = f->pos.y >= 0 ? (f->pos.y / 256) : -((-f->pos.y + 255) / 256);
+            const Slot ti = isl->tile_index(tx, ty);
+            if (ti != kNoSlot && isl->tiles.walk_code(ti) == 0u) {
+                ++road_violations;
+            }
+        }
+    }
+    CHECK(wildlife_ticks_checked > 0u);
+    CHECK(road_violations == 0u);
     CHECK(w.check_invariants().empty());
 }

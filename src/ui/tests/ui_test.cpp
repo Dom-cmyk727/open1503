@@ -526,8 +526,9 @@ TEST_CASE("ui: 4h-6h gaps - multi-stop trade route editor, research tree, shipya
     game.has_university = true;
     game.active_shortages = {"Spices", "Tobacco"};
     game.research_items = {
-        {49u, 0u, "Well (Fire Prevention)", 500u, 100u, 0u, "", false, true, true, false, 0, false},
-        {51u, 0u, "Fire Brigade", 500u, 100u, 0u, "", false, true, false, false, 0, true},
+        {49u, 3u, "Well (Fire Prevention)", 500u, 100u, 0u, "", false, true, true, false, 0, false},
+        {51u, 3u, "Fire Brigade", 500u, 100u, 49u, "Well (Fire Prevention)", false, true, false,
+         false, 0, true},
     };
     game.researched_count = 1u;
 
@@ -574,13 +575,14 @@ TEST_CASE("ui: 4h-6h gaps - multi-stop trade route editor, research tree, shipya
     }
     CHECK(got_assign);
 
-    // 2. H2: Research Panel renders & emits kWireResearch on Knowledge/Gold Research button
+    // 2. H2: Research Tree Panel renders branching decision tree & emits kWireResearch on node click
     st.overlay = InGameOverlay::ResearchPanel;
-    // Panel centered: x0 = (1280-700)/2 = 290, y0 = (720-520)/2 = 100; row 0 y = 100+44+22+32 = 198
-    // Research button right side: row.right() = 290 + 680 = 970, button x = 824..964, y = 200..222
+    st.research_category = 3u; // Civilian branch (49 Well -> 51 Fire Brigade)
+    // Panel centered: 960x580 at (160, 70); Civilian col=0 row=0 card at (190, 204, 205, 92);
+    // Research action button at bottom strip (196..389, 272..291).
     UiInput res_click;
-    res_click.mouse_x = 890;
-    res_click.mouse_y = 211;
+    res_click.mouse_x = 292;
+    res_click.mouse_y = 281;
     res_click.mouse_clicked = true;
     r = render_and_handle_ui(target, st, game, mp, res_click, 4100);
     CHECK(r.captures_mouse);

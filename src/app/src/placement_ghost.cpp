@@ -349,6 +349,9 @@ std::vector<std::size_t> collect_suppressed_object_indices(const render::Scene& 
         lo, list.end(), [&](const render::Prepared& p) { return diag(p) <= max_diag; });
     const auto start = static_cast<std::size_t>(lo - list.begin());
     const auto end = static_cast<std::size_t>(hi - list.begin());
+    auto has_ware = [](const std::optional<std::string>& w) -> bool {
+        return w && !w->empty() && *w != "UNUSED";
+    };
     auto is_forest_tree = [&](std::uint32_t anlage_id) -> bool {
         const auto* e = scene.anlagen.entry(anlage_id);
         if (e == nullptr) {
@@ -362,7 +365,7 @@ std::vector<std::size_t> collect_suppressed_object_indices(const render::Scene& 
                 return false;
             }
             if (*pt == "ROHSTWACHS") {
-                if (const auto w = e->record_str("WARE"); w && !w->empty()) {
+                if (const auto w = e->record_str("WARE"); has_ware(w)) {
                     return *w == "BAUM";
                 }
                 if (const auto* mature = scene.anlagen.entry(anlage_id + 1u)) {
@@ -373,12 +376,14 @@ std::vector<std::size_t> collect_suppressed_object_indices(const render::Scene& 
                 return false;
             }
             if (*pt == "ROHSTDUERR") {
-                if (const auto w = e->record_str("WARE"); w && !w->empty()) {
+                if (const auto w = e->record_str("WARE"); has_ware(w)) {
                     return *w == "BAUM";
                 }
-                for (std::uint32_t back : {2u, 3u}) {
-                    if (anlage_id >= back) {
-                        if (const auto* base = scene.anlagen.entry(anlage_id - back)) {
+                for (int off : {-1, -2, -3, 1}) {
+                    const std::int64_t nid = static_cast<std::int64_t>(anlage_id) + off;
+                    if (nid >= 0) {
+                        if (const auto* base =
+                                scene.anlagen.entry(static_cast<std::uint32_t>(nid))) {
                             if (const auto w = base->record_str("WARE"); w && *w == "BAUM") {
                                 return true;
                             }
@@ -427,12 +432,12 @@ std::vector<std::size_t> collect_suppressed_object_indices(const render::Scene& 
         }
         if (pt == 225u || pt == 226u || pt == 227u) {
             std::optional<std::string> ware = e->record_str("WARE");
-            if ((!ware || ware->empty()) && pt == 226u) {
+            if (!has_ware(ware) && pt == 226u) {
                 if (const auto* mature = scene.anlagen.entry(anlage_id + 1u)) {
                     ware = mature->record_str("WARE");
                 }
             }
-            if (!ware || ware->empty()) {
+            if (!has_ware(ware)) {
                 return false;
             }
             if (*ware == "GRAS" || *ware == "FISCH" || *ware == "EISFISCH") {

@@ -50,6 +50,7 @@ New-Item -ItemType Directory -Force -Path (Join-Path $PkgDir "licenses") | Out-N
 Copy-Item $ExePath (Join-Path $PkgDir "open1503.exe")
 Copy-Item -Recurse (Join-Path $Root "data\ui") (Join-Path $PkgDir "data\ui")
 Copy-Item -Recurse (Join-Path $Root "data\maps") (Join-Path $PkgDir "data\maps")
+Copy-Item -Recurse (Join-Path $Root "data\effects") (Join-Path $PkgDir "data\effects")
 Copy-Item (Join-Path $Root "LICENSE") (Join-Path $PkgDir "LICENSE")
 Copy-Item (Join-Path $Root "THIRD_PARTY_NOTICES.md") (Join-Path $PkgDir "THIRD_PARTY_NOTICES.md")
 Copy-Item (Join-Path $Root "tools\package\licenses\*.txt") (Join-Path $PkgDir "licenses\")

@@ -19,6 +19,9 @@ struct ResolvedEndlessWorld {
     sim::GeneratedEndlessSpec generated;
     sim::LinkResolution resolution;
     std::vector<std::pair<std::uint32_t, std::filesystem::path>> island_template_paths;
+    /// Procedurally synthesized INSEL5 buffers keyed by link number (non-empty for Enhanced
+    /// procedural islands; when present, the renderer uses these bytes directly instead of disk).
+    std::vector<std::pair<std::uint32_t, std::vector<std::uint8_t>>> island_inline_bytes;
 };
 
 /// Generates an endless world for 1..8 players, resolves all island links against the real

@@ -806,7 +806,6 @@ void AudioEngine::play_combat_alert_sound(CombatAlertKind kind) {
     static constexpr std::array<std::string_view, 5> kPirateAttack{
         "1563.wav", "1564.wav", "1565.wav", "1566.wav", "1567.wav"};
     static constexpr std::array<std::string_view, 2> kShipSunk{"1527.wav", "1528.wav"};
-    static constexpr std::array<std::string_view, 3> kBldgLost{"1557.wav", "1558.wav", "1559.wav"};
     static constexpr std::array<std::string_view, 3> kWarDecl{"1875.wav", "1876.wav", "1877.wav"};
     const auto now = SDL_GetTicks();
     const std::uint32_t v = impl_->combat_variant++;
@@ -833,9 +832,9 @@ void AudioEngine::play_combat_alert_sound(CombatAlertKind kind) {
         break;
     }
     case CombatAlertKind::BuildingDestroyed: {
-        const std::string_view wav = kBldgLost[v % kBldgLost.size()];
-        (void)impl_->play_speech_clip(wav, /*interrupt=*/true);
-        impl_->one_shot("Hausabriss.wav", 1500, {}, 0.72F);
+        // Note: Speech/1557..1559.wav are "Enemy troops are attacking your fortress!" lines,
+        // NOT generic building collapse lines — play clean collapse SFX here.
+        impl_->one_shot("Hausabriss.wav", 1500, {}, 0.78F);
         break;
     }
     case CombatAlertKind::WarDeclared: {

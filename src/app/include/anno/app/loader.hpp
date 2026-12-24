@@ -204,6 +204,9 @@ struct PlacedIsland {
     std::uint32_t number = 0;
     std::int32_t x = 0, y = 0;
     std::filesystem::path file;
+    /// Optional in-memory INSEL5 buffer (used for procedurally generated Endless islands).
+    /// When non-empty, load_placed_scene() parses these bytes directly instead of reading `file`.
+    std::vector<std::uint8_t> inline_bytes;
 };
 
 /// Loads `file` with every island at its world position and the scenario's

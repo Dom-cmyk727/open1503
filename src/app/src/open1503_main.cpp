@@ -962,6 +962,35 @@ fs::path find_ui_data_dir() {
     return {};
 }
 
+/// The burning-building loop made with tools/fire_showcase. Without it the original's fire is
+/// drawn.
+void load_building_fire(anno::app::FigureLayer& figures) {
+#if SDL_VERSION_ATLEAST(3, 4, 0) // SDL_LoadPNG
+    const fs::path path = find_ui_data_dir().parent_path() / "effects" / "building_fire.png";
+    SDL_Surface* png = SDL_LoadPNG(anno::app::to_utf8(path).c_str());
+    SDL_Surface* rgba = png != nullptr ? SDL_ConvertSurface(png, SDL_PIXELFORMAT_RGBA32) : nullptr;
+    bool ok = false;
+    if (rgba != nullptr && rgba->w <= UINT16_MAX && rgba->h <= UINT16_MAX) {
+        anno::assets::Rgba sheet;
+        sheet.width = static_cast<std::uint16_t>(rgba->w);
+        sheet.height = static_cast<std::uint16_t>(rgba->h);
+        const auto* row = static_cast<const std::uint8_t*>(rgba->pixels);
+        for (int y = 0; y < rgba->h; ++y, row += rgba->pitch) {
+            sheet.pixels.insert(sheet.pixels.end(), row, row + rgba->w * 4);
+        }
+        ok = figures.set_building_fire(sheet);
+    }
+    if (!ok) {
+        std::fprintf(stderr, "open1503: %s not usable (%s); drawing the original fire\n",
+                     anno::app::to_utf8(path).c_str(), SDL_GetError());
+    }
+    SDL_DestroySurface(rgba);
+    SDL_DestroySurface(png);
+#else
+    (void)figures;
+#endif
+}
+
 const char* reject_reason_text(anno::sim::Reject r) {
     const bool de = anno::ui::is_german();
     switch (r) {
@@ -3371,6 +3400,8 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
 
     anno::app::GameSessionDriver driver(game_dir, anno::app::prepared_saves_dir());
     anno::app::FigureLayer figures(game_dir);
+    load_building_fire(figures);
+    boot_mark("building_fire");
     // Option B: interactive render & picking never block on foreground volume reads or joins.
     figures.set_async_only(true);
     bool world_fig_discovered = false;
@@ -6812,8 +6843,11 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
             } else if (sn.code == 0x514Bu) {
                 audio.play_combat_alert_sound(anno::audio::CombatAlertKind::ShipSunk);
                 played_notice_sfx = true;
-            } else if (sn.code == 0x514Cu) {
+            } else if (sn.code == 0x514Cu || sn.code == 0x514Du) {
                 audio.play_combat_alert_sound(anno::audio::CombatAlertKind::BuildingDestroyed);
+                played_notice_sfx = true;
+            } else if (sn.code == 0xF1AFu) {
+                audio.play_demolish_sound();
                 played_notice_sfx = true;
             } else if (sn.code == 0xD101u) {
                 audio.play_combat_alert_sound(anno::audio::CombatAlertKind::WarDeclared);
@@ -7874,8 +7908,20 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                     ? he_hud.hit_test(win_w, win_h, ui_state.graphics.ui_scale, mouse_x, mouse_y,
                                       driver.is_paused(), &game_hud)
                     : anno::app::UiHit{};
+            bool hover_on_hud_seam = false;
+            if (he_hud.ok && !hover_hit.chrome) {
+                const auto ht_tr = he_hud.transform(win_w, win_h, ui_state.graphics.ui_scale);
+                if (const auto hu = ht_tr.to_ui(mouse_x, mouse_y)) {
+                    const bool on_right_panel = hu->first >= ht_tr.ui_w - 247;
+                    const bool on_tab_strip =
+                        (he_hud.construction_open || he_hud.is_info_view() ||
+                         (game_hud.selected_building && !he_hud.construction_open)) &&
+                        hu->first >= ht_tr.ui_w - 265 && hu->second >= 300 && hu->second < 674;
+                    hover_on_hud_seam = on_right_panel || on_tab_strip;
+                }
+            }
             const bool pointer_on_ui = ui_res.captures_mouse || hover_hit.chrome ||
-                                       is_modal_overlay(ui_state.overlay);
+                                       hover_on_hud_seam || is_modal_overlay(ui_state.overlay);
             update_tool_cursor(demolish_armed && !pointer_on_ui && !driver.is_paused());
             if (ui_res.captures_mouse || is_modal_overlay(ui_state.overlay) || driver.is_paused() ||
                 !hover_hit.ref || left_down || right_dragging) {
@@ -9440,18 +9486,9 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                             enhanced_house);
                         if (sb.is_market_or_kontor) {
                             // Selected Market/Kontor keeps combined owned city territory lit (HE
-                            // parity) while showing this building's disc border and uniformly
-                            // highlighting all own buildings inside its range.
+                            // parity) and shows its disc border without highlighting buildings.
                             range_overlay.dim_mode =
                                 anno::render::RangeOverlaySpec::DimMode::Territory;
-                            if (world != nullptr) {
-                                range_buildings_cache.ensure(
-                                    *world, driver.local_player(), sb.id, sb.type, world_area,
-                                    world_w, world_h, cam_rot, /*include_rim=*/false,
-                                    driver.building_generation());
-                                range_overlay.buildings = range_buildings_cache.buildings;
-                                range_overlay.buildings_rev = range_buildings_cache.rev;
-                            }
                         } else {
                             // Selected non-market ranged buildings (Chapel, Tavern, Stall,
                             // Forester, School, Doctor, Tower, etc.): darken everything outside
@@ -9892,6 +9929,8 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                                                 !anno::app::building_uses_market_cart_road(*bbt)) {
                                                                 continue;
                                                             }
+                                                            const auto vg_rd =
+                                                                anno::sim::VertexGrid::of(*isl_rd);
                                                             for (const auto& dt :
                                                                  anno::sim::collect_door_tiles(
                                                                      *bbt, bsl->x, bsl->y,
@@ -9926,11 +9965,29 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                                                             (anno::sim::is_land_road(*dbt) ||
                                                                              anno::sim::is_road_ramp(*dbt) ||
                                                                              anno::sim::is_road_pier(*dbt) ||
+                                                                             dbt->prodtype == 194u ||
                                                                              dbt->prodtype == 195u ||
+                                                                             dbt->prodtype == 198u ||
                                                                              dbt->prodtype == 199u ||
-                                                                             dbt->prodtype == 200u)) {
+                                                                             dbt->prodtype == 200u ||
+                                                                             (dbt->flags_word &
+                                                                              anno::sim::kRoadFlag) != 0u ||
+                                                                             dbt->cls ==
+                                                                                 anno::sim::RuntimeClass::Market ||
+                                                                             dbt->cls ==
+                                                                                 anno::sim::RuntimeClass::MarketCombi)) {
                                                                             door_has_road = true;
                                                                         }
+                                                                    }
+                                                                }
+                                                                if (!door_has_road && vg_rd.ok()) {
+                                                                    const auto v00 = vg_rd.at(dt.x, dt.y);
+                                                                    const auto v10 = vg_rd.at(dt.x + 1, dt.y);
+                                                                    const auto v01 = vg_rd.at(dt.x, dt.y + 1);
+                                                                    const auto v11 = vg_rd.at(dt.x + 1, dt.y + 1);
+                                                                    if (v00 && v10 && v01 && v11 &&
+                                                                        std::min({*v00, *v10, *v01, *v11}) < 32u) {
+                                                                        continue;
                                                                     }
                                                                 }
                                                                 const auto vdt =
@@ -10065,6 +10122,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                                         *isl_d, *cd, w_d->types(), kNoExtra, has_mkt);
                                                 }
                                             }
+                                            const auto vg_d = anno::sim::VertexGrid::of(*isl_d);
                                             for (const auto& dt : doors) {
                                                 const auto ti = isl_d->tile_index(dt.x, dt.y);
                                                 if (ti == anno::sim::kNoSlot) continue;
@@ -10072,11 +10130,48 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                                     has_mkt && cart_reach_ptr != nullptr &&
                                                     ti < cart_reach_ptr->size() &&
                                                     (*cart_reach_ptr)[ti] != 0u;
+                                                bool door_has_road = has_rd;
+                                                if (!door_has_road) {
+                                                    const std::uint32_t doid =
+                                                        isl_d->tiles.object(ti);
+                                                    if (const auto* dbt =
+                                                            doid != 0u
+                                                                ? w_d->types().find(
+                                                                      anno::sim::TypeId{doid})
+                                                                : nullptr;
+                                                        dbt != nullptr &&
+                                                        (anno::sim::is_land_road(*dbt) ||
+                                                         anno::sim::is_road_ramp(*dbt) ||
+                                                         anno::sim::is_road_pier(*dbt) ||
+                                                         dbt->prodtype == 194u ||
+                                                         dbt->prodtype == 195u ||
+                                                         dbt->prodtype == 198u ||
+                                                         dbt->prodtype == 199u ||
+                                                         dbt->prodtype == 200u ||
+                                                         (dbt->flags_word & anno::sim::kRoadFlag) !=
+                                                             0u ||
+                                                         dbt->cls ==
+                                                             anno::sim::RuntimeClass::Market ||
+                                                         dbt->cls ==
+                                                             anno::sim::RuntimeClass::MarketCombi)) {
+                                                        door_has_road = true;
+                                                    }
+                                                }
+                                                if (!door_has_road && vg_d.ok()) {
+                                                    const auto v00 = vg_d.at(dt.x, dt.y);
+                                                    const auto v10 = vg_d.at(dt.x + 1, dt.y);
+                                                    const auto v01 = vg_d.at(dt.x, dt.y + 1);
+                                                    const auto v11 = vg_d.at(dt.x + 1, dt.y + 1);
+                                                    if (v00 && v10 && v01 && v11 &&
+                                                        std::min({*v00, *v10, *v01, *v11}) < 32u) {
+                                                        continue;
+                                                    }
+                                                }
                                                 const auto vdt = anno::app::world_to_view_tile(
                                                     dt, world_w, world_h, cam_rot);
                                                 if (range_overlay.door_tiles.size() < 24u) {
                                                     range_overlay.door_tiles.push_back(
-                                                        {vdt.x, vdt.y, has_rd});
+                                                        {vdt.x, vdt.y, has_rd, door_has_road});
                                                 }
                                             }
                                         }
@@ -10227,9 +10322,15 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                            !game_hud.selected_building->is_market_or_kontor;
                     const bool sh_hov =
                         sheaf_vis && !actively_panning && hover_hit.chrome && hover_hit.ref &&
-                        !ui_res.captures_mouse && hover_hit.ref->first >= 970.0 &&
-                        hover_hit.ref->first < 1017.0 && hover_hit.ref->second >= 444.0 &&
-                        hover_hit.ref->second < 523.0;
+                        !ui_res.captures_mouse &&
+                        hover_hit.ref->first >= static_cast<double>(anno::app::kAutoPlantBtnX) &&
+                        hover_hit.ref->first <
+                            static_cast<double>(anno::app::kAutoPlantBtnX +
+                                                anno::app::kAutoPlantBtnW) &&
+                        hover_hit.ref->second >= static_cast<double>(anno::app::kAutoPlantBtnY) &&
+                        hover_hit.ref->second <
+                            static_cast<double>(anno::app::kAutoPlantBtnY +
+                                                anno::app::kAutoPlantBtnH);
                     const bool sh_prs = sh_hov && left_down;
                     if (sh_hov != he_hud.sel_state.sheaf_hovered ||
                         sh_prs != he_hud.sel_state.sheaf_pressed) {
@@ -13216,20 +13317,25 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                         wptr->extension_rules().fires.find(*smoke.fire_h1) != nullptr;
                     smoke.check(active_f,
                                 "Active house fire persists in FireState for live rendering");
+                    smoke.check(figures.has_building_fire(), "Burning buildings show the new fire");
                     smoke.pending_shot = "live_16_building_fire_z0.png";
                     smoke.wait_frames = 2;
                     smoke.phase = 40975;
                     break;
                 }
-                case 40975: { // Advance past 9s spread threshold -> capture multi-house fire spread!
+                case 40975: { // Advance past 10s burn-up + realistic 6s orthogonal spread cadence!
                     if (auto* wptr = driver.world_mut()) {
-                        for (int st = 0; st < 16; ++st) {
+                        for (int st = 0; st < 80; ++st) {
                             (void)wptr->advance(500u);
                             for (const auto& sev : wptr->drain_events()) {
                                 if (sev.kind == anno::sim::SimEventKind::Notice &&
                                     sev.code == 0xF1AEu) {
                                     smoke.saw_fire_notice = true;
                                 }
+                            }
+                            if (wptr->extension_rules().fires.fires.size() >= 2u &&
+                                smoke.saw_fire_notice) {
+                                break;
                             }
                         }
                         (void)driver.rebuild_scene();
@@ -13246,7 +13352,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                     smoke.phase = 40976;
                     break;
                 }
-                case 40976: { // Live firebreak demolish on house #1 + place Fire Brigade (1350) -> extinguish!
+                case 40976: { // Live firebreak demolish on house #1 + road-connected Fire Brigade (1350) -> extinguish!
                     if (auto* wptr = driver.world_mut();
                         wptr != nullptr && driver.first_own_city() && smoke.fire_h1) {
                         const auto lp = driver.local_player();
@@ -13261,8 +13367,10 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                     wptr->extension_rules().fires.find(*smoke.fire_h1) == nullptr,
                                 "Live firebreak DemolishCmd immediately extinguished house #1");
                         }
-                        // Place Fire Brigade (1350) adjacent to the remaining burning house(s)
+                        // Place Fire Brigade (1350) + touching Dirt Road (2520) so its road-
+                        // dispatched firefighter (FIG 145) sprints out and douses the fire!
                         bool placed_fb = false;
+                        int fb_x = 0, fb_y = 0;
                         for (int rad = 2; rad <= 14 && !placed_fb; ++rad) {
                             for (int dy = -rad; dy <= rad && !placed_fb; ++dy) {
                                 for (int dx = -rad; dx <= rad && !placed_fb; ++dx) {
@@ -13276,11 +13384,42 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                         bc.city = cref;
                                         bc.placements.push_back(pw);
                                         placed_fb = wptr->apply(anno::sim::Command{lp, bc}).ok();
+                                        if (placed_fb) {
+                                            fb_x = pw.x;
+                                            fb_y = pw.y;
+                                        }
                                     }
                                 }
                             }
                         }
-                        for (int st = 0; st < 28 && !wptr->extension_rules().fires.fires.empty();
+                        if (placed_fb) {
+                            const auto* fb_bt = wptr->types().find(anno::sim::TypeId{1350u});
+                            const auto [fw, fh] = fb_bt != nullptr
+                                                      ? anno::sim::footprint(*fb_bt, 0u)
+                                                      : std::pair<std::uint32_t, std::uint32_t>{3u, 3u};
+                            for (int ey = fb_y - 1; ey <= fb_y + static_cast<int>(fh); ++ey) {
+                                for (int ex = fb_x - 1; ex <= fb_x + static_cast<int>(fw); ++ex) {
+                                    const bool on_edge =
+                                        (ex == fb_x - 1 || ex == fb_x + static_cast<int>(fw) ||
+                                         ey == fb_y - 1 || ey == fb_y + static_cast<int>(fh));
+                                    const bool corner =
+                                        (ex == fb_x - 1 || ex == fb_x + static_cast<int>(fw)) &&
+                                        (ey == fb_y - 1 || ey == fb_y + static_cast<int>(fh));
+                                    if (!on_edge || corner) continue;
+                                    const anno::sim::PlacementWire rw{
+                                        anno::sim::TypeId{2520u}, ex, ey, 0u};
+                                    if (wptr->check_build_record(cref, rw) ==
+                                        anno::sim::Reject::None) {
+                                        anno::sim::BuildCmd rbc;
+                                        rbc.city = cref;
+                                        rbc.placements.push_back(rw);
+                                        (void)wptr->apply(anno::sim::Command{lp, rbc});
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        for (int st = 0; st < 45 && !wptr->extension_rules().fires.fires.empty();
                              ++st) {
                             (void)wptr->advance(1000u);
                             (void)wptr->drain_events();

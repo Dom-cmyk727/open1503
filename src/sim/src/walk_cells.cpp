@@ -417,9 +417,10 @@ WalkRecord walk_record(const Island& island, const TypeRegistry& types, TileXY p
 }
 WalkCells::WalkCells(const Island& island, const TypeRegistry& types, const WalkTables& tables,
                      TileRect rect, std::uint32_t edge, std::optional<SearchArea> disc,
-                     WalkCellMode mode, std::uint8_t water_threshold)
+                     WalkCellMode mode, std::uint8_t water_threshold,
+                     std::optional<TileRect> exclude_home_rect)
     : island_(island), types_(types), tables_(tables), edge_(edge), disc_(std::move(disc)),
-      mode_(mode), water_threshold_(water_threshold) {
+      mode_(mode), water_threshold_(water_threshold), exclude_home_rect_(exclude_home_rect) {
     // D: clip in world tiles, not island-relative origin.
     const std::int64_t x0 = std::max(rect.x0, island.tiles.x0()),
                        y0 = std::max(rect.y0, island.tiles.y0());
@@ -583,13 +584,13 @@ FixedPos resident_transit_point_dir(const Island& island, const TypeRegistry& ty
 std::uint16_t WalkCells::point_mask(TileXY p) const {
     // : increments the cell mode; mode 4
     //  supplies nine free subcells even on closed sea cells.
-    if (mode_ == WalkCellMode::FisherSea) {
+    if (mode_ == WalkCellMode::FisherSea || mode_ == WalkCellMode::FisherSeaEnhanced) {
         return std::uint16_t{0};
     }
     return record(p).mask9;
 }
 WalkRecord WalkCells::record(TileXY p) const {
-    if (mode_ != WalkCellMode::FisherSea) {
+    if (mode_ != WalkCellMode::FisherSea && mode_ != WalkCellMode::FisherSeaEnhanced) {
         auto r = walk_record(island_, types_, p);
         if ((mode_ != WalkCellMode::ResidentEnhanced && mode_ != WalkCellMode::ResidentStrict) ||
             r.code != 4) {
@@ -637,9 +638,28 @@ WalkRecord WalkCells::record(TileXY p) const {
         if (ti != kNoSlot) {
             const std::uint32_t obj = island_.tiles.object(ti);
             if (obj != 0u) {
-                if (const BuildingType* bt = types_.find(TypeId{obj});
-                    bt != nullptr && is_road_pier(*bt)) {
-                    return {7, 511, true};
+                if (const BuildingType* bt = types_.find(TypeId{obj}); bt != nullptr) {
+                    if (is_road_pier(*bt)) {
+                        return {7, 511, true};
+                    }
+                    if (mode_ == WalkCellMode::FisherSeaEnhanced) {
+                        const bool inside_home =
+                            exclude_home_rect_.has_value() && p.x >= exclude_home_rect_->x0 &&
+                            p.y >= exclude_home_rect_->y0 &&
+                            p.x < exclude_home_rect_->x0 +
+                                      static_cast<std::int32_t>(exclude_home_rect_->w) &&
+                            p.y < exclude_home_rect_->y0 +
+                                      static_cast<std::int32_t>(exclude_home_rect_->h);
+                        const bool is_coastal_obstacle =
+                            (bt->flags_word & 0x7000u) == 0x2000u ||
+                            bt->cls == RuntimeClass::Market ||
+                            bt->cls == RuntimeClass::MarketCombi ||
+                            bt->cls == RuntimeClass::Shipyard ||
+                            bt->cls == RuntimeClass::Whaler || bt->cls == RuntimeClass::Farm;
+                        if (!inside_home && is_coastal_obstacle) {
+                            return {7, 511, true};
+                        }
+                    }
                 }
             }
         }

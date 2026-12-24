@@ -1724,13 +1724,13 @@ std::string draw_live_screen_rgba_into(
         const bool short_res = show_cost && *have < cost;
         const assets::Rgba have_img_raw =
             render_info_text(*digit_font, have_txt, short_res ? kCostShort : kCostOkMat);
-        // Keep material stocks cleanly padded inside their 28px column so 1..3-digit counts
-        // ("0", "114", "140") never touch the neighboring Wood/Bricks/Marble icons.
-        const int pad_l = is_gold ? 0 : 3;
-        const int pad_r = is_gold ? 0 : 4;
-        const int max_have_w = is_gold ? mw : std::max(1, mw - pad_l - pad_r);
+        // Keep gold and material stocks cleanly padded inside their recessed columns so 5+ digit
+        // treasuries never clip under the neighboring Tools icon (x=132) or jump on dual_cost.
+        const int pad_l = is_gold ? 2 : 3;
+        const int pad_r = is_gold ? 6 : 4;
+        const int max_have_w = std::max(1, mw - pad_l - pad_r);
         const assets::Rgba have_img =
-            (!is_gold && static_cast<int>(have_img_raw.width) > max_have_w)
+            (static_cast<int>(have_img_raw.width) > max_have_w)
                 ? preview_placeholder_fit(have_img_raw, static_cast<unsigned>(max_have_w),
                                           static_cast<unsigned>(mh))
                 : have_img_raw;
@@ -1739,7 +1739,7 @@ std::string draw_live_screen_rgba_into(
                 ? (my + (mh - static_cast<int>(have_img.height)) / 2)
                 : base_y;
         const int have_x =
-            dual_cost
+            (!is_gold && dual_cost)
                 ? std::max(mx + pad_l, mx + mw - pad_r - static_cast<int>(have_img.width))
                 : (mx + pad_l);
         blit_rgba_over(canvas, have_img, have_x, have_y);
@@ -1747,7 +1747,15 @@ std::string draw_live_screen_rgba_into(
             const std::string cost_txt =
                 is_gold ? ("-" + std::to_string(cost)) : ("-" + fmt_mat(cost));
             const auto col = short_res ? kCostShort : (is_gold ? kCostOkGold : kCostOkMat);
-            const assets::Rgba cost_img = render_info_text(*digit_font, cost_txt, col);
+            const assets::Rgba cost_img_raw = render_info_text(*digit_font, cost_txt, col);
+            const int max_pill_w = is_gold ? 110 : 58;
+            const int pill_h = 24;
+            const assets::Rgba cost_img =
+                (static_cast<int>(cost_img_raw.width) > max_pill_w - 8)
+                    ? preview_placeholder_fit(cost_img_raw,
+                                              static_cast<unsigned>(max_pill_w - 8),
+                                              static_cast<unsigned>(pill_h - 4))
+                    : cost_img_raw;
             // Center the cost string by its actual non-transparent ink bounds so the leading '-'
             // sign sits cleanly inside the pill instead of hugging/clipping the border (M-4).
             int ink_x0 = static_cast<int>(cost_img.width);
@@ -1771,11 +1779,12 @@ std::string draw_live_screen_rgba_into(
             const int ink_w = has_ink ? (ink_x1 - ink_x0) : static_cast<int>(cost_img.width);
             const int ink_h = has_ink ? (ink_y1 - ink_y0) : static_cast<int>(cost_img.height);
             const int pill_w = std::max(is_gold ? 48 : 34, ink_w + 12);
-            const int pill_h = 24;
-            const int max_pill_w = is_gold ? 116 : 58;
             const int draw_w = std::min(pill_w, max_pill_w);
-            const int pill_x = std::clamp(mx + mw + 4 - draw_w, 2,
-                                          std::max(2, static_cast<int>(canvas.width) - draw_w - 2));
+            const int raw_pill_x =
+                is_gold ? (mx + std::max(0, (mw - draw_w) / 2)) : (mx + mw + 4 - draw_w);
+            const int max_x = is_gold ? std::min(130 - draw_w, static_cast<int>(canvas.width) - draw_w - 2)
+                                      : (static_cast<int>(canvas.width) - draw_w - 2);
+            const int pill_x = std::clamp(raw_pill_x, 2, std::max(2, max_x));
             const int pill_y = std::max(2, my - pill_h - 2);
             fill_cost_pill(pill_x, pill_y, draw_w, pill_h, short_res);
             const int cost_x =

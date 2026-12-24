@@ -216,6 +216,9 @@ struct UnitSprite {
     bool decorative = false;
     /// Underwater marine wildlife (whales/orcas/dolphins/fish): shaded beneath the water surface.
     bool submerged_marine = false;
+    /// Lies on the picture of a building: drawn before the other units, and hidden per pixel by the
+    /// depths of its own images, as the building itself is.
+    bool on_building = false;
 
     /// Scene screen point of the frame anchor at `group`.
     [[nodiscard]] std::pair<int, int> anchor(std::size_t group, Lift lift) const;

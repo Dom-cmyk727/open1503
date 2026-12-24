@@ -69,7 +69,7 @@ cp "$BDIR/src/app/open1503" "$P/open1503"
 objcopy --only-keep-debug "$P/open1503" "$OUT/$NAME.debug"
 strip --strip-unneeded "$P/open1503"
 ( cd "$OUT" && objcopy --add-gnu-debuglink="$NAME.debug" "$P/open1503" )
-cp -r "$ROOT/data/ui" "$ROOT/data/maps" "$P/data/"
+cp -r "$ROOT/data/ui" "$ROOT/data/maps" "$ROOT/data/effects" "$P/data/"
 cp "$ROOT/LICENSE" "$ROOT/THIRD_PARTY_NOTICES.md" "$P/"
 cp "$ROOT/tools/package/licenses/"*.txt "$P/licenses/"
 

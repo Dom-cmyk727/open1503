@@ -212,10 +212,11 @@ void blit_tex_scaled(assets::Rgba& canvas, UiTexCache& cache, const char* file, 
             int sg = sp->pixels[si + 1];
             int sb = sp->pixels[si + 2];
             if (dimmed) {
-                const int lum = (sr * 77 + sg * 150 + sb * 29) >> 8;
-                sr = (sr + lum * 2) / 5;
-                sg = (sg + lum * 2) / 5;
-                sb = (sb + lum * 2) / 5;
+                // Keep rich warm icon color (never wash out to monochrome grey); gently darken
+                // so disabled buttons stay clearly readable and visually cohesive.
+                sr = (sr * 176) >> 8;
+                sg = (sg * 170) >> 8;
+                sb = (sb * 158) >> 8;
             }
             const std::size_t di =
                 (static_cast<std::size_t>(py) * canvas.width + static_cast<std::size_t>(px)) * 4u;
@@ -1586,21 +1587,21 @@ void draw_building_panel(assets::Rgba& canvas, int dx, int ui_h, UiTexCache& cac
     // Use alpha-masked sprite dimming (!enabled) so the button never draws an opaque dark box
     // over the stone sidebar background.
     if (bi.is_own && bi.can_auto_plant_fields) {
-        const int sx = 970 + dx;
-        const int sy = 444;
-        const int sw = 47;
-        const int sh = 79;
+        const int sx = kAutoPlantBtnX + dx;
+        const int sy = kAutoPlantBtnY;
+        const int sw = kAutoPlantBtnW;
+        const int sh = kAutoPlantBtnH;
         const bool enabled = (bi.auto_plant_count > 0u) && !bi.auto_plant_pending;
         const int press_dy = (sel_state.sheaf_pressed && enabled) ? 1 : 0;
         if (bi.auto_plant_is_forester) {
-            blit_tex_scaled(canvas, cache, kFenster, kTexSlotEmpty, sx + 1, sy + press_dy + 17, 45,
-                            45, !enabled);
+            blit_tex_scaled(canvas, cache, kFenster, kTexSlotEmpty, sx + 1, sy + press_dy + 15, 38,
+                            38, !enabled);
             if (const auto wood_tid = goods_icon_tex_id(42u)) {
-                blit_tex_scaled(canvas, cache, kFenster, *wood_tid, sx + 7, sy + press_dy + 23, 33,
-                                33, !enabled);
+                blit_tex_scaled(canvas, cache, kFenster, *wood_tid, sx + 6, sy + press_dy + 20, 28,
+                                28, !enabled);
             }
-            blit_tex_scaled(canvas, cache, kFenster, kTexWarenRahmen, sx + 1, sy + press_dy + 17,
-                            45, 45, !enabled);
+            blit_tex_scaled(canvas, cache, kFenster, kTexWarenRahmen, sx + 1, sy + press_dy + 15,
+                            38, 38, !enabled);
         } else {
             blit_tex_scaled(canvas, cache, kFenster, kTexAutoPlantFields, sx, sy + press_dy, sw, sh,
                             !enabled);
@@ -1731,12 +1732,14 @@ void draw_building_panel(assets::Rgba& canvas, int dx, int ui_h, UiTexCache& cac
                     const auto col0 = bi.production_paused
                                           ? kMuted
                                           : (bi.efficiency_pct > 0 ? kWhite : kRed);
+                    fill_rect_rgba(canvas, 825 + dx, 628, 48, 16, 18, 14, 10, 165);
                     draw_ui_text_rgba(canvas, cache, std::to_string(bi.efficiency_pct) + "%",
                                       814 + dx, 629, true, 70, col0);
                 }
                 const int eff2 = bi.efficiency_pct2 >= 0 ? bi.efficiency_pct2 : bi.efficiency_pct;
                 if (eff2 >= 0) {
                     const auto col1 = bi.line2_paused ? kMuted : (eff2 > 0 ? kWhite : kRed);
+                    fill_rect_rgba(canvas, 933 + dx, 628, 48, 16, 18, 14, 10, 165);
                     draw_ui_text_rgba(canvas, cache, std::to_string(eff2) + "%", 922 + dx, 629,
                                       true, 70, col1);
                 }
@@ -2825,7 +2828,8 @@ HePanelAction click_he_selection_panel(const ui::GameHudView& game_hud, HeSelect
 
     if (mode == ActivePanelMode::Building && game_hud.selected_building) {
         const auto& bi = *game_hud.selected_building;
-        if (bi.is_own && bi.can_auto_plant_fields && in_rect(rx, ry, 970, 444, 47, 79)) {
+        if (bi.is_own && bi.can_auto_plant_fields &&
+            in_rect(rx, ry, kAutoPlantBtnX, kAutoPlantBtnY, kAutoPlantBtnW, kAutoPlantBtnH)) {
             out.kind = HePanelActionKind::AutoPlantFields;
             out.building_id = bi.id;
             return out;
@@ -3268,7 +3272,8 @@ hover_he_selection_panel(const ui::GameHudView& game_hud, const HeSelectionState
         if (!bi.is_own) {
             return std::nullopt;
         }
-        if (bi.is_own && bi.can_auto_plant_fields && in_rect(rx, ry, 970, 444, 47, 79)) {
+        if (bi.is_own && bi.can_auto_plant_fields &&
+            in_rect(rx, ry, kAutoPlantBtnX, kAutoPlantBtnY, kAutoPlantBtnW, kAutoPlantBtnH)) {
             if (!bi.auto_plant_tooltip.empty()) {
                 return bi.auto_plant_tooltip;
             }

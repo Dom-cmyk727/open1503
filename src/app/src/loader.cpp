@@ -876,11 +876,15 @@ Result<LoadedScene, std::string> load_placed_scene(const fs::path& dir, std::str
             return "placed island " + std::to_string(item.number) +
                    ": position does not fit an island coordinate";
         }
-        auto buf = read_all(item.file);
-        if (!buf) {
-            return "cannot read " + to_utf8(item.file);
+        if (!item.inline_bytes.empty()) {
+            out.buffers.push_back(item.inline_bytes);
+        } else {
+            auto buf = read_all(item.file);
+            if (!buf) {
+                return "cannot read " + to_utf8(item.file);
+            }
+            out.buffers.push_back(std::move(*buf));
         }
-        out.buffers.push_back(std::move(*buf));
         auto parsed = insel::islands(out.buffers.back());
         if (!parsed || parsed.value().empty()) {
             return std::string("island template without an island");
@@ -890,7 +894,9 @@ Result<LoadedScene, std::string> load_placed_scene(const fs::path& dir, std::str
         island.y = static_cast<std::uint16_t>(item.y);
         island.number = item.number;
         all.push_back(std::move(island));
-        out.island_sources.push_back(to_utf8(item.file));
+        out.island_sources.push_back(item.inline_bytes.empty()
+                                         ? to_utf8(item.file)
+                                         : ("procedural#" + std::to_string(item.number)));
     }
     if (!placed.empty()) {
         out.notes.push_back(std::to_string(placed.size()) +

@@ -556,7 +556,8 @@ std::uint32_t small_farm_line(SmallFarm& f, const ProductionType& type, std::siz
     f.raw[line] -= std::min(f.raw[line], used);
     const std::uint32_t made = ratio * rate >> 7;
     f.out[line] += made;
-    f.activity[line] = static_cast<std::uint16_t>(f.activity[line] + (made << 4));
+    f.activity[line] =
+        static_cast<std::uint16_t>(std::min<std::uint32_t>(0xFFFFu, f.activity[line] + (made << 4)));
     // The status is cleared unless the other line is switched on and full
     // .
     const std::size_t other = line ^ 1U;

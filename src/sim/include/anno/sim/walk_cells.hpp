@@ -114,14 +114,16 @@ enum class WalkCellMode : std::uint8_t {
     Land = 0,
     ResidentEnhanced = 1,
     ResidentStrict = 2,
-    FisherSea = 3
+    FisherSea = 3,
+    FisherSeaEnhanced = 4
 };
 class WalkCells {
   public:
     WalkCells(const Island&, const TypeRegistry&, const WalkTables&, TileRect,
               std::uint32_t chunk_edge = 4, std::optional<SearchArea> disc = {},
               WalkCellMode mode = WalkCellMode::Land,
-              std::uint8_t water_threshold = kFisherWaterThreshold);
+              std::uint8_t water_threshold = kFisherWaterThreshold,
+              std::optional<TileRect> exclude_home_rect = {});
     [[nodiscard]] WalkCell get(TileXY);
     /// The mapped low word is not invertible; start floods need the raw bitmap.
     [[nodiscard]] WalkRecord record(TileXY p) const;
@@ -145,6 +147,7 @@ class WalkCells {
     std::optional<SearchArea> disc_;
     WalkCellMode mode_ = WalkCellMode::Land;
     std::uint8_t water_threshold_ = kFisherWaterThreshold;
+    std::optional<TileRect> exclude_home_rect_;
     std::map<TileXY, std::vector<WalkCell>> chunks_;
 };
 } // namespace anno::sim

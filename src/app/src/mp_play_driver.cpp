@@ -37,7 +37,7 @@ namespace anno::app {
 namespace {
 
 constexpr std::uint32_t kSaveMagic = 0x53333531u; // "153S"
-constexpr std::uint32_t kSaveVersion = 1u;
+constexpr std::uint32_t kSaveVersion = 2u;
 
 std::string player_display_name(const sim::Player& p) {
     if (!p.name.empty()) {
@@ -1185,6 +1185,12 @@ GameSessionDriver::start_endless(const sim::EndlessGenParams& params, bool with_
                 pi.x = static_cast<std::int32_t>(link.x);
                 pi.y = static_cast<std::int32_t>(link.y);
                 pi.file = path;
+                for (auto& [inum, ibytes] : rw.island_inline_bytes) {
+                    if (inum == num) {
+                        pi.inline_bytes = std::move(ibytes);
+                        break;
+                    }
+                }
                 placed_islands_.push_back(std::move(pi));
                 break;
             }
@@ -1304,6 +1310,12 @@ GameSessionDriver::save_game_file(const std::string& slot_name) const {
         w.u32(static_cast<std::uint32_t>(pi.x));
         w.u32(static_cast<std::uint32_t>(pi.y));
         w.str(pi.file.string());
+        if (!pi.inline_bytes.empty()) {
+            const std::vector<std::uint8_t> comp = net::compress_bytes(pi.inline_bytes);
+            w.bytes(comp);
+        } else {
+            w.bytes({});
+        }
     }
     w.u32(static_cast<std::uint32_t>(scenario_links_.size()));
     for (const auto& lk : scenario_links_) {
@@ -1339,7 +1351,7 @@ GameSessionDriver::load_save_file(const std::filesystem::path& save_path, bool w
     net::WireReader r(raw);
     const std::uint32_t magic = r.u32();
     const std::uint32_t ver = r.u32();
-    if (!r.ok() || magic != kSaveMagic || ver != kSaveVersion) {
+    if (!r.ok() || magic != kSaveMagic || (ver != 1u && ver != kSaveVersion)) {
         return std::string("invalid or unsupported OPEN1503 save file header");
     }
     map_origin_ = static_cast<MapOrigin>(r.u8());
@@ -1358,6 +1370,19 @@ GameSessionDriver::load_save_file(const std::filesystem::path& save_path, bool w
         pi.x = static_cast<std::int32_t>(r.u32());
         pi.y = static_cast<std::int32_t>(r.u32());
         pi.file = r.str(512);
+        if (ver >= 2u) {
+            const std::vector<std::uint8_t> comp = r.bytes(16u * 1024u * 1024u);
+            if (!r.ok()) {
+                return std::string("corrupt inline island payload in save");
+            }
+            if (!comp.empty()) {
+                auto dec = net::decompress_bytes(comp, 32u * 1024u * 1024u);
+                if (!dec) {
+                    return "failed to decompress inline island in save: " + dec.error();
+                }
+                pi.inline_bytes = std::move(dec).value();
+            }
+        }
         placed_islands_.push_back(std::move(pi));
     }
     const std::uint32_t nl = r.u32();
@@ -3241,20 +3266,9 @@ GameSessionDriver::BuildPreviewResult GameSessionDriver::evaluate_build_preview(
             if (enhanced) {
                 const bool de = ui::is_german();
                 if (is_small_farm_dual) {
-                    const std::size_t pasture_reserved = std::min<std::size_t>(6u, grass_open);
-                    const std::size_t grass_overlap = std::min(potato_on_grass, pasture_reserved);
-                    const std::size_t potato_plantable =
-                        potato_open > grass_overlap ? (potato_open - grass_overlap) : 0u;
                     res.fertility_detail =
-                        (de ? "Kartoffeln: " : "Potatoes: ") + std::to_string(potato_plantable) +
+                        (de ? "Kartoffeln: " : "Potatoes: ") + std::to_string(potato_open) +
                         (de ? " frei" : " open") +
-                        (pasture_reserved > 0u
-                             ? (" (" + std::to_string(pasture_reserved) +
-                                (de ? " Weide res.)" : " pasture res.)"))
-                             : "") +
-                        (potato_dry > 0u
-                             ? (", " + std::to_string(potato_dry) + (de ? " trocken" : " dry"))
-                             : "") +
                         (de ? " | Weide: " : " | Pasture: ") + std::to_string(grass_open);
                 } else if (is_forester) {
                     res.fertility_detail =
@@ -3937,7 +3951,6 @@ GameSessionDriver::plan_auto_plant_fields(sim::BuildingId building_id) const {
     plan.is_small_farm = (bt->cls == sim::RuntimeClass::SmallFarm || bt->id.v == 809u);
 
     // Respect disabled primary planting line on Small Farm (line 0 = Potatoes -> Alcohol)
-    bool small_farm_keep_pasture = false;
     if (const auto* sf = std::get_if<sim::SmallFarm>(&b->payload)) {
         if (!sf->line_on.empty() && !sf->line_on[0]) {
             plan.line_disabled = true;
@@ -3947,7 +3960,6 @@ GameSessionDriver::plan_auto_plant_fields(sim::BuildingId building_id) const {
             plan.tooltip = plan.summary_reason;
             return plan;
         }
-        small_farm_keep_pasture = (sf->line_on.size() >= 2u && sf->line_on[1]);
     }
 
     // Active pure livestock grazing buildings (Sheep/Cattle pastures) whose meadow grass should be
@@ -4080,38 +4092,6 @@ GameSessionDriver::plan_auto_plant_fields(sim::BuildingId building_id) const {
     const sim::CropInfo want_ci = w.types().crop_info(*field_type);
     const sim::GoodsId want_crop_good = want_ci.output_good;
 
-    // For Small Farm (809) with Food line (grass pasture) enabled, preserve up to 3 outermost
-    // wild grass tiles on the perimeter of its 28-tile disc (enough to sustain need1=50 / 70s
-    // Food grazing while leaving ~25 tiles for consistent potato planting).
-    std::vector<sim::TileXY> small_farm_pasture_reserve;
-    if (plan.is_small_farm && small_farm_keep_pasture) {
-        constexpr std::size_t kPastureReserve = 3u;
-        for (auto it = candidates.rbegin();
-             it != candidates.rend() && small_farm_pasture_reserve.size() < kPastureReserve;
-             ++it) {
-            const auto ti = isl->tile_index(it->x, it->y);
-            if (ti == sim::kNoSlot || isl->tiles.owner(ti) != city->number.v) {
-                continue;
-            }
-            const std::uint32_t oid = isl->tiles.object(ti);
-            if (oid != 0u && w.types().crop_info(sim::TypeId{oid}).is_grass &&
-                !grazed_by_other(*it)) {
-                small_farm_pasture_reserve.push_back(*it);
-            }
-        }
-        std::sort(small_farm_pasture_reserve.begin(), small_farm_pasture_reserve.end(),
-                  [](const sim::TileXY& a, const sim::TileXY& c) {
-                      return std::tie(a.y, a.x) < std::tie(c.y, c.x);
-                  });
-    }
-    auto is_reserved_pasture = [&](sim::TileXY p) -> bool {
-        return std::binary_search(small_farm_pasture_reserve.begin(),
-                                  small_farm_pasture_reserve.end(), p,
-                                  [](const sim::TileXY& a, const sim::TileXY& c) {
-                                      return std::tie(a.y, a.x) < std::tie(c.y, c.x);
-                                  });
-    };
-
     prune_pending_auto_plants();
     auto is_pending_tile = [&](sim::TileXY p) -> bool {
         if (!is_multiplayer()) {
@@ -4178,7 +4158,7 @@ GameSessionDriver::plan_auto_plant_fields(sim::BuildingId building_id) const {
                         ++plan.preserved_other_crop;
                         continue;
                     }
-                    if (ci.is_grass && (grazed_by_other(t) || is_reserved_pasture(t))) {
+                    if (!plan.is_small_farm && ci.is_grass && grazed_by_other(t)) {
                         ++plan.preserved_pasture;
                         continue;
                     }
@@ -4241,7 +4221,8 @@ GameSessionDriver::plan_auto_plant_fields(sim::BuildingId building_id) const {
         if (cost_bt == nullptr) {
             cost_bt = fbt;
         }
-        if (cost_bt != nullptr && sim::site::crop_dry(*isl, w.types(), t.x, t.y, *cost_bt)) {
+        if (!plan.is_small_farm && cost_bt != nullptr &&
+            sim::site::crop_dry(*isl, w.types(), t.x, t.y, *cost_bt)) {
             ++plan.dry_or_incompatible;
             continue;
         }
@@ -4285,24 +4266,30 @@ GameSessionDriver::plan_auto_plant_fields(sim::BuildingId building_id) const {
             plan.summary_reason = de ? "Klima auf dieser Insel f\xC3\xBCr diese Pflanze ungeeignet"
                                      : "Incompatible island climate for this crop";
         } else if (plan.preserved_same_or_tree > 0u) {
-            plan.summary_reason =
-                plan.is_forester
-                    ? (de ? "Alle fruchtbaren Fl\xC3\xA4""chen bereits bewaldet"
-                          : "All fertile tiles in radius are already forested")
-                    : (de ? "Alle fruchtbaren Fl\xC3\xA4""chen bereits bepflanzt"
-                          : "All fertile tiles in radius are already planted");
-            if (plan.dry_or_incompatible > 0u || plan.preserved_pasture > 0u) {
-                std::string detail;
-                if (plan.dry_or_incompatible > 0u) {
-                    detail += std::to_string(plan.dry_or_incompatible) +
-                              (de ? " karg/trocken" : " barren/dry");
+            if (plan.is_small_farm) {
+                plan.summary_reason =
+                    de ? "Alle freien Fl\xC3\xA4""chen im Radius sind bereits bepflanzt"
+                       : "All open tiles in radius are already planted";
+            } else {
+                plan.summary_reason =
+                    plan.is_forester
+                        ? (de ? "Alle fruchtbaren Fl\xC3\xA4""chen bereits bewaldet"
+                              : "All fertile tiles in radius are already forested")
+                        : (de ? "Alle fruchtbaren Fl\xC3\xA4""chen bereits bepflanzt"
+                              : "All fertile tiles in radius are already planted");
+                if (plan.dry_or_incompatible > 0u || plan.preserved_pasture > 0u) {
+                    std::string detail;
+                    if (plan.dry_or_incompatible > 0u) {
+                        detail += std::to_string(plan.dry_or_incompatible) +
+                                  (de ? " karg/trocken" : " barren/dry");
+                    }
+                    if (plan.preserved_pasture > 0u) {
+                        if (!detail.empty()) detail += ", ";
+                        detail += std::to_string(plan.preserved_pasture) +
+                                  (de ? " Weide reserviert" : " pasture reserved");
+                    }
+                    plan.summary_reason += " (" + detail + ")";
                 }
-                if (plan.preserved_pasture > 0u) {
-                    if (!detail.empty()) detail += ", ";
-                    detail += std::to_string(plan.preserved_pasture) +
-                              (de ? " Weide reserviert" : " pasture reserved");
-                }
-                plan.summary_reason += " (" + detail + ")";
             }
         } else if (plan.dry_or_incompatible > 0u &&
                    plan.dry_or_incompatible >= plan.occupied) {
@@ -4332,17 +4319,11 @@ GameSessionDriver::plan_auto_plant_fields(sim::BuildingId building_id) const {
                               : ("Plant forest [F]: " + std::to_string(n) + " saplings (" + cost_s +
                                  ")");
         } else if (plan.is_small_farm) {
-            std::string pasture_note;
-            if (plan.preserved_pasture > 0u) {
-                pasture_note =
-                    de ? (" | " + std::to_string(plan.preserved_pasture) + " Weide f\xC3\xBCr Nahrung behalten")
-                       : (" | keeps " + std::to_string(plan.preserved_pasture) + " pasture for Food");
-            }
             plan.tooltip =
-                de ? ("Kartoffeln f\xC3\xBCr Alkohol pflanzen [F]: " + std::to_string(n) + " Felder (" +
-                      cost_s + ")" + pasture_note)
-                   : ("Plant potatoes for Alcohol [F]: " + std::to_string(n) + " tiles (" + cost_s +
-                      ")" + pasture_note);
+                de ? ("Kartoffeln pflanzen [F]: " + std::to_string(n) +
+                      (n == 1u ? " Feld (" : " Felder (") + cost_s + ")")
+                   : ("Plant potatoes [F]: " + std::to_string(n) +
+                      (n == 1u ? " tile (" : " tiles (") + cost_s + ")");
         } else {
             const std::string cname = good_display_name(w.types(), want_crop_good);
             plan.tooltip = de ? (cname + " anpflanzen [F]: " + std::to_string(n) + " Felder (" +
@@ -4470,13 +4451,11 @@ GameSessionDriver::auto_plant_fields_for(sim::BuildingId building_id) {
                               : ("Planted " + std::to_string(committed) + " forest tiles")};
     }
     if (plan.is_small_farm) {
-        std::string extra;
-        if (plan.preserved_pasture > 0u) {
-            extra = de ? (" (" + std::to_string(plan.preserved_pasture) + " Weide behalten)")
-                       : (" (kept " + std::to_string(plan.preserved_pasture) + " pasture)");
-        }
-        return {committed, de ? (std::to_string(committed) + " Kartoffelfelder angelegt" + extra)
-                              : ("Planted " + std::to_string(committed) + " potato fields" + extra)};
+        return {committed,
+                de ? (std::to_string(committed) +
+                      (committed == 1u ? " Kartoffelfeld angelegt" : " Kartoffelfelder angelegt"))
+                   : ("Planted " + std::to_string(committed) +
+                      (committed == 1u ? " potato field" : " potato fields"))};
     }
     return {committed, de ? (std::to_string(committed) + " Felder angelegt")
                           : ("Planted " + std::to_string(committed) + " crop fields")};
@@ -5772,8 +5751,16 @@ std::vector<GameSessionDriver::SimNoticeItem> GameSessionDriver::drain_sim_notic
                                   : "One of your ships was sunk in naval combat!",
                                true, code16});
             } else if (ev.code == 0x514Cu) {
-                out.push_back({de ? "Ein Küstengebäude wurde durch Beschuss zerstört!"
+                out.push_back({de ? "Ein K\xC3\xBCstengeb\xC3\xA4ude wurde durch Beschuss zerst\xC3\xB6rt!"
                                   : "A coastal building was destroyed by naval bombardment!",
+                               true, code16});
+            } else if (ev.code == 0x514Du) {
+                out.push_back({de ? "Eines Ihrer Geb\xC3\xA4ude wurde von feindlichen Truppen zerst\xC3\xB6rt!"
+                                  : "One of your buildings was destroyed by enemy troops!",
+                               true, code16});
+            } else if (ev.code == 0xF1AFu) {
+                out.push_back({de ? "Ein Geb\xC3\xA4ude ist bis auf die Grundmauern abgebrannt!"
+                                  : "A building burned down to ruins!",
                                true, code16});
             } else if (ev.code == 0x5110u) {
                 out.push_back({de ? "Ein neues Schiff segelt unter Ihrer Flagge!"
@@ -7608,6 +7595,31 @@ ui::GameHudView GameSessionDriver::build_game_hud_view(
                         bi.line2_output_summary = gn + " (" + std::to_string(cnt) + ")";
                     }
                 }
+            } else if (bt != nullptr && bt->cls == sim::RuntimeClass::FireBrigade) {
+                const sim::Island* b_isl = w.island_at(b->x, b->y);
+                const bool has_road =
+                    b_isl != nullptr && building_door_has_any_road(*b_isl, w.types(), *b, *bt);
+                bool dispatched = false;
+                for (const auto& fsl : w.figures().list.slots) {
+                    if (fsl && !fsl->expiry_stamp.has_value() && fsl->job == sim::kJobFirefighter &&
+                        fsl->home == b->id) {
+                        dispatched = true;
+                        break;
+                    }
+                }
+                if (!has_road) {
+                    bi.status_badge = "No Road at Entrance";
+                    bi.input_summary = ui::is_german()
+                                           ? "Stra\xC3\x9F" "enanschluss erforderlich"
+                                           : "Connect a road to dispatch firefighters";
+                } else if (dispatched) {
+                    bi.status_badge = ui::is_german() ? "Im Einsatz!" : "Fighting Fire!";
+                    bi.input_summary = ui::is_german() ? "Feuerwehrmann l\xC3\xB6" "scht Brand"
+                                                       : "Firefighter actively dousing fire";
+                } else {
+                    bi.status_badge = "Active";
+                    bi.input_summary = ui::is_german() ? "Einsatzbereit" : "Ready on road network";
+                }
             }
             if (bt && !bt->running_cost.empty() && bi.can_toggle_pause && bi.production_paused &&
                 (!bi.has_second_line || bi.line2_paused)) {
@@ -7879,6 +7891,17 @@ ui::GameHudView GameSessionDriver::build_game_hud_view(
         v.active_knowledge = best_fac_k;
         v.active_knowledge_cap = best_fac_cap;
     }
+    // Collect active research across ALL own cities (not just one scalar) so concurrent
+    // research in multiple cities shows live progress on every active tech card.
+    std::vector<std::uint32_t> active_res_ids;
+    for (const auto& isl_slot : w.islands()) {
+        if (!isl_slot) continue;
+        for (const auto& c : isl_slot->cities) {
+            if (c && c->owner == local_player_ && c->active_research_id != 0u) {
+                active_res_ids.push_back(c->active_research_id);
+            }
+        }
+    }
     const auto catalog = sim::research_catalog();
     v.research_items.reserve(catalog.size());
     for (const auto& spec : catalog) {
@@ -7889,6 +7912,7 @@ ui::GameHudView GameSessionDriver::build_game_hud_view(
         ri.cost_knowledge = spec.cost_knowledge;
         ri.cost_gold = spec.cost_gold;
         ri.pre1 = spec.pre1;
+        ri.pre2 = spec.pre2;
         if (spec.pre1 != 0) {
             if (const auto* pre = sim::find_research_spec(spec.pre1)) {
                 ri.prereq_name = pre->name;
@@ -7905,9 +7929,20 @@ ui::GameHudView GameSessionDriver::build_game_hud_view(
             (free_res ||
              (ri.prereqs_met && avail_k >= static_cast<std::int64_t>(spec.cost_knowledge) &&
               v.gold >= static_cast<std::int64_t>(spec.cost_gold)));
-        if (v.active_research_id == spec.id) {
+        const bool is_active_anywhere =
+            (v.active_research_id == spec.id) ||
+            (std::find(active_res_ids.begin(), active_res_ids.end(), spec.id) !=
+             active_res_ids.end());
+        if (is_active_anywhere) {
             ri.in_progress = true;
-            ri.progress_pct = v.active_research_pct;
+            if (local_pl != nullptr && spec.id < local_pl->research.progress.size()) {
+                ri.progress_pct = std::clamp<int>(
+                    static_cast<int>((static_cast<std::uint32_t>(local_pl->research.progress[spec.id]) * 100u) /
+                                     0x0A00u),
+                    0, 99);
+            } else {
+                ri.progress_pct = v.active_research_pct;
+            }
             ri.can_research = false;
         }
         if (ri.researched) {

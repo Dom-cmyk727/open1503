@@ -13,6 +13,7 @@
 #include <anno/sim/inn.hpp>
 #include <anno/sim/mine_source.hpp>
 #include <anno/sim/transport.hpp>
+#include <anno/sim/walk_search.hpp>
 #include <anno/sim/wildlife.hpp>
 
 namespace anno::sim {
@@ -572,9 +573,17 @@ void consume(const TickContext& ctx, const Island& island, const City& city, Bui
                 const FigureType* ft = ctx.types.find_figure_type(kind);
                 s.job = ft != nullptr ? ft->route : 0;
                 s.cargo_goods = type.input_goods.empty() ? GoodsId{0} : type.input_goods[0];
-                if (ctx.fisher_enabled && fisher_job(s.job) && !type.entrances.empty())
-                    s.pos = entrance_position(b, type,
-                                              0); // fisher.md 10.2: no reachable-entrance retry
+                if (ctx.fisher_enabled && fisher_job(s.job) && !type.entrances.empty()) {
+                    if (ctx.rules.forestry_claim_hygiene) {
+                        const auto docks =
+                            fisher_seaward_dock_points(island, ctx.types, b, type);
+                        s.pos = !docks.empty() ? tile_centre(docks.front().tile)
+                                               : entrance_position(b, type, 0);
+                    } else {
+                        s.pos = entrance_position(b, type,
+                                                  0); // fisher.md 10.2: no reachable-entrance retry
+                    }
+                }
                 s.harvest =
                     (farm_figure_route(s.job) == FarmFigureRoute::Worker ||
                      farm_figure_route(s.job) == FarmFigureRoute::Animal ||

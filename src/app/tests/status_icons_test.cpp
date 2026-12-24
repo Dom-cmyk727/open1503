@@ -808,6 +808,46 @@ TEST_CASE("playtest_fixes: building_door_has_any_road separates physical road co
     CHECK(app::building_door_has_any_road(isl, w.types(), *ws_b, *ws_bt));
     CHECK_FALSE(app::building_connected_to_road(isl, reach, *ws_b, *ws_bt));
 
+    // When storage is full and a physical road touches the door (outside Market cart range),
+    // collect_status_icons MUST keep StorageFull (never falsely rewrite it to NoRoad!).
+    {
+        sim::ScenarioSpec spec_full = spec;
+        sim::Workshop full_ws = sim::make_workshop(reg->find(sim::TypeId{1001})->prod);
+        full_ws.switched_on = true;
+        full_ws.out[0] = 5u * sim::kTon;
+        full_ws.blocked = true;
+        full_ws.status = with_icons(0x04);
+        full_ws.status.code = sim::Status::StorageFull;
+        spec_full.islands[0].cities[0].buildings[1] =
+            place(sim::TypeId{1001}, 122, 122, sim::Payload{full_ws});
+        auto wf = sim::World::create(spec_full, reg);
+        REQUIRE(wf.ok());
+        const auto icons_road = app::collect_status_icons(wf.value(), sim::PlayerId{0}, true);
+        bool saw_full = false;
+        for (const auto& iv : icons_road) {
+            if (iv.x == 122 && iv.y == 122) {
+                CHECK(iv.icon == app::StatusIcon::StorageFull);
+                saw_full = true;
+            }
+        }
+        CHECK(saw_full);
+
+        // Removing the road while StorageFull DOES emit NoRoad.
+        spec_full.islands[0].objects.clear();
+        auto wf_noroad = sim::World::create(spec_full, reg);
+        REQUIRE(wf_noroad.ok());
+        const auto icons_noroad =
+            app::collect_status_icons(wf_noroad.value(), sim::PlayerId{0}, true);
+        bool saw_noroad = false;
+        for (const auto& iv : icons_noroad) {
+            if (iv.x == 122 && iv.y == 122) {
+                CHECK(iv.icon == app::StatusIcon::NoRoad);
+                saw_noroad = true;
+            }
+        }
+        CHECK(saw_noroad);
+    }
+
     // Remove the road -> neither helper reports road contact.
     spec.islands[0].objects.clear();
     auto wres2 = sim::World::create(spec, reg);

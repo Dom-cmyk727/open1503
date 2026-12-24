@@ -419,15 +419,22 @@ void tick_city_research(const TickContext& ctx, City& city, Effects& fx) {
     if (city.active_research_id == 0 || !has_serial(ctx)) {
         return;
     }
-    // : +0x100 every 250 ticks (500ms) up to 0xA00 (5.0s).
+    // Smooth per-step progression (+0x100 per step up to 0x0A00 = 10 steps). Scale step duration
+    // gently with tech knowledge cost (5s for 5K-10K, up to 15s for 50K+ University techs) and
+    // clamp steps per city tick to 2 so fast-speed ticks or u16 wraps never leap 0% -> 70% at once.
     constexpr std::uint16_t kResearchStepTicks = 250u;
+    const auto* spec = find_research_spec(city.active_research_id);
+    const std::uint32_t know_cost = spec != nullptr ? spec->cost_knowledge : 10u;
+    const std::uint16_t step_ticks = static_cast<std::uint16_t>(std::clamp<std::uint32_t>(
+        kResearchStepTicks + (know_cost > 10u ? (know_cost - 10u) * 6u : 0u), kResearchStepTicks,
+        750u));
     constexpr std::uint16_t kResearchDoneProgress = 0x0A00u;
     const std::uint16_t diff = static_cast<std::uint16_t>(ctx.t - city.research_stamp);
-    if (diff < kResearchStepTicks) {
+    if (diff < step_ticks) {
         return;
     }
-    const std::uint32_t steps = diff / kResearchStepTicks;
-    city.research_stamp = static_cast<std::uint16_t>(city.research_stamp + steps * kResearchStepTicks);
+    const std::uint32_t steps = std::min<std::uint32_t>(diff / step_ticks, 2u);
+    city.research_stamp = static_cast<std::uint16_t>(ctx.t);
     Player* pl = ctx.serial->players->find(city.owner);
     const std::uint32_t rid = city.active_research_id;
     if (pl == nullptr || rid >= pl->research.state.size() || rid >= pl->research.progress.size()) {

@@ -331,6 +331,11 @@ bool crop_dry(const Island& is, const TypeRegistry& types, std::int64_t x, std::
     const BuildingType* ripe = crop.prodtype == 226u ? types.find(TypeId{crop.id.v + 1u}) : &crop;
     const GoodsId goods =
         ripe != nullptr && !ripe->output_goods.empty() ? ripe->output_goods[0] : GoodsId{0};
+    // Small Farm potatoes (KARTOFFEL, 68) are unaffected by island/tile fertility and always grow
+    // on every valid buildable tile in the Small Farm's radius.
+    if (goods == 68u) {
+        return false;
+    }
     std::uint32_t v =
         (is.terrain->fertility[static_cast<std::size_t>(ly * w + lx)] & 0xFu) * 10u;
     // Authentic tile modifiers (& ui.md 5.6):

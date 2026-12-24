@@ -175,34 +175,23 @@ TEST_CASE("range: building_affected_by_range filters public buildings to houses 
     const auto hunter = mk(RC::Hunter, 5u, {137u}, {26u, 18u});
     const auto farm = mk(RC::SmallFarm, 9u, {}, {29u, 26u});
 
-    // Citizen-service public buildings & stands affect ONLY houses, never Tannery/Market/Hunter/Farm.
-    for (const auto* pub : {&tavern, &chapel, &stand}) {
-        CHECK(anno::app::building_affected_by_range(*pub, house));
-        CHECK_FALSE(anno::app::building_affected_by_range(*pub, tannery));
-        CHECK_FALSE(anno::app::building_affected_by_range(*pub, market));
-        CHECK_FALSE(anno::app::building_affected_by_range(*pub, hunter));
-        CHECK_FALSE(anno::app::building_affected_by_range(*pub, farm));
-        CHECK_FALSE(anno::app::building_affected_by_range(*pub, stand));
+    // Non-house selections (Markets, Workshops, Farms, Public buildings, Stands, Fire Brigades)
+    // do NOT highlight neighboring buildings in range.
+    for (const auto* non_house : {&tavern, &chapel, &stand, &fire, &market, &tannery, &hunter, &farm}) {
+        CHECK_FALSE(anno::app::building_affected_by_range(*non_house, house));
+        CHECK_FALSE(anno::app::building_affected_by_range(*non_house, tavern));
+        CHECK_FALSE(anno::app::building_affected_by_range(*non_house, market));
+        CHECK_FALSE(anno::app::building_affected_by_range(*non_house, tannery));
+        CHECK_FALSE(anno::app::building_affected_by_range(*non_house, hunter));
+        CHECK_FALSE(anno::app::building_affected_by_range(*non_house, farm));
     }
-    // Fire Brigade & Market cover all own buildings.
-    CHECK(anno::app::building_affected_by_range(fire, house));
-    CHECK(anno::app::building_affected_by_range(fire, tannery));
-    CHECK(anno::app::building_affected_by_range(market, tannery));
-    // Tannery highlights Markets and Hides producers (Hunter), not Houses or Small Farms.
-    CHECK(anno::app::building_affected_by_range(tannery, market));
-    CHECK(anno::app::building_affected_by_range(tannery, hunter));
-    CHECK_FALSE(anno::app::building_affected_by_range(tannery, house));
-    CHECK_FALSE(anno::app::building_affected_by_range(tannery, farm));
-    // Field/forest gatherers target terrain/trees, never unrelated neighboring buildings.
-    CHECK_FALSE(anno::app::building_affected_by_range(hunter, house));
-    CHECK_FALSE(anno::app::building_affected_by_range(farm, house));
-    // Selected House highlights its servicing public buildings, market stalls, markets, and fire
-    // brigades, without highlighting unrelated workshops, farms, or neighbor houses.
+    // Selected House highlights ONLY relevant public service buildings (Tavern, Chapel, Church,
+    // School, Fire Brigade, etc.), never Markets, Market Stands, workshops, farms, or houses.
     CHECK(anno::app::building_affected_by_range(house, tavern));
     CHECK(anno::app::building_affected_by_range(house, chapel));
-    CHECK(anno::app::building_affected_by_range(house, stand));
-    CHECK(anno::app::building_affected_by_range(house, market));
     CHECK(anno::app::building_affected_by_range(house, fire));
+    CHECK_FALSE(anno::app::building_affected_by_range(house, stand));
+    CHECK_FALSE(anno::app::building_affected_by_range(house, market));
     CHECK_FALSE(anno::app::building_affected_by_range(house, tannery));
     CHECK_FALSE(anno::app::building_affected_by_range(house, hunter));
     CHECK_FALSE(anno::app::building_affected_by_range(house, farm));

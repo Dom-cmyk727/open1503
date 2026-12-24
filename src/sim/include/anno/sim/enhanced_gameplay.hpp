@@ -96,6 +96,7 @@ enum EnhancedWireType : std::uint16_t {
 
 /// Enhanced gameplay land-figure job codes (shared by sim, figure layer, minimap & app controls).
 enum EnhancedFigureJob : std::uint32_t {
+    kJobFirefighter = 0x20u, // Authentic ROUTETYPE::LOESCH (32), Figure 145 (Feuerwehr)
     kJobScoutMule = 0x3Au,
     kJobSoldierPatrol = 0x3Bu,
     kJobScoutPatrol = 0x3Cu,

@@ -639,11 +639,13 @@ TEST_CASE("playtest_fixes: trees_only 2-tile halo hides mature, sapling & wither
     anno::formats::anlagen::AnlagenFile anlagen;
     anlagen.entries.push_back(make_anlagen_entry(kSapling, h_sap, 1, 1, 0x0029));
     add_str_rec(anlagen.entries.back(), "PRODTYPE", "ROHSTWACHS", str_backing);
+    add_str_rec(anlagen.entries.back(), "WARE", "UNUSED", str_backing);
     anlagen.entries.push_back(make_anlagen_entry(kMature, h_mat, 1, 1, 0x0029));
     add_str_rec(anlagen.entries.back(), "PRODTYPE", "ROHSTOFF", str_backing);
     add_str_rec(anlagen.entries.back(), "WARE", "BAUM", str_backing);
     anlagen.entries.push_back(make_anlagen_entry(kWithered, h_with, 1, 1, 0x0029));
     add_str_rec(anlagen.entries.back(), "PRODTYPE", "ROHSTDUERR", str_backing);
+    add_str_rec(anlagen.entries.back(), "WARE", "UNUSED", str_backing);
     anlagen.entries.push_back(make_anlagen_entry(kGrass, h_grass, 1, 1, 0x0029));
     add_str_rec(anlagen.entries.back(), "PRODTYPE", "ROHSTOFF", str_backing);
     add_str_rec(anlagen.entries.back(), "WARE", "GRAS", str_backing);

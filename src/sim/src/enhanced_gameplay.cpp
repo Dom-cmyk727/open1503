@@ -771,8 +771,9 @@ void enhanced_city_pass(void* /*ctx*/, const TickContext& tc, Island& island, Ci
     }
 
     // Authentic Settler+ city fires: spontaneous outbreaks (post-10m grace, Settler+ towns only),
-    // active burning damage, adjacent spread (stopped by demolishing as firebreak), and Fire
-    // Brigade + Well/Deep Well extinguishing.
+    // slow HP-respecting burn damage, orthogonal-only probabilistic adjacent spread (at most 1 new
+    // ignition per city per 6s cycle; blocked by 2-tile firebreak or active firefighter dousing),
+    // and real road-dispatched Fire Brigade firefighters (kJobFirefighter / FIG 145).
     if (tc.fires != nullptr) {
         auto bldg_center = [&](const Building& b, const BuildingType* bt) -> TileXY {
             if (bt == nullptr) {
@@ -793,17 +794,6 @@ void enhanced_city_pass(void* /*ctx*/, const TickContext& tc, Island& island, Ci
             }
             return false;
         };
-        auto emit_fire_vfx = [&](TileXY c, std::uint8_t shots) {
-            SimEvent vf;
-            vf.kind = SimEventKind::CombatVfx;
-            vf.tick = tc.tick;
-            vf.player = city.owner;
-            vf.x = c.x;
-            vf.y = c.y;
-            const FixedPos fp{c.x * 256 + 128, c.y * 256 + 128};
-            vf.combat_vfx = CombatVfxEvent{CombatVfxKind::BuildingFire, fp, fp, 0u, shots};
-            fx.ui.push_back(vf);
-        };
         auto emit_fire_notice = [&](const Building& b) {
             SimEvent ev;
             ev.kind = SimEventKind::Notice;
@@ -816,65 +806,95 @@ void enhanced_city_pass(void* /*ctx*/, const TickContext& tc, Island& island, Ci
             fx.ui.push_back(ev);
         };
 
+        bool city_spread_this_tick = false;
         std::vector<BuildingId> newly_ignited;
-        const std::uint16_t ext_power =
-            static_cast<std::uint16_t>(35u + (deep_wells > 0u ? 40u : (wells > 0u ? 20u : 0u)));
         for (const Building* b : burning_blds) {
             const BuildingFire* f = tc.fires->find(b->id);
             if (f == nullptr || tc.tick < f->last_tick + 1500u) {
                 continue;
             }
             const BuildingType* bt = tc.types.find(b->type);
-            const TileXY bc = bldg_center(*b, bt);
-            emit_fire_vfx(bc, 2u);
-            if (covered_by_brigade(bc)) {
-                const std::uint16_t next_int =
-                    f->intensity > ext_power ? static_cast<std::uint16_t>(f->intensity - ext_power)
-                                             : 0u;
-                fx.fire_actions.push_back(FireAction{
-                    next_int == 0u ? FireAction::Kind::Extinguish : FireAction::Kind::Update,
-                    b->id, next_int});
-                continue;
-            }
+            // If a firefighter is actively dousing this building (intensity < 100), it is
+            // contained: suppress fire spread and reduce burn damage while being extinguished.
+            const bool being_fought = (f->intensity < 100u);
             fx.fire_actions.push_back(FireAction{FireAction::Kind::Update, b->id, f->intensity});
-            if (bt != nullptr && bt->max_hp > 0u) {
-                const std::uint32_t dmg = std::max<std::uint32_t>(1u, bt->max_hp / 10u);
+            if (bt != nullptr && bt->max_hp > 0u && !being_fought) {
+                // Slow, HP-respecting burn (~66s for Pioneer houses, ~80-95s for sturdy stone/
+                // public buildings) so the player has real time to respond or cut a firebreak.
+                const std::uint32_t div = (bt->max_hp >= 5000u) ? 28u : 22u;
+                const std::uint32_t dmg = std::max<std::uint32_t>(1u, bt->max_hp / div);
                 fx.combat_effects.push_back(
                     CombatEffect{CombatEffect::Kind::DamageBuilding, {}, b->id, {}, dmg});
             }
-            // Spread to one adjacent burnable building within 2 tiles once burning >= 9s.
-            if (bt != nullptr && tc.tick >= f->started_tick + 4500u) {
-                const auto [fw, fh] = footprint(*bt, b->rotation);
-                const std::int32_t ax0 = b->x - 2;
-                const std::int32_t ay0 = b->y - 2;
-                const std::int32_t ax1 = b->x + static_cast<std::int32_t>(fw) + 1;
-                const std::int32_t ay1 = b->y + static_cast<std::int32_t>(fh) + 1;
-                const Building* spread_target = nullptr;
-                for (const Building* cand : burn_candidates) {
-                    if (cand->id == b->id || tc.fires->find(cand->id) != nullptr ||
-                        std::find(newly_ignited.begin(), newly_ignited.end(), cand->id) !=
-                            newly_ignited.end()) {
-                        continue;
+            // Gradual orthogonal-only spread: wait >= 10s (5000 ticks) after ignition, evaluate
+            // every 6s (3000 ticks), max 1 new ignition per city per cycle. Orthogonal distance
+            // gap == 0 (touching) or gap == 1 (across 1-tile street); NEVER diagonal-only jumps
+            // and NEVER gap >= 2 (demolishing 1 building guarantees a solid firebreak).
+            if (bt != nullptr && !being_fought && !city_spread_this_tick &&
+                tc.tick >= f->started_tick + 5000u) {
+                const std::uint64_t age = tc.tick - f->started_tick;
+                if (((age / 1500u) % 2u) == 1u) {
+                    const auto [fw, fh] = footprint(*bt, b->rotation);
+                    const std::int32_t bx0 = b->x;
+                    const std::int32_t by0 = b->y;
+                    const std::int32_t bx1 = b->x + static_cast<std::int32_t>(fw);
+                    const std::int32_t by1 = b->y + static_cast<std::int32_t>(fh);
+
+                    struct SpreadCand {
+                        const Building* bldg = nullptr;
+                        std::int32_t gap = 99;
+                    };
+                    std::vector<SpreadCand> near_touch;
+                    std::vector<SpreadCand> near_street;
+                    for (const Building* cand : burn_candidates) {
+                        if (cand->id == b->id || tc.fires->find(cand->id) != nullptr ||
+                            std::find(newly_ignited.begin(), newly_ignited.end(), cand->id) !=
+                                newly_ignited.end()) {
+                            continue;
+                        }
+                        const BuildingType* cbt = tc.types.find(cand->type);
+                        if (cbt == nullptr) {
+                            continue;
+                        }
+                        const auto [cw, ch] = footprint(*cbt, cand->rotation);
+                        const std::int32_t cx0 = cand->x;
+                        const std::int32_t cy0 = cand->y;
+                        const std::int32_t cx1 = cand->x + static_cast<std::int32_t>(cw);
+                        const std::int32_t cy1 = cand->y + static_cast<std::int32_t>(ch);
+                        const std::int32_t gx =
+                            (cx1 <= bx0) ? (bx0 - cx1) : ((bx1 <= cx0) ? (cx0 - bx1) : -1);
+                        const std::int32_t gy =
+                            (cy1 <= by0) ? (by0 - cy1) : ((by1 <= cy0) ? (cy0 - by1) : -1);
+                        // Require orthogonal overlap on at least one axis (gx < 0 XOR gy < 0).
+                        if (gx >= 0 && gy >= 0) {
+                            continue; // Diagonal corner only — never jump diagonally!
+                        }
+                        const std::int32_t gap = std::max(gx, gy);
+                        if (gap == 0) {
+                            near_touch.push_back(SpreadCand{cand, 0});
+                        } else if (gap == 1) {
+                            near_street.push_back(SpreadCand{cand, 1});
+                        }
                     }
-                    const BuildingType* cbt = tc.types.find(cand->type);
-                    if (cbt == nullptr) {
-                        continue;
+                    const auto& pool = !near_touch.empty() ? near_touch : near_street;
+                    if (!pool.empty()) {
+                        const std::uint64_t roll =
+                            det_mix(b->id.v, tc.tick / 3000u, 0x5A3E1503ULL);
+                        const std::uint32_t chance = (pool[0].gap == 0) ? 45u : 18u;
+                        if ((roll % 100u) < chance) {
+                            const Building* spread_target =
+                                pool[static_cast<std::size_t>((roll >> 8) % pool.size())].bldg;
+                            newly_ignited.push_back(spread_target->id);
+                            city_spread_this_tick = true;
+                            fx.fire_actions.push_back(
+                                FireAction{FireAction::Kind::Ignite, spread_target->id, 100u});
+                            // Throttle spread notices so multi-building fires don't spam banners.
+                            if (((tc.tick / 12500u) != (f->started_tick / 12500u)) ||
+                                burning_blds.size() <= 1u) {
+                                emit_fire_notice(*spread_target);
+                            }
+                        }
                     }
-                    const auto [cw, ch] = footprint(*cbt, cand->rotation);
-                    const std::int32_t cx1 = cand->x + static_cast<std::int32_t>(cw) - 1;
-                    const std::int32_t cy1 = cand->y + static_cast<std::int32_t>(ch) - 1;
-                    if (cx1 >= ax0 && cand->x <= ax1 && cy1 >= ay0 && cand->y <= ay1) {
-                        spread_target = cand;
-                        break;
-                    }
-                }
-                if (spread_target != nullptr) {
-                    newly_ignited.push_back(spread_target->id);
-                    fx.fire_actions.push_back(
-                        FireAction{FireAction::Kind::Ignite, spread_target->id, 100u});
-                    emit_fire_notice(*spread_target);
-                    emit_fire_vfx(bldg_center(*spread_target, tc.types.find(spread_target->type)),
-                                  2u);
                 }
             }
         }
@@ -895,7 +915,6 @@ void enhanced_city_pass(void* /*ctx*/, const TickContext& tc, Island& island, Ci
                 if (!protected_fire || ((roll >> 24) % 5u) == 0u) {
                     fx.fire_actions.push_back(FireAction{FireAction::Kind::Ignite, pick->id, 100u});
                     emit_fire_notice(*pick);
-                    emit_fire_vfx(pc, 2u);
                 }
             }
         }
@@ -1938,6 +1957,246 @@ void enhanced_figure_tick(void* /*ctx*/, const TickContext& tc, SerialWorld& sw,
             return;
         } else if (fig.job == kJobWhalerBoat) {
             tick_whaler_boat(tc, sw, fig);
+            return;
+        } else if (fig.job == kJobFirefighter) {
+            // Authentic Fire Brigade firefighter (ROUTETYPE::LOESCH / Figure 145):
+            // sprints along roads to burning buildings within the Fire Brigade's action_radius,
+            // plays its 0x0c dousing animation while reducing fire intensity, chains to additional
+            // fires in range, then walks back home and enters the Fire Brigade.
+            const std::uint16_t dt =
+                static_cast<std::uint16_t>(static_cast<std::uint16_t>(tc.t) - fig.stamp);
+            if (dt == 0u) {
+                return;
+            }
+            fig.stamp = static_cast<std::uint16_t>(tc.t);
+            const Island* isl = island_containing_pos(tc, sw, fig.pos);
+            const Building* home_b = fig.home.valid() ? sw.find_building(fig.home) : nullptr;
+            if (isl == nullptr || home_b == nullptr) {
+                (void)sw.end_figure(fig, tc.t);
+                return;
+            }
+            const BuildingType* home_bt = tc.types.find(home_b->type);
+            const auto [hfw, hfh] = home_bt != nullptr
+                                        ? footprint(*home_bt, home_b->rotation)
+                                        : std::pair<std::uint32_t, std::uint32_t>{3u, 3u};
+            const std::int32_t hcx = home_b->x + static_cast<std::int32_t>(hfw / 2u);
+            const std::int32_t hcy = home_b->y + static_cast<std::int32_t>(hfh / 2u);
+            const std::int32_t hrad =
+                static_cast<std::int32_t>(home_bt != nullptr && home_bt->action_radius > 0u
+                                              ? home_bt->action_radius
+                                              : 24u);
+            const FigureType* ft = tc.types.find_figure_type(fig.kind);
+            const std::uint32_t speed =
+                (ft != nullptr && ft->speed_q24 > 0u) ? ft->speed_q24 : 0x58u;
+
+            auto find_next_fire = [&]() -> const Building* {
+                if (tc.fires == nullptr || tc.fires->fires.empty()) {
+                    return nullptr;
+                }
+                const Building* best = nullptr;
+                std::int64_t best_d2 = std::numeric_limits<std::int64_t>::max();
+                for (const BuildingFire& bf : tc.fires->fires) {
+                    const Building* cb = sw.find_building(bf.building);
+                    if (cb == nullptr) {
+                        continue;
+                    }
+                    const BuildingType* cbt = tc.types.find(cb->type);
+                    const auto [cfw, cfh] = cbt != nullptr
+                                                ? footprint(*cbt, cb->rotation)
+                                                : std::pair<std::uint32_t, std::uint32_t>{2u, 2u};
+                    const std::int32_t ccx = cb->x + static_cast<std::int32_t>(cfw / 2u);
+                    const std::int32_t ccy = cb->y + static_cast<std::int32_t>(cfh / 2u);
+                    const std::int64_t hdx = static_cast<std::int64_t>(ccx) - hcx;
+                    const std::int64_t hdy = static_cast<std::int64_t>(ccy) - hcy;
+                    if (hdx * hdx + hdy * hdy > static_cast<std::int64_t>(hrad) * hrad) {
+                        continue;
+                    }
+                    const std::int64_t fdx = static_cast<std::int64_t>(ccx) - tile_of_q8(fig.pos.x);
+                    const std::int64_t fdy = static_cast<std::int64_t>(ccy) - tile_of_q8(fig.pos.y);
+                    const std::int64_t d2 = fdx * fdx + fdy * fdy;
+                    if (d2 < best_d2) {
+                        best_d2 = d2;
+                        best = cb;
+                    }
+                }
+                return best;
+            };
+
+            auto route_to_building = [&](const Building& dst, TransportStep next_step) -> bool {
+                const BuildingType* dbt = tc.types.find(dst.type);
+                const auto [dfw, dfh] = dbt != nullptr
+                                            ? footprint(*dbt, dst.rotation)
+                                            : std::pair<std::uint32_t, std::uint32_t>{2u, 2u};
+                const std::int32_t dcx = dst.x + static_cast<std::int32_t>(dfw / 2u);
+                const std::int32_t dcy = dst.y + static_cast<std::int32_t>(dfh / 2u);
+                auto path = find_land_unit_path(*isl, tc.types, tc.cfg, fig.pos, dcx, dcy);
+                if (path.size() < 2u) {
+                    return false;
+                }
+                fig.transport.route = std::move(path);
+                fig.transport.next = 1u;
+                fig.transport.along = 0u;
+                fig.transport.step = next_step;
+                fig.transport.wait = 0u;
+                return true;
+            };
+
+            TransportState& tr = fig.transport;
+            if (tr.step == TransportStep::Start) {
+                const Building* tb = tr.target.valid() ? sw.find_building(tr.target) : nullptr;
+                if (tb == nullptr || tc.fires == nullptr || tc.fires->find(tb->id) == nullptr) {
+                    tb = find_next_fire();
+                }
+                if (tb != nullptr) {
+                    tr.target = tb->id;
+                    if (!route_to_building(*tb, TransportStep::ToSource)) {
+                        tr.step = TransportStep::Load;
+                        tr.wait = 0u;
+                    }
+                } else {
+                    (void)sw.end_figure(fig, tc.t);
+                }
+                return;
+            }
+            if (tr.step == TransportStep::ToSource) {
+                const Building* tb = tr.target.valid() ? sw.find_building(tr.target) : nullptr;
+                if (tb == nullptr || tc.fires == nullptr || tc.fires->find(tb->id) == nullptr) {
+                    const Building* nxt = find_next_fire();
+                    if (nxt != nullptr) {
+                        tr.target = nxt->id;
+                        if (route_to_building(*nxt, TransportStep::ToSource)) {
+                            return;
+                        }
+                    }
+                    tr.target = BuildingId{};
+                    if (!route_to_building(*home_b, TransportStep::ToHome)) {
+                        (void)sw.end_figure(fig, tc.t);
+                    }
+                    return;
+                }
+                if (!tr.route.empty()) {
+                    const FixedPos prev = fig.pos;
+                    const auto rest =
+                        walk_ticks(fig.pos, WalkRef{tr.route, tr.next, tr.along}, dt, speed);
+                    if (fig.pos != prev) {
+                        fig.dir16 = dir16_from_delta(static_cast<std::int64_t>(fig.pos.x) - prev.x,
+                                                     static_cast<std::int64_t>(fig.pos.y) - prev.y);
+                    }
+                    if (!rest.has_value()) {
+                        return;
+                    }
+                }
+                // Arrived adjacent to burning building: face fire & begin dousing!
+                const BuildingType* tbt = tc.types.find(tb->type);
+                const auto [tfw, tfh] = tbt != nullptr
+                                            ? footprint(*tbt, tb->rotation)
+                                            : std::pair<std::uint32_t, std::uint32_t>{2u, 2u};
+                const std::int64_t tcx =
+                    static_cast<std::int64_t>(tb->x) * 256 + static_cast<std::int64_t>(tfw) * 128;
+                const std::int64_t tcy =
+                    static_cast<std::int64_t>(tb->y) * 256 + static_cast<std::int64_t>(tfh) * 128;
+                fig.dir16 = dir16_from_delta(tcx - fig.pos.x, tcy - fig.pos.y);
+                tr.route.clear();
+                tr.next = 0u;
+                tr.along = 0u;
+                tr.step = TransportStep::Load;
+                tr.wait = 0u;
+                return;
+            }
+            if (tr.step == TransportStep::Load) {
+                const Building* tb = tr.target.valid() ? sw.find_building(tr.target) : nullptr;
+                const BuildingFire* bf =
+                    (tb != nullptr && tc.fires != nullptr) ? tc.fires->find(tb->id) : nullptr;
+                if (tb == nullptr || bf == nullptr) {
+                    const Building* nxt = find_next_fire();
+                    if (nxt != nullptr) {
+                        tr.target = nxt->id;
+                        if (route_to_building(*nxt, TransportStep::ToSource)) {
+                            return;
+                        }
+                    }
+                    tr.target = BuildingId{};
+                    if (!route_to_building(*home_b, TransportStep::ToHome)) {
+                        (void)sw.end_figure(fig, tc.t);
+                    }
+                    return;
+                }
+                const BuildingType* tbt = tc.types.find(tb->type);
+                const auto [tfw, tfh] = tbt != nullptr
+                                            ? footprint(*tbt, tb->rotation)
+                                            : std::pair<std::uint32_t, std::uint32_t>{2u, 2u};
+                const std::int64_t tcx =
+                    static_cast<std::int64_t>(tb->x) * 256 + static_cast<std::int64_t>(tfw) * 128;
+                const std::int64_t tcy =
+                    static_cast<std::int64_t>(tb->y) * 256 + static_cast<std::int64_t>(tfh) * 128;
+                fig.dir16 = dir16_from_delta(tcx - fig.pos.x, tcy - fig.pos.y);
+                tr.wait += dt;
+                if (tr.wait >= 500u) {
+                    tr.wait -= 500u;
+                    // Check for nearby Well (1341) or Deep Well (1342) within 14 tiles of the
+                    // Fire Brigade or burning building for faster extinguishing.
+                    bool near_well = false;
+                    bool near_deep_well = false;
+                    for (const auto& city_opt : isl->cities) {
+                        if (!city_opt.has_value() || city_opt->owner != fig.owner) continue;
+                        for (const auto& bl : city_opt->index.lists) {
+                            for (const auto& bsl : bl.slots) {
+                                if (!bsl.has_value()) continue;
+                                const BuildingType* wbt = tc.types.find(bsl->type);
+                                const bool is_dw =
+                                    bsl->type.v == kTypeDeepWell ||
+                                    (wbt != nullptr && wbt->prodtype == 65u &&
+                                     wbt->research_id == kResearchDeepWell);
+                                const bool is_w =
+                                    !is_dw && (bsl->type.v == kTypeWell ||
+                                               (wbt != nullptr && wbt->prodtype == 65u));
+                                if (!is_w && !is_dw) continue;
+                                const std::int64_t d1x = static_cast<std::int64_t>(bsl->x) - hcx;
+                                const std::int64_t d1y = static_cast<std::int64_t>(bsl->y) - hcy;
+                                const std::int64_t d2x = static_cast<std::int64_t>(bsl->x) - tb->x;
+                                const std::int64_t d2y = static_cast<std::int64_t>(bsl->y) - tb->y;
+                                if (d1x * d1x + d1y * d1y <= 14 * 14 ||
+                                    d2x * d2x + d2y * d2y <= 14 * 14) {
+                                    if (is_dw) near_deep_well = true;
+                                    else near_well = true;
+                                }
+                            }
+                        }
+                    }
+                    const std::uint16_t ext =
+                        static_cast<std::uint16_t>(20u + (near_deep_well ? 20u : (near_well ? 12u : 0u)));
+                    const std::uint16_t next_int =
+                        bf->intensity > ext ? static_cast<std::uint16_t>(bf->intensity - ext) : 0u;
+                    sw.fx.fire_actions.push_back(FireAction{
+                        next_int == 0u ? FireAction::Kind::Extinguish : FireAction::Kind::Update,
+                        tb->id, next_int});
+                }
+                return;
+            }
+            if (tr.step == TransportStep::ToHome) {
+                // If another fire erupts while walking back, divert immediately!
+                if (const Building* nxt = find_next_fire(); nxt != nullptr) {
+                    tr.target = nxt->id;
+                    if (route_to_building(*nxt, TransportStep::ToSource)) {
+                        return;
+                    }
+                }
+                if (!tr.route.empty()) {
+                    const FixedPos prev = fig.pos;
+                    const auto rest =
+                        walk_ticks(fig.pos, WalkRef{tr.route, tr.next, tr.along}, dt, speed);
+                    if (fig.pos != prev) {
+                        fig.dir16 = dir16_from_delta(static_cast<std::int64_t>(fig.pos.x) - prev.x,
+                                                     static_cast<std::int64_t>(fig.pos.y) - prev.y);
+                    }
+                    if (!rest.has_value()) {
+                        return;
+                    }
+                }
+                (void)sw.end_figure(fig, tc.t);
+                return;
+            }
+            (void)sw.end_figure(fig, tc.t);
             return;
         } else if (fig.job == kJobScoutMule) {
             // Paired pack mule (718): automatically trails ~1.2 tiles behind its Scout (717) using
@@ -3289,7 +3548,7 @@ void enhanced_wildlife_player_pass(void* /*ctx*/, const TickContext& tc, SerialW
         }
     }
 
-    // Run wildlife/hunter spawning only once per world cycle on the lowest alive human/AI slot.
+    // Run world-wide spawns once per world cycle on the lowest alive human/AI slot.
     for (std::uint32_t p = 0; p < player.index.v; ++p) {
         if (const Player* earlier = sw.players().find(PlayerId{p});
             earlier != nullptr && earlier->state == PlayerState::Alive &&
@@ -3297,6 +3556,163 @@ void enhanced_wildlife_player_pass(void* /*ctx*/, const TickContext& tc, SerialW
             return;
         }
     }
+
+    // Dispatch animated road-following firefighters (kJobFirefighter / FIG 145) immediately
+    // whenever any building is burning (must NOT wait for the 60s upkeep cadence!).
+    if (tc.fires != nullptr && !tc.fires->fires.empty()) {
+        std::vector<BuildingId> active_ff_homes;
+        std::vector<BuildingId> claimed_fires;
+        for (const auto& f : sw.figures().list.slots) {
+            if (!f || f->expiry_stamp || f->job != kJobFirefighter) {
+                continue;
+            }
+            if (f->home.valid()) {
+                active_ff_homes.push_back(f->home);
+            }
+            if (f->transport.target.valid()) {
+                claimed_fires.push_back(f->transport.target);
+            }
+        }
+        auto resolve_ff_kind = [&](const BuildingType& bt) -> std::uint32_t {
+            if (bt.has_prod) {
+                for (const std::uint32_t fid : bt.prod.figure_ids) {
+                    if (fid != 0u && tc.types.find_figure_type(fid) != nullptr) {
+                        return fid;
+                    }
+                }
+            }
+            for (const auto& ft : tc.types.figure_types()) {
+                if (ft.route == 32u) {
+                    return ft.id;
+                }
+            }
+            return 145u;
+        };
+        auto find_brigade_road_door = [&](const Island& isl, const Building& b,
+                                          const BuildingType& bt) -> std::optional<TileXY> {
+            const auto [fw, fh] = footprint(bt, b.rotation);
+            for (std::int32_t ty = b.y - 1; ty <= b.y + static_cast<std::int32_t>(fh); ++ty) {
+                for (std::int32_t tx = b.x - 1; tx <= b.x + static_cast<std::int32_t>(fw); ++tx) {
+                    const bool on_edge =
+                        (tx == b.x - 1 || tx == b.x + static_cast<std::int32_t>(fw) ||
+                         ty == b.y - 1 || ty == b.y + static_cast<std::int32_t>(fh));
+                    const bool is_corner =
+                        (tx == b.x - 1 || tx == b.x + static_cast<std::int32_t>(fw)) &&
+                        (ty == b.y - 1 || ty == b.y + static_cast<std::int32_t>(fh));
+                    if (!on_edge || is_corner) {
+                        continue;
+                    }
+                    const Slot ti = isl.tile_index(tx, ty);
+                    if (ti == kNoSlot) {
+                        continue;
+                    }
+                    const std::uint32_t oid = isl.tiles.object(ti);
+                    const BuildingType* obt = oid != 0u ? tc.types.find(TypeId{oid}) : nullptr;
+                    const bool is_rd =
+                        isl.tiles.walk_code(ti) == 0u ||
+                        (obt != nullptr &&
+                         (obt->walk_class == 1u || (obt->flags_word & kRoadFlag) != 0u ||
+                          obt->prodtype == 194u || obt->prodtype == 195u ||
+                          obt->prodtype == 198u || obt->prodtype == 199u ||
+                          obt->prodtype == 200u));
+                    if (is_rd) {
+                        return TileXY{tx, ty};
+                    }
+                }
+            }
+            return std::nullopt;
+        };
+        for (std::uint32_t i = 0; i < tc.islands.count(); ++i) {
+            const Island* isl = sw.island(IslandId{i});
+            if (isl == nullptr) {
+                continue;
+            }
+            for (const auto& c : isl->cities) {
+                if (!c.has_value()) {
+                    continue;
+                }
+                for (const auto& list : c->index.lists) {
+                    for (const auto& bslot : list.slots) {
+                        if (!bslot.has_value()) {
+                            continue;
+                        }
+                        const Building& b = *bslot;
+                        const BuildingType* bt = tc.types.find(b.type);
+                        if (bt == nullptr ||
+                            (bt->cls != RuntimeClass::FireBrigade && b.type.v != kTypeFireBrigade)) {
+                            continue;
+                        }
+                        if (const auto* in = std::get_if<Inert>(&b.payload);
+                            in != nullptr && !in->financial_active.value_or(true)) {
+                            continue;
+                        }
+                        const std::size_t max_ff =
+                            (bt->has_prod && !bt->prod.max_figures.empty() &&
+                             bt->prod.max_figures[0] > 0u)
+                                ? std::clamp<std::size_t>(bt->prod.max_figures[0], 1u, 2u)
+                                : 1u;
+                        const std::size_t cur_ff = static_cast<std::size_t>(
+                            std::count(active_ff_homes.begin(), active_ff_homes.end(), b.id));
+                        if (cur_ff >= max_ff) {
+                            continue;
+                        }
+                        const auto road_door = find_brigade_road_door(*isl, b, *bt);
+                        if (!road_door.has_value()) {
+                            continue; // Authentic rule: Fire Brigade must connect to a road!
+                        }
+                        const auto [fw, fh] = footprint(*bt, b.rotation);
+                        const std::int32_t bcx = b.x + static_cast<std::int32_t>(fw / 2u);
+                        const std::int32_t bcy = b.y + static_cast<std::int32_t>(fh / 2u);
+                        const std::int32_t brad =
+                            static_cast<std::int32_t>(bt->action_radius > 0u ? bt->action_radius
+                                                                             : 24u);
+                        const Building* pick_fire = nullptr;
+                        std::int64_t best_d2 = std::numeric_limits<std::int64_t>::max();
+                        for (const BuildingFire& bf : tc.fires->fires) {
+                            const Building* fb = sw.find_building(bf.building);
+                            if (fb == nullptr) {
+                                continue;
+                            }
+                            const BuildingType* fbt = tc.types.find(fb->type);
+                            const auto [ffw, ffh] =
+                                fbt != nullptr ? footprint(*fbt, fb->rotation)
+                                               : std::pair<std::uint32_t, std::uint32_t>{2u, 2u};
+                            const std::int32_t fcx = fb->x + static_cast<std::int32_t>(ffw / 2u);
+                            const std::int32_t fcy = fb->y + static_cast<std::int32_t>(ffh / 2u);
+                            const std::int64_t dx = static_cast<std::int64_t>(fcx) - bcx;
+                            const std::int64_t dy = static_cast<std::int64_t>(fcy) - bcy;
+                            const std::int64_t d2 = dx * dx + dy * dy;
+                            if (d2 > static_cast<std::int64_t>(brad) * brad) {
+                                continue;
+                            }
+                            const bool already_claimed =
+                                std::find(claimed_fires.begin(), claimed_fires.end(), fb->id) !=
+                                claimed_fires.end();
+                            const std::int64_t score = d2 + (already_claimed ? 100000LL : 0LL);
+                            if (score < best_d2) {
+                                best_d2 = score;
+                                pick_fire = fb;
+                            }
+                        }
+                        if (pick_fire == nullptr) {
+                            continue;
+                        }
+                        SpawnRequest s;
+                        s.owner = c->owner;
+                        s.home = b.id;
+                        s.figure_kind = resolve_ff_kind(*bt);
+                        s.job = kJobFirefighter;
+                        s.patrol_target = pick_fire->id;
+                        s.pos = FixedPos{road_door->x * 256 + 128, road_door->y * 256 + 128};
+                        sw.fx.spawns.push_back(s);
+                        active_ff_homes.push_back(b.id);
+                        claimed_fires.push_back(pick_fire->id);
+                    }
+                }
+            }
+        }
+    }
+
     // Decorative land wildlife is rendered client-side in FigureLayer (viewport-culled & habitat-
     // cached) for zero lockstep sim / state_hash / save overhead in high-player late-game MP.
     if (!upkeep_due) {
