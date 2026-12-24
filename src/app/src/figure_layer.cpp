@@ -5,6 +5,8 @@
 #include <fstream>
 #include <iterator>
 #include <numeric>
+#include <span>
+#include <utility>
 
 #include <anno/app/figure_layer.hpp>
 #include <anno/app/loader.hpp>
@@ -42,8 +44,6 @@ constexpr int kFireFootX = 84, kFireFootY = 392;  // the foot of the flames in a
 // Its sizes, by tile width: one per zoom step and one more for the small flames of the last.
 constexpr std::array<int, render::kGroups + 1> kFireTiles{84, 42, 20, 10};
 constexpr std::uint64_t kFireFrameMs = 50;
-// The damage from which on the fire has got to stage 1, 2 .. (kBurnStages).
-constexpr std::array<float, kBurnStages - 1> kStageDamage{0.04f, 0.15f, 0.30f, 0.45f, 0.60f, 0.80f};
 constexpr std::uint32_t kShipCannonballFigKind = 1539u; // EffekteKanonenkugel
 constexpr std::uint32_t kShipMuzzleFigKind = 1580u;     // EffektSchiffskanone01
 constexpr std::uint32_t kHunterArrowFigKind = 1586u;    // JAEGER (108) bow arrow projectile
@@ -1701,6 +1701,7 @@ void FigureLayer::clear_ambient_cache() {
     ship_headings_.clear();
     ship_wakes_.clear();
     combat_vfx_.clear();
+    burning_.clear();
 }
 
 void FigureLayer::push_combat_vfx(std::span<const sim::CombatVfxEvent> events,
@@ -2075,7 +2076,7 @@ bool FigureLayer::set_building_fire(const assets::Rgba& sheet) {
         }
         top += kRows * h;
     }
-    // The house flickers with its flames: as many frames in each brightness step.
+    // The house flickers with its flames, evenly spread between weak and strong light.
     std::array<std::size_t, kFireFrames> by_glare{};
     std::iota(by_glare.begin(), by_glare.end(), std::size_t{0});
     std::stable_sort(by_glare.begin(), by_glare.end(),
@@ -2083,19 +2084,54 @@ bool FigureLayer::set_building_fire(const assets::Rgba& sheet) {
     fire_light_.resize(kFireFrames);
     for (std::size_t rank = 0; rank < by_glare.size(); ++rank) {
         fire_light_[by_glare[rank]] =
-            static_cast<std::uint8_t>(1 + rank * (kFireLights - 1) / by_glare.size());
+            static_cast<float>(rank) / static_cast<float>(by_glare.size() - 1);
     }
     return true;
 }
 
+namespace {
+
+/// How far a building with `damage` (0 .. 1) has burnt, in steps of burn_building: a fire takes
+/// hold quickly and then eats on more slowly.
+float burn_step(float damage) {
+    return static_cast<float>(kBurnSteps) * std::pow(std::clamp(damage, 0.0f, 1.0f), 0.6f);
+}
+
+/// Shows pictures of one thing as a single one, bottom first, each with its share of the look:
+/// what the later ones will cover of a picture, its opacity makes up for.
+void show_mixed(std::vector<render::UnitSprite>& out,
+                std::span<const std::pair<const render::UnitSprite*, float>> pictures) {
+    float above = 0.0f;
+    for (const auto& [picture, share] : pictures) {
+        above += share;
+    }
+    for (const auto& [picture, share] : pictures) {
+        above -= share;
+        if (share > 0.002f && !picture->frames.empty()) {
+            out.push_back(*picture);
+            out.back().opacity = share / (1.0f - above);
+        }
+    }
+}
+
+} // namespace
+
 /// The buildings that burn or have burned: each in its burnt picture, then for every hole in it the
-/// flames and what stands in front of them.
+/// flames and what stands in front of them. The rules damage a building in blows, put a fire out in
+/// splashes and take a building away at once; what is shown goes evenly from one to the next.
 void FigureLayer::append_burning_buildings(std::vector<render::UnitSprite>& out,
                                            std::uint64_t ambient_ms, const render::Scene* scene,
                                            const sim::World& world, std::uint8_t cam_rot) {
     using namespace std::chrono_literals;
     constexpr std::ptrdiff_t kPainters = 3;      // pictures painted at the same time
     constexpr std::uint64_t kForgetMs = 10'000u; // out of view this long, a picture is dropped
+    // shortcut: with more fires in view than this, the walls stop flickering and the steps fade
+    // quickly, or their pictures crowd the flames out of the GPU's room for figures; revisit when
+    // that room (hot_atlas_max_layers) grows.
+    const bool many = std::exchange(fires_in_view_, 0) > 8;
+    const float seconds =
+        ambient_ms > burning_ms_ ? static_cast<float>(ambient_ms - burning_ms_) / 1000.0f : 0.0f;
+    burning_ms_ = ambient_ms;
     const auto& fires = world.extension_rules().fires;
     for (const sim::BuildingFire& f : fires.fires) {
         if (const sim::Building* b = world.find_building(f.building)) {
@@ -2103,6 +2139,8 @@ void FigureLayer::append_burning_buildings(std::vector<render::UnitSprite>& out,
                 at->second.type = b->type;
                 at->second.x = b->x;
                 at->second.y = b->y;
+                at->second.missed =
+                    static_cast<float>(world.clock().tick() - f.started_tick) / 500.0f - seconds;
             }
         }
     }
@@ -2111,93 +2149,153 @@ void FigureLayer::append_burning_buildings(std::vector<render::UnitSprite>& out,
         const sim::Building* b = world.find_building(it->first);
         const sim::BuildingFire* fire = fires.find(it->first);
         const bool busy = e.next.valid() && e.next.wait_for(0s) == std::future_status::timeout;
-        // Gone, another building by now or as good as new. Erasing waits for the painter, so never
-        // while it is at work.
-        if (b == nullptr || e.type != b->type || e.x != b->x || e.y != b->y ||
-            (fire == nullptr && b->byte0e >= 127u)) {
+        const bool gone = b == nullptr; // the flames go down with it and die on its ruins
+        const bool other = !gone && (e.type != b->type || e.x != b->x || e.y != b->y);
+        const float damage =
+            gone || b->byte0e >= 127u ? 0.0f : 1.0f - static_cast<float>(b->byte0e) / 127.0f;
+        // Over, or begun anew for another building in its place. Erasing waits for the painter, so
+        // never while it is at work.
+        // shortcut: a house upgraded while it burns shows no fire for the few frames until its new
+        // picture is painted; keep the old one until then if anybody notices.
+        if (other || (gone ? e.flames.now <= 0.0f
+                           : fire == nullptr && damage <= 0.0f && e.burnt.now <= 0.0f)) {
             it = busy ? std::next(it) : burning_.erase(it);
             continue;
         }
         ++it;
+
+        // The next blow comes three seconds after the last and takes about this much.
+        const float ahead = burn_step(damage + 1.0f / 22.0f);
+        if (gone) {
+            e.house.to(0.0f, 0.8f);
+            e.flames.to(0.0f, 4.0f);
+            e.burnt.to(e.burnt.now, 1.0f);
+        } else if (fire != nullptr) {
+            e.burnt.to(ahead, 3.0f);
+            e.flames.to(std::min(static_cast<float>(fire->intensity) / 100.0f, 1.0f), 1.5f);
+            e.glow.to(1.0f, 1.0f);
+        } else { // only repairs change it now; at rest it is a whole step, so one picture will do
+            e.burnt.to(damage > 0.0f ? std::round(std::min(e.burnt.now, ahead)) : 0.0f, 3.0f);
+            e.flames.to(0.0f, 1.5f);
+            e.glow.to(0.0f, 6.0f);
+        }
+        const float passed = seconds + std::exchange(e.missed, 0.0f);
+        for (Glide* g : {&e.burnt, &e.flames, &e.glow, &e.house}) {
+            g->run(passed);
+        }
         const auto centre =
-            world_to_view_pt(b->x + 1.0, b->y + 1.0, static_cast<int>(world.settings().world_width),
+            world_to_view_pt(e.x + 1.0, e.y + 1.0, static_cast<int>(world.settings().world_width),
                              static_cast<int>(world.settings().world_height), cam_rot);
         if (view_box &&
             (centre.first < (*view_box)[0] - 8.0 || centre.first > (*view_box)[2] + 8.0 ||
              centre.second < (*view_box)[1] - 8.0 || centre.second > (*view_box)[3] + 8.0)) {
-            if (e.look && ambient_ms > e.seen_ms + kForgetMs) {
-                e.look.reset();
-                e.picture = {};
+            if (ambient_ms > e.seen_ms + kForgetMs) {
+                e.pictures.clear();
             }
             continue;
         }
         e.seen_ms = ambient_ms;
 
-        const float damage =
-            b->byte0e >= 127u ? 0.0f : 1.0f - static_cast<float>(b->byte0e) / 127.0f;
-        const BurningBuilding::Look look{
-            static_cast<int>(std::upper_bound(kStageDamage.begin(), kStageDamage.end(), damage) -
-                             kStageDamage.begin()),
-            world_to_view_rot4(b->rotation, cam_rot)};
-        const std::uint32_t seed = (static_cast<std::uint32_t>(b->x) * 73856093u ^
-                                    static_cast<std::uint32_t>(b->y) * 19349663u) *
+        if (std::exchange(e.cam_rot, cam_rot) != cam_rot) {
+            e.pictures.clear();
+        }
+        // It never gets past the pictures there are: when one is late, the fire waits for it.
+        e.burnt.now = e.pictures.empty()
+                          ? std::round(e.burnt.now)
+                          : std::clamp(e.burnt.now, static_cast<float>(e.pictures.begin()->first),
+                                       static_cast<float>(e.pictures.rbegin()->first));
+        const int from = static_cast<int>(e.burnt.now);
+        const int to = static_cast<int>(std::ceil(e.burnt.now));
+        // It takes the two pictures around it and soon the one after them.
+        const int then = e.burnt.goal > static_cast<float>(to)     ? to + 1
+                         : e.burnt.goal < static_cast<float>(from) ? from - 1
+                                                                   : to;
+        const auto [first, last] = std::minmax({from, to, then});
+        e.pictures.erase(e.pictures.begin(), e.pictures.lower_bound(first));
+        e.pictures.erase(e.pictures.upper_bound(last), e.pictures.end());
+        const std::uint32_t seed = (static_cast<std::uint32_t>(e.x) * 73856093u ^
+                                    static_cast<std::uint32_t>(e.y) * 19349663u) *
                                        2654435761u >>
                                    12;
-        if (e.look != look && !e.next.valid() &&
+        const int missing = !e.pictures.contains(from) ? from
+                            : !e.pictures.contains(to) ? to
+                                                       : then;
+        if (!gone && !e.pictures.contains(missing) && !e.next.valid() &&
             std::count_if(burning_.begin(), burning_.end(),
                           [](const auto& o) { return o.second.next.valid(); }) < kPainters) {
             if (auto view = view_building(*b, world, scene, cam_rot)) {
-                e.next_look = look;
+                e.next_look = {cam_rot, missing};
                 e.next =
                     std::async(async_only_ ? std::launch::async : std::launch::deferred,
-                               burn_building, *std::move(view), seed, look.first, burnt_pictures_);
+                               burn_building, *std::move(view), seed, missing, burnt_pictures_);
                 burnt_pictures_ += kBurntPictureIds;
             }
         }
         if (e.next.valid() && e.next.wait_for(0s) != std::future_status::timeout) {
-            e.picture = e.next.get();
-            e.look = e.next_look;
+            BurntBuilding picture = e.next.get();
+            if (e.next_look.first == cam_rot) {
+                e.pictures.insert_or_assign(e.next_look.second, std::move(picture));
+            }
         }
-        if (!e.look || e.look->second != look.second) {
+        const auto less = e.pictures.find(from), more = e.pictures.find(to);
+        if (less == e.pictures.end() || more == e.pictures.end()) {
             continue; // its first picture from this side is still being painted
         }
 
         // Each building starts elsewhere in the loop, so neighbours never burn in step.
         const std::size_t frame = (ambient_ms / kFireFrameMs + seed) % kFireFrames;
-        const bool dying = fire != nullptr && fire->intensity < 50u;
-        const std::size_t light = fire == nullptr ? 0u : dying ? 1u : fire_light_[frame];
-        const auto show = [&](const render::UnitSprite& sprite) {
-            if (!sprite.frames.empty()) {
-                out.push_back(sprite);
-            }
-        };
-        show(e.picture.skin[light]);
-        if (fire == nullptr) {
-            continue;
+        ++fires_in_view_;
+        const float strong = (many ? 1.0f : fire_light_[frame]) * e.flames.now * e.glow.now;
+        const std::array<float, kFireLights> light{1.0f - e.glow.now, e.glow.now - strong, strong};
+        const float part = e.burnt.now - static_cast<float>(from);
+        const float fade = many ? std::max(4.0f * part - 3.0f, 0.0f) : part;
+        // Once the house has fallen, only its last pictures can still show it: they are whole.
+        const float house = gone && from < kBurnSteps - 1 ? 0.0f : e.house.now;
+        // On top is what has the more changed pixels: they show the house where they are missing.
+        std::array<std::pair<const render::UnitSprite*, float>, 2 * kFireLights> skins;
+        for (std::size_t l = 0; l < kFireLights; ++l) {
+            skins[2 * l] = {&less->second.skin[l], (1.0f - fade) * light[l] * house};
+            skins[2 * l + 1] = {&more->second.skin[l], fade * light[l] * house};
         }
-        // The smoke leaves through one hole, a large one if there is any.
-        const auto& seats = e.picture.seats;
-        const auto large = std::find_if(seats.begin(), seats.end(),
-                                        [](const FireSeat& seat) { return !seat.small; });
-        const std::size_t chimney =
-            large == seats.end() ? 0u : static_cast<std::size_t>(large - seats.begin());
-        for (std::size_t i = 0; i < seats.size(); ++i) {
-            const FireSeat& seat = seats[i];
-            const std::size_t set = (seat.small || dying ? 2u : 0u) + (i == chimney ? 0u : 1u);
-            render::UnitSprite flames = building_fire_[set][(frame + i * 23u) % kFireFrames];
+        show_mixed(out, skins);
+        for (std::size_t i = 0; i < less->second.seats.size(); ++i) {
+            const FireSeat &seat = less->second.seats[i], &later = more->second.seats[i];
+            const float size = std::lerp(seat.size, later.size, part) * e.flames.now;
+            if (size < 0.02f) {
+                continue;
+            }
+            // Small flames are the pictures made at half the size; the smoke leaves through the
+            // first hole.
+            const bool half = size <= 0.5f;
+            render::UnitSprite flames = building_fire_[(half ? 2u : 0u) + (i == 0u ? 0u : 1u)]
+                                                      [(frame + i * 23u) % kFireFrames];
             flames.x = seat.x;
             flames.y = seat.y;
-            flames.z = static_cast<float>(b->byte0f);
+            flames.z = seat.z;
             flames.depth_test = true;
+            flames.scale = half ? 2.0f * size : size;
+            flames.opacity = std::min(size / 0.1f, 1.0f);
             for (std::size_t g = 0; g < render::kGroups; ++g) {
                 if (flames.frames[g]) {
+                    const auto drawn = [&](std::int16_t anchor, int foot) {
+                        return static_cast<std::int16_t>(
+                            std::lround(static_cast<float>(anchor) * flames.scale) + foot);
+                    };
                     auto& at = flames.frames[g]->frame;
-                    at.anchor_x = static_cast<std::int16_t>(at.anchor_x + seat.foot[g].first);
-                    at.anchor_y = static_cast<std::int16_t>(at.anchor_y + seat.foot[g].second);
+                    at.anchor_x = drawn(at.anchor_x, seat.foot[g].first);
+                    at.anchor_y = drawn(
+                        at.anchor_y, static_cast<int>(std::lround(
+                                         static_cast<float>(seat.foot[g].second) * e.house.now)));
                 }
             }
-            show(flames);
-            show(seat.front[light]);
+            out.push_back(std::move(flames));
+            // Less of the roof is left in front of them in the later picture, so it lies below.
+            std::array<std::pair<const render::UnitSprite*, float>, 2 * (kFireLights - 1)> front;
+            for (std::size_t l = 1; l < kFireLights; ++l) {
+                front[l - 1] = {&later.front[l], fade * light[l] * house};
+                front[kFireLights + l - 2] = {&seat.front[l], (1.0f - fade) * light[l] * house};
+            }
+            show_mixed(out, front);
         }
     }
 }

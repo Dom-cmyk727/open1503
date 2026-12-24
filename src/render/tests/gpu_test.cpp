@@ -7587,6 +7587,40 @@ TEST_CASE("GPU land figure depth_test occludes behind upright buildings but stay
         CHECK(sample_px(alone, 234, 275)[0] > 200);
         CHECK(sample_px(draw(0), 225, 275)[1] > 200);
     }
+    // 8) Every other pixel of a figure, at half its size: each pixel is the mean of the four it
+    //    stands for. Its opacity counts on top of that, and a building still hides it.
+    {
+        auto img = std::make_shared<render::Rgba>(*wimg);
+        for (std::size_t i = 0; i < std::size_t{16} * 24; ++i) {
+            img->pixels[i * 4 + 3] = (i % 16 + i / 16) % 2 == 0 ? 255 : 0;
+        }
+        auto half = wf;
+        half.anchor_x = 4;
+        half.anchor_y = 11;
+        const auto draw = [&](int ax, int ay, float opacity) {
+            auto u = make_walker(ax, ay, true);
+            u.frames[kGroup] =
+                render::UnitFrame{half, img, render::UnitFrameId{true, 1503u, 0u, 0u}};
+            u.scale = 0.5F;
+            u.opacity = opacity;
+            static_cast<void>(g.render(fr, *es.scene, view, kGroup, 0, render::WaterStyle::Original,
+                                       rt.second.get(), nullptr, {}, std::span(&u, 1)));
+            return g.read_back(rt.first.get(), kSide, kSide);
+        };
+        const auto none = draw(330, 230, 0.0F);
+        for (const float opacity : {1.0F, 0.5F}) {
+            const auto seen = draw(330, 230, opacity);
+            for (std::size_t c = 0; c < 3; ++c) {
+                const double was = sample_px(none, 330, 225)[c];
+                const double figure = wimg->pixels[c];
+                CHECK(std::abs(sample_px(seen, 330, 225)[c] -
+                               (was + (figure - was) * 0.5 * static_cast<double>(opacity))) < 2.0);
+            }
+            CHECK(sample_px(seen, 330, 214) ==
+                  sample_px(none, 330, 214)); // its whole size ends here
+        }
+        CHECK(sample_px(draw(230, 220, 1.0F), 230, 215) == sample_px(none, 230, 215));
+    }
     CHECK(g.errors() == 0);
 }
 

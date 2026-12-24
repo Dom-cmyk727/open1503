@@ -5,6 +5,7 @@
 // selection rings, ship health bars, GPU water ship wakes, and ambient soaring birds.
 #pragma once
 
+#include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -355,21 +356,40 @@ class FigureLayer {
     std::vector<render::UnitSprite> vfx_fire_smokes_;
     /// The loop: full size, the same without smoke, half size, the same without smoke.
     std::array<std::vector<render::UnitSprite>, 4> building_fire_;
-    std::vector<std::uint8_t> fire_light_; ///< per frame: how bright it burns, 1 .. kFireLights - 1
+    std::vector<float> fire_light_; ///< per frame: how bright it burns, 0 .. 1
+    /// Goes evenly to where it should be instead of jumping there.
+    struct Glide {
+        float now = 0, goal = 0, speed = 0;
+        void to(float where, float seconds) {
+            if (where != goal) {
+                goal = where;
+                speed = std::abs(goal - now) / seconds;
+            }
+        }
+        void run(float seconds) {
+            const float way = speed * seconds;
+            now = std::abs(goal - now) <= way ? goal : now + std::copysign(way, goal - now);
+        }
+    };
     /// A building that burns or still bears the marks of it.
     struct BurningBuilding {
         sim::TypeId type;
         std::int32_t x = 0, y = 0;
-        /// How it looks: the stage of its fire and its turn in the view.
-        using Look = std::pair<int, std::uint8_t>;
-        std::optional<Look> look;
-        BurntBuilding picture; ///< for `look`
-        Look next_look;
-        std::future<BurntBuilding> next; ///< being painted for `next_look`
+        float missed = 0;                       ///< seconds it had burnt for before it was seen
+        Glide burnt;                            ///< how far it has burnt, in steps of burn_building
+        Glide flames;                           ///< the strength of the fire, 0 .. 1
+        Glide glow;                             ///< 0: cold, 1: lit by the fire
+        Glide house{1, 1};                      ///< 1: it stands, 0: it has fallen
+        std::uint8_t cam_rot = 0;               ///< of the view that `pictures` are for
+        std::map<int, BurntBuilding> pictures;  ///< by step, without gaps, around `burnt`
+        std::pair<std::uint8_t, int> next_look; ///< view and step of `next`
+        std::future<BurntBuilding> next;        ///< being painted
         std::uint64_t seen_ms = 0;
     };
     std::map<sim::BuildingId, BurningBuilding> burning_;
+    std::uint64_t burning_ms_ = 0;     ///< when `burning_` was last brought up to date
     std::uint32_t burnt_pictures_ = 0; ///< the next free number for burn_building
+    int fires_in_view_ = 0;            ///< burnt buildings drawn the last time
     void append_burning_buildings(std::vector<render::UnitSprite>& out, std::uint64_t ambient_ms,
                                   const render::Scene* scene, const sim::World& world,
                                   std::uint8_t cam_rot);

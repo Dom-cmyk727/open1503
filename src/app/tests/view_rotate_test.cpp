@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
+#include <map>
 #include <set>
 #include <thread>
 
@@ -168,6 +169,11 @@ std::vector<anno::render::UnitSprite> only(std::vector<anno::render::UnitSprite>
     });
     return sprites;
 }
+
+/// How large flames are drawn: 1 is the size of the pictures in the first two sets of 60.
+float flame_size(const anno::render::UnitSprite& s) {
+    return s.frames[0]->id.index / 60u >= 2u ? 0.5f * s.scale : s.scale;
+}
 } // namespace
 
 TEST_CASE("figure_layer: a burning building shows the loop of the building fire sheet") {
@@ -211,9 +217,30 @@ TEST_CASE("figure_layer: a burning building shows the loop of the building fire 
     CHECK_FALSE(layer.has_building_fire());
     REQUIRE(layer.set_building_fire(sheet));
 
+    // It grows out of nothing with the damage, which comes in blows, but never in steps.
+    auto& b = const_cast<sim::Building&>(*world.find_building(ids[0]));
+    std::uint64_t now = 0;
+    float size = 0.0f;
+    const auto watch = [&](int seconds) {
+        for (int i = 0; i < 20 * seconds; ++i, now += 50) {
+            const auto fires = fires_at(now);
+            const float next = fires.empty() ? 0.0f : flame_size(fires[0]);
+            CHECK(std::abs(next - size) < 0.045f);
+            size = next;
+        }
+    };
+    for (int health = 127; health > 20; health -= 6) {
+        const float before = size;
+        b.byte0e = static_cast<std::uint8_t>(health);
+        watch(3);
+        CHECK((size > before || size == 1.0f));
+    }
+    CHECK(size == 1.0f);
+
     std::set<int> seen;
-    for (std::uint64_t ms = 0; ms < 3000; ms += 50) {
-        const auto fires = fires_at(ms);
+    const std::uint64_t full = now;
+    for (; now < full + 3000; now += 50) {
+        const auto fires = fires_at(now);
         REQUIRE(fires.size() == 1u);
         REQUIRE(fires[0].frames.size() == anno::render::kGroups);
         const int cell = fires[0].frames[0]->image->pixels[0] - 1;
@@ -228,15 +255,48 @@ TEST_CASE("figure_layer: a burning building shows the loop of the building fire 
         CHECK(fires[0].frames[0]->frame.anchor_y == 40); // no picture of the house to measure
     }
     CHECK(seen.size() == 60u);
-    CHECK(fires_at(3000)[0].frames[0]->image->pixels[0] ==
-          fires_at(0)[0].frames[0]->image->pixels[0]);
 
-    // A fire that is nearly out has the flames of half the size: the third set of 60 pictures.
-    REQUIRE(sim::sandbox_ignite_building(world, ids[1], 30u));
-    const auto both = fires_at(0);
-    REQUIRE(both.size() == 2u);
-    CHECK(both[0].frames[0]->id.index / 60u == 0u);
-    CHECK(both[1].frames[0]->id.index / 60u == 2u);
+    // It is put out in splashes, but goes down evenly. Small flames have their own pictures.
+    auto& state = const_cast<sim::FireState&>(world.extension_rules().fires);
+    for (const int intensity : {80, 60, 40, 20}) {
+        const float before = size;
+        state.fires[0].intensity = static_cast<std::uint16_t>(intensity);
+        watch(1);
+        CHECK(size < before);
+    }
+    CHECK(fires_at(now)[0].frames[0]->id.index / 60u == 2u);
+    REQUIRE(state.extinguish(ids[0]));
+    watch(2);
+    CHECK(size == 0.0f);
+
+    // A fire that has burnt for long when it is first seen, as in a loaded game, is large at once.
+    REQUIRE(sim::sandbox_ignite_building(world, ids[1], 100u));
+    state.fires[0].started_tick = world.clock().tick() - 10'000u;
+    const_cast<sim::Building&>(*world.find_building(ids[1])).byte0e = 20;
+    REQUIRE(fires_at(now).size() == 1u);
+    size = flame_size(fires_at(now)[0]);
+    CHECK(size == 1.0f);
+    // Another building takes its place, as when a house is upgraded: the fire burns on.
+    const_cast<sim::Building&>(*world.find_building(ids[1])).type = t.value().bow_maker;
+    (void)fires_at(now);
+    REQUIRE(fires_at(now).size() == 1u);
+    CHECK(flame_size(fires_at(now)[0]) == 1.0f);
+    // When the building falls, the flames die down on its ruins.
+    auto& isl = *const_cast<std::vector<std::optional<sim::Island>>&>(world.islands())[0];
+    for (auto& list : isl.city(sim::CityNo{0})->index.lists) {
+        for (auto& slot : list.slots) {
+            if (slot && slot->id == ids[1]) {
+                slot.reset();
+            }
+        }
+    }
+    sim::rebuild_island_index(isl, world.config(), world.types());
+    REQUIRE(world.find_building(ids[1]) == nullptr);
+    watch(2);
+    CHECK(size > 0.3f);
+    CHECK(fires_at(now)[0].frames[0]->frame.anchor_y == 0); // they have come down to the ground
+    watch(3);
+    CHECK(fires_at(now).empty());
 }
 
 TEST_CASE(
@@ -282,9 +342,34 @@ TEST_CASE(
 
     FigureLayer layer(*dir);
     REQUIRE(layer.set_building_fire(toy_fire_sheet()));
-    const auto draw = [&] {
-        return layer.build_sprites({}, std::nullopt, sim::PlayerId{0}, driver.scene().get(), 1000u,
-                                   world);
+    // The look after so many seconds. Which burnt pictures are seen of the house, and how much of
+    // each: never does one come or go at once.
+    std::uint64_t now = 1000u;
+    std::map<std::uint32_t, float> shares;
+    const auto draw = [&](int seconds = 3) {
+        std::vector<anno::render::UnitSprite> all;
+        for (int i = 0; i <= 20 * seconds; ++i, now += 50) {
+            all = layer.build_sprites({}, std::nullopt, sim::PlayerId{0}, driver.scene().get(), now,
+                                      world);
+            std::map<std::uint32_t, float> next;
+            float below = 1.0f;
+            const auto burnt = only(all, anno::app::kBurntBuildingFigId);
+            for (auto s = burnt.rbegin(); s != burnt.rend(); ++s) {
+                if (s->on_building) {
+                    next[s->frames[0]->id.index / anno::app::kBurntPictureIds] +=
+                        below * s->opacity;
+                    below *= 1.0f - s->opacity;
+                }
+            }
+            for (const auto& [picture, share] : next) {
+                CHECK(std::abs(share - shares[picture]) < 0.2f);
+            }
+            for (const auto& [picture, share] : shares) {
+                CHECK((share < 0.2f || next.contains(picture)));
+            }
+            shares = std::move(next);
+        }
+        return all;
     };
     constexpr std::uint32_t kFlames = 0xFFF5u;
     b.byte0e = 126;
@@ -292,15 +377,18 @@ TEST_CASE(
 
     REQUIRE(sim::sandbox_ignite_building(*world, house.id, 100u));
     std::size_t holes = 0;
-    for (const int health : {134, 60, 20}) {
-        CAPTURE(health);
-        b.byte0e = static_cast<std::uint8_t>(health);
+    int health = 127;
+    for (const int until : {127, 70, 20}) {
+        CAPTURE(until);
+        for (; health > until; health -= 6) { // a blow every three seconds
+            b.byte0e = static_cast<std::uint8_t>(health);
+            draw();
+        }
         const auto all = draw();
         const auto burnt = only(all, anno::app::kBurntBuildingFigId), flames = only(all, kFlames);
         REQUIRE_FALSE(burnt.empty());
         CHECK(burnt[0].on_building);
-        CHECK(std::count_if(burnt.begin(), burnt.end(),
-                            [](const auto& s) { return s.on_building; }) == 1);
+        CHECK(burnt[0].opacity > 0.99f); // the house as it was does not shine through
         CHECK(burnt[0].x == static_cast<float>(b.x) + 2.0f);
         CHECK(burnt[0].y == static_cast<float>(b.y) + 2.0f);
         CHECK(flames.size() > holes); // the more it is damaged, the more holes burn
@@ -315,11 +403,37 @@ TEST_CASE(
     }
 
     REQUIRE(const_cast<sim::FireState&>(world->extension_rules().fires).extinguish(house.id));
-    const auto after = draw();
+    const auto after = draw(8);
     CHECK(only(after, kFlames).empty());
-    CHECK(only(after, anno::app::kBurntBuildingFigId).size() == 1u); // it still looks burnt
+    const auto cold = only(after, anno::app::kBurntBuildingFigId);
+    REQUIRE(cold.size() == 1u); // it still looks burnt
+    CHECK(cold[0].opacity > 0.99f);
+    for (; health < 127; health += 9) { // the fire brigade repairs it
+        b.byte0e = static_cast<std::uint8_t>(health);
+        draw();
+        CHECK(shares.size() == 1u);
+    }
     b.byte0e = 127;
-    CHECK(only(draw(), anno::app::kBurntBuildingFigId).empty()); // repaired
+    CHECK(only(draw(4), anno::app::kBurntBuildingFigId).empty());
+
+    // Many burn at once: each keeps to one picture, so they all fit into the GPU's memory.
+    constexpr std::uint32_t kMany = 9;
+    auto& slots = (*isl)->cities[0]->index.lists[0].slots;
+    for (std::uint32_t i = 0; i < kMany; ++i) {
+        house.id.v += 1;
+        slots.push_back(house);
+    }
+    sim::rebuild_island_index(**isl, world->config(), world->types());
+    for (std::size_t i = slots.size() - kMany; i < slots.size(); ++i) {
+        REQUIRE(sim::sandbox_ignite_building(*world, slots[i]->id, 100u));
+    }
+    std::ptrdiff_t skins = 0;
+    for (int i = 0; i < 100; ++i, now += 50) {
+        const auto all = layer.build_sprites({}, std::nullopt, sim::PlayerId{0},
+                                             driver.scene().get(), now, world);
+        skins = std::count_if(all.begin(), all.end(), [](const auto& s) { return s.on_building; });
+    }
+    CHECK(skins == kMany);
 }
 
 TEST_CASE("mp_play_driver: Kontor preview height_byte=32 and Pioneer house variants diversify") {

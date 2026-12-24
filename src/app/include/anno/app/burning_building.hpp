@@ -21,10 +21,11 @@ namespace anno::app {
 
 /// The figure of the pictures burn_building makes.
 inline constexpr std::uint32_t kBurntBuildingFigId = 0xFFF4u;
-/// Brightness steps of the fire: 0 is burnt out and cold.
-inline constexpr std::size_t kFireLights = 4;
-/// How far a fire has eaten into the building, from just started to about to fall.
-inline constexpr int kBurnStages = 7;
+/// The light of the fire: none, burnt out and cold; weak; strong.
+inline constexpr std::size_t kFireLights = 3;
+/// How far a fire has eaten into the building: 0 is an untouched one, this one about to fall. The
+/// pictures are so close together that two neighbours shown as one look like anything in between.
+inline constexpr int kBurnSteps = 32;
 /// burn_building numbers its pictures from `first_id` on and never uses more than this.
 inline constexpr std::uint32_t kBurntPictureIds = 32;
 
@@ -56,8 +57,8 @@ struct BuildingView {
 
 /// A hole the flames come out of.
 struct FireSeat {
-    float x = 0, y = 0; ///< where the flames stand for hiding them behind buildings
-    bool small = false; ///< room for half-size flames only
+    float x = 0, y = 0, z = 0; ///< where the flames stand for hiding them behind buildings
+    float size = 0;            ///< of the flames it has room for; 0: it has not opened yet
     /// Per zoom step: added to the anchor of a flame picture, this puts its foot into the hole.
     std::array<std::pair<int, int>, render::kGroups> foot{};
     std::array<render::UnitSprite, kFireLights> front; ///< drawn over the flames ([0] is unused)
@@ -65,13 +66,14 @@ struct FireSeat {
 
 struct BurntBuilding {
     std::array<render::UnitSprite, kFireLights> skin; ///< lies on the building's own picture
-    std::vector<FireSeat> seats;                      ///< back to front
+    std::vector<FireSeat> seats;                      ///< the same ones in every step
 };
 
-/// The look of `view` in `stage` (0 .. kBurnStages - 1). `seed` decides where and how it burns, so
-/// the fire of one building only grows from stage to stage. Without a picture there is no skin and
-/// the flames stand in the middle of the plot.
-[[nodiscard]] BurntBuilding burn_building(const BuildingView& view, std::uint32_t seed, int stage,
+/// The look of `view` after `step` (0 .. kBurnSteps). `seed` decides where and how it burns, so the
+/// fire of one building only grows from step to step. The skins of the last two steps are the whole
+/// building: they can stand in for it while it falls. Without a picture there is no skin and the
+/// flames stand in the middle of the plot.
+[[nodiscard]] BurntBuilding burn_building(const BuildingView& view, std::uint32_t seed, int step,
                                           std::uint32_t first_id);
 
 } // namespace anno::app

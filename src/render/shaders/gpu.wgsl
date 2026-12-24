@@ -1878,6 +1878,9 @@ struct SpriteOut {
     // before its first row/column in the first output pixel (see sprite_fs).
     @location(4) @interpolate(flat) frame_size: vec2<u32>,
     @location(5) @interpolate(flat) off: vec2<u32>,
+    @location(6) @interpolate(flat) opacity: f32,
+    // Drawn smaller than it is; frame_size is the frame's size (see sprite_scaled).
+    @location(7) @interpolate(flat) scaled: u32,
 }
 
 @vertex
@@ -1901,7 +1904,9 @@ fn sprite_vs(
     out.pos = to_clip(qdst + quad_corner(i) * qsize);
     out.src = vec2<i32>(src & vec2<u32>(0xFFFFu, 0xFFFFu));
     out.dst = dst;
-    out.layer_shadow = layer_shadow;
+    out.layer_shadow = vec2<u32>(layer_shadow.x & 0xFFFFu, layer_shadow.y);
+    out.opacity = 1.0 - f32((layer_shadow.x >> 16u) & 0xFFu) / 255.0;
+    out.scaled = layer_shadow.x >> 24u;
     out.size = dsize;
     out.frame_size = size >> vec2<u32>(16u, 16u);
     out.off = src >> vec2<u32>(16u, 16u);
@@ -2071,11 +2076,30 @@ fn sprite_reduced(in: SpriteOut, local: vec2<i32>) -> vec4<f32> {
     return vec4<f32>(rgb / alpha, alpha / count);
 }
 
+// A frame drawn smaller than it is: the mean, premultiplied by alpha, of the frame pixels that
+// output pixel `local` covers, from at most 8 x 8 samples.
+fn sprite_scaled(in: SpriteOut, local: vec2<i32>) -> vec4<f32> {
+    let ratio = vec2<f32>(in.frame_size) / vec2<f32>(in.size);
+    let n = clamp(i32(ceil(max(ratio.x, ratio.y))), 2i, 8i);
+    var rgb = vec3<f32>(0.0);
+    var alpha = 0.0;
+    for (var j = 0i; j < n; j = j + 1i) {
+        for (var i = 0i; i < n; i = i + 1i) {
+            let p = (vec2<f32>(local) + (vec2<f32>(f32(i), f32(j)) + 0.5) / f32(n)) * ratio;
+            let c = textureLoad(atlas, in.src + vec2<i32>(p), in.layer_shadow.x, 0);
+            rgb = rgb + c.rgb * c.a;
+            alpha = alpha + c.a;
+        }
+    }
+    return vec4<f32>(rgb / max(alpha, 1e-6), alpha / f32(n * n));
+}
+
 @fragment
 fn sprite_fs(in: SpriteOut) -> @location(0) vec4<f32> {
     var local = scene_px(in.pos) - in.dst;
-    if in.frame_size.x != 0u {
-        return sprite_reduced(in, local);
+    if in.frame_size.x != 0u && in.scaled == 0u {
+        let reduced = sprite_reduced(in, local);
+        return vec4<f32>(reduced.rgb, reduced.a * in.opacity);
     }
     let flags = in.layer_shadow.y;
     var fig_h64_override = -1;
@@ -2132,6 +2156,8 @@ fn sprite_fs(in: SpriteOut) -> @location(0) vec4<f32> {
             c = select(c0, c1, frac >= 8u);
         }
         c = vec4<f32>(min(c.rgb * ghost_shade, vec3<f32>(1.0)), c.a);
+    } else if in.scaled != 0u {
+        c = sprite_scaled(in, local);
     } else {
         c = textureLoad(atlas, in.src + local, in.layer_shadow.x, 0);
     }
@@ -2236,7 +2262,7 @@ fn sprite_fs(in: SpriteOut) -> @location(0) vec4<f32> {
     }
     if (flags & 1u) != 0u {
         // iso::SHADOW: 37.5 % black.
-        return vec4<f32>(0.0, 0.0, 0.0, 96.0 / 255.0);
+        return vec4<f32>(0.0, 0.0, 0.0, 96.0 / 255.0 * in.opacity);
     }
     if (flags & 2u) != 0u {
         // Placement preview ghost: bit 1 = valid translucent ghost (72% alpha; 90% for draped
@@ -2247,7 +2273,7 @@ fn sprite_fs(in: SpriteOut) -> @location(0) vec4<f32> {
         let ghost_a = select(0.72, 0.90, (flags & 64u) != 0u);
         return vec4<f32>(c.rgb, c.a * ghost_a);
     }
-    return c;
+    return vec4<f32>(c.rgb, c.a * in.opacity);
 }
 
 // ---- Resample (T3, "Continuous zoom"): the composed scene

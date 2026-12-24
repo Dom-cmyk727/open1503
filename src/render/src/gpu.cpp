@@ -4125,8 +4125,42 @@ struct GpuFrame::Impl {
                 }
                 return p;
             };
+            // The layer word also holds what is missing to full opacity (bits 16-23) and whether
+            // the frame is drawn smaller than it is (bit 24).
+            const std::uint32_t look = static_cast<std::uint32_t>(std::lround(
+                                           255.0F * (1.0F - std::clamp(u.opacity, 0.0F, 1.0F))))
+                                           << 16 |
+                                       (u.scale != 1.0F ? 1U << 24 : 0U);
+            const std::uint32_t height_bits = (flags & 64U) != 0U ? (fig_h64 & 0x3FFFU) << 16 : 0U;
             // Frustum-cull BEFORE unit_place so off-screen units across 5 settlements never
             // consume Hot GPU atlas pages or upload bandwidth.
+            if (u.scale != 1.0F) {
+                const int r = derived ? 1 << shift : 1;
+                const auto drawn = [&](int px) {
+                    return std::max(1,
+                                    static_cast<int>(std::lround(static_cast<float>(px) * u.scale /
+                                                                 static_cast<float>(r))));
+                };
+                const int x0 = div_euclid(left, r), y0 = div_euclid(top, r);
+                const int dw = drawn(img_w), dh = drawn(img_h);
+                if (!Rect{x0, y0, dw, dh}.intersect(view)) {
+                    return;
+                }
+                const auto p = place_visible();
+                if (!p) {
+                    return;
+                }
+                const auto [layer, ax, ay, w, h] = *p;
+                bytes.i32(x0);
+                bytes.i32(y0);
+                for (const std::uint32_t v : {static_cast<std::uint32_t>(dw) | w << 16,
+                                              static_cast<std::uint32_t>(dh) | h << 16,
+                                              ax | height_bits, ay, layer | look, flags}) {
+                    bytes.u32(v);
+                }
+                ++n;
+                return;
+            }
             if (derived) {
                 const int r = 1 << shift;
                 const int x0 = div_euclid(left, r), y0 = div_euclid(top, r);
@@ -4147,7 +4181,7 @@ struct GpuFrame::Impl {
                 bytes.u32(static_cast<std::uint32_t>(dh) | h << 16);
                 bytes.u32(ax | static_cast<std::uint32_t>(left - x0 * r) << 16);
                 bytes.u32(ay | static_cast<std::uint32_t>(top - y0 * r) << 16);
-                bytes.u32(layer);
+                bytes.u32(layer | look);
                 bytes.u32((flags & 1U) | shift << 18);
                 ++n;
                 return;
@@ -4160,11 +4194,9 @@ struct GpuFrame::Impl {
                 return;
             }
             const auto [layer, ax, ay, w, h] = *p;
-            const std::uint32_t ax_packed =
-                ((flags & 64U) != 0U) ? (ax | ((fig_h64 & 0x3FFFU) << 16)) : ax;
             bytes.i32(left);
             bytes.i32(top);
-            for (const std::uint32_t v : {w, h, ax_packed, ay, layer, flags}) {
+            for (const std::uint32_t v : {w, h, ax | height_bits, ay, layer | look, flags}) {
                 bytes.u32(v);
             }
             ++n;

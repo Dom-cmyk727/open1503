@@ -4,6 +4,7 @@
 #include <limits>
 #include <memory>
 #include <numeric>
+#include <span>
 
 #include <anno/app/burning_building.hpp>
 #include <anno/app/view_rotate.hpp>
@@ -17,7 +18,7 @@ namespace {
 constexpr float kHeightTiles = 0.04f; // one HEIGHT unit in tiles (kHeightLift)
 constexpr float kPerTile = static_cast<float>(render::depth::kPerTileSum);
 constexpr float kPerHeight = static_cast<float>(render::depth::kPerHeight);
-constexpr std::array<float, kFireLights> kLight{0.0f, 0.6f, 0.85f, 1.15f};
+constexpr std::array<float, kFireLights> kLight{0.0f, 0.6f, 1.15f};
 
 /// Pixels per HEIGHT unit.
 float lift_px(render::Lift lift, std::size_t group) {
@@ -342,20 +343,24 @@ std::vector<float> shrink(const std::vector<float>& panes, const House& from, co
 
 struct Hole {
     V3 centre, normal, up, across; // up the slope and along it
-    float radius = 0;
-    bool small = false;
-    float front = 0; // the largest x + y of its pixels: its lower rim
+    float radius = 0;              // 0: not open yet
+    float size = 0, largest = 0;   // of its flames, now and in the end
+    float front = 0;               // x + y at its lower rim in the end
 };
 
-/// Where it burns: broad roof faces high up. The choice does not depend on `stage`, only the
-/// number and size of the holes does.
-std::vector<Hole> choose_holes(const House& house, int width, int depth, int stage, int seed) {
-    constexpr std::array<float, kBurnStages> kRadius{0.42f, 0.68f, 0.76f, 0.84f,
-                                                     0.92f, 1.0f,  1.08f};
-    const float room = 0.30f * static_cast<float>(std::min(width, depth));
+/// The size of the flames in a hole that has opened to `share` of its last radius.
+float flames(float share) {
+    return std::min(1.35f * share, 1.0f);
+}
+
+/// Where it burns: broad roof faces high up. The first hole opens quickly and then grows slowly,
+/// the others break open later. `step` decides on nothing but their size.
+std::vector<Hole> choose_holes(const House& house, int width, int depth, int step, int seed) {
+    const float room = std::min(0.30f * static_cast<float>(std::min(width, depth)), 1.08f);
     const bool big = width * depth >= 25;
-    const int count = 1 + (stage >= 3 ? 1 : 0) + (stage >= 5 ? 1 : 0) + (big && stage >= 1 ? 2 : 0);
-    const float radius = std::min(kRadius[static_cast<std::size_t>(stage)], room);
+    const float burnt = static_cast<float>(step) / static_cast<float>(kBurnSteps);
+    const std::vector<float> opens =
+        big ? std::vector{0.0f, 0.15f, 0.3f, 0.5f, 0.74f} : std::vector{0.0f, 0.5f, 0.74f};
     const int w = house.pic.width, h = house.pic.height;
     const std::size_t n = house.solid.size();
 
@@ -387,7 +392,7 @@ std::vector<Hole> choose_holes(const House& house, int width, int depth, int sta
     }
 
     std::vector<Hole> holes;
-    for (int k = 0; k < count; ++k) {
+    for (int k = 0; k < static_cast<int>(opens.size()); ++k) {
         const bool main = k == 0 || big;
         const float needs = std::min(main ? 0.8f : 0.5f, room);
         const int r = std::max(2, static_cast<int>(needs * 31.5f));
@@ -417,8 +422,13 @@ std::vector<Hole> choose_holes(const House& house, int width, int depth, int sta
         }
         Hole hole;
         hole.centre = house.at[at];
-        hole.radius = main ? radius : 0.62f * radius;
-        hole.small = stage == 0 || std::min(width, depth) < 2 || !main || share(at) < 0.2f;
+        const float open = clamp01((burnt - opens[static_cast<std::size_t>(k)]) /
+                                   (1.0f - opens[static_cast<std::size_t>(k)]));
+        const float grown = k == 0 ? std::pow(open, 0.7f) : open;
+        const float radius = main ? room : 0.62f * room;
+        hole.radius = grown * radius;
+        hole.largest = std::min(width, depth) < 2 || !main || share(at) < 0.2f ? 0.5f : 1.0f;
+        hole.size = hole.largest * flames(grown);
         const int cx = static_cast<int>(at) % w, cy = static_cast<int>(at) / w;
         for (int y = std::max(0, cy - 6); y < std::min(h, cy + 7); ++y) {
             for (int x = std::max(0, cx - 6); x < std::min(w, cx + 7); ++x) {
@@ -430,10 +440,17 @@ std::vector<Hole> choose_holes(const House& house, int width, int depth, int sta
         hole.up = hole.normal.z > 0.97f ? V3{-0.707f, -0.707f, 0.0f}
                                         : unit(V3{0, 0, 1} - hole.normal * hole.normal.z);
         hole.across = cross(hole.up, hole.normal);
-        hole.front = hole.centre.x + hole.centre.y;
+        hole.front = hole.centre.x + hole.centre.y +
+                     (radius + 0.1f) *
+                         std::hypot(hole.across.x + hole.across.y, (hole.up.x + hole.up.y) / 0.85f);
         holes.push_back(hole);
     }
     return holes;
+}
+
+/// 0 .. 1: soot, embers and lit windows come with the hole and are not there before it.
+float begun(const Hole& hole) {
+    return smooth(0.0f, 0.3f, hole.radius);
 }
 
 /// The whole picture in each light; what a pixel has become of.
@@ -443,8 +460,8 @@ struct Painted {
     std::vector<std::uint8_t> beam; // a rafter or lath across one
 };
 
-Painted paint(const House& house, std::vector<Hole>& holes, const std::vector<float>& panes,
-              int width, int depth, int seed, bool find_rims) {
+Painted paint(const House& house, std::span<const Hole> holes, const std::vector<float>& panes,
+              int width, int depth, int seed) {
     const BuildingPicture& pic = house.pic;
     const int w = pic.width, h = pic.height;
     const std::size_t n = house.solid.size();
@@ -456,13 +473,13 @@ Painted paint(const House& house, std::vector<Hole>& holes, const std::vector<fl
         if (panes[i] <= 0.0f) {
             continue;
         }
-        float reach = 9.0f;
+        float near = 0.0f;
         for (const Hole& o : holes) {
             const V3 q = house.at[i] - o.centre;
-            reach = std::min(reach, length(q * V3{1, 1, 0.6f}) / (0.6f + 0.6f * o.radius));
+            const float reach = length(q * V3{1, 1, 0.6f}) / (0.6f + 0.6f * o.radius);
+            near = std::max(near, begun(o) * clamp01(1.6f - reach));
         }
-        lit[i] =
-            panes[i] * clamp01(1.6f - reach) * (0.55f + 0.9f * noise(house.at[i], 2.0f, seed + 21));
+        lit[i] = panes[i] * near * (0.55f + 0.9f * noise(house.at[i], 2.0f, seed + 21));
     }
     const int r = std::max(1, static_cast<int>(std::lround(4.0f * house.scale)));
     const auto shine = box_sum(lit, w, h, r);
@@ -484,9 +501,9 @@ Painted paint(const House& house, std::vector<Hole>& holes, const std::vector<fl
         const float stays = (normal.z < 0.25f ? 0.30f : 0.0f) + (p.z < 0.3f ? 9.0f : 0.0f) +
                             (house.rough[i] > 1.2f ? 0.25f : 0.0f); // walls, the yard, leaves
         std::optional<float> ragged, smudged;
-        float edge = 9.0f, burnt = 9.0f, coals = 0.0f, ember = 0.0f, light = 0.0f;
+        float edge = 9.0f, rim = 9.0f, sooty = 0.0f, coals = 0.0f, ember = 0.0f, light = 0.0f;
         bool beam = false;
-        for (Hole& o : holes) {
+        for (const Hole& o : holes) {
             const V3 q = p - o.centre;
             const float u = dot(q, o.across), v = dot(q, o.up), off = dot(q, o.normal);
             float d = std::sqrt(u * u + square(0.85f * v) + square(0.7f * off)) - o.radius + stays;
@@ -506,7 +523,9 @@ Painted paint(const House& house, std::vector<Hole>& holes, const std::vector<fl
                 }
                 s += *smudged;
             }
-            burnt = std::min(burnt, std::max(s, -0.1f) + (p.z < 0.3f ? 0.6f : 0.0f));
+            sooty =
+                std::max(sooty, begun(o) * smooth(0.62f, -0.02f,
+                                                  std::max(s, -0.1f) + (p.z < 0.3f ? 0.6f : 0.0f)));
             if (d < 0.02f && std::abs(off) < 0.22f) {
                 // Rafters up the slope, laths across: near the rim they last longest.
                 const float rafter = std::floor(u / 0.23f);
@@ -535,12 +554,10 @@ Painted paint(const House& house, std::vector<Hole>& holes, const std::vector<fl
                     heat *= 0.45f;
                 }
                 coals = std::max(coals, heat);
-                if (find_rims) {
-                    o.front = std::max(o.front, p.x + p.y);
-                }
             }
             edge = std::min(edge, d);
-            const float size = o.small ? 0.55f : 1.0f;
+            rim = std::min(rim, d + 0.3f * (1.0f - begun(o)));
+            const float size = o.size;
             const auto shine_on = [&](V3 lamp, float power, float reach) {
                 const V3 l = lamp - p;
                 const float far = length(l) + 1e-3f;
@@ -563,7 +580,7 @@ Painted paint(const House& house, std::vector<Hole>& holes, const std::vector<fl
         out.open[i] = open ? 1 : 0;
         out.beam[i] = beam ? 1 : 0;
         const float grain = beam || open ? noise(p, 30.0f, seed + 61) : 0.0f;
-        float black = smooth(0.62f, -0.02f, burnt);
+        float black = sooty;
         if (black > 0.0f) {
             black *= 0.62f + 0.9f * (cloudy(p, 7.0f, seed + 31) - 0.35f);
         }
@@ -572,11 +589,11 @@ Painted paint(const House& house, std::vector<Hole>& holes, const std::vector<fl
         }
         black = clamp01(black);
         float hot = 0.0f; // the glowing rim and cracks running away from it
-        if (!open && edge < 0.3f) {
-            hot = 0.95f * std::exp(-square(edge / std::max(0.022f, 0.6f * pixel))) *
+        if (!open && rim < 0.3f) {
+            hot = 0.95f * std::exp(-square(rim / std::max(0.022f, 0.6f * pixel))) *
                   smooth(0.38f, 0.62f, noise(p, 9.0f, seed + 41));
             if (std::abs(cloudy(p, 8.0f, seed + 51) - 0.5f) < 0.018f) {
-                hot += 0.55f * smooth(0.30f, 0.02f, edge);
+                hot += 0.55f * smooth(0.30f, 0.02f, rim);
             }
         }
         const V3 was = colour_at(pic, i);
@@ -605,16 +622,17 @@ Painted paint(const House& house, std::vector<Hole>& holes, const std::vector<fl
                     kFire * (0.05f * power * light) + glow(hot * (0.55f + 0.45f * power)) +
                     glow(lit[i] * (0.55f + 0.5f * power)) * 1.1f + kFire * (0.55f * power * halo);
             }
-            const auto store = [&](std::size_t channel, float value) {
-                if (value > 0.75f) { // film-like shoulder instead of a hard limit
-                    value = 0.75f + 0.25f * (1.0f - std::exp(-(value - 0.75f) / 0.25f));
+            const auto store = [&](std::size_t channel, float value, float before) {
+                if (value > 0.75f) { // film-like shoulder instead of a hard limit on the firelight
+                    value = std::max(0.75f + 0.25f * (1.0f - std::exp(-(value - 0.75f) / 0.25f)),
+                                     std::min(value, before));
                 }
                 out.rgba[step][i * 4 + channel] =
                     static_cast<std::uint8_t>(clamp01(value) * 255.0f + 0.5f);
             };
-            store(0, c.x);
-            store(1, c.y);
-            store(2, c.z);
+            store(0, c.x, was.x);
+            store(1, c.y, was.y);
+            store(2, c.z, was.z);
         }
     }
     return out;
@@ -783,7 +801,7 @@ std::optional<BuildingView> view_building(const sim::Building& b, const sim::Wor
     return view;
 }
 
-BurntBuilding burn_building(const BuildingView& view, std::uint32_t seed, int stage,
+BurntBuilding burn_building(const BuildingView& view, std::uint32_t seed, int step,
                             std::uint32_t first_id) {
     BurntBuilding out;
     const int noise_seed = static_cast<int>(seed & 0xFFFFu);
@@ -793,21 +811,25 @@ BurntBuilding burn_building(const BuildingView& view, std::uint32_t seed, int st
         houses.push_back(rebuild(view, g));
     }
     const House& large = houses.front();
-    auto holes = choose_holes(large, view.width, view.depth, std::clamp(stage, 0, kBurnStages - 1),
-                              noise_seed);
+    const auto holes = choose_holes(large, view.width, view.depth, step, noise_seed);
     if (holes.empty()) {
         FireSeat seat;
         seat.x = view.x;
         seat.y = view.y;
+        seat.z = view.z;
+        seat.size = flames(static_cast<float>(step) / static_cast<float>(kBurnSteps));
         seat.foot = {{{0, 40}, {0, 20}, {0, 10}}};
         out.seats.push_back(std::move(seat));
         return out;
     }
     const auto panes = find_panes(large);
+    const std::span open(holes.begin(), std::find_if(holes.begin(), holes.end(), [](const Hole& o) {
+                             return o.radius <= 0.0f;
+                         }));
     std::array<Painted, render::kGroups> painted;
     for (std::size_t g = 0; g < render::kGroups; ++g) {
-        painted[g] = paint(houses[g], holes, g == 0 ? panes : shrink(panes, large, houses[g]),
-                           view.width, view.depth, noise_seed, g == 0);
+        painted[g] = paint(houses[g], open, g == 0 ? panes : shrink(panes, large, houses[g]),
+                           view.width, view.depth, noise_seed);
     }
     const auto stand = [&](float x, float y) {
         render::UnitSprite sprite;
@@ -817,46 +839,46 @@ BurntBuilding burn_building(const BuildingView& view, std::uint32_t seed, int st
         sprite.depth_test = true;
         return sprite;
     };
-    for (std::size_t step = 0; step < kFireLights; ++step, ++next_id) {
-        out.skin[step] = stand(0.0f, 0.0f);
-        out.skin[step].on_building = true;
+    for (std::size_t light = 0; light < kFireLights; ++light, ++next_id) {
+        out.skin[light] = stand(0.0f, 0.0f);
+        out.skin[light].on_building = true;
         for (std::size_t g = 0; g < render::kGroups; ++g) {
-            const auto& now = painted[g].rgba[step];
+            const auto& now = painted[g].rgba[light];
             const auto& was = view.pictures[g].rgba;
-            add_frame(out.skin[step], view, g, now, next_id, [&](std::size_t i) {
-                return std::abs(now[i * 4] - was[i * 4]) > 1 ||
+            add_frame(out.skin[light], view, g, now, next_id, [&](std::size_t i) {
+                return step >= kBurnSteps - 1 || std::abs(now[i * 4] - was[i * 4]) > 1 ||
                        std::abs(now[i * 4 + 1] - was[i * 4 + 1]) > 1 ||
                        std::abs(now[i * 4 + 2] - was[i * 4 + 2]) > 1;
             });
         }
     }
-    std::sort(holes.begin(), holes.end(),
-              [](const Hole& a, const Hole& b) { return a.front < b.front; });
     for (const Hole& hole : holes) {
         // The flames stand under the roof, in the plane of the hole's lower rim: the renderer hides
         // them behind everything beyond it, the front picture behind what is nearer than their
         // foot.
-        const V3 root = hole.centre - hole.normal * (hole.small ? 0.2f : 0.34f);
+        const V3 root = hole.centre - hole.normal * (0.06f + 0.28f * hole.largest);
         const float sum = root.x + root.y, diff = root.y - root.x;
         const auto sprite = stand((hole.front - diff) * 0.5f, (hole.front + diff) * 0.5f);
         FireSeat seat;
         seat.x = sprite.x;
         seat.y = sprite.y;
-        seat.small = hole.small;
+        seat.z = view.z;
+        seat.size = hole.size;
         for (std::size_t g = 0; g < render::kGroups; ++g) {
             const auto [fx, fy] = houses[g].project(root);
             const auto at = sprite.anchor(g, view.lift), centre = view.centre(g);
             seat.foot[g] = {at.first - centre.first - static_cast<int>(std::lround(fx)),
                             at.second - centre.second - static_cast<int>(std::lround(fy))};
         }
-        for (std::size_t step = 1; step < kFireLights; ++step, ++next_id) {
-            seat.front[step] = sprite;
+        for (std::size_t light = 1; light < kFireLights; ++light, ++next_id) {
+            seat.front[light] = sprite;
             for (std::size_t g = 0; g < render::kGroups; ++g) {
                 const House& house = houses[g];
                 const auto [fx, fy] = house.project(root);
-                const float reach = (hole.small ? 0.5f : 1.0f) * house.scale;
+                const float reach = hole.largest * house.scale;
                 add_frame(
-                    seat.front[step], view, g, painted[g].rgba[step], next_id, [&](std::size_t i) {
+                    seat.front[light], view, g, painted[g].rgba[light], next_id,
+                    [&](std::size_t i) {
                         const float s = house.at[i].x + house.at[i].y;
                         const float dx = static_cast<float>(static_cast<int>(i) % house.pic.width +
                                                             house.pic.left) -

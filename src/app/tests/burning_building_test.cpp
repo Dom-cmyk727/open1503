@@ -85,14 +85,32 @@ void covered(const app::BuildingView& view, std::size_t group, const render::Uni
 } // namespace
 
 TEST_CASE("burn_building: burns holes into the roof of a building's own picture") {
-    const app::BuildingView view = toy_house();
+    app::BuildingView view = toy_house();
+    for (std::size_t g = 0; g < render::kGroups; ++g) { // bright spots on the house
+        for (std::size_t i = 0; i < view.pictures[g].nearer.size(); i += 5) {
+            view.pictures[g].rgba[i * 4 + 1] = 190;
+            view.pictures[g].rgba[i * 4 + 2] = 250;
+        }
+    }
+    app::BurntBuilding before = app::burn_building(view, 7u, 0, 500u);
+    for (std::size_t g = 0; g < render::kGroups; ++g) { // it starts from the house as it is
+        CHECK_FALSE(before.skin[1].frames[g]);
+    }
     std::size_t burnt_before = 0;
-    for (int stage = 0; stage < app::kBurnStages; ++stage) {
-        CAPTURE(stage);
-        const app::BurntBuilding burnt = app::burn_building(view, 7u, stage, 500u);
+    for (const int step : {1, 2, 5, 11, 17, 24, 30, 31, app::kBurnSteps}) {
+        CAPTURE(step);
+        const app::BurntBuilding burnt = app::burn_building(view, 7u, step, 500u);
+        REQUIRE(burnt.seats.size() == before.seats.size());
         REQUIRE_FALSE(burnt.seats.empty());
-        CHECK(std::is_sorted(burnt.seats.begin(), burnt.seats.end(),
-                             [](const auto& a, const auto& b) { return a.x + a.y < b.x + b.y; }));
+        for (std::size_t i = 0; i < burnt.seats.size(); ++i) { // the same fires, only larger
+            const app::FireSeat &now = burnt.seats[i], &was = before.seats[i];
+            CHECK(now.x == was.x);
+            CHECK(now.y == was.y);
+            CHECK(now.z == view.z);
+            CHECK(now.foot == was.foot);
+            CHECK(now.size >= was.size);
+        }
+        before = burnt;
 
         std::set<std::uint32_t> numbers;
         const auto check_number = [&](const render::UnitSprite& sprite) {
@@ -123,7 +141,19 @@ TEST_CASE("burn_building: burns holes into the roof of a building's own picture"
                         CHECK(now[0] <= pic.rgba[i * 4]);
                     }
                 });
-                CHECK((glowing > 0) == (light > 0));
+                if (step >= app::kBurnSteps - 1) { // it stands in for the building that falls
+                    CHECK(changed ==
+                          static_cast<std::size_t>(std::count_if(
+                              pic.nearer.begin(), pic.nearer.end(), [&](const float& d) {
+                                  return pic.rgba[static_cast<std::size_t>(&d - pic.nearer.data()) *
+                                                      4 +
+                                                  3] != 0;
+                              })));
+                    continue;
+                }
+                if (light == 0 || step >= 5) {
+                    CHECK((glowing > 0) == (light > 0));
+                }
                 if (light == 0 && g == 0) {
                     CHECK(changed >= burnt_before); // the fire of one building only grows
                     burnt_before = changed;
@@ -132,7 +162,7 @@ TEST_CASE("burn_building: burns holes into the roof of a building's own picture"
             check_number(skin);
         }
         for (const app::FireSeat& seat : burnt.seats) {
-            for (std::size_t g = 0; g < render::kGroups; ++g) {
+            for (std::size_t g = 0; seat.size > 0.0f && g < render::kGroups; ++g) {
                 // The flames stand on a burnt pixel of the building.
                 render::UnitSprite at;
                 at.x = seat.x;
@@ -166,10 +196,10 @@ TEST_CASE("burn_building: without a picture the flames stand in the middle of th
     app::BuildingView view;
     view.x = 4.0f;
     view.y = 6.0f;
-    const app::BurntBuilding burnt = app::burn_building(view, 7u, 3, 0u);
+    const app::BurntBuilding burnt = app::burn_building(view, 7u, app::kBurnSteps, 0u);
     CHECK(burnt.skin[1].frames.empty());
     REQUIRE(burnt.seats.size() == 1u);
     CHECK(burnt.seats[0].x == 4.0f);
     CHECK(burnt.seats[0].y == 6.0f);
-    CHECK_FALSE(burnt.seats[0].small);
+    CHECK(burnt.seats[0].size == 1.0f);
 }

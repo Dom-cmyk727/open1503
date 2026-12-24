@@ -219,6 +219,9 @@ struct UnitSprite {
     /// Lies on the picture of a building: drawn before the other units, and hidden per pixel by the
     /// depths of its own images, as the building itself is.
     bool on_building = false;
+    /// For live units, on the GPU: how opaque the pictures are, and how many times their size they
+    /// are drawn (at most 1; their anchors then count in drawn pixels).
+    float opacity = 1.0F, scale = 1.0F;
 
     /// Scene screen point of the frame anchor at `group`.
     [[nodiscard]] std::pair<int, int> anchor(std::size_t group, Lift lift) const;
