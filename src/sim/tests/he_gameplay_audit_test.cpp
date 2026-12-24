@@ -878,7 +878,7 @@ TEST_CASE("he_audit: AI recruits balanced combined-arms garrison with Fortress +
     CHECK(w.check_invariants().empty());
 }
 
-TEST_CASE("he_audit: procedural Huge 352x352 islands have wide flatland, rivers, ores, and determinism") {
+TEST_CASE("he_audit: authentic Huge 384/448 super-continents have massive flatland, real rivers, ores, and determinism") {
     const auto gdir = anno::test::game_dir();
     if (!gdir) {
         MESSAGE("skipping: ANNO1503_GAME_DIR not set");
@@ -888,7 +888,7 @@ TEST_CASE("he_audit: procedural Huge 352x352 islands have wide flatland, rivers,
     ep.seed = 20261224u;
     ep.player_count = 4u;
     ep.human_count = 1u;
-    ep.map_size = GenMapSize::Large;
+    ep.map_size = GenMapSize::Huge;
     ep.island_size = GenIslandSize::Huge;
     ep.island_density = GenIslandDensity::Normal;
     ep.enhanced_rules = true;
@@ -900,22 +900,28 @@ TEST_CASE("he_audit: procedural Huge 352x352 islands have wide flatland, rivers,
     CHECK(r1.value().world.state_hash() == r2.value().world.state_hash());
     CHECK(!r1.value().island_inline_bytes.empty());
 
-    std::size_t giant_352 = 0u;
+    std::size_t giant_448 = 0u;
+    std::size_t giant_384_plus = 0u;
     std::size_t islands_with_rivers = 0u;
     std::size_t starter_ores = 0u;
     for (const auto& io : r1.value().world.islands()) {
         if (!io || !io->terrain) continue;
-        if (io->tiles.width() >= 352u && io->tiles.height() >= 352u) {
-            ++giant_352;
-            std::size_t dry = 0u, flat48 = 0u;
+        if (io->tiles.width() >= 448u && io->tiles.height() >= 448u) {
+            ++giant_448;
+        }
+        if (io->tiles.width() >= 384u && io->tiles.height() >= 384u) {
+            ++giant_384_plus;
+            std::size_t dry = 0u, flat48 = 0u, mountains = 0u;
             for (const std::uint8_t hv : io->terrain->height) {
                 if (hv >= 32u) {
                     ++dry;
                     if (hv == 48u) ++flat48;
+                    if (hv >= 64u) ++mountains;
                 }
             }
-            CHECK(dry >= 40000u);
+            CHECK(dry >= 50000u);
             CHECK(flat48 * 100u >= dry * 60u); // >=60% of dry landmass is wide flat h=48 lowland
+            CHECK(mountains >= 500u);          // real 3D terraced cliffs & mountains preserved!
         }
         bool has_river = false;
         const std::size_t nt =
@@ -932,9 +938,10 @@ TEST_CASE("he_audit: procedural Huge 352x352 islands have wide flatland, rivers,
             starter_ores += io->ore_objects.size();
         }
     }
-    CHECK(giant_352 >= 2u);
+    CHECK(giant_448 >= 3u);
+    CHECK(giant_384_plus >= 5u);
     CHECK(islands_with_rivers >= 2u);
-    CHECK(starter_ores >= 6u);
+    CHECK(starter_ores >= 8u);
     CHECK(r1.value().world.check_invariants().empty());
 }
 

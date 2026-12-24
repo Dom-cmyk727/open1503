@@ -142,6 +142,7 @@ void draw_world_preview_panel(UiCanvas& c, Rect panel, const sim::EndlessGenPara
         std::uint32_t seed = 0;
         std::uint32_t players = 0;
         std::uint8_t map_sz = 0, isl_sz = 0, isl_den = 0, res = 0, start = 0, pir = 0;
+        bool enhanced = true;
         bool operator==(const CacheKey&) const = default;
     };
     const CacheKey key{ep.seed,
@@ -151,7 +152,8 @@ void draw_world_preview_panel(UiCanvas& c, Rect panel, const sim::EndlessGenPara
                        static_cast<std::uint8_t>(ep.island_density),
                        static_cast<std::uint8_t>(ep.resources),
                        static_cast<std::uint8_t>(ep.start_mode),
-                       static_cast<std::uint8_t>(ep.pirates)};
+                       static_cast<std::uint8_t>(ep.pirates),
+                       ep.enhanced_rules};
     static CacheKey cached_key{};
     static bool has_cache = false;
     static sim::GeneratedEndlessSpec cached_spec;
@@ -196,10 +198,14 @@ void draw_world_preview_panel(UiCanvas& c, Rect panel, const sim::EndlessGenPara
             const int iw = std::max(4, static_cast<int>(lk.w * inv * (map_r.w - 8)));
             const int ih = std::max(4, static_cast<int>(lk.h * inv * (map_r.h - 8)));
             const Color ic = kClimateCol[lk.climate < 7 ? lk.climate : 2];
-            // Soft coastal shallow ring + rounded island body
-            c.fill_rect(Rect{ix - 1, iy - 1, iw + 2, ih + 2}, Color{44, 114, 146, 180});
-            c.fill_rect(Rect{ix, iy, iw, ih}, ic);
-            c.stroke_rect(Rect{ix, iy, iw, ih}, Color{36, 62, 34, 210}, 1);
+            // Keep shallow-water halo + inset landmass strictly inside each island's bounding box
+            // so adjacent islands never visually touch or overlap in the world preview.
+            const int pad_in = (iw >= 8 && ih >= 8) ? std::max(1, std::min(iw, ih) / 10) : 0;
+            c.fill_rect(Rect{ix, iy, iw, ih}, Color{44, 114, 146, 150});
+            const Rect land_r{ix + pad_in, iy + pad_in, std::max(2, iw - pad_in * 2),
+                              std::max(2, ih - pad_in * 2)};
+            c.fill_rect(land_r, ic);
+            c.stroke_rect(land_r, Color{36, 62, 34, 210}, 1);
         }
         // Start ship markers
         for (std::size_t si = 0; si < cached_spec.ship_starts.size(); ++si) {
@@ -5193,7 +5199,7 @@ void render_ingame_hud(UiCanvas& c, UiState& st, const GameHudView& game, const 
     }
 
     if (mp.active) {
-        const Rect mp_pill{st.use_he_hud ? 12 : (bar.right() + 8), 8, 170, 28};
+        const Rect mp_pill{st.use_he_hud ? 12 : (bar.right() + 8), 8, 162, 28};
         c.draw_timber_bar(mp_pill);
         const char* status = "OK";
         Color scol = theme::kAccentGreen;
@@ -5231,8 +5237,11 @@ void render_ingame_hud(UiCanvas& c, UiState& st, const GameHudView& game, const 
     // Bottom-left MP Chat feed & input bar (multiplayer only — never shown in singleplayer)
     if (mp.active) {
         const int chat_w = 420;
+        // In 1:1 HE HUD mode the selection panel sits on the right column, so keep chat anchored
+        // cleanly at bottom-left without jumping vertically when selecting ships or buildings.
         const int chat_y =
-            c.height() - ((game.selected_ship || game.selected_building) ? 450 : 190);
+            c.height() -
+            ((!st.use_he_hud && (game.selected_ship || game.selected_building)) ? 450 : 190);
         const std::size_t show_n = std::min<std::size_t>(5, mp.chat_log.size());
         if (show_n > 0) {
             const Rect feed{16, chat_y, chat_w, static_cast<int>(show_n) * 18 + 12};
@@ -5249,7 +5258,7 @@ void render_ingame_hud(UiCanvas& c, UiState& st, const GameHudView& game, const 
                             break;
                         }
                     }
-                    mc = theme::kPlayerColors[cidx];
+                    mc = chat_text_color(static_cast<std::uint8_t>(cidx));
                 }
                 c.draw_text(feed.x + 8, ly, m.sender_name + ": " + m.text, mc, 1, true);
                 ly += 18;

@@ -56,12 +56,15 @@ std::uint8_t climate_for_y(std::uint32_t y_center, std::uint32_t edge, SplitMix&
 }
 
 std::uint32_t clamp_valid_size_for_climate(std::uint8_t climate, std::uint32_t want,
-                                           bool procedural) {
-    if (procedural) {
+                                           bool enhanced) {
+    if (enhanced) {
         if (climate == 0) {
             return std::min<std::uint32_t>(want, 128u); // Polar stays compact ice islands
         }
-        return want; // Procedural generator synthesizes any size (including 352x352 & Prairie 256/352)
+        if (climate == 1 && want < 80u) {
+            return 80u; // Tundra has no 64 templates
+        }
+        return want; // Authentic compositor supports 384/448 super-continents & Prairie 256+
     }
     if (climate == 0 || climate == 3) {
         return want >= 256 ? 128 : want; // Polar & Prairie have no 256 templates
@@ -114,7 +117,7 @@ std::uint32_t scaled_world_edge(std::uint32_t player_count, GenMapSize map_size)
         base_4p = 1280;
         break;
     case GenMapSize::Huge:
-        base_4p = 1536;
+        base_4p = 1792;
         break;
     }
     const std::uint64_t scale_n = std::max<std::uint64_t>(n, 4);
@@ -181,25 +184,31 @@ generate_endless_world(const EndlessGenParams& params, const TypeRegistry& types
     const std::uint32_t max_links = params.player_count > 8u ? 96u : 72u;
     target_links = std::clamp<std::uint32_t>(target_links, 14, max_links);
 
-    const bool procedural = params.enhanced_rules;
+    const bool enhanced = params.enhanced_rules;
     std::vector<std::uint32_t> sizes;
     sizes.reserve(target_links);
-    std::uint32_t n352 = 0, n256 = 0, n128 = 0, n80 = 0;
+    std::uint32_t n448 = 0, n384 = 0, n256 = 0, n128 = 0, n80 = 0;
     if (params.island_size == GenIslandSize::Huge) {
-        // Enhanced Mode Huge islands include flagship 352x352 (~1.9x area / ~3x buildable space
-        // of vanilla 256x256) continents plus 256x256 secondary islands and zero 64x64 scraps.
+        // Enhanced Mode Huge islands feature massive 448x448 (~3.06x area of vanilla 256x256)
+        // and 384x384 (~2.25x area) authentic super-continents plus 256x256 islands and zero 64x64
+        // scraps.
         const std::uint32_t total_big = std::max<std::uint32_t>(
             std::max<std::uint32_t>(8u, params.player_count + 3u), (target_links * 58u) / 100u);
-        if (procedural) {
-            if (edge >= 1280u) {
-                n352 = std::min<std::uint32_t>(
+        if (enhanced) {
+            if (edge >= 1536u) {
+                n448 = std::min<std::uint32_t>(
                     total_big, std::max<std::uint32_t>(params.player_count, total_big / 2u));
+                const std::uint32_t rem = total_big - n448;
+                n384 = std::min<std::uint32_t>(rem, std::max<std::uint32_t>(2u, rem / 2u));
+            } else if (edge >= 1280u) {
+                n448 = std::min<std::uint32_t>(2u, total_big);
+                n384 = std::min<std::uint32_t>(3u, total_big - n448);
             } else {
-                // On 1024x1024 Medium maps, mix 2 flagship 352x352 continents with plenty of
+                // On 1024x1024 Medium maps, place 1 flagship 384x384 continent with plenty of
                 // 256x256 islands so total >=256 count strictly exceeds Large maps.
-                n352 = std::min<std::uint32_t>(2u, total_big);
+                n384 = std::min<std::uint32_t>(1u, total_big);
             }
-            n256 = total_big - n352;
+            n256 = total_big - n448 - n384;
         } else {
             n256 = total_big;
         }
@@ -219,8 +228,11 @@ generate_endless_world(const EndlessGenParams& params, const TypeRegistry& types
         n128 = (target_links * 22u) / 100u;
         n80 = (target_links * 48u) / 100u;
     }
-    for (std::uint32_t i = 0; i < n352 && sizes.size() < target_links; ++i) {
-        sizes.push_back(352);
+    for (std::uint32_t i = 0; i < n448 && sizes.size() < target_links; ++i) {
+        sizes.push_back(448);
+    }
+    for (std::uint32_t i = 0; i < n384 && sizes.size() < target_links; ++i) {
+        sizes.push_back(384);
     }
     for (std::uint32_t i = 0; i < n256 && sizes.size() < target_links; ++i) {
         sizes.push_back(256);
@@ -236,54 +248,70 @@ generate_endless_world(const EndlessGenParams& params, const TypeRegistry& types
     }
 
     // 2. Place non-overlapping 8-tile aligned islands with open sea channels between them.
-    const std::uint32_t kSeaMargin = params.island_size == GenIslandSize::Huge ? 12u : 24u;
-    const std::uint32_t kEdgeMargin = params.island_size == GenIslandSize::Huge ? 16u : 24u;
+    const std::uint32_t kSeaMargin =
+        (params.island_size == GenIslandSize::Huge && edge < 1280u) ? 12u : 24u;
+    const std::uint32_t kEdgeMargin =
+        (params.island_size == GenIslandSize::Huge && edge < 1280u) ? 16u : 24u;
     std::vector<IslandRect> placed;
     placed.reserve(target_links);
 
     auto try_place = [&](std::uint32_t want_sz, std::optional<std::uint8_t> forced_climate,
                          std::uint32_t y_min_frac, std::uint32_t y_max_frac) -> bool {
-        for (int attempt = 0; attempt < 240; ++attempt) {
-            const std::uint32_t y_lo =
-                std::max<std::uint32_t>(kEdgeMargin, (edge * y_min_frac) / 1000u);
-            const std::uint32_t y_hi =
-                std::min<std::uint32_t>(edge - kEdgeMargin - want_sz, (edge * y_max_frac) / 1000u);
-            if (y_hi <= y_lo || edge <= 2 * kEdgeMargin + want_sz) {
-                continue;
-            }
-            const std::uint32_t x_span = (edge - 2 * kEdgeMargin - want_sz) / 8u;
-            const std::uint32_t y_span = (y_hi - y_lo) / 8u;
-            if (x_span == 0 || y_span == 0) {
-                continue;
-            }
-            const std::uint32_t x = kEdgeMargin + rng.range(x_span + 1) * 8u;
-            const std::uint32_t y = ((y_lo / 8u) + rng.range(y_span + 1)) * 8u;
+        const std::uint32_t y_lo =
+            std::max<std::uint32_t>(kEdgeMargin, (edge * y_min_frac) / 1000u);
+        if (edge <= 2 * kEdgeMargin + want_sz) {
+            return false;
+        }
+        const std::uint32_t y_hi =
+            std::min<std::uint32_t>(edge - kEdgeMargin - want_sz, (edge * y_max_frac) / 1000u);
+        if (y_hi < y_lo) {
+            return false;
+        }
+        const std::uint32_t x_span = (edge - 2 * kEdgeMargin - want_sz) / 8u;
+        const std::uint32_t y_span = (y_hi - y_lo) / 8u;
+        auto try_at = [&](std::uint32_t x, std::uint32_t y) -> bool {
             const std::uint8_t climate =
                 forced_climate ? *forced_climate : climate_for_y(y + want_sz / 2, edge, rng);
-            const std::uint32_t sz = clamp_valid_size_for_climate(climate, want_sz, procedural);
+            const std::uint32_t sz = clamp_valid_size_for_climate(climate, want_sz, enhanced);
             if (x + sz + kEdgeMargin > edge || y + sz + kEdgeMargin > edge) {
-                continue;
+                return false;
             }
             IslandRect cand{x, y, sz, sz, climate};
-            bool ok = true;
             for (const auto& other : placed) {
                 if (overlaps_with_margin(cand, other, kSeaMargin)) {
-                    ok = false;
-                    break;
+                    return false;
                 }
             }
-            if (ok) {
-                placed.push_back(cand);
+            placed.push_back(cand);
+            return true;
+        };
+        for (int attempt = 0; attempt < 240; ++attempt) {
+            const std::uint32_t x = kEdgeMargin + rng.range(x_span + 1) * 8u;
+            const std::uint32_t y = ((y_lo / 8u) + rng.range(y_span + 1)) * 8u;
+            if (try_at(x, y)) {
                 return true;
+            }
+        }
+        // Deterministic coarse-grid fallback so large 256/384/448 continents and reserved climate
+        // zones never fail to place while open ocean slots remain.
+        const std::uint32_t x_steps = (x_span / 2u) + 1u;
+        const std::uint32_t y_steps = (y_span / 2u) + 1u;
+        const std::uint32_t x0 = rng.range(x_steps);
+        const std::uint32_t y0 = rng.range(y_steps);
+        for (std::uint32_t yi = 0; yi < y_steps; ++yi) {
+            const std::uint32_t y = ((y_lo / 8u) + ((y0 + yi) % y_steps) * 2u) * 8u;
+            if (y > y_hi) continue;
+            for (std::uint32_t xi = 0; xi < x_steps; ++xi) {
+                const std::uint32_t x = kEdgeMargin + (((x0 + xi) % x_steps) * 2u) * 8u;
+                if (try_at(x, y)) {
+                    return true;
+                }
             }
         }
         return false;
     };
 
     // Place guaranteed habitable Nord/Prairie starter islands first.
-    // On Large & Huge island sizes, allow 256x256 Nord starter islands; when a starter needs
-    // 128/80 (e.g. Medium/Small or Prairie), consume a matching slot from `sizes` rather than
-    // demoting the front 256 slots so Large/Medium never lose their 256x256 islands.
     const bool huge_islands = params.island_size == GenIslandSize::Huge;
     const bool large_islands = params.island_size == GenIslandSize::Large;
     auto take_size_slot = [&](std::uint32_t want) -> std::uint32_t {
@@ -305,37 +333,68 @@ generate_endless_world(const EndlessGenParams& params, const TypeRegistry& types
     for (std::uint32_t p = 0; p < params.player_count && !sizes.empty(); ++p) {
         // Give EVERY competing player (human and AI alike) a spacious temperate starter island
         // with no odd-seat demotion to small islets!
-        const bool huge_starter = huge_islands && procedural && (edge >= 1280u || p < 2u);
         const bool big_starter = huge_islands || large_islands;
         const std::uint8_t starter_climate =
-            (big_starter && !procedural) ? std::uint8_t{2}
-                                         : static_cast<std::uint8_t>((p % 2u == 0u) ? 2 : 3);
-        const std::uint32_t want_sz = huge_starter ? 352u : (big_starter ? 256u : 128u);
+            (big_starter && !enhanced) ? std::uint8_t{2}
+                                       : static_cast<std::uint8_t>((p % 2u == 0u) ? 2 : 3);
+        std::uint32_t want_sz = big_starter ? 256u : 128u;
+        if (huge_islands && enhanced) {
+            if (edge >= 1536u || (edge >= 1280u && p < 2u)) {
+                want_sz = 448u;
+            } else if (edge >= 1280u || p == 0u) {
+                want_sz = 384u;
+            }
+        }
         const std::uint32_t sz = take_size_slot(want_sz);
         if (!try_place(sz, starter_climate, 220, 700) &&
-            !(sz >= 352u && try_place(256u, starter_climate, 220, 700)) &&
+            !(sz >= 448u && try_place(384u, starter_climate, 220, 700)) &&
+            !(sz >= 384u && try_place(256u, starter_climate, 220, 700)) &&
             !(sz >= 256u && try_place(128u, starter_climate, 220, 700)) &&
             !try_place(128u, starter_climate, 120, 860)) {
             (void)try_place(80u, starter_climate, 60, 920);
         }
     }
-    // Reserve dedicated Polar (north) and Steppe (south) slots so huge mid-band islands never
-    // crowd out northern/southern climate zones.
-    if (sizes.size() >= 2u) {
+    // Reserve dedicated Jungle (4), Steppe (5), Polar (0), and Tundra (1) slots so every Endless
+    // archipelago guarantees all 6 Anno 1503 climates (Whale Oil, Fur, Tobacco/Spices, Gems) even
+    // when Huge mid-band continents dominate the map. Pack large southern islands before compact
+    // northern islands so 256/384 continents are never fragmented by small islets.
+    if (sizes.size() >= 4u) {
+        const std::uint32_t jungle_want =
+            (huge_islands && enhanced && edge >= 1536u) ? 384u : (huge_islands ? 256u : 128u);
+        const std::uint32_t jungle_sz = take_size_slot(jungle_want);
+        if (!try_place(jungle_sz, std::uint8_t{4}, 580, 940) &&
+            !(jungle_sz >= 384u && try_place(256u, std::uint8_t{4}, 580, 940)) &&
+            !(jungle_sz >= 256u && try_place(128u, std::uint8_t{4}, 580, 940))) {
+            (void)try_place(80u, std::uint8_t{4}, 560, 960);
+        }
+        const std::uint32_t steppe_want =
+            (huge_islands && enhanced && edge >= 1536u)
+                ? 384u
+                : (huge_islands ? 256u : (large_islands ? 128u : 80u));
+        const std::uint32_t steppe_sz = take_size_slot(steppe_want);
+        if (!try_place(steppe_sz, std::uint8_t{5}, 640, 984) &&
+            !(steppe_sz >= 384u && try_place(256u, std::uint8_t{5}, 640, 984)) &&
+            !(steppe_sz >= 256u && try_place(128u, std::uint8_t{5}, 720, 984))) {
+            (void)try_place(80u, std::uint8_t{5}, 760, 984);
+        }
         const std::uint32_t polar_sz = take_size_slot(128u);
         if (!try_place(polar_sz, std::uint8_t{0}, 16, 180)) {
-            (void)try_place(80u, std::uint8_t{0}, 16, 200);
+            (void)try_place(80u, std::uint8_t{0}, 16, 220);
         }
-        const std::uint32_t steppe_want = huge_islands ? 256u : (large_islands ? 128u : 80u);
-        const std::uint32_t steppe_sz = take_size_slot(steppe_want);
-        if (!try_place(steppe_sz, std::uint8_t{5}, 720, 984) &&
-            !(steppe_sz >= 256u && try_place(128u, std::uint8_t{5}, 760, 984))) {
-            (void)try_place(80u, std::uint8_t{5}, 780, 984);
+        const std::uint32_t tundra_want =
+            (huge_islands && edge >= 1536u) ? 256u : 128u;
+        const std::uint32_t tundra_sz = take_size_slot(tundra_want);
+        if (!try_place(tundra_sz, std::uint8_t{1}, 40, 320) &&
+            !(tundra_sz >= 256u && try_place(128u, std::uint8_t{1}, 40, 320))) {
+            (void)try_place(80u, std::uint8_t{1}, 20, 360);
         }
     }
     for (const std::uint32_t sz : sizes) {
         if (!try_place(sz, std::nullopt, 20, 980)) {
-            if (sz >= 352u && try_place(256u, std::nullopt, 20, 980)) {
+            if (sz >= 448u && try_place(384u, std::nullopt, 20, 980)) {
+                continue;
+            }
+            if (sz >= 384u && try_place(256u, std::nullopt, 20, 980)) {
                 continue;
             }
             if (sz >= 256u && try_place(128u, std::nullopt, 20, 980)) {

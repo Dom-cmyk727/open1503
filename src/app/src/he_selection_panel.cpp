@@ -760,11 +760,8 @@ void draw_ship_panel(assets::Rgba& canvas, int dx, UiTexCache& cache, const ui::
                 806 + dx, info_y, true, 206, sh.nearby_kontor.has_value() ? kGreen : kMuted);
             if (lay.max_u > 0u) {
                 const char* unit_hint =
-                    sh.crew_units.empty()
-                        ? (de ? " [G] An Bord" : " [G] Board")
-                        : (sh.crew_units.size() >= lay.max_u
-                               ? (de ? " [G] An Land" : " [G] Land")
-                               : (de ? " [G] Bord/Land" : " [G] Board/Land"));
+                    sh.crew_units.empty() ? (de ? " [G] Bord" : " [G] Board")
+                                          : (de ? " [G] Land" : " [G] Land");
                 draw_ui_text_in_rect_rgba(
                     canvas, cache,
                     (de ? "Truppen: " : "Units: ") +

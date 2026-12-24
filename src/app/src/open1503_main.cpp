@@ -3351,6 +3351,186 @@ int run_screenshot_suite(const fs::path& game_dir, const fs::path& out_dir) {
         }
     }
 
+    // 24..31: Authentic Huge 384/448 Super-Continent & UI Regression Verification
+    {
+        anno::sim::EndlessGenParams ep_h;
+        ep_h.seed = 1679669627u;
+        ep_h.player_count = 4u;
+        ep_h.human_count = 1u;
+        ep_h.map_size = anno::sim::GenMapSize::Huge;
+        ep_h.island_size = anno::sim::GenIslandSize::Huge;
+        ep_h.island_density = anno::sim::GenIslandDensity::Normal;
+        ep_h.resources = anno::sim::GenResources::Plenty;
+        ep_h.enhanced_rules = true;
+
+        // 24: Singleplayer Setup World Preview for Huge World + Huge Islands
+        {
+            anno::ui::UiState st_h = ui_state;
+            st_h.screen = anno::ui::AppScreen::SingleplayerSetup;
+            st_h.overlay = anno::ui::InGameOverlay::None;
+            st_h.endless_params = ep_h;
+            auto gv = driver.build_game_hud_view(std::nullopt, 0, 144.0, true, true);
+            auto mv = driver.build_mp_hud_view();
+            (void)anno::ui::render_and_handle_ui(overlay, st_h, gv, mv, {}, 5000);
+            (void)anno::app::write_png(out_dir / "24_huge_world_preview.png", W, H, overlay.pixels);
+        }
+
+        // Start the Huge 1792x1792 world and render authentic composed 448x448 / 384x384 continents!
+        if (auto sh_ok = driver.start_endless(ep_h, /*with_scene=*/true); sh_ok.ok()) {
+            const auto sc_h = driver.scene();
+            const auto* wh = driver.world();
+            if (sc_h && wh != nullptr) {
+                auto render_world_shot = [&](const char* fname, double tx, double ty,
+                                             std::size_t grp, bool draw_mp_hud) {
+                    const auto [px, py] = tile_to_scene_px(tx, ty, grp);
+                    const anno::render::Rect vr{static_cast<int>(px) - static_cast<int>(W / 2),
+                                                static_cast<int>(py) - static_cast<int>(H / 2),
+                                                static_cast<int>(W), static_cast<int>(H)};
+                    auto fr_h = std::make_unique<anno::render::FrameRenderer>(4, false);
+                    fr_h->river_flow = anno::render::RiverFlowMode::Flow;
+                    anno::render::gpu::GpuLimits lim_h = lim;
+                    lim_h.uploads_per_frame = 256;
+                    auto gf_h = anno::render::gpu::GpuFrame::create(
+                        ctx, WGPUTextureFormat_RGBA8Unorm, lim_h);
+                    if (!gf_h) return;
+                    auto [tex_h, tv_h] = gf_h.value()->offscreen_target(W, H);
+                    (void)fr_h->update_chunks(*sc_h, vr, grp);
+                    anno::assets::Rgba ov_h;
+                    ov_h.width = W;
+                    ov_h.height = H;
+                    ov_h.pixels.assign(static_cast<std::size_t>(W) * H * 4u, 0u);
+                    if (draw_mp_hud) {
+                        std::optional<anno::sim::FigureId> s0;
+                        for (const auto& f : driver.figure_snapshots()) {
+                            if (f.is_ship && f.owner == driver.local_player()) {
+                                s0 = f.id;
+                                break;
+                            }
+                        }
+                        auto gv_m = driver.build_game_hud_view(
+                            s0, static_cast<std::uint8_t>(grp), 144.0, true, true, std::nullopt,
+                            std::nullopt, false, static_cast<float>(tx), static_cast<float>(ty),
+                            40.0f, 24.0f, 0);
+                        if (he_hud.ok) {
+                            if (const auto* he_img = he_hud.compose(
+                                    static_cast<int>(W), static_cast<int>(H), 1.0f, driver,
+                                    sc_h.get(), tx, ty, grp, 1.0,
+                                    anno::sim::TileXY{static_cast<int>(tx), static_cast<int>(ty)},
+                                    std::nullopt, 0, false, std::nullopt, std::nullopt, 5000,
+                                    &gv_m, true);
+                                he_img != nullptr && he_img->width == W && he_img->height == H) {
+                                ov_h.pixels = he_img->pixels;
+                            }
+                        }
+                        anno::ui::UiState st_m = ui_state;
+                        st_m.screen = anno::ui::AppScreen::InGame;
+                        st_m.overlay = anno::ui::InGameOverlay::None;
+                        anno::ui::MpHudView mv_m;
+                        mv_m.active = true;
+                        mv_m.is_host = true;
+                        mv_m.phase = anno::net::SessionPhase::Playing;
+                        anno::net::LobbySeat seat0{};
+                        seat0.seat_index = 0;
+                        seat0.colour = 0;
+                        seat0.name = "Altrion";
+                        anno::net::LobbySeat seat1{};
+                        seat1.seat_index = 1;
+                        seat1.colour = 1; // dark red player colour
+                        seat1.name = "KingOfAllTime";
+                        mv_m.seats = {seat0, seat1};
+                        mv_m.chat_log.push_back({100, 0, "Altrion", "Hallo! Huge islands look awesome."});
+                        mv_m.chat_log.push_back({200, 1, "KingOfAllTime", "Readable bright red chat!"});
+                        (void)anno::ui::render_and_handle_ui(ov_h, st_m, gv_m, mv_m, {}, 5000);
+                    }
+                    for (int f = 0; f < 16; ++f) {
+                        (void)gf_h.value()->render(*fr_h, sc_h, vr, grp,
+                                                   static_cast<std::uint64_t>(f * 50),
+                                                   anno::render::WaterStyle::Enhanced, tv_h.get(),
+                                                   nullptr, {}, {},
+                                                   draw_mp_hud ? &ov_h : nullptr);
+                    }
+                    const auto pix = gf_h.value()->read_back(tex_h.get(), W, H, 4);
+                    const auto err = anno::app::write_png(out_dir / fname, W, H, pix);
+                    std::fprintf(stderr, "screenshot %s (%zu bytes, err='%s')\n", fname, pix.size(),
+                                 err.c_str());
+                };
+
+                const anno::sim::Island* nord448 = nullptr;
+                const anno::sim::Island* prairie448 = nullptr;
+                const anno::sim::Island* steppe_big = nullptr;
+                const anno::sim::Island* jungle_big = nullptr;
+                for (const auto& io : wh->islands()) {
+                    if (!io || !io->terrain) continue;
+                    const std::uint32_t iw = io->tiles.width();
+                    std::size_t dry = 0, mtn = 0, riv = 0;
+                    for (std::uint8_t hv : io->terrain->height) {
+                        if (hv >= 32u) ++dry;
+                        if (hv >= 64u) ++mtn;
+                    }
+                    for (std::size_t ti = 0; ti < std::size_t{iw} * io->tiles.height(); ++ti) {
+                        const std::uint32_t oid = io->tiles.object(ti);
+                        if (oid >= 2701u && oid <= 2707u) ++riv;
+                    }
+                    std::fprintf(stderr,
+                                 "huge_world island#%u clim=%u %ux%u at (%d,%d) dry=%zu mtn=%zu "
+                                 "riv=%zu ores=%zu\n",
+                                 io->index.v, io->climate, iw, io->tiles.height(), io->tiles.x0(),
+                                 io->tiles.y0(), dry, mtn, riv, io->ore_objects.size());
+                    if (io->climate == 2u && iw >= 384u && (!nord448 || riv > 0u)) {
+                        nord448 = &*io;
+                    }
+                    if (io->climate == 3u && iw >= 384u && !prairie448) {
+                        prairie448 = &*io;
+                    }
+                    if (io->climate == 5u && (!steppe_big || iw > steppe_big->tiles.width())) {
+                        steppe_big = &*io;
+                    }
+                    if (io->climate == 4u && (!jungle_big || iw > jungle_big->tiles.width())) {
+                        jungle_big = &*io;
+                    }
+                }
+                if (nord448 != nullptr) {
+                    const double cx = nord448->tiles.x0() + nord448->tiles.width() * 0.5;
+                    const double cy = nord448->tiles.y0() + nord448->tiles.height() * 0.5;
+                    render_world_shot("25_huge_448_nord_overview.png", cx, cy, 2, false);
+                    render_world_shot("26_huge_448_nord_seam_closeup.png", cx, cy, 1, false);
+                    // Find a river tile (or coastline) on nord448 for close-up inspection
+                    double rtx = nord448->tiles.x0() + 80.0;
+                    double rty = nord448->tiles.y0() + 80.0;
+                    const std::uint32_t iw = nord448->tiles.width();
+                    for (std::size_t ti = 0; ti < std::size_t{iw} * nord448->tiles.height(); ++ti) {
+                        const std::uint32_t oid = nord448->tiles.object(ti);
+                        if (oid == 2703u || oid == 2704u || oid == 2706u || oid == 2707u) {
+                            rtx = nord448->tiles.x0() + static_cast<double>(ti % iw);
+                            rty = nord448->tiles.y0() + static_cast<double>(ti / iw);
+                            break;
+                        }
+                    }
+                    render_world_shot("27_huge_448_nord_river_coast.png", rtx, rty, 1, false);
+                    render_world_shot("31_mp_chat_and_ship_panel.png", rtx, rty, 1, true);
+                }
+                if (prairie448 != nullptr) {
+                    render_world_shot("28_huge_448_prairie_closeup.png",
+                                      prairie448->tiles.x0() + prairie448->tiles.width() * 0.5,
+                                      prairie448->tiles.y0() + prairie448->tiles.height() * 0.5, 2,
+                                      false);
+                }
+                if (steppe_big != nullptr) {
+                    render_world_shot("29_huge_384_steppe_closeup.png",
+                                      steppe_big->tiles.x0() + steppe_big->tiles.width() * 0.5,
+                                      steppe_big->tiles.y0() + steppe_big->tiles.height() * 0.5, 2,
+                                      false);
+                }
+                if (jungle_big != nullptr) {
+                    render_world_shot("30_huge_384_jungle_closeup.png",
+                                      jungle_big->tiles.x0() + jungle_big->tiles.width() * 0.5,
+                                      jungle_big->tiles.y0() + jungle_big->tiles.height() * 0.5, 2,
+                                      false);
+                }
+            }
+        }
+    }
+
     std::fprintf(stderr, "screenshot suite complete -> %s\n", out_dir.string().c_str());
     return 0;
 }
