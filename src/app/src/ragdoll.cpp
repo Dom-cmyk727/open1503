@@ -1420,7 +1420,7 @@ V3 Fall::place(const Pose& pose) const {
 }
 
 Ragdoll::Ragdoll(const Rig& rig, std::uint8_t dir16, Hit hit, V3 blow, std::uint32_t seed,
-                 std::shared_ptr<const Ground> on, double gain)
+                 std::shared_ptr<const Ground> on, double gain, double up)
     : Fall(std::move(on)) {
     const Blow& h = kBlows[static_cast<std::size_t>(hit)];
     const double a = dir16 * 0.39269908169872414, c = std::cos(a), s = std::sin(a);
@@ -1436,7 +1436,7 @@ Ragdoll::Ragdoll(const Rig& rig, std::uint8_t dir16, Hit hit, V3 blow, std::uint
     Dice dice(seed);
     const auto vary = [&dice] { return 1 + 0.12 * (2 * dice() - 1); };
     dir = unit({blow.x, blow.y, 0});
-    const double push = h.push * gain * vary(), lift = h.lift * vary();
+    const double push = h.push * gain * vary(), lift = h.lift * vary() + up;
     wound = (h.low + (h.high - h.low) * dice()) * Rig::kTall;
     double turn = h.turn * (dice() < 0.5 ? -1 : 1);
     turn *= 0.4 + 0.6 * dice();

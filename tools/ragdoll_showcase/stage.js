@@ -295,6 +295,6 @@ function battle(art, seed = 1, n = 7) {
     return new World(art, men, seed, 4);
 }
 
-const api = { World, Stage, UNITS, COLOURS, STEP, IDLE, WALK, ATTACK, facing, duel, volley, battle };
+const api = { World, Stage, UNITS, COLOURS, STEP, IDLE, WALK, ATTACK, facing, duel, volley, battle, circle, ballMs, TRAIL, FLASH, SMOKE };
 if (typeof module !== 'undefined' && module.exports) module.exports = api; else root.RagdollStage = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this);

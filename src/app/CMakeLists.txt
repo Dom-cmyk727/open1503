@@ -21,6 +21,7 @@ add_library(anno_app_core
   src/frame_projection.cpp
   src/gore.cpp
   src/he_selection_panel.cpp
+  src/hot_air.cpp
   src/hud_tabs.cpp
   src/info_preview.cpp
   src/legal_workload.cpp
@@ -43,8 +44,11 @@ add_library(anno_app_core
   src/png.cpp
   src/publication_hold.cpp
   src/scene_picture.cpp
+  src/sea_fight.cpp
+  src/ship_battle.cpp
   src/ship_layer.cpp
   src/ship_motion.cpp
+  src/shipwreck.cpp
   src/statistics_telemetry.cpp
   src/status_icons.cpp
   src/still.cpp
@@ -111,7 +115,7 @@ if(ANNO_BUILD_TESTS)
     tests/play_load_test.cpp tests/input_test.cpp tests/scene_probe_test.cpp
     tests/scene_picture_test.cpp tests/scene_backing_test.cpp
     tests/scene_picture_recovery_test.cpp tests/scene_picture_ownership_test.cpp
-    tests/scene_picture_publish_test.cpp
+    tests/scene_picture_publish_test.cpp tests/sea_fight_test.cpp tests/ship_battle_test.cpp
     tests/play_follow_test.cpp
     tests/credit_test.cpp tests/picture_check_test.cpp tests/legal_workload_test.cpp
     tests/picture_trace_test.cpp tests/window_trace_test.cpp tests/command_outcome_test.cpp

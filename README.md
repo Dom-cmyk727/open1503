@@ -17,6 +17,7 @@ An open-source, clean-room **C++20** engine reimplementation for **Anno 1503**, 
   - WebGPU (`wgpu-native`) 2D/isometric renderer with smooth continuous cursor-anchored zoom and 90° camera rotation.
   - Real-time GPU shallow-water coastal waves, shoreline surf & foam, flowing rivers, and ship wakes (toggleable live with `F3` or via **In-Game Menu -> Water / Gfx**).
   - Killed soldiers fall as ragdolls carved out of the game's own pictures, thrown harder by an arrow than by a sword and hardest by a cannon; blood & gore is a separate option, off by default (**In-Game Menu -> Water / Gfx**).
+  - Cannonballs smash holes, splinters and cannons out of ships; a beaten ship blows up, breaks in two and sinks slowly while its masts and crew go overboard.
 - **Lockstep UDP Multiplayer** (`src/net/`, `src/app/`):
   - Up to **8–12 seats** (Human / AI / Open), LAN auto-discovery (`UDP 15031`), Direct IP:Port (`UDP 15030`), 100 ms deterministic lockstep turns, continuous state-hash desync detection & automatic compressed snapshot resync, Join-In-Progress, AI takeover on disconnect, Host Migration, and in-game chat.
 - **Complete Playable UI & Audio** (`src/ui/`, `src/audio/`):

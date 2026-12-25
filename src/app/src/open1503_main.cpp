@@ -11316,6 +11316,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                     }
                 }
                 figures.view_box = box;
+                figures.view_group = zoom_levels.ancestor(zoom_group);
                 // Far-overview LOD: past Anno 1503's built zoom group 2 (effective tile width <
                 // 14.5 px, where deer are <3 px), hide ambient wildlife while keeping all ships,
                 // soldiers, scouts, carts, and villagers 100% visible. Also skip rendering land

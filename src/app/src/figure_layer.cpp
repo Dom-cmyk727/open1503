@@ -48,6 +48,7 @@ constexpr int kFireFootX = 84, kFireFootY = 392;  // the foot of the flames in a
 constexpr std::array<int, render::kGroups + 1> kFireTilesLegacy{84, 42, 20, 10};
 constexpr std::array<int, render::kGroups + 1> kFireTiles60{56, 28, 14, 7};
 constexpr std::uint32_t kShipCannonballFigKind = 1539u; // EffekteKanonenkugel
+constexpr std::uint32_t kSailorFigKind = 713u;          // goes overboard when a ship blows up
 constexpr std::uint32_t kShipMuzzleFigKind = 1580u;     // EffektSchiffskanone01
 constexpr std::uint32_t kHunterArrowFigKind = 1586u;    // JAEGER (108) bow arrow projectile
 constexpr std::uint32_t kFireFlameLargeFigKind = 1596u; // EffektFeuer01 (30 frames)
@@ -1437,6 +1438,32 @@ std::optional<FrameSides> FigureLayer::frame_sides(std::uint32_t kind, std::uint
     return out;
 }
 
+std::optional<ragdoll::ShipArt> FigureLayer::ship_sides(std::uint32_t kind, std::uint8_t colour,
+                                                        bool& never) {
+    ragdoll::ShipArt out;
+    for (std::size_t act = 0; act < out.size(); ++act) {
+        bool other_pose = false;
+        const AnimSet* anim = ensure_loaded(
+            kind, act == 0 ? FigureAction::Idle : FigureAction::Walk, colour, 0u, &other_pose, &never);
+        if (never || anim == nullptr || other_pose) {
+            return std::nullopt;
+        }
+        never = anim->facings != 16u;
+        if (never) {
+            return std::nullopt;
+        }
+        for (std::size_t side = 0; side < 16u; ++side) {
+            const auto& frames = anim->frames[side * anim->frames_per_facing].frames;
+            for (std::size_t g = 0; g < std::min(frames.size(), render::kGroups); ++g) {
+                if (const auto& f = frames[g]) {
+                    out[act][g][side] = {f->image, f->frame.anchor_x, f->frame.anchor_y};
+                }
+            }
+        }
+    }
+    return out;
+}
+
 const render::UnitSprite& FigureLayer::min_proxy_sprite(bool is_ship, std::uint8_t colour) {
     const std::size_t col_idx = static_cast<std::size_t>(colour) % kExtPlayerPalette.size();
     const std::size_t slot = (is_ship ? 12u : 0u) + col_idx;
@@ -1752,6 +1779,7 @@ void FigureLayer::clear_ambient_cache() {
     ship_wakes_.clear();
     combat_vfx_.clear();
     fallen_.clear();
+    sea_fight_.clear();
     burning_.clear();
 }
 
@@ -1766,10 +1794,14 @@ void FigureLayer::push_combat_vfx(std::span<const sim::CombatVfxEvent> events,
             fallen_.report(ev, t0);
             continue;
         }
+        const bool at_sea = sea_fight_.report(ev);
+        if (at_sea && ev.kind != sim::CombatVfxKind::TowerCannon) {
+            continue;
+        }
         if (combat_vfx_.size() >= 64u) {
             combat_vfx_.erase(combat_vfx_.begin());
         }
-        combat_vfx_.push_back(ActiveCombatVfx{ev, t0});
+        combat_vfx_.push_back(ActiveCombatVfx{ev, t0, at_sea});
     }
 }
 
@@ -2582,7 +2614,9 @@ void FigureLayer::append_combat_vfx(std::vector<render::UnitSprite>& out, std::u
                                     const render::Scene* scene, const sim::World* world,
                                     std::uint8_t cam_rot) {
     const bool has_fires = world != nullptr && !world->extension_rules().fires.fires.empty();
-    if (combat_vfx_.empty() && !has_fires) {
+    const std::vector<SeaFight::Ball> balls =
+        sea_fight_.balls({scene, world, cam_rot, ambient_ms, view_box, !async_only_, view_group});
+    if (combat_vfx_.empty() && !has_fires && balls.empty()) {
         return;
     }
     ensure_combat_vfx_sprites();
@@ -2593,7 +2627,7 @@ void FigureLayer::append_combat_vfx(std::vector<render::UnitSprite>& out, std::u
                            return ambient_ms > v.start_ms + kMaxLifeMs;
                        }),
         combat_vfx_.end());
-    if (combat_vfx_.empty() && !has_fires) {
+    if (combat_vfx_.empty() && !has_fires && balls.empty()) {
         return;
     }
     const int ww = world != nullptr ? static_cast<int>(world->settings().world_width) : 0;
@@ -2644,6 +2678,13 @@ void FigureLayer::append_combat_vfx(std::vector<render::UnitSprite>& out, std::u
         has_fires ? ensure_loaded(kFireWaterSplashFigKind, FigureAction::Idle, 0u, 0u) : nullptr;
     constexpr double kPi = 3.14159265358979323846;
 
+    for (const SeaFight::Ball& b : balls) {
+        emit_lifted(vfx_balls_[1], b.before.x, b.before.y, b.before.up, false);
+        const bool drawn = auth_ball != nullptr && !auth_ball->frames.empty();
+        emit_lifted(drawn ? auth_ball->frames[(b.ms / 60u) % auth_ball->frames.size()]
+                          : vfx_balls_[0],
+                    b.now.x, b.now.y, b.now.up, false);
+    }
     for (const ActiveCombatVfx& entry : combat_vfx_) {
         const std::uint64_t elapsed =
             (ambient_ms >= entry.start_ms) ? (ambient_ms - entry.start_ms) : 0u;
@@ -2828,7 +2869,7 @@ void FigureLayer::append_combat_vfx(std::vector<render::UnitSprite>& out, std::u
                             std::min<std::size_t>(vfx_splashes_.size() - 1, imp / 135u);
                         emit_lifted(vfx_splashes_[wi], aim_x, aim_y, 0.0f, true);
                     }
-                } else {
+                } else if (!entry.strikes_ship) {
                     if (imp < 240u) {
                         const std::size_t fi =
                             std::min<std::size_t>(vfx_flashes_.size() - 1, imp / 85u);
@@ -3888,10 +3929,12 @@ FigureLayer::build_sprites(const std::vector<LiveFigureSnapshot>& figs,
             last_ambient_ms_ = raw_ms;
         }
     }
-    const Fallen::View fallen_view{scene, world, cam_rot, ambient_ms, view_box, !async_only_};
+    const Fallen::View fallen_view{scene,    world,        cam_rot,   ambient_ms,
+                                   view_box, !async_only_, view_group};
     fallen_.update(fallen_view, now_ms,
                    [&](std::uint32_t kind, std::uint8_t colour, const Fallen::Act& act,
                        bool& never) { return frame_sides(kind, colour, act, cam_rot, never); });
+    sea_fight_.update(fallen_view);
 
     std::vector<render::UnitSprite> out;
     out.reserve(figs.size() + 32);
@@ -4113,6 +4156,9 @@ FigureLayer::build_sprites(const std::vector<LiveFigureSnapshot>& figs,
             published_by_id_[f.id.v] = published_.size();
             published_.push_back(pub);
         }
+        if (f.is_ship && !is_fallback) {
+            sea_fight_.dress(sp, f, draw_dir16, draw_action == FigureAction::Walk, fallen_view);
+        }
         out.push_back(std::move(sp));
         // Anno 1503 Market Cart (220 = Marktler\Wagen) is paired with its human pusher (221 = Marktler\Träger)
         // walking right behind it along the opposite heading vector.
@@ -4169,6 +4215,7 @@ FigureLayer::build_sprites(const std::vector<LiveFigureSnapshot>& figs,
             std::max(last_stats_.fallback_wall_max_ms, wall_ms - it->second.wall_ms);
         it = fallback_first_ms_.erase(it);
     }
+    sea_fight_.append_ships(out, fallen_view);
     const auto first_ambient = out.size();
     // Suppress client-only decorative land herds when authoritative sim wildlife is active so
     // every deer/boar/wolf/bear on screen is a real huntable sim figure.
@@ -4181,6 +4228,14 @@ FigureLayer::build_sprites(const std::vector<LiveFigureSnapshot>& figs,
         append_burning_buildings(out, ambient_ms, scene, *world, cam_rot);
     }
     fallen_.append(out, fallen_view);
+    sea_fight_.append(
+        out, fallen_view,
+        {[&](std::uint32_t kind, std::uint8_t colour, bool& never) {
+             return ship_sides(kind, colour, never);
+         },
+         [&](std::uint8_t colour, bool& never) {
+             return frame_sides(kSailorFigKind, colour, {FigureAction::Idle, 0, 0}, cam_rot, never);
+         }});
     append_combat_vfx(out, ambient_ms, scene, world, cam_rot);
     for (auto i = first_ambient; i < out.size(); ++i) {
         out[i].decorative = true;

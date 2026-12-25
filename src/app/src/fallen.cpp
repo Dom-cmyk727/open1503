@@ -14,6 +14,8 @@
 #include <anno/sim/enhanced_gameplay.hpp>
 #include <anno/sim/world.hpp>
 
+#include "fight_view.hpp"
+
 namespace anno::app {
 
 using ragdoll::kTilePx;
@@ -73,13 +75,6 @@ std::uint64_t blow_ms(std::uint32_t kind) {
     }
 }
 
-struct Way {
-    double x, y;
-};
-Way tiles(sim::FixedPos p) {
-    return {static_cast<double>(p.x) / 256.0, static_cast<double>(p.y) / 256.0};
-}
-
 std::uint64_t lands_after(const sim::CombatVfxEvent& kill) {
     const Way from = tiles(kill.from), to = tiles(kill.to);
     switch (kill.kind) {
@@ -111,26 +106,6 @@ V3 push(const sim::CombatVfxEvent& kill, double x, double y) {
     return ragdoll::length(way) > 0.05 ? ragdoll::unit(way) : V3{1, 0, 0};
 }
 
-std::pair<double, double> to_view(const Fallen::View& view, double x, double y) {
-    if ((view.rot & 3u) == 0u || view.world == nullptr) {
-        return {x, y};
-    }
-    const auto& s = view.world->settings();
-    return world_to_view_pt(x, y, static_cast<int>(s.world_width), static_cast<int>(s.world_height),
-                            view.rot);
-}
-
-/// Near enough to the picture for some of him to be in it.
-bool near(const Fallen::View& view, double x, double y) {
-    if (!view.box) {
-        return true;
-    }
-    constexpr double kMargin = 8;
-    const auto [vx, vy] = to_view(view, x, y);
-    const auto& b = *view.box;
-    return vx > b[0] - kMargin && vy > b[1] - kMargin && vx < b[2] + kMargin && vy < b[3] + kMargin;
-}
-
 double height(const Fallen::View& view, double x, double y) {
     const auto [vx, vy] = to_view(view, x, y);
     const auto h = view.scene != nullptr
@@ -139,34 +114,9 @@ double height(const Fallen::View& view, double x, double y) {
     return h ? static_cast<double>(*h) : static_cast<double>(render::kSeaLevel);
 }
 
-/// Runs `job` now or on the side.
-template <class Job> void run(bool wait, std::future<void>& slot, Job job) {
-    if (wait) {
-        job();
-    } else {
-        slot = std::async(std::launch::async, std::move(job));
-    }
-}
-
 /// The picture to show `ms` after the hit.
 std::size_t step_at(double ms) {
     return static_cast<std::size_t>(std::max(ms, 0.0) / kStepMs + 1e-6);
-}
-
-std::optional<render::UnitFrame> frame(const ragdoll::Picture& p, std::uint32_t figure,
-                                       std::uint32_t index, std::uint32_t revision) {
-    if (!p.image) {
-        return std::nullopt;
-    }
-    render::UnitFrame f;
-    f.frame.width = p.image->width;
-    f.frame.height = p.image->height;
-    f.frame.anchor_x = static_cast<std::int16_t>(p.ax);
-    f.frame.anchor_y = static_cast<std::int16_t>(p.ay);
-    f.image = p.image;
-    f.id = {true, figure, index, render::UnitFrameId::kNoColour};
-    f.revision = revision;
-    return f;
 }
 
 /// A streak from the middle of a pixel to (dx, dy) from there: as much colour as it covers of each.

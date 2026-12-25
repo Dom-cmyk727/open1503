@@ -53,6 +53,7 @@ class Fallen {
         std::uint64_t ms = 0;                     ///< the game's clock
         std::optional<std::array<double, 4>> box; ///< the view tiles it shows; unset: all
         bool wait = true; ///< for the ragdolls to be made, instead of having it done on the side
+        std::size_t group = 0; ///< the zoom group it is made for
     };
     /// What a figure is doing, and for how long already.
     struct Act {

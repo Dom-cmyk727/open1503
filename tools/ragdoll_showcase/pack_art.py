@@ -44,18 +44,18 @@ class Volumes:
         return out
 
 
-def main(game):
+def main(game, foot=FOOT, other=OTHER, folder='ragdoll_showcase'):
     buf = open(os.path.join(game, 'FigurenHeader.dat'), 'rb').read()
     vols, blob, kinds = Volumes(game), bytearray(), {}
     p, end = 32, 32 + struct.unpack_from('<I', buf, 28)[0]
     while p < end:
         size, _, kind = struct.unpack_from('<III', buf, p + 12)
-        if kind in FOOT or kind in OTHER:
+        if kind in foot or kind in other:
             e = figuren.entry(buf[p + 16:p + 16 + size])
             sets = {}
             for g in e['gfx']:
                 act = struct.unpack_from('<H', g['prefix'], 0)[0]
-                if not g['sets'] or act in sets or (kind in FOOT and act not in ACTS):
+                if not g['sets'] or act in sets or (kind in foot and act not in ACTS):
                     continue
                 n, fpf, ms = len(g['sets'][0]['frames']), 1, 90
                 for name, r in g['records']:
@@ -77,14 +77,14 @@ def main(game):
                     return out
                 sets[act] = {'facings': n // fpf, 'fpf': fpf, 'ms': ms, 'frames': frames(g['sets']),
                              'shadow': frames(g['shadow']['sets']) if g['shadow'] else None}
-            kinds[kind] = {'name': (FOOT | OTHER)[kind], 'foot': kind in FOOT, 'sets': sets,
+            kinds[kind] = {'name': (foot | other)[kind], 'foot': kind in foot, 'sets': sets,
                            'pal': [[c for rgb in t['rgb'] for c in rgb] for t in e['palettes']]}
         p += 16 + size
-    missing = sorted((set(FOOT) | set(OTHER)) - set(kinds))
+    missing = sorted((set(foot) | set(other)) - set(kinds))
     if missing:
         sys.exit(f'not in this install: {missing}')
     head = json.dumps(kinds, separators=(',', ':')).encode()
-    out = os.path.join(ROOT, 'cache', 'ragdoll_showcase', 'art.bin')
+    out = os.path.join(ROOT, 'cache', folder, 'art.bin')
     os.makedirs(os.path.dirname(out), exist_ok=True)
     with open(out, 'wb') as f:
         f.write(struct.pack('<I', len(head)) + head + blob)

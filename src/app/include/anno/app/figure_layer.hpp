@@ -28,6 +28,7 @@
 #include <anno/app/dev_tool.hpp>
 #include <anno/app/fallen.hpp>
 #include <anno/app/opening_ui.hpp>
+#include <anno/app/sea_fight.hpp>
 #include <anno/assets/unit.hpp>
 #include <anno/formats/figuren.hpp>
 #include <anno/render/fluid.hpp>
@@ -120,6 +121,8 @@ class FigureLayer {
     /// View-tile box (x0, y0, x1, y1) outside which build_sprites skips off-screen ambient
     /// wildlife, birds, and marine fauna; unset (the default) emits them on every island.
     std::optional<std::array<double, 4>> view_box;
+    /// The zoom group whose pictures are shown; those of a sea battle are made for it alone.
+    std::size_t view_group = 0;
 
     /// Invalidates cached per-island ambient wildlife habitat for `island_idx` after terrain,
     /// road, forest, or building edits so encroached herds immediately clear out.
@@ -132,9 +135,13 @@ class FigureLayer {
     /// cannonballs, hull impacts, water splashes, and ship-sink bursts).
     void push_combat_vfx(std::span<const sim::CombatVfxEvent> events, std::uint64_t sim_ms);
 
-    /// Whether killed soldiers are thrown by the hit instead of dying as the original draws it, and
-    /// whether they bleed and lose limbs then. Returns whether that is new.
-    bool set_ragdolls(bool on, bool blood) { return fallen_.set(on, blood); }
+    /// Whether killed soldiers are thrown by the hit and ships are shot to pieces instead of dying as
+    /// the original draws it, and whether the soldiers bleed and lose limbs then. Returns whether
+    /// that is new.
+    bool set_ragdolls(bool on, bool blood) {
+        const bool ships = sea_fight_.set(on);
+        return fallen_.set(on, blood) || ships;
+    }
 
     /// Takes the loop every burning building shows from its sheet, data/effects/building_fire.png.
     /// False (and the original's fire stays) when the sheet does not have the expected size.
@@ -283,6 +290,8 @@ class FigureLayer {
     std::optional<FrameSides> frame_sides(std::uint32_t kind, std::uint8_t colour,
                                           const Fallen::Act& act, std::uint8_t cam_rot,
                                           bool& never);
+    std::optional<ragdoll::ShipArt> ship_sides(std::uint32_t kind, std::uint8_t colour,
+                                               bool& never);
     const render::UnitSprite& min_proxy_sprite(bool is_ship, std::uint8_t colour);
     void ensure_rings();
     render::UnitSprite make_hp_bar_sprite(float x, float y, float frac,
@@ -412,9 +421,11 @@ class FigureLayer {
     struct ActiveCombatVfx {
         sim::CombatVfxEvent ev;
         std::uint64_t start_ms = 0;
+        bool strikes_ship = false; ///< `sea_fight_` shows what the hits do
     };
     std::vector<ActiveCombatVfx> combat_vfx_;
     Fallen fallen_;
+    SeaFight sea_fight_;
     void ensure_combat_vfx_sprites();
     void append_combat_vfx(std::vector<render::UnitSprite>& out, std::uint64_t ambient_ms,
                            const render::Scene* scene, const sim::World* world,

@@ -1932,7 +1932,7 @@ void render_ingame_menu(UiCanvas& c, UiState& st, const GameHudView& game, const
                                                  : "Original");
         c.draw_text(x + bw - UiCanvas::measure_text(perf), y + 7, perf, theme::kInkMuted);
         y += 36;
-        if (c.checkbox(Rect{x, y, bw / 2, 28}, "Ragdoll Physics for Killed Soldiers", g.ragdolls,
+        if (c.checkbox(Rect{x, y, bw / 2, 28}, "Ragdoll Physics for Soldiers & Ships", g.ragdolls,
                        in)) {
             changed = true;
         }

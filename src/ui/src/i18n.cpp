@@ -197,7 +197,7 @@ const std::unordered_map<std::string_view, std::string_view>& german_table() {
          "Straßenanschluss an jeder Gebäudeseite (Betriebe)"},
         {"Any-Side Road Access", "Straßen an jeder Seite"},
         {"Language:", "Sprache:"},
-        {"Ragdoll Physics for Killed Soldiers", "Ragdoll-Physik für gefallene Soldaten"},
+        {"Ragdoll Physics for Soldiers & Ships", "Ragdoll-Physik für Soldaten & Schiffe"},
         {"Blood & Gore", "Blut & Gore"},
         {"Mute All Audio", "Ton stummschalten"},
         {"Master Volume:", "Gesamtlautstärke:"},

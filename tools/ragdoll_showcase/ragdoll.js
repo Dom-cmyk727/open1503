@@ -871,7 +871,7 @@ function photo(body, fall, index, rot, first) {
 }
 
 const api = {
-    UP: CE, TILE, TILE_W, SHADOW, POSE_MS, HITS, P, Art, Fall, Ragdoll, carve, draw, photo, turnView, random,
+    UP: CE, TILE, TILE_W, SHADOW, POSE_MS, HITS, P, Art, Fall, Ragdoll, carve, shade, draw, photo, turnView, random,
     PART: { HEAD, CHEST, HIPS, ARM_L, ARM_R, FORE_L, FORE_R, THIGH_L, THIGH_R, SHIN_L, SHIN_R, WEAPON }, GRAVITY, STEPS, RADIUS, AMBIENT,
     vec: { sub, dot, cross, unitv, mul, apply, between, transpose },
 };

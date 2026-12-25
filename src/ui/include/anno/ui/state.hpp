@@ -64,8 +64,8 @@ struct GraphicsSettings {
     bool show_fps = true;
     bool show_road_markers = true;
     bool any_side_road_access = false;
-    bool ragdolls = true; ///< the hit throws a killed soldier down
-    bool blood = false;   ///< and he bleeds and loses limbs; needs `ragdolls`
+    bool ragdolls = true; ///< the hit throws a killed soldier down, and smashes ships
+    bool blood = false;   ///< and the soldier bleeds and loses limbs; needs `ragdolls`
 };
 
 struct AudioSettings {

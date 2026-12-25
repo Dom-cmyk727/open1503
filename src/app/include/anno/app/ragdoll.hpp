@@ -267,7 +267,7 @@ class Ragdoll final : public Fall {
     std::optional<Joint> held_by{}; ///< the hand that keeps the weapon for a moment after the hit
 
     Ragdoll(const Rig& rig, std::uint8_t dir16, Hit hit, V3 blow, std::uint32_t seed,
-            std::shared_ptr<const Ground> ground, double gain);
+            std::shared_ptr<const Ground> ground, double gain, double up = 0);
 
   private:
     struct Link {
