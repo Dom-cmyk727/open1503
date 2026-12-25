@@ -3311,9 +3311,9 @@ struct GpuFrame::Impl {
             const double left = std::chrono::duration<double, std::milli>(*deadline - begin).count();
             // Avoid starving a cold view on systems where present/acquire uses
             // much of a refresh interval. Zero has the special meaning unlimited.
-            // A scale switch also makes a new set of unit sprites resident
-            // later in this frame, sometimes hundreds on a jump mid-zoom.
-            budget_ms = std::min(budget_ms, same_group ? std::max(1.25, left) : 1.25);
+            // On a zoom group switch, allow 4.0 ms so visible chunks finish quickly without a
+            // lingering center-to-edge dissolve ring across multiple frames.
+            budget_ms = std::min(budget_ms, same_group ? std::max(1.25, left) : 4.0);
         }
         for (const auto& key : ordered_keys) {
             const auto it = chunks.find(key);

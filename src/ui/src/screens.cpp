@@ -2129,8 +2129,18 @@ Rect kontor_panel_rect(const UiCanvas& c, bool use_he_hud) {
     return kontor_panel_default_rect(c.width(), c.height(), use_he_hud, c.scale());
 }
 
-Rect trade_route_panel_rect(const UiCanvas& c) {
-    return Rect{16, 52, 540, std::min(c.height() - 96, 588)};
+Rect trade_route_panel_rect(const UiCanvas& c, bool use_he_hud) {
+    const int pw = std::min(540, std::max(320, c.width() - 32));
+    const int ph = std::min(std::max(220, c.height() - 96), 588);
+    const int sidebar_w =
+        (use_he_hud && c.width() >= 960)
+            ? std::min(c.width() / 3,
+                       static_cast<int>(std::lround(252.0f * std::clamp(c.scale(), 1.0f, 3.0f))))
+            : 0;
+    const int usable_w = std::max(pw, c.width() - sidebar_w);
+    const int px = std::clamp((usable_w - pw) / 2, 0, std::max(0, c.width() - pw));
+    const int py = std::clamp((c.height() - ph) / 2, 0, std::max(0, c.height() - ph));
+    return Rect{px, py, pw, ph};
 }
 
 Rect ship_panel_rect(const UiCanvas& c, bool docked) {
@@ -3683,7 +3693,7 @@ void render_diplomacy_panel(UiCanvas& c, UiState& st, const GameHudView& game, c
 
 void render_trade_route_panel(UiCanvas& c, UiState& st, const GameHudView& game, const UiInput& in,
                               UiRenderResult& out) {
-    const Rect p = draggable_panel(c, st, in, trade_route_panel_rect(c));
+    const Rect p = draggable_panel(c, st, in, trade_route_panel_rect(c, st.use_he_hud));
     c.draw_parchment_panel(p, "TRADE ROUTE EDITOR  -  AUTOMATED MULTI-STOP SHIPPING");
     if (c.button(Rect{p.right() - 30, p.y + 4, 26, 24}, "X", in, true, theme::kAccentRed)) {
         st.overlay = InGameOverlay::None;
@@ -4830,12 +4840,6 @@ void render_statistics_panel(UiCanvas& c, UiState& st, const GameHudView& game, 
                 c.draw_progress_bar(Rect{cx_stock, ry + 7, 42, 10}, fill_f, bar_c);
                 char b_stock[24], b_prod[20], b_cons[20], b_live[24], pred_txt[24], proj_txt[24];
                 std::snprintf(b_stock, sizeof(b_stock), "%.1f/%u", disp_stock, gr.capacity_tons);
-                if (hover_good) {
-                    const auto free_tons =
-                        std::max(0.0f, static_cast<float>(gr.capacity_tons) - disp_stock);
-                    std::snprintf(b_stock, sizeof(b_stock),
-                                  de_stats ? "%.1ft frei" : "%.1ft free", free_tons);
-                }
                 std::snprintf(b_prod, sizeof(b_prod),
                               gr.prod_live_tpm > 0.005f ? "+%.2f" : "%.2f", gr.prod_live_tpm);
                 std::snprintf(b_cons, sizeof(b_cons), cons_tot > 0.005f ? "-%.2f" : "%.2f",
@@ -5482,7 +5486,7 @@ void render_ingame_hud(UiCanvas& c, UiState& st, const GameHudView& game, const 
         }
         const auto bounds = overlay == InGameOverlay::KontorPanel
                                 ? kontor_panel_rect(c, st.use_he_hud)
-                                : trade_route_panel_rect(c);
+                                : trade_route_panel_rect(c, st.use_he_hud);
         return positioned_panel(c, st, overlay, bounds).contains(in.mouse_x, in.mouse_y);
     };
     const bool panel_input = over_panel(overlay_before) || st.dragging_panel != InGameOverlay::None;

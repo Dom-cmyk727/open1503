@@ -146,6 +146,13 @@ enum class Compat : std::uint8_t {
                             std::int64_t y, const BuildingType& crop,
                             std::optional<bool> drought_override = std::nullopt);
 
+/// Finds the authentic 1x1 growing grass type (`ROHSTWACHS` 226 whose ripe `id+1` outputs GRAS 69)
+/// valid for `climate`, or nullptr if the registry has no grass type. If `ripe` is true, returns
+/// the ripe `ROHSTOFF` (`id + 1`) type directly.
+[[nodiscard]] const BuildingType* find_climate_grass_type(const TypeRegistry& types,
+                                                          std::uint32_t climate,
+                                                          bool ripe = false);
+
 /// Occupancy of the whole footprint: the worst result over its tiles (Incompatible
 /// before Unsupported before Compatible). A tile with object id 0 is empty. An object
 /// id unknown to the registry is Unsupported, as is any tile outside the layer.

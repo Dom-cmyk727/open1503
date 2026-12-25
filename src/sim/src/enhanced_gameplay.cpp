@@ -717,7 +717,7 @@ void enhanced_city_pass(void* /*ctx*/, const TickContext& tc, Island& island, Ci
     struct BrigadePost {
         std::int32_t cx = 0;
         std::int32_t cy = 0;
-        std::int32_t radius = 24;
+        std::int32_t radius = static_cast<std::int32_t>(kFireBrigadeServiceRadius);
     };
     std::uint32_t market_count = 0;
     std::uint32_t wells = 0;
@@ -728,6 +728,7 @@ void enhanced_city_pass(void* /*ctx*/, const TickContext& tc, Island& island, Ci
     bool has_settler_plus = false;
     std::vector<BrigadePost> active_brigades;
     std::vector<const Building*> burn_candidates;
+    std::vector<const Building*> house_burn_candidates;
     std::vector<const Building*> burning_blds;
     const bool gather_tick = ai_detail::crossed_period(tc.tick, city.tick_stamp, 7500u);
     for (auto& list : city.index.lists) {
@@ -764,8 +765,8 @@ void enhanced_city_pass(void* /*ctx*/, const TickContext& tc, Island& island, Ci
                         active_brigades.push_back(BrigadePost{
                             slot->x + static_cast<std::int32_t>(fw / 2u),
                             slot->y + static_cast<std::int32_t>(fh / 2u),
-                            static_cast<std::int32_t>(bt->action_radius > 0u ? bt->action_radius
-                                                                             : 24u)});
+                            static_cast<std::int32_t>(
+                                std::max(bt->action_radius, kFireBrigadeServiceRadius))});
                     }
                 } else if (slot->type.v == kTypeCourthouse || bt->prodtype == 76u) {
                     ++courthouses;
@@ -775,6 +776,12 @@ void enhanced_city_pass(void* /*ctx*/, const TickContext& tc, Island& island, Ci
                     bt->cls != RuntimeClass::FireBrigade && slot->type.v != kTypeFireBrigade &&
                     slot->type.v != kTypeKontor && slot->type.v != kTypeMarket) {
                     burn_candidates.push_back(&*slot);
+                    // Authentic Anno 1503 rule: random fires ONLY break out spontaneously on
+                    // residential houses (they may then spread to adjacent production/public buildings).
+                    if (std::holds_alternative<House>(slot->payload) ||
+                        bt->cls == RuntimeClass::House) {
+                        house_burn_candidates.push_back(&*slot);
+                    }
                 }
             } else if (slot->type.v == kTypeMarket || slot->type.v == kTypeKontor) {
                 ++market_count;
@@ -957,17 +964,18 @@ void enhanced_city_pass(void* /*ctx*/, const TickContext& tc, Island& island, Ci
             }
         }
 
-        // Spontaneous fire outbreak: Settler+ major cities only, after 10m grace period.
+        // Spontaneous fire outbreak: Settler+ major cities only, after 10m grace period,
+        // strictly originating on residential Houses (never spontaneously on workshops/farms/booths).
         const std::uint32_t pkind = tc.players.kind(city.owner);
         const bool is_major = (pkind == 8u || pkind == 11u || pkind == 12u);
         if (gather_tick && burning_blds.empty() && has_settler_plus && total_pop >= 40u &&
-            is_major && !burn_candidates.empty() && tc.tick >= 300000u &&
+            is_major && !house_burn_candidates.empty() && tc.tick >= 300000u &&
             !tc.settings.city_events_off() && !tc.rules.free_build_cheat) {
             const std::uint64_t roll =
                 det_mix(island.index.v, city.number.v, (tc.tick / 7500u) ^ 0xF1AE1503ULL);
             if ((roll % 120u) == 0u) {
-                const Building* pick =
-                    burn_candidates[static_cast<std::size_t>((roll >> 8) % burn_candidates.size())];
+                const Building* pick = house_burn_candidates
+                    [static_cast<std::size_t>((roll >> 8) % house_burn_candidates.size())];
                 const TileXY pc = bldg_center(*pick, tc.types.find(pick->type));
                 const bool protected_fire = covered_by_brigade(pc);
                 if (!protected_fire || ((roll >> 24) % 5u) == 0u) {
@@ -2041,13 +2049,30 @@ void enhanced_figure_tick(void* /*ctx*/, const TickContext& tc, SerialWorld& sw,
                                         : std::pair<std::uint32_t, std::uint32_t>{3u, 3u};
             const std::int32_t hcx = home_b->x + static_cast<std::int32_t>(hfw / 2u);
             const std::int32_t hcy = home_b->y + static_cast<std::int32_t>(hfh / 2u);
-            const std::int32_t hrad =
-                static_cast<std::int32_t>(home_bt != nullptr && home_bt->action_radius > 0u
-                                              ? home_bt->action_radius
-                                              : 24u);
+            const std::int32_t hrad = static_cast<std::int32_t>(std::max(
+                home_bt != nullptr ? home_bt->action_radius : 0u, kFireBrigadeServiceRadius));
             const FigureType* ft = tc.types.find_figure_type(fig.kind);
             const std::uint32_t speed =
                 (ft != nullptr && ft->speed_q24 > 0u) ? ft->speed_q24 : 0x58u;
+
+            auto dist_to_footprint = [&](const Building& b, std::int32_t tx,
+                                         std::int32_t ty) -> std::int32_t {
+                const BuildingType* bbt = tc.types.find(b.type);
+                const auto [bfw, bfh] = bbt != nullptr
+                                            ? footprint(*bbt, b.rotation)
+                                            : std::pair<std::uint32_t, std::uint32_t>{2u, 2u};
+                const std::int32_t dx =
+                    (tx < b.x) ? (b.x - tx)
+                               : ((tx >= b.x + static_cast<std::int32_t>(bfw))
+                                      ? (tx - (b.x + static_cast<std::int32_t>(bfw) - 1))
+                                      : 0);
+                const std::int32_t dy =
+                    (ty < b.y) ? (b.y - ty)
+                               : ((ty >= b.y + static_cast<std::int32_t>(bfh))
+                                      ? (ty - (b.y + static_cast<std::int32_t>(bfh) - 1))
+                                      : 0);
+                return std::max(dx, dy);
+            };
 
             auto find_next_fire = [&]() -> const Building* {
                 if (tc.fires == nullptr || tc.fires->fires.empty()) {
@@ -2087,13 +2112,77 @@ void enhanced_figure_tick(void* /*ctx*/, const TickContext& tc, SerialWorld& sw,
                 const auto [dfw, dfh] = dbt != nullptr
                                             ? footprint(*dbt, dst.rotation)
                                             : std::pair<std::uint32_t, std::uint32_t>{2u, 2u};
-                const std::int32_t dcx = dst.x + static_cast<std::int32_t>(dfw / 2u);
-                const std::int32_t dcy = dst.y + static_cast<std::int32_t>(dfh / 2u);
-                auto path = find_land_unit_path(*isl, tc.types, tc.cfg, fig.pos, dcx, dcy);
-                if (path.size() < 2u) {
+                const std::int32_t fx = tile_of_q8(fig.pos.x);
+                const std::int32_t fy = tile_of_q8(fig.pos.y);
+                // Collect walkable perimeter tiles directly adjacent (Chebyshev == 1) to `dst`'s
+                // footprint, prioritizing road tiles & shortest distance to the firefighter so he
+                // walks straight up to the burning facade instead of stopping behind other houses!
+                struct StandCand {
+                    TileXY tile;
+                    bool is_road = false;
+                    std::int64_t score = 0;
+                };
+                std::vector<StandCand> stands;
+                for (std::int32_t ty = dst.y - 1; ty <= dst.y + static_cast<std::int32_t>(dfh);
+                     ++ty) {
+                    for (std::int32_t tx = dst.x - 1; tx <= dst.x + static_cast<std::int32_t>(dfw);
+                         ++tx) {
+                        if (tx >= dst.x && tx < dst.x + static_cast<std::int32_t>(dfw) &&
+                            ty >= dst.y && ty < dst.y + static_cast<std::int32_t>(dfh)) {
+                            continue;
+                        }
+                        if (!tile_walkable_land(*isl, tc.types, tc.cfg, tx, ty, false, false)) {
+                            continue;
+                        }
+                        const bool is_corner =
+                            (tx == dst.x - 1 || tx == dst.x + static_cast<std::int32_t>(dfw)) &&
+                            (ty == dst.y - 1 || ty == dst.y + static_cast<std::int32_t>(dfh));
+                        const Slot ti = isl->tile_index(tx, ty);
+                        const bool is_rd = (ti != kNoSlot && isl->tiles.walk_code(ti) == 0u);
+                        const std::int64_t d2 =
+                            static_cast<std::int64_t>(tx - fx) * (tx - fx) +
+                            static_cast<std::int64_t>(ty - fy) * (ty - fy);
+                        // Strongly prefer orthogonal road tiles, then orthogonal open tiles, then corners.
+                        const std::int64_t pen =
+                            (is_rd ? 0LL : 40LL) + (is_corner ? 25LL : 0LL) + d2;
+                        stands.push_back(StandCand{TileXY{tx, ty}, is_rd, pen});
+                    }
+                }
+                std::sort(stands.begin(), stands.end(), [](const StandCand& a, const StandCand& b) {
+                    if (a.score != b.score) return a.score < b.score;
+                    if (a.tile.y != b.tile.y) return a.tile.y < b.tile.y;
+                    return a.tile.x < b.tile.x;
+                });
+                std::vector<FixedPos> best_path;
+                const std::size_t tries = std::min<std::size_t>(stands.size(), 6u);
+                for (std::size_t i = 0u; i < tries; ++i) {
+                    if (stands[i].tile.x == fx && stands[i].tile.y == fy) {
+                        fig.transport.route.clear();
+                        fig.transport.next = 0u;
+                        fig.transport.along = 0u;
+                        fig.transport.step = next_step;
+                        fig.transport.wait = 0u;
+                        return true;
+                    }
+                    auto cand = find_land_unit_path(*isl, tc.types, tc.cfg, fig.pos,
+                                                    stands[i].tile.x, stands[i].tile.y);
+                    if (cand.size() >= 2u &&
+                        (best_path.empty() || cand.size() < best_path.size())) {
+                        best_path = std::move(cand);
+                        if (stands[i].is_road && best_path.size() <= 8u) {
+                            break;
+                        }
+                    }
+                }
+                if (best_path.size() < 2u) {
+                    const std::int32_t dcx = dst.x + static_cast<std::int32_t>(dfw / 2u);
+                    const std::int32_t dcy = dst.y + static_cast<std::int32_t>(dfh / 2u);
+                    best_path = find_land_unit_path(*isl, tc.types, tc.cfg, fig.pos, dcx, dcy);
+                }
+                if (best_path.size() < 2u) {
                     return false;
                 }
-                fig.transport.route = std::move(path);
+                fig.transport.route = std::move(best_path);
                 fig.transport.next = 1u;
                 fig.transport.along = 0u;
                 fig.transport.step = next_step;
@@ -2141,8 +2230,23 @@ void enhanced_figure_tick(void* /*ctx*/, const TickContext& tc, SerialWorld& sw,
                     if (fig.pos != prev) {
                         fig.dir16 = dir16_from_delta(static_cast<std::int64_t>(fig.pos.x) - prev.x,
                                                      static_cast<std::int64_t>(fig.pos.y) - prev.y);
+                        // Never walk right past an adjacent blazing building! If another burning
+                        // building in service range is right beside us (Chebyshev == 1), engage it.
+                        const std::int32_t cur_tx = tile_of_q8(fig.pos.x);
+                        const std::int32_t cur_ty = tile_of_q8(fig.pos.y);
+                        if (dist_to_footprint(*tb, cur_tx, cur_ty) > 2) {
+                            if (const Building* nearer = find_next_fire();
+                                nearer != nullptr && nearer->id != tb->id &&
+                                dist_to_footprint(*nearer, cur_tx, cur_ty) <= 1) {
+                                tb = nearer;
+                                tr.target = nearer->id;
+                                tr.route.clear();
+                                tr.next = 0u;
+                                tr.along = 0u;
+                            }
+                        }
                     }
-                    if (!rest.has_value()) {
+                    if (!tr.route.empty() && !rest.has_value()) {
                         return;
                     }
                 }
@@ -2179,6 +2283,12 @@ void enhanced_figure_tick(void* /*ctx*/, const TickContext& tc, SerialWorld& sw,
                     if (!route_to_building(*home_b, TransportStep::ToHome)) {
                         (void)sw.end_figure(fig, tc.t);
                     }
+                    return;
+                }
+                // If somehow farther than 3 tiles from target footprint (e.g. obstacle cleared or
+                // loaded from older save), walk up adjacent before spraying through buildings!
+                if (dist_to_footprint(*tb, tile_of_q8(fig.pos.x), tile_of_q8(fig.pos.y)) > 3 &&
+                    tr.wait == 0u && route_to_building(*tb, TransportStep::ToSource)) {
                     return;
                 }
                 const BuildingType* tbt = tc.types.find(tb->type);
@@ -3738,9 +3848,8 @@ void enhanced_wildlife_player_pass(void* /*ctx*/, const TickContext& tc, SerialW
                         const auto [fw, fh] = footprint(*bt, b.rotation);
                         const std::int32_t bcx = b.x + static_cast<std::int32_t>(fw / 2u);
                         const std::int32_t bcy = b.y + static_cast<std::int32_t>(fh / 2u);
-                        const std::int32_t brad =
-                            static_cast<std::int32_t>(bt->action_radius > 0u ? bt->action_radius
-                                                                             : 24u);
+                        const std::int32_t brad = static_cast<std::int32_t>(
+                            std::max(bt->action_radius, kFireBrigadeServiceRadius));
                         const Building* pick_fire = nullptr;
                         std::int64_t best_d2 = std::numeric_limits<std::int64_t>::max();
                         for (const BuildingFire& bf : tc.fires->fires) {
@@ -7115,16 +7224,50 @@ struct EnhancedCommands {
                     }
                 };
 
+                // Authentic Venetian merchant staple assortment (Hides, Wool, Leather, Cloth, Wood,
+                // Bricks, Salt, Alcohol, Tobacco, Spices) so Free Traders relieve real trade
+                // bottlenecks when players offer fair/above-average prices, even if no AI has excess.
+                static constexpr std::array<GoodsId, 10> kVenMerchantStaples = {
+                    18u, 9u, 27u, 33u, 42u, 43u, 28u, 29u, 30u, 31u};
+                auto is_ven_staple = [&](GoodsId g) -> bool {
+                    return std::find(kVenMerchantStaples.begin(), kVenMerchantStaples.end(), g) !=
+                           kVenMerchantStaples.end();
+                };
+
                 // Stage 2: SELL cargo from ship to foreign Kontor BUY offers (HE 0)
                 if (!city->trade_lists.empty()) {
                     for (const TradeEntry& te : city->trade_lists[0]) {
                         const std::uint64_t bp =
                             ai_detail::base_trade_price(*w.types_, te.goods, isl.climate);
-                        const std::uint32_t onboard = count_ship_cargo(*sh, te.goods);
+                        std::uint32_t onboard = count_ship_cargo(*sh, te.goods);
+                        bool wholesale_supply = false;
+                        // If a player posts an active BUY offer at >= base price for a Venetian
+                        // merchant staple (e.g. Hides 18, Wool 9, Leather 27, Cloth 33) and this
+                        // vessel didn't already carry it (e.g. from an earlier voyage/save),
+                        // allow a deterministic moderate merchant consignment per visit!
+                        if (onboard == 0u && is_ven_staple(te.goods) && te.price >= bp &&
+                            ship_free_for(*sh, te.goods) > 0u) {
+                            const std::uint64_t mroll = det_mix(
+                                sh->id.v ^ (static_cast<std::uint64_t>(isl.index.v) << 16),
+                                static_cast<std::uint64_t>(city->number.v) ^
+                                    (static_cast<std::uint64_t>(te.goods) << 8),
+                                (w.clock().tick() / 30000u) ^ 0x7E4E1503ULL);
+                            // Higher price (>100% base) increases merchant availability (70%..90%).
+                            const std::uint32_t avail_pct =
+                                (static_cast<std::uint64_t>(te.price) * 100u >= bp * 115u) ? 90u
+                                                                                           : 72u;
+                            if ((mroll % 100u) < avail_pct) {
+                                onboard = static_cast<std::uint32_t>(
+                                    std::min<std::uint32_t>(ship_free_for(*sh, te.goods),
+                                                            6u + ((mroll >> 8) % 10u)));
+                                wholesale_supply = true;
+                            }
+                        }
                         const std::uint32_t qty = ai_detail::free_trader_buy_quote_tons(
                             *city, *partner, onboard, te, bp);
                         if (qty == 0u) continue;
-                        const std::uint32_t taken = take_ship_cargo(*sh, te.goods, qty);
+                        const std::uint32_t taken =
+                            wholesale_supply ? qty : take_ship_cargo(*sh, te.goods, qty);
                         if (taken == 0u) continue;
                         city->stock.stock[te.goods] += taken * kTon;
                         const std::uint64_t cost =
@@ -7227,6 +7370,33 @@ struct EnhancedCommands {
                     }
                     set_pool(ven->flags_a0, kVenToolsPoolShift, tools_pool);
                     set_pool(ven->flags_a0, kVenIronPoolShift, iron_pool);
+                    // Stage 4B: Stock up to 2 globally demanded merchant staples (Hides, Wool,
+                    // Leather, Cloth, Salt, etc.) into spare holds for upcoming port visits.
+                    std::uint32_t stocked_kinds = 0u;
+                    const std::uint64_t epoch = w.clock().tick() / 30000u;
+                    for (std::size_t si = 0u;
+                         si < kVenMerchantStaples.size() && stocked_kinds < 2u; ++si) {
+                        const GoodsId g = kVenMerchantStaples
+                            [(si + static_cast<std::size_t>(epoch + sh->id.v)) %
+                             kVenMerchantStaples.size()];
+                        if (g >= ngoods) continue;
+                        std::uint32_t dem = wanted_tons[g];
+                        if (!city->trade_lists.empty()) {
+                            for (const TradeEntry& te : city->trade_lists[0]) {
+                                if (te.goods == g && city->stock.stock[g] < te.amount_88) {
+                                    dem += (te.amount_88 - city->stock.stock[g]) / kTon;
+                                }
+                            }
+                        }
+                        if (dem < 3u || count_ship_cargo(*sh, g) >= 12u) continue;
+                        const std::uint32_t free_g = ship_free_for(*sh, g);
+                        if (free_g < 6u) continue;
+                        const std::uint32_t load_q =
+                            std::min<std::uint32_t>({free_g, dem, 14u});
+                        if (add_ship_cargo(*sh, g, load_q) > 0u) {
+                            ++stocked_kinds;
+                        }
+                    }
                 }
 
                 // Stage 5: Economic-Aid Rescue BUY (HE 0 + 0)

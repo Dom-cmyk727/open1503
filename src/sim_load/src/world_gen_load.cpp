@@ -440,6 +440,21 @@ create_endless_world(const fs::path& game_dir, const sim::EndlessGenParams& para
     // never pre-discover arbitrary islands before the player's ships or scouts visit them.
     for (auto& isl : gen.value().loaded.spec.islands) {
         isl.players_present.clear();
+        // Smooth isolated 1x1 unfertile speckles and boost flat plains fertility across ALL
+        // randomly generated islands (standard .scp and composed super-islands, all climates/sizes).
+        if (params.enhanced_rules && isl.terrain &&
+            isl.terrain->height.size() == std::size_t{isl.w} * isl.h &&
+            isl.terrain->fertility.size() == std::size_t{isl.w} * isl.h) {
+            std::vector<std::uint8_t> fert = isl.terrain->fertility;
+            smooth_and_boost_island_fertility(static_cast<std::uint16_t>(isl.w),
+                                              static_cast<std::uint16_t>(isl.h),
+                                              static_cast<std::uint8_t>(isl.climate),
+                                              isl.terrain->height, fert);
+            if (fert != isl.terrain->fertility) {
+                isl.terrain = sim::make_terrain(isl.terrain->height, isl.terrain->gfx,
+                                                std::move(fert));
+            }
+        }
     }
     if (params.resources == sim::GenResources::Plenty) {
         for (auto& isl : gen.value().loaded.spec.islands) {

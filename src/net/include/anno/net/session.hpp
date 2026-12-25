@@ -143,8 +143,8 @@ enum class SessionPhase : std::uint8_t {
 
 struct SessionTuning {
     std::uint64_t turn_interval_ms = 100;
-    std::uint64_t command_delay_turns = 2;
-    std::uint64_t hash_every_turns = 10;
+    std::uint64_t command_delay_turns = 1;
+    std::uint64_t hash_every_turns = 25;
     std::uint64_t ping_interval_ms = 1000;
     std::uint64_t host_timeout_ms = 10000;
     std::uint64_t client_grace_ms = 15000;

@@ -1039,6 +1039,37 @@ RecordResult place(Env& env, Island& is, City& city, Player& owner, const Checke
                 return r;
             }
         }
+        // Clear any pre-existing replaceable tile object (e.g. multi-tile boulder/rock/tree/ruin)
+        // across the placed footprint BEFORE writing the new tile object, so a road built through
+        // any non-anchor tile of a boulder never leaves the boulder's anchor standing over the road!
+        if (env.rules.forestry_claim_hygiene) {
+            const auto [pfw, pfh] = footprint(*placed, c.rec.rotation);
+            std::vector<std::uint64_t> pre_cleared;
+            for (std::uint32_t dy = 0u; dy < pfh; ++dy) {
+                for (std::uint32_t dx = 0u; dx < pfw; ++dx) {
+                    const std::int32_t tx = c.rec.x + static_cast<std::int32_t>(dx);
+                    const std::int32_t ty = c.rec.y + static_cast<std::int32_t>(dy);
+                    const Slot ti = is.tile_index(tx, ty);
+                    if (ti == kNoSlot || tile_has_building(is, ti)) {
+                        continue;
+                    }
+                    const std::uint32_t oid = is.tiles.object(ti);
+                    if (oid == 0u || oid == placed->id.v) {
+                        continue;
+                    }
+                    const BuildingType* obt = env.types.find(TypeId{oid});
+                    if (obt != nullptr &&
+                        ((obt->width > 1u || obt->height > 1u) ||
+                         !(is_land_road(*obt) && is_land_road(*placed)))) {
+                        clear_object_record(is.tiles, env.types, tx, ty, &pre_cleared,
+                                            env.w.fisher_enabled() ? is.terrain.get() : nullptr);
+                    }
+                }
+            }
+            if (!pre_cleared.empty()) {
+                invalidate_claims(is, env.rules, pre_cleared);
+            }
+        }
         std::vector<std::uint64_t> written;
         static_cast<void>(place_object_record(is.tiles, env.types, *placed, c.rec.x, c.rec.y,
                                               c.rec.rotation, 0, c.rec.byte0f, &written));
@@ -1691,6 +1722,8 @@ ApplyResult demolish(Env& env, const Command& c, const DemolishCmd& cmd) {
             }
             const bool was_road =
                 ot != nullptr && (is_land_road(*ot) || is_road_pier(*ot) || is_road_ramp(*ot));
+            const bool was_ag_crop =
+                ot != nullptr && env.types.crop_info(ot->id).is_agricultural_crop;
             // deviation: the non-building command path is still open (OQ-201).
             // This branch uses the building clear arm as a stand-in.
             // The named tile may be any tile of the object. A building of another
@@ -1699,6 +1732,34 @@ ApplyResult demolish(Env& env, const Command& c, const DemolishCmd& cmd) {
             clear_object_record(is.tiles, env.types, tile.x, tile.y, &cleared,
                                 env.w.fisher_enabled() ? is.terrain.get() : nullptr);
             invalidate_claims(is, env.rules, cleared); // enhanced only (forestry.md 3.5)
+            // Restoring natural pasture grass when agricultural crops (e.g. Small Farm potatoes)
+            // are demolished on fertile flat ground lets Small Farms / Cattle / Sheep immediately
+            // resume grazing Food/Wool/Hides instead of leaving permanent dead bare turf.
+            if (was_ag_crop && env.rules.forestry_claim_hygiene && is.terrain != nullptr) {
+                const std::int64_t lx = tile.x - is.tiles.x0();
+                const std::int64_t ly = tile.y - is.tiles.y0();
+                const std::uint32_t iw = is.tiles.width();
+                const std::uint32_t ih = is.tiles.height();
+                if (lx >= 0 && ly >= 0 && lx + 1 < static_cast<std::int64_t>(iw) &&
+                    ly + 1 < static_cast<std::int64_t>(ih)) {
+                    const std::size_t ti0 = static_cast<std::size_t>(ly) * iw + lx;
+                    const bool flat48 = is.terrain->height.size() == std::size_t{iw} * ih &&
+                                        is.terrain->height[ti0] == 48u &&
+                                        is.terrain->height[ti0 + 1u] == 48u &&
+                                        is.terrain->height[ti0 + iw] == 48u &&
+                                        is.terrain->height[ti0 + iw + 1u] == 48u;
+                    const bool fertile = is.terrain->fertility.size() == std::size_t{iw} * ih &&
+                                         (is.terrain->fertility[ti0] & 0x0Fu) >= 5u;
+                    if (flat48 && fertile && is.tiles.object(idx) == 0u) {
+                        if (const BuildingType* gbt =
+                                site::find_climate_grass_type(env.types, is.climate, /*ripe=*/true);
+                            gbt != nullptr && !site::crop_dry(is, env.types, tile.x, tile.y, *gbt)) {
+                            static_cast<void>(place_object_record(is.tiles, env.types, *gbt, tile.x,
+                                                                  tile.y, 0u, 0u, 48u));
+                        }
+                    }
+                }
+            }
             // Reshape remaining cardinal neighbor roads so demolishing a junction leaves clean ends.
             if (was_road && env.w.road_drag_enabled()) {
                 const RoadShapeTable rtable{};

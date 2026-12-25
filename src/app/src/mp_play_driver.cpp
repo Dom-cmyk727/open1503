@@ -1991,9 +1991,10 @@ bool GameSessionDriver::pump(std::uint64_t now_ms, std::string& out_notice) {
             const auto adv0 = PumpClock::now();
             pump_times_ = {};
             bool any_step = false;
+            bool completed_turn = false;
             const bool fast_catchup = (mp_->phase() == net::SessionPhase::CatchingUp);
-            int substep_budget = fast_catchup ? 200 : 10;
-            const double max_pump_ms = fast_catchup ? 16.0 : 8.0;
+            int substep_budget = fast_catchup ? 200 : 12;
+            const double max_pump_ms = fast_catchup ? 16.0 : 10.0;
 
             auto begin_next_turn = [&]() -> bool {
                 auto turn = mp_->poll_ready_turn();
@@ -2117,13 +2118,16 @@ bool GameSessionDriver::pump(std::uint64_t now_ms, std::string& out_notice) {
                         hash = world_->state_hash();
                     }
                     mp_->report_turn_executed(done_turn, hash);
+                    completed_turn = true;
                     // Launch/deliver any pending async snapshots strictly at this turn boundary!
                     drain_async_snapshots();
                 }
             }
             const auto adv1 = PumpClock::now();
             if (any_step) {
-                stats_tracker_.sample(*world_, local_player_);
+                if (completed_turn) {
+                    stats_tracker_.sample(*world_, local_player_);
+                }
                 check_scene_dirty();
             }
             pump_times_.advance_ms =
@@ -6556,7 +6560,10 @@ ui::GameHudView GameSessionDriver::build_game_hud_view(
                                                 : (bt->running_cost.empty() ? 0u : bt->running_cost[0]);
         be.footprint_w = static_cast<std::uint8_t>(std::max<std::uint32_t>(1u, bt->width));
         be.footprint_h = static_cast<std::uint8_t>(std::max<std::uint32_t>(1u, bt->height));
-        be.influence_radius = bt->action_radius;
+        be.influence_radius =
+            (bt->cls == sim::RuntimeClass::FireBrigade || bt->id.v == 1350u)
+                ? std::max(bt->action_radius, sim::kFireBrigadeServiceRadius)
+                : bt->action_radius;
         v.build_catalog.push_back(std::move(be));
     }
 
@@ -6683,7 +6690,10 @@ ui::GameHudView GameSessionDriver::build_game_hud_view(
                 const bool odd = (b->rotation & 1u) != 0u;
                 bi.footprint_w = static_cast<std::uint8_t>(odd ? bt->height : bt->width);
                 bi.footprint_h = static_cast<std::uint8_t>(odd ? bt->width : bt->height);
-                bi.influence_radius = bt->action_radius;
+                bi.influence_radius =
+                    (bt->cls == sim::RuntimeClass::FireBrigade || bt->id.v == 1350u)
+                        ? std::max(bt->action_radius, sim::kFireBrigadeServiceRadius)
+                        : bt->action_radius;
                 bi.upkeep = bt->running_cost.size() > 1
                                 ? bt->running_cost[1]
                                 : (bt->running_cost.empty() ? 0u : bt->running_cost[0]);

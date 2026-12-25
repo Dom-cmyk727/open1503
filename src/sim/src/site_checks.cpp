@@ -364,4 +364,28 @@ bool crop_dry(const Island& is, const TypeRegistry& types, std::int64_t x, std::
     return ((kHealthy[level] >> cell) & 1u) == 0u;
 }
 
+const BuildingType* find_climate_grass_type(const TypeRegistry& types, std::uint32_t climate,
+                                            bool ripe) {
+    const BuildingType* fallback = nullptr;
+    for (const BuildingType& bt : types.types()) {
+        if (bt.prodtype != 226u || bt.width != 1u || bt.height != 1u) {
+            continue;
+        }
+        const BuildingType* rbt = types.find(TypeId{bt.id.v + 1u});
+        if (rbt == nullptr || rbt->prodtype != 225u || rbt->output_goods.empty() ||
+            rbt->output_goods[0] != 69u) {
+            continue;
+        }
+        const BuildingType* pick = ripe ? rbt : &bt;
+        if (fallback == nullptr) {
+            fallback = pick;
+        }
+        const std::uint8_t climates = bt.head_raw.size() > 0x13 ? bt.head_raw[0x13] : 0xFFu;
+        if (climate < 8u && (climates & (1u << climate)) != 0u) {
+            return pick;
+        }
+    }
+    return fallback;
+}
+
 } // namespace anno::sim::site

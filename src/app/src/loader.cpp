@@ -459,12 +459,30 @@ void apply_island_buildings(insel::Island& island, const std::vector<SceneBuildi
         }
     }
     std::map<std::uint16_t, std::optional<std::uint16_t>> scenery_flags;
+    std::map<std::uint16_t, std::pair<std::uint32_t, std::uint32_t>> scenery_sizes;
+    const auto scenery_footprint = [&](const insel::PlacedObject& obj)
+        -> std::pair<std::uint32_t, std::uint32_t> {
+        if (anlagen == nullptr) {
+            return {1u, 1u};
+        }
+        auto it = scenery_sizes.find(obj.anlage);
+        if (it == scenery_sizes.end()) {
+            const auto sz = anlagen->footprint(obj.anlage);
+            const std::pair<std::uint32_t, std::uint32_t> val =
+                sz ? std::pair<std::uint32_t, std::uint32_t>{sz->first, sz->second}
+                   : std::pair<std::uint32_t, std::uint32_t>{1u, 1u};
+            it = scenery_sizes.emplace(obj.anlage, val).first;
+        }
+        const bool odd = (obj.rotation & 1u) != 0u;
+        return odd ? std::pair<std::uint32_t, std::uint32_t>{it->second.second, it->second.first}
+                   : it->second;
+    };
     const auto covered = [&](const insel::PlacedObject& obj) {
         if (obj.x >= iw || obj.y >= ih) {
             return false;
         }
         const std::uint8_t m = under[std::size_t{obj.y} * iw + obj.x];
-        if (m == 0) {
+        if (m == 0u) {
             return false;
         }
         auto it = scenery_flags.find(obj.anlage);
@@ -476,6 +494,23 @@ void apply_island_buildings(insel::Island& island, const std::vector<SceneBuildi
         }
         // overwrites(): a type without 0x10 always, one with it unless the object has it too.
         return (m & 1U) != 0 || ((m & 2U) != 0 && (*it->second & 0x10U) == 0);
+    };
+    const auto grid_hits_footprint = [&](const std::vector<std::uint8_t>& grid,
+                                         const insel::PlacedObject& obj) {
+        if (grid.empty() || obj.x >= iw || obj.y >= ih) {
+            return false;
+        }
+        const auto [fw, fh] = scenery_footprint(obj);
+        const std::uint32_t y_hi = std::min<std::uint32_t>(std::uint32_t{obj.y} + fh, ih);
+        const std::uint32_t x_hi = std::min<std::uint32_t>(std::uint32_t{obj.x} + fw, iw);
+        for (std::uint32_t py = obj.y; py < y_hi; ++py) {
+            for (std::uint32_t px = obj.x; px < x_hi; ++px) {
+                if (grid[std::size_t{py} * iw + px] != 0u) {
+                    return true;
+                }
+            }
+        }
+        return false;
     };
     std::set<Key> drawn;
     std::set<TileKey> drawn_tiles;
@@ -554,15 +589,13 @@ void apply_island_buildings(insel::Island& island, const std::vector<SceneBuildi
                     continue;
                 }
             } else {
-                const bool is_cleared = !cleared.empty() && obj.x < iw && obj.y < ih &&
-                                        cleared[std::size_t{obj.y} * iw + obj.x] != 0 &&
+                const bool is_cleared = grid_hits_footprint(cleared, obj) &&
                                         (!objects.is_removable_scenery || name == "PROD2" ||
                                          objects.is_removable_scenery(obj.anlage));
                 if (is_cleared ||
                     (!under.empty() && (name == "GELAENDE" || name == "PROD2") && covered(obj)) ||
-                    (!live_tile_covered.empty() && (name == "GELAENDE" || name == "PROD2") &&
-                     obj.x < iw && obj.y < ih &&
-                     live_tile_covered[std::size_t{obj.y} * iw + obj.x] != 0) ||
+                    ((name == "GELAENDE" || name == "PROD2") &&
+                     grid_hits_footprint(live_tile_covered, obj)) ||
                     (name == "PROD2" && !seen_static_prod2.emplace(obj.anlage, obj.x, obj.y).second)) {
                     changed = true;
                     continue;

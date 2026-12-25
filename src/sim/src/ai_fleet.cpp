@@ -2,6 +2,8 @@
 // Part of the computer-player engine (ai_engine.cpp); ai_internal.hpp holds what
 // the parts share.
 #include <anno/sim/ai_supply.hpp>
+#include <anno/sim/figure_veto.hpp>
+#include <anno/sim/wildlife.hpp>
 
 #include "ai_internal.hpp"
 
@@ -105,8 +107,10 @@ struct ColonyTarget {
 /// Checks that no live unembarked figure vetoes founding a Kontor at `[ox, ox+fw) x [oy, oy+fh)`
 /// (mirrors figure_veto.hpp path A hostile 16-tile range and path B hull overlap so FoundCmd
 /// never spams Reject::FigureInTheWay).
-bool founding_site_clear_of_figures(const SerialWorld& sw, PlayerId owner, std::int32_t ox,
-                                    std::int32_t oy, std::uint32_t fw, std::uint32_t fh) {
+bool founding_site_clear_of_figures(const TickContext& tc, const SerialWorld& sw, PlayerId owner,
+                                    std::int32_t ox, std::int32_t oy, std::uint32_t fw,
+                                    std::uint32_t fh) {
+    const veto::Rules vrules{};
     const std::int32_t x0 = ox - kAiFoundFigureClearTiles;
     const std::int32_t y0 = oy - kAiFoundFigureClearTiles;
     const std::int32_t x1 = ox + static_cast<std::int32_t>(fw) + kAiFoundFigureClearTiles;
@@ -117,6 +121,19 @@ bool founding_site_clear_of_figures(const SerialWorld& sw, PlayerId owner, std::
     const std::int32_t hy1 = oy + static_cast<std::int32_t>(fh) + kAiFoundHostileClearTiles;
     for (const auto& sl : sw.figures().list.slots) {
         if (!sl.has_value() || sl->expiry_stamp.has_value() || sl->parent.valid()) {
+            continue;
+        }
+        // Mirror figure_veto.cpp:122: only query_kind_min..query_kind_max (97..128, ships &
+        // land/military units) can veto founding. Wildlife, birds, and civilians never block!
+        if (sl->job == kJobWildlife || wildlife_species_info(sl->kind) != nullptr) {
+            continue;
+        }
+        if ((sl->state_word & vrules.query_excluded_state) != 0u) {
+            continue;
+        }
+        if (const FigureType* ft = tc.types.find_figure_type(sl->kind);
+            ft != nullptr &&
+            (ft->bewohntype < vrules.query_kind_min || ft->bewohntype > vrules.query_kind_max)) {
             continue;
         }
         const std::int32_t fx = tile_of_q8(sl->pos.x);
@@ -366,7 +383,7 @@ std::optional<ColonyTarget> select_colony_target(const TickContext& tc, const Se
                 site::TerrainResult::Accepted) {
                 continue;
             }
-            if (!founding_site_clear_of_figures(sw, pl.index, static_cast<std::int32_t>(orig.x),
+            if (!founding_site_clear_of_figures(tc, sw, pl.index, static_cast<std::int32_t>(orig.x),
                                                 static_cast<std::int32_t>(orig.y), fw, fh)) {
                 continue;
             }

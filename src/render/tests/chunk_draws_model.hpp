@@ -168,7 +168,9 @@ inline void replay_binned(const ChunkDraws& d, const FrameTable& t, std::vector<
                         std::int32_t cmp_dz = dz;
                         if (dd.coast_slack && !dz_obj && th_px != kNoTerrainModel &&
                             std::int64_t{th_px} > dd.h64 &&
-                            std::int64_t{th_px} < dd.h64 + 16 * 64) {
+                            (std::int64_t{th_px} < dd.h64 + 16 * 64 ||
+                             (std::int64_t{th_px} <= 48 * 64 &&
+                              std::int64_t{th_px} <= dd.h64 + 16 * 64))) {
                             cmp_dz = depth::at(d.depth, y2, dd.h64);
                         }
                         if (rule.cls == depth::Class::Z ? (pd >> 8) > (cmp_dz >> 8) : pd > cmp_dz) {

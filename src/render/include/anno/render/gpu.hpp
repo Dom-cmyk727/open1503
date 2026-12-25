@@ -390,7 +390,7 @@ struct GpuLimits {
         l.prewarm_chunks = 24;
         l.prefetch_chunks = 96;
         l.prefetch_budget_ms = 0.3; // a measured share,
-        l.chunk_fade_ms = 150;
+        l.chunk_fade_ms = 50;
         l.wave_fade_ms = 250;
         return l;
     }

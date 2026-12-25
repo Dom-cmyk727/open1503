@@ -40,12 +40,12 @@ constexpr std::array<std::array<std::uint16_t, 32>, 7> kClimateWildlifeTable = {
     // C1 Tundra
     {127, 127, 530, 131, 516, 516, 529, 503, 501, 516, 501, 516, 514, 504, 514, 514,
      127, 127, 131, 530, 516, 516, 530, 503, 501, 516, 501, 516, 514, 504, 514, 514},
-    // C2 Nord (Temperate)
-    {501, 501, 528, 501, 501, 502, 502, 514, 503, 503, 504, 504, 504, 505, 505, 530,
-     501, 501, 528, 501, 501, 502, 502, 514, 503, 530, 504, 504, 504, 505, 505, 131},
-    // C3 Prairie
-    {141, 141, 141, 117, 117, 117, 117, 117, 530, 131, 502, 502, 502, 502, 502, 502,
-     141, 141, 141, 117, 117, 117, 117, 117, 131, 131, 502, 502, 502, 502, 502, 502},
+    // C2 Nord (Temperate) — high huntable deer/boar share for reliable Hunting Lodges
+    {501, 501, 504, 501, 501, 504, 502, 514, 503, 503, 504, 504, 504, 505, 505, 530,
+     501, 501, 528, 501, 501, 501, 502, 514, 503, 530, 504, 504, 504, 505, 505, 131},
+    // C3 Prairie — rich Bison (141) & Antelope (117) herds alongside rabbits/predators
+    {141, 141, 141, 117, 117, 117, 117, 117, 530, 131, 141, 117, 141, 117, 502, 502,
+     141, 141, 141, 117, 117, 117, 117, 117, 131, 141, 117, 141, 117, 117, 502, 502},
     // C4 Jungle
     {531, 116, 201, 201, 119, 132, 132, 116, 531, 135, 135, 120, 119, 531, 119, 119,
      116, 120, 201, 120, 201, 132, 132, 116, 135, 531, 135, 116, 531, 119, 119, 119},
@@ -97,9 +97,10 @@ constexpr std::array<WildlifeSpeciesInfo, 36> kWildlifeSpecies = {{
     {1206u, false, false, 0u,               0u,    40u,  0u},   // Seal / Walrus (decorative)
 }};
 
-// Exact chunk spawn-record count for n=0..16 qualifying odd cells.
+// Generous chunk spawn-record count for n=0..16 qualifying odd cells (always <= n),
+// providing abundant huntable game across every island size.
 constexpr std::array<std::uint8_t, 17> kChunkDensityTable = {
-    0u, 1u, 1u, 1u, 2u, 2u, 2u, 2u, 3u, 3u, 3u, 3u, 4u, 4u, 5u, 5u, 5u};
+    0u, 1u, 2u, 3u, 3u, 4u, 4u, 5u, 5u, 6u, 6u, 7u, 7u, 8u, 8u, 8u, 8u};
 
 std::uint64_t det_hash(std::uint64_t a, std::uint64_t b, std::uint64_t c) noexcept {
     std::uint64_t h = a * 0x9E3779B97F4A7C15ULL ^ (b * 0xBF58476D1CE4E5B9ULL) ^
@@ -200,7 +201,7 @@ bool fauna_cell_qualifies_tile(const Island& isl, const TypeRegistry& types, con
         return false;
     }
     if (!wildlife_tile_walkable(isl, types, cfg, wx, wy, true) ||
-        wildlife_tile_has_urban_neighbor(isl, types, cfg, wx, wy, 3, 2)) {
+        wildlife_tile_has_urban_neighbor(isl, types, cfg, wx, wy, 2, 1)) {
         return false;
     }
     std::uint32_t score = 1u;
@@ -220,9 +221,11 @@ bool fauna_cell_qualifies_tile(const Island& isl, const TypeRegistry& types, con
             }
         }
     }
-    // Require a real forest grove (center cover + >=2 adjacent trees, or >=1 in Steppe) so mixed
-    // temperate woodlands maintain lively game density without ever spawning in open meadows/towns.
-    return score >= (isl.climate == 5u ? 1u : 3u);
+    // Open biomes (Prairie, Steppe, Desert) qualify on single copses/trees; dense forest biomes
+    // qualify on any grove of >=2 trees so Hunting Lodges find rich game on all climates & sizes.
+    const std::uint32_t min_score =
+        (isl.climate == 3u || isl.climate == 5u || isl.climate == 6u) ? 1u : 2u;
+    return score >= min_score;
 }
 
 std::vector<TileXY> compute_chunk_spawn_tiles(const Island& isl, const TypeRegistry& types,
@@ -243,11 +246,10 @@ std::vector<TileXY> compute_chunk_spawn_tiles(const Island& isl, const TypeRegis
         }
     }
     std::uint8_t k = kChunkDensityTable[n];
-    // On oversized composed Huge continents (> 256x256), cap per-chunk spawn density to 2 so
-    // sprawling 448x448 forests stay lively and plentiful for hunters without flooding the sim
-    // with 20,000+ redundant wilderness animals. Standard <= 256x256 islands stay 100% verbatim.
-    if (std::uint64_t{r.w} * std::uint64_t{r.h} > 65536u && k > 2u) {
-        k = 2u;
+    // Keep high wildlife density across all island sizes (including Huge 384/448 continents),
+    // only trimming the extreme upper tail (> 6 per 8x8 chunk on Huge) to stay CPU-friendly.
+    if (std::uint64_t{r.w} * std::uint64_t{r.h} > 65536u && k > 6u) {
+        k = 6u;
     }
     std::vector<TileXY> out;
     out.reserve(k);
@@ -893,9 +895,6 @@ void enhanced_wildlife_sweep(void* /*ctx*/, const TickContext& tc, Island& islan
     const std::uint32_t edge = tc.cfg.chunk_edge > 0u ? tc.cfg.chunk_edge : 8u;
     const std::uint32_t chunks_x = (island.tiles.width() + edge - 1u) / edge;
     const std::uint32_t chunks_y = (island.tiles.height() + edge - 1u) / edge;
-    const bool huge_island =
-        std::uint64_t{island.tiles.width()} * std::uint64_t{island.tiles.height()} > 65536u;
-    const std::uint32_t step = huge_island ? 2u : 1u;
     if (!tc.wildlife->is_seeded(island.index)) {
         // Guard against multiple fauna_chunks calls on tick 1 before deferred merge sets seeded.
         for (const WildlifeOp& existing : fx.wildlife_ops) {
@@ -904,13 +903,12 @@ void enhanced_wildlife_sweep(void* /*ctx*/, const TickContext& tc, Island& islan
                 return;
             }
         }
-        // Single O(N) batched SeedIsland op: avoids O(N^2) vector inserts & repeated island scans
-        // during tick-1 bootstrap on Huge maps (cuts tick-1 settle from ~214 ms to < 3 ms).
+        // Single O(N) batched SeedIsland op across EVERY chunk (no 75% chunk skipping on Huge!).
         WildlifeOp seed_op;
         seed_op.kind = WildlifeOp::Kind::SeedIsland;
         seed_op.island = island.index;
-        for (std::uint32_t y = 0u; y < chunks_y; y += step) {
-            for (std::uint32_t x = 0u; x < chunks_x; x += step) {
+        for (std::uint32_t y = 0u; y < chunks_y; ++y) {
+            for (std::uint32_t x = 0u; x < chunks_x; ++x) {
                 auto slots = compute_chunk_spawn_tiles(island, tc.types, tc.cfg,
                                                        static_cast<std::int32_t>(x),
                                                        static_cast<std::int32_t>(y));
@@ -922,9 +920,6 @@ void enhanced_wildlife_sweep(void* /*ctx*/, const TickContext& tc, Island& islan
     }
     const std::int32_t icx = static_cast<std::int32_t>(cx / edge);
     const std::int32_t icy = static_cast<std::int32_t>(cy / edge);
-    if (huge_island && (((icx & 1) != 0) || ((icy & 1) != 0))) {
-        return;
-    }
     WildlifeOp op;
     op.kind = WildlifeOp::Kind::SyncChunk;
     op.island = island.index;

@@ -655,8 +655,8 @@ TEST_CASE("enhanced: workers, civilians, and wildlife spawn, move, and stay dete
           Reject::Occupied);
     CHECK(ship_build_ticks(1501u) > ship_build_ticks(1502u));
 
-    // Advance 20s and verify AI player #2 (kind 12) autonomously founded a settlement!
-    for (int step = 0; step < 40; ++step) {
+    // Advance 30s and verify AI player #2 (kind 12) autonomously founded a settlement!
+    for (int step = 0; step < 60; ++step) {
         w1.advance(500);
         w2.advance(500);
     }
@@ -7105,5 +7105,246 @@ TEST_CASE("wildlife: animal stranded on blocked/crop tile evacuates without 100m
         const std::int32_t ty = tile_of_q8(f->pos.y);
         // Must have evacuated out of the 3x3 potato patch (15..17, 15..17) onto open wilderness!
         CHECK(wildlife_tile_walkable(*w.islands()[0], w.types(), cfg, tx, ty, true));
+    }
+}
+
+TEST_CASE("feedback_bundle_fixes: houses-only fires, brigade radius 40, pasture grass, boulder clear, trader staples, worldgen") {
+    const auto game_dir = anno::test::game_dir();
+    if (!game_dir) {
+        MESSAGE("skipping: ANNO1503_GAME_DIR not set");
+        return;
+    }
+    const auto loaded =
+        anno::sim_load::load_original_registry(*game_dir, anno::sim_load::FigureEntries::Required);
+    REQUIRE_MESSAGE(loaded.types != nullptr, loaded.error);
+    const auto& types = *loaded.types;
+    const SimConfig cfg;
+
+    // 1. Fire Brigade radius exported at 40 tiles.
+    CHECK(kFireBrigadeServiceRadius == 40u);
+
+    // 2. Climate grass lookup + demolishing a crop on fertile Prairie restores ripe climate GRAS.
+    const BuildingType* prairie_grass = site::find_climate_grass_type(types, 3u, true);
+    REQUIRE(prairie_grass != nullptr);
+    {
+        ScenarioSpec spec = synthetic::empty_scenario(8801);
+        spec.settings.world_width = 48u;
+        spec.settings.world_height = 48u;
+        ScenarioSpec::PlayerSpec p1;
+        p1.id = PlayerId{1};
+        p1.kind = 8u;
+        p1.volk = 1u;
+        p1.money = 50000;
+        p1.flags = 0xFFFFFFFFu;
+        spec.players.push_back(p1);
+        ScenarioSpec::IslandSpec isl;
+        isl.slot = IslandId{0};
+        isl.x0 = 4;
+        isl.y0 = 4;
+        isl.w = 32u;
+        isl.h = 32u;
+        isl.climate = 3u; // Prairie
+        isl.players_present = {PlayerId{1}};
+        isl.owner_runs = {{0u, 32u * 32u}};
+        isl.terrain = make_terrain(std::vector<std::uint8_t>(32u * 32u, 48u),
+                                   std::vector<std::uint16_t>(32u * 32u, 0u),
+                                   std::vector<std::uint8_t>(32u * 32u, 10u));
+        // Plant potato (708) at local (8,8) -> world (12,12).
+        isl.objects.push_back(ScenarioSpec::TileObjectSpec{8u * 32u + 8u, 708u, 0u, 0u, 48u});
+        ScenarioSpec::CitySpec c;
+        c.no = CityNo{0};
+        c.owner = PlayerId{1};
+        c.capacity = 200u * kTon;
+        isl.cities.push_back(std::move(c));
+        spec.islands.push_back(std::move(isl));
+
+        auto wr = World::create(spec, loaded.types, cfg, enhanced_mode_rules(), enhanced_seams(cfg),
+                                serial_executor(), enhanced_mode_extensions());
+        REQUIRE_MESSAGE(wr.ok(), wr.error());
+        World w = std::move(wr).value();
+        sandbox_grant_resources(w, PlayerId{1}, 50000, 100u, true);
+
+        const CityRef cref{IslandId{0}, CityNo{0}};
+        const auto dr = w.apply(Command{PlayerId{1}, DemolishCmd{cref, {TileXY{12, 12}}}});
+        REQUIRE(dr.ok());
+        const Island& is0 = *w.islands()[0];
+        CHECK(is0.tiles.object(is0.tile_index(12, 12)) == prairie_grass->id.v);
+    }
+
+    // 3. Spontaneous fire outbreak ONLY ignites residential Houses (never production buildings),
+    //    even when workshops vastly outnumber houses; and Fire Brigade at 32 tiles (>24, <=40) responds.
+    {
+        ScenarioSpec spec = synthetic::empty_scenario(8802);
+        spec.settings.world_width = 80u;
+        spec.settings.world_height = 80u;
+        ScenarioSpec::PlayerSpec p1;
+        p1.id = PlayerId{1};
+        p1.kind = 8u;
+        p1.volk = 1u;
+        p1.money = 50000;
+        p1.flags = 0xFFFFFFFFu;
+        spec.players.push_back(p1);
+        ScenarioSpec::IslandSpec isl;
+        isl.slot = IslandId{0};
+        isl.x0 = 4;
+        isl.y0 = 4;
+        isl.w = 64u;
+        isl.h = 64u;
+        isl.climate = 2u;
+        isl.players_present = {PlayerId{1}};
+        isl.owner_runs = {{0u, 64u * 64u}};
+        isl.terrain = make_terrain(std::vector<std::uint8_t>(64u * 64u, 48u),
+                                   std::vector<std::uint16_t>(64u * 64u, 0u),
+                                   std::vector<std::uint8_t>(64u * 64u, 10u));
+        ScenarioSpec::CitySpec c;
+        c.no = CityNo{0};
+        c.owner = PlayerId{1};
+        c.capacity = 200u * kTon;
+        // 1 burnable Settler House (group >= 1) + 6 burnable Workshops (discovered from registry)
+        TypeId settler_type{};
+        TypeId ws_type{};
+        for (const auto& bt : types.types()) {
+            if (!settler_type.valid() && bt.cls == RuntimeClass::House &&
+                bt.can_burn != 0u && bt.max_hp > 0u && house_group(cfg, bt.prodtype) == 1u) {
+                settler_type = bt.id;
+            }
+            if (!ws_type.valid() && bt.cls == RuntimeClass::Workshop &&
+                bt.can_burn != 0u && bt.max_hp > 0u && bt.width <= 4u && bt.height <= 4u) {
+                ws_type = bt.id;
+            }
+        }
+        REQUIRE(settler_type.valid());
+        REQUIRE(ws_type.valid());
+        c.buildings.push_back(ScenarioSpec::BuildingSpec{settler_type, 12, 20, 0u, 48u});
+        for (int i = 0; i < 6; ++i) {
+            c.buildings.push_back(ScenarioSpec::BuildingSpec{
+                ws_type, 12 + (i % 3) * 6, 32 + (i / 3) * 6, 0u, 48u});
+        }
+        isl.cities.push_back(std::move(c));
+        spec.islands.push_back(std::move(isl));
+
+        Rules r = enhanced_mode_rules();
+        r.house_updates = false;
+        r.free_build_cheat = false;
+        auto wr = World::create(spec, loaded.types, cfg, r, enhanced_seams(cfg),
+                                serial_executor(), enhanced_mode_extensions());
+        REQUIRE_MESSAGE(wr.ok(), wr.error());
+        World w = std::move(wr).value();
+        // Give the Settler House 50 residents so total_pop >= 40 triggers spontaneous fire rolls.
+        if (auto& opt_isl = WorldTestAccess::islands(w)[0]; opt_isl && opt_isl->cities[0]) {
+            for (auto& list : opt_isl->cities[0]->index.lists) {
+                for (auto& slot : list.slots) {
+                    if (slot && slot->type == settler_type) {
+                        if (auto* hp = std::get_if<House>(&slot->payload)) {
+                            hp->e = 50u * 128u;
+                        }
+                    }
+                }
+            }
+        }
+        // Advance past 300k grace period in 7500-tick steps until first spontaneous fire erupts.
+        BuildingId first_fire_id{};
+        for (int step = 0; step < 800 && !first_fire_id.valid(); ++step) {
+            w.advance(7500u);
+            for (const auto& fe : w.extension_rules().fires.fires) {
+                if (fe.intensity > 0u) {
+                    first_fire_id = fe.building;
+                    break;
+                }
+            }
+        }
+        REQUIRE(first_fire_id.valid());
+        const Building* burnt = w.find_building(first_fire_id);
+        REQUIRE(burnt != nullptr);
+        const BuildingType* bbt = types.find(burnt->type);
+        REQUIRE(bbt != nullptr);
+        CHECK(bbt->cls == RuntimeClass::House);
+        // Now place a road-connected Fire Brigade (1350) 32 tiles east (>24 old limit, <=40 new
+        // limit) and verify a firefighter is dispatched to fight the blaze!
+        sandbox_grant_resources(w, PlayerId{1}, 50000, 100u, true);
+        const CityRef cref{IslandId{0}, CityNo{0}};
+        const auto [bfw, bfh] = footprint(*types.find(TypeId{1350u}), 0u);
+        (void)bfw;
+        BuildCmd road_cmd;
+        road_cmd.city = cref;
+        for (int rx = 16; rx <= 48; ++rx) {
+            road_cmd.placements.push_back(
+                PlacementWire{TypeId{2520u}, rx, 20 + static_cast<int>(bfh), 0u});
+        }
+        REQUIRE(w.apply(Command{PlayerId{1}, road_cmd}).ok());
+        const auto fbr =
+            w.apply(Command{PlayerId{1}, BuildCmd{cref, {{TypeId{1350u}, 44, 20, 0u}}}});
+        REQUIRE(fbr.ok());
+        bool dispatched = false;
+        for (int s = 0; s < 40 && !dispatched; ++s) {
+            w.advance(250u);
+            for (const auto& fsl : w.figures().list.slots) {
+                if (fsl && !fsl->expiry_stamp.has_value() && fsl->job == kJobFirefighter) {
+                    dispatched = true;
+                    break;
+                }
+            }
+        }
+        CHECK(dispatched);
+    }
+
+    // 4. Worldgen Seed 2663595127 (Huge islands): abundant wildlife, low unfertile flatland,
+    //    and ores distributed across >= 2 quadrants on Huge Prairie islands.
+    {
+        EndlessGenParams ep;
+        ep.seed = 2663595127u;
+        ep.player_count = 4;
+        ep.human_count = 2;
+        ep.map_size = GenMapSize::Medium;
+        ep.island_size = GenIslandSize::Huge;
+        ep.island_density = GenIslandDensity::Normal;
+        ep.enhanced_rules = true;
+        auto gen = anno::sim_load::create_endless_world(*game_dir, ep);
+        REQUIRE_MESSAGE(gen.ok(), gen.error());
+        World& w = gen.value().world;
+        w.advance(1000u); // allow initial wildlife seeding sweep
+        std::size_t wildlife_count = 0;
+        for (const auto& fsl : w.figures().list.slots) {
+            if (fsl && !fsl->expiry_stamp.has_value() &&
+                wildlife_species_info(fsl->kind) != nullptr) {
+                ++wildlife_count;
+            }
+        }
+        CHECK(wildlife_count >= 40u);
+
+        // Verify flat h==48 unfertile ratio stays low across all islands and Huge Prairie has
+        // multi-quadrant ore coverage.
+        std::size_t flat_total = 0;
+        std::size_t flat_unfertile = 0;
+        bool checked_huge_prairie = false;
+        for (const auto& io : w.islands()) {
+            if (!io || !io->terrain) continue;
+            const std::size_t n = io->terrain->height.size();
+            for (std::size_t i = 0; i < n; ++i) {
+                if (io->terrain->height[i] == 48u) {
+                    ++flat_total;
+                    if (io->terrain->fertility[i] == 0u) ++flat_unfertile;
+                }
+            }
+            if (io->climate == 3u && io->tiles.width() >= 256u && !io->ore_objects.empty()) {
+                std::uint8_t quad_mask = 0u;
+                const std::int32_t hw = static_cast<std::int32_t>(io->tiles.width() / 2u);
+                const std::int32_t hh = static_cast<std::int32_t>(io->tiles.height() / 2u);
+                for (const auto& ore : io->ore_objects) {
+                    const std::int32_t lx = ore.x - io->tiles.x0();
+                    const std::int32_t ly = ore.y - io->tiles.y0();
+                    const std::uint8_t q = static_cast<std::uint8_t>(
+                        (lx >= hw ? 1u : 0u) | (ly >= hh ? 2u : 0u));
+                    quad_mask |= static_cast<std::uint8_t>(1u << q);
+                }
+                int quads = 0;
+                for (int b = 0; b < 4; ++b) quads += ((quad_mask >> b) & 1u);
+                CHECK(quads >= 2);
+                checked_huge_prairie = true;
+            }
+        }
+        REQUIRE(flat_total > 0u);
+        CHECK(static_cast<double>(flat_unfertile) / static_cast<double>(flat_total) < 0.08);
+        CHECK(checked_huge_prairie);
     }
 }

@@ -325,7 +325,7 @@ std::uint64_t MpSession::effective_command_delay() const {
             max_rtt = std::max(max_rtt, peer.rtt_ms);
         }
     }
-    const std::uint64_t rtt_turns = (static_cast<std::uint64_t>(max_rtt) + 99u) / 100u + 1u;
+    const std::uint64_t rtt_turns = (static_cast<std::uint64_t>(max_rtt) + 49u) / 100u + 1u;
     return std::clamp<std::uint64_t>(rtt_turns, std::max<std::uint64_t>(1u, tuning_.command_delay_turns),
                                      6u);
 }

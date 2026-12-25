@@ -107,6 +107,9 @@ enum EnhancedFigureJob : std::uint32_t {
     kJobWhalerBoat = 0x3Fu,
 };
 
+/// Default service & overlay radius (tiles) for Fire Brigades (1350, whose Anlagen HEAD radius is 0).
+inline constexpr std::uint32_t kFireBrigadeServiceRadius = 40u;
+
 enum class DiplomacyKind : std::uint8_t {
     DeclareWar = 1,
     ProposePeace = 2,

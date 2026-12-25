@@ -4296,7 +4296,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
     auto compute_frame_view = [](double cx, double cy, std::uint32_t out_w, std::uint32_t out_h,
                                  double scale) -> FrameView {
         FrameView fv;
-        if (scale == 1.0) {
+        if (std::abs(scale - 1.0) <= 0.002) {
             const int vx = static_cast<int>(std::llround(cx)) - static_cast<int>(out_w) / 2;
             const int vy = static_cast<int>(std::llround(cy)) - static_cast<int>(out_h) / 2;
             fv.view = anno::render::Rect{vx, vy, static_cast<int>(out_w), static_cast<int>(out_h)};
@@ -4352,15 +4352,17 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
             fv.exact_native = false;
             return fv;
         }
-        // Fractional intermediate zoom scales: coverage-weighted Area resampling + contrast-adaptive
-        // sharpening (CAS) so roofs, terrain, ships, and units stay crisp between native stops.
+        // Fractional intermediate zoom scales:
+        // - Near-unity / upscaling (>= 0.78): anti-ringed 4x4 Catmull-Rom bicubic in scale_fs
+        //   (eliminates concentric expanding blur/sharpness waves during smooth zoom!).
+        // - Strong minification (< 0.78): coverage-weighted Area/Box with matched gentle CAS.
         const auto rv = anno::render::resampled_view(
             cx, cy, out_w, out_h, scale,
             scale >= (1.0 / 7.0) ? anno::render::ResampleFilter::Area
                                  : anno::render::ResampleFilter::Box);
         fv.view = rv.view;
         fv.resample = rv.resample;
-        fv.resample.sharpen = 0.65f;
+        fv.resample.sharpen = (scale >= 0.78) ? 0.25f : 0.30f;
         fv.exact_native = false;
         return fv;
     };
@@ -4377,6 +4379,15 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
     std::uint8_t build_rot = 0;
     std::optional<anno::sim::FigureId> selected_ship;
     std::vector<anno::sim::FigureId> selected_units;
+    struct QueuedWaypoint {
+        int tile_x = 0;
+        int tile_y = 0;
+        int x_q8 = 0;
+        int y_q8 = 0;
+        bool is_ship = false;
+        bool is_attack = false;
+    };
+    std::map<anno::sim::FigureId, std::deque<QueuedWaypoint>> waypoint_queues;
     std::optional<anno::sim::BuildingId> selected_building;
     std::optional<anno::sim::FigureId> founding_armed_ship;
     std::size_t prev_own_city_count = 0;
@@ -5120,6 +5131,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
             loaded_scene_gen = driver.scene_generation();
             rot_world_gen = loaded_scene_gen;
             he_hud.reset_for_new_world();
+            waypoint_queues.clear();
             audio.clear_speech_queue();
             figures.clear_ambient_cache();
             world_fig_discovered =
@@ -7238,6 +7250,12 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                 kick_rot_patch(req_r, &fv_req.view, zoom_group);
                             }
                         } else {
+                            if (win_w > 0 && win_h > 0) {
+                                const auto fv_cur = compute_frame_view(
+                                    cam_cx, cam_cy, static_cast<std::uint32_t>(win_w),
+                                    static_cast<std::uint32_t>(win_h), zoom_scale);
+                                kick_rot_patch(cur_r, &fv_cur.view, zoom_group);
+                            }
                             kick_rot_patch(cur_r);
                         }
                     } else {
@@ -7338,6 +7356,54 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
         }
 
         perf.mark(FramePerf::Figures);
+        // Dispatch next Shift+Right-Click queued waypoint as soon as a ship or land unit becomes
+        // idle (submits normal deterministic MoveCmd / AttackMove / MoveLandUnitPayload -> MP-safe).
+        if (!waypoint_queues.empty() && ui_state.screen == anno::ui::AppScreen::InGame &&
+            !driver.is_paused() && driver.world() != nullptr) {
+            const auto& wref = *driver.world();
+            for (auto it = waypoint_queues.begin(); it != waypoint_queues.end();) {
+                const auto* wf = anno::sim::find_figure(wref.figures(), it->first);
+                if (wf == nullptr || wf->expiry_stamp.has_value() ||
+                    wf->owner != driver.local_player() || it->second.empty()) {
+                    it = waypoint_queues.erase(it);
+                    continue;
+                }
+                const auto& next_wp = it->second.front();
+                bool ready_for_next = false;
+                if (next_wp.is_ship && wf->nav.has_value()) {
+                    ready_for_next = !wf->nav->order.has_value();
+                } else if (!next_wp.is_ship && !wf->nav.has_value()) {
+                    ready_for_next = (wf->transport.step != anno::sim::TransportStep::ToSource ||
+                                      wf->transport.route.empty());
+                }
+                if (ready_for_next) {
+                    if (next_wp.is_ship) {
+                        if (next_wp.is_attack) {
+                            driver.submit_command(anno::sim::make_attack_move_cmd(
+                                {it->first, next_wp.tile_x, next_wp.tile_y, 0u}));
+                        } else {
+                            anno::sim::MoveCmd mc;
+                            mc.ship = it->first;
+                            mc.target_x_q8 = next_wp.x_q8;
+                            mc.target_y_q8 = next_wp.y_q8;
+                            driver.submit_command(mc);
+                        }
+                    } else {
+                        anno::sim::MoveLandUnitPayload mp;
+                        mp.unit = it->first;
+                        mp.target_x = next_wp.tile_x;
+                        mp.target_y = next_wp.tile_y;
+                        driver.submit_command(anno::sim::make_move_land_unit_cmd(mp));
+                    }
+                    it->second.pop_front();
+                }
+                if (it->second.empty()) {
+                    it = waypoint_queues.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
         const float view_tw =
             static_cast<float>(win_w) / std::max(8.0f, static_cast<float>(tw_px * zoom_scale));
         const float view_th =
@@ -8825,8 +8891,6 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                 ui_state.overlay = anno::ui::InGameOverlay::DiplomacyPanel;
                             } else if (*k == 2) {
                                 if (!game_hud.own_cities.empty()) {
-                                    const auto& c = game_hud.own_cities[0];
-                                    center_camera_on_tile(c.center_x, c.center_y);
                                     ui_state.overlay = anno::ui::InGameOverlay::KontorPanel;
                                 } else {
                                     ui_state.push_toast(
@@ -9492,19 +9556,55 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                             }
                             if (!boarded_now) {
                                 if (auto rpick = pick_world_point(pf, rc_x, rc_y)) {
+                                    const bool shift_queue =
+                                        (SDL_GetModState() & SDL_KMOD_SHIFT) != 0;
                                     const std::size_t n = selected_units.size();
                                     const int cols = n <= 1 ? 1 : (n <= 4 ? 2 : 3);
+                                    std::size_t max_q_len = 0u;
                                     for (std::size_t idx = 0; idx < n; ++idx) {
                                         const int ox =
                                             n == 1 ? 0 : (static_cast<int>(idx) % cols) - cols / 2;
                                         const int oy =
                                             n == 1 ? 0 : (static_cast<int>(idx) / cols) - cols / 2;
-                                        anno::sim::MoveLandUnitPayload mp;
-                                        mp.unit = selected_units[idx];
-                                        mp.target_x = rpick->tile.x + ox;
-                                        mp.target_y = rpick->tile.y + oy;
-                                        driver.submit_command(
-                                            anno::sim::make_move_land_unit_cmd(mp));
+                                        const auto uid = selected_units[idx];
+                                        const int tx = rpick->tile.x + ox;
+                                        const int ty = rpick->tile.y + oy;
+                                        bool unit_busy = false;
+                                        if (shift_queue && driver.world() != nullptr) {
+                                            if (const auto* uf = anno::sim::find_figure(
+                                                    driver.world()->figures(), uid);
+                                                uf != nullptr) {
+                                                unit_busy =
+                                                    (uf->transport.step ==
+                                                         anno::sim::TransportStep::ToSource &&
+                                                     !uf->transport.route.empty()) ||
+                                                    !waypoint_queues[uid].empty();
+                                            }
+                                        }
+                                        if (shift_queue && unit_busy) {
+                                            auto& q = waypoint_queues[uid];
+                                            if (q.size() < 16u) {
+                                                q.push_back(QueuedWaypoint{
+                                                    tx, ty, tx * 256 + 128, ty * 256 + 128, false,
+                                                    false});
+                                            }
+                                            max_q_len = std::max(max_q_len, q.size());
+                                        } else {
+                                            waypoint_queues.erase(uid);
+                                            anno::sim::MoveLandUnitPayload mp;
+                                            mp.unit = uid;
+                                            mp.target_x = tx;
+                                            mp.target_y = ty;
+                                            driver.submit_command(
+                                                anno::sim::make_move_land_unit_cmd(mp));
+                                        }
+                                    }
+                                    if (max_q_len > 0u) {
+                                        ui_state.push_toast(
+                                            (anno::ui::is_german() ? "Wegpunkt eingereiht ("
+                                                                   : "Waypoint queued (") +
+                                                std::to_string(max_q_len) + ")",
+                                            now_ms, false, 1800);
                                     }
                                     audio.play_unit_order_sound();
                                 }
@@ -9518,6 +9618,17 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                               : anno::app::UiHit{};
                         if (!rhit.chrome) {
                             if (auto rpick = pick_world_point(pf, rc_x, rc_y)) {
+                                const bool shift_queue =
+                                    (SDL_GetModState() & SDL_KMOD_SHIFT) != 0;
+                                bool ship_busy = false;
+                                if (shift_queue && driver.world() != nullptr) {
+                                    if (const auto* sf = anno::sim::find_figure(
+                                            driver.world()->figures(), *selected_ship);
+                                        sf != nullptr && sf->nav.has_value()) {
+                                        ship_busy = sf->nav->order.has_value() ||
+                                                    !waypoint_queues[*selected_ship].empty();
+                                    }
+                                }
                                 // Right-clicking a hostile ship or coastal building with an armed ship
                                 // issues a naval attack/broadside standoff order (kWireAttackMove = 0xF105).
                                 bool issued_attack = false;
@@ -9534,10 +9645,20 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                             tship != nullptr &&
                                             tship->owner != driver.local_player() &&
                                             !tship->expiry_stamp.has_value()) {
-                                            driver.submit_command(
-                                                anno::sim::make_attack_move_cmd(
-                                                    {*selected_ship, tship->pos.x >> 8,
-                                                     tship->pos.y >> 8, 0u}));
+                                            if (shift_queue && ship_busy) {
+                                                auto& q = waypoint_queues[*selected_ship];
+                                                if (q.size() < 16u) {
+                                                    q.push_back(QueuedWaypoint{
+                                                        tship->pos.x >> 8, tship->pos.y >> 8,
+                                                        tship->pos.x, tship->pos.y, true, true});
+                                                }
+                                            } else {
+                                                waypoint_queues.erase(*selected_ship);
+                                                driver.submit_command(
+                                                    anno::sim::make_attack_move_cmd(
+                                                        {*selected_ship, tship->pos.x >> 8,
+                                                         tship->pos.y >> 8, 0u}));
+                                            }
                                             audio.play_ship_order_sound(/*attack=*/true);
                                             issued_attack = true;
                                         }
@@ -9564,10 +9685,22 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                                         rpick->tile.y >= bs->y &&
                                                         rpick->tile.y <
                                                             bs->y + static_cast<int>(fh)) {
-                                                        driver.submit_command(
-                                                            anno::sim::make_attack_move_cmd(
-                                                                {*selected_ship, rpick->tile.x,
-                                                                 rpick->tile.y, 0u}));
+                                                        if (shift_queue && ship_busy) {
+                                                            auto& q =
+                                                                waypoint_queues[*selected_ship];
+                                                            if (q.size() < 16u) {
+                                                                q.push_back(QueuedWaypoint{
+                                                                    rpick->tile.x, rpick->tile.y,
+                                                                    rpick->x_q8, rpick->y_q8, true,
+                                                                    true});
+                                                            }
+                                                        } else {
+                                                            waypoint_queues.erase(*selected_ship);
+                                                            driver.submit_command(
+                                                                anno::sim::make_attack_move_cmd(
+                                                                    {*selected_ship, rpick->tile.x,
+                                                                     rpick->tile.y, 0u}));
+                                                        }
                                                         audio.play_ship_order_sound(/*attack=*/true);
                                                         issued_attack = true;
                                                         break;
@@ -9581,16 +9714,33 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                 }
                                 if (!issued_attack) {
                                     const auto snapped = driver.snap_ship_move_target(rpick->tile);
-                                    anno::sim::MoveCmd mc;
-                                    mc.ship = *selected_ship;
-                                    if (snapped.x != rpick->tile.x || snapped.y != rpick->tile.y) {
-                                        mc.target_x_q8 = snapped.x * 256 + 128;
-                                        mc.target_y_q8 = snapped.y * 256 + 128;
+                                    const int tx_q8 =
+                                        (snapped.x != rpick->tile.x || snapped.y != rpick->tile.y)
+                                            ? (snapped.x * 256 + 128)
+                                            : rpick->x_q8;
+                                    const int ty_q8 =
+                                        (snapped.x != rpick->tile.x || snapped.y != rpick->tile.y)
+                                            ? (snapped.y * 256 + 128)
+                                            : rpick->y_q8;
+                                    if (shift_queue && ship_busy) {
+                                        auto& q = waypoint_queues[*selected_ship];
+                                        if (q.size() < 16u) {
+                                            q.push_back(QueuedWaypoint{snapped.x, snapped.y, tx_q8,
+                                                                       ty_q8, true, false});
+                                        }
+                                        ui_state.push_toast(
+                                            (anno::ui::is_german() ? "Wegpunkt eingereiht ("
+                                                                   : "Waypoint queued (") +
+                                                std::to_string(q.size()) + ")",
+                                            now_ms, false, 1800);
                                     } else {
-                                        mc.target_x_q8 = rpick->x_q8;
-                                        mc.target_y_q8 = rpick->y_q8;
+                                        waypoint_queues.erase(*selected_ship);
+                                        anno::sim::MoveCmd mc;
+                                        mc.ship = *selected_ship;
+                                        mc.target_x_q8 = tx_q8;
+                                        mc.target_y_q8 = ty_q8;
+                                        driver.submit_command(mc);
                                     }
-                                    driver.submit_command(mc);
                                     audio.play_ship_order_sound(/*attack=*/false);
                                 }
                             }
@@ -9771,6 +9921,81 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                             ensure_overlay_copied();
                             draw_ore_badge_under(ui_overlay, *pos, ore,
                                                  he_hud.tex_cache ? &*he_hud.tex_cache : nullptr);
+                        }
+                    }
+                }
+                // Draw Shift+Right-Click queued waypoint path & numbered beacons for selected ship/unit.
+                if (!waypoint_queues.empty() && !actively_panning && driver.world() != nullptr) {
+                    const std::optional<anno::sim::FigureId> wp_fid =
+                        selected_ship ? selected_ship
+                                      : (!selected_units.empty()
+                                             ? std::optional<anno::sim::FigureId>{selected_units.front()}
+                                             : std::nullopt);
+                    if (wp_fid) {
+                        if (const auto wq_it = waypoint_queues.find(*wp_fid);
+                            wq_it != waypoint_queues.end() && !wq_it->second.empty()) {
+                            const double sc_wp = pf.map.scale > 0.0 ? pf.map.scale : 1.0;
+                            const double lift_wp = anno::render::pick_geometry(pf.group, 1.0).lift;
+                            auto project_wp = [&](double wx, double wy) -> std::pair<int, int> {
+                                double vx = wx, vy = wy;
+                                if ((cam_rot & 3u) != 0u && world_w > 0 && world_h > 0) {
+                                    std::tie(vx, vy) = anno::app::world_to_view_pt(
+                                        wx, wy, world_w, world_h, cam_rot);
+                                }
+                                const auto [sx, sy] = tile_to_scene_px(vx, vy, pf.group);
+                                const double z =
+                                    pf.scene
+                                        ? pf.scene
+                                              ->ground_height(static_cast<float>(vx),
+                                                              static_cast<float>(vy))
+                                              .value_or(0.0f)
+                                        : 0.0;
+                                return {
+                                    static_cast<int>(std::lround((sx - pf.map.x0) * sc_wp)),
+                                    static_cast<int>(
+                                        std::lround((sy - z * lift_wp - pf.map.y0) * sc_wp))};
+                            };
+                            ensure_overlay_copied();
+                            anno::ui::UiCanvas wpc(ui_overlay);
+                            std::optional<std::pair<int, int>> prev_pt;
+                            if (const auto* wf =
+                                    anno::sim::find_figure(driver.world()->figures(), *wp_fid)) {
+                                prev_pt = project_wp(static_cast<double>(wf->pos.x) / 256.0,
+                                                     static_cast<double>(wf->pos.y) / 256.0);
+                            }
+                            std::size_t wp_num = 1u;
+                            for (const auto& wp : wq_it->second) {
+                                const auto pt = project_wp(static_cast<double>(wp.x_q8) / 256.0,
+                                                           static_cast<double>(wp.y_q8) / 256.0);
+                                const anno::ui::Color col =
+                                    wp.is_attack ? anno::ui::Color{240, 82, 64, 220}
+                                                 : anno::ui::Color{245, 214, 96, 220};
+                                if (prev_pt) {
+                                    const int dx = pt.first - prev_pt->first;
+                                    const int dy = pt.second - prev_pt->second;
+                                    const int steps = std::max(1, std::max(std::abs(dx), std::abs(dy)) / 10);
+                                    for (int s = 1; s < steps; ++s) {
+                                        const int px = prev_pt->first + (dx * s) / steps;
+                                        const int py = prev_pt->second + (dy * s) / steps;
+                                        if (px >= 2 && py >= 2 && px < map_right_px - 2 &&
+                                            py < static_cast<int>(ui_overlay.height) - 2) {
+                                            wpc.fill_rect(anno::ui::Rect{px - 1, py - 1, 3, 3},
+                                                          anno::ui::Color{col.r, col.g, col.b, 175});
+                                        }
+                                    }
+                                }
+                                if (pt.first >= 12 && pt.second >= 12 &&
+                                    pt.first < map_right_px - 12 &&
+                                    pt.second < static_cast<int>(ui_overlay.height) - 12) {
+                                    const anno::ui::Rect box{pt.first - 8, pt.second - 8, 16, 16};
+                                    wpc.fill_rect(box, anno::ui::Color{24, 20, 14, 210});
+                                    wpc.stroke_rect(box, col, 1);
+                                    wpc.draw_text_centered(box, std::to_string(wp_num), col, 1,
+                                                           false);
+                                }
+                                prev_pt = pt;
+                                ++wp_num;
+                            }
                         }
                     }
                 }

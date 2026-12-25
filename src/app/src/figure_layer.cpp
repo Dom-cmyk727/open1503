@@ -36,6 +36,10 @@ constexpr std::uint32_t kVfxSplashFigId = 0xFFF8u;
 constexpr std::uint32_t kVfxFireFlameFigId = 0xFFF7u;
 constexpr std::uint32_t kVfxFireSmokeFigId = 0xFFF6u;
 constexpr std::uint32_t kBuildingFireFigId = 0xFFF5u;
+constexpr std::uint32_t kVfxWaterStreamFigId = 0xFFF4u;
+constexpr std::uint32_t kVfxWaterSprayFigId = 0xFFF3u;
+constexpr std::uint32_t kVfxWaterImpactFigId = 0xFFF2u;
+constexpr std::uint32_t kVfxWaterSteamFigId = 0xFFF1u;
 // The sheet of tools/fire_showcase/capture.py game: supports the current 60 FPS sheet (tiles 56,
 // 28, 14, 7 px wide drawn 1.5x with bilinear filtering) and the legacy 20 FPS sheet (84, 42, 20, 10).
 constexpr int kFireColumns = 10;
@@ -723,14 +727,23 @@ FigureLayer::snapshot_world(const sim::World& world,
                     continue;
                 }
                 // Only hide a resident inside an enterable service building (e.g. Wirtshaus) when
-                // that specific building is their destination — never hide passers-by walking along
-                // an adjacent street edge!
+                // that specific building is their destination OR when stepping out of an enterable
+                // service building on their way home (`ToHome`, after `start_home()` clears target).
                 if (f.resident->target.valid()) {
                     const auto* tgt = world.find_building(f.resident->target);
                     const auto* tt = tgt ? types.find(tgt->type) : nullptr;
                     if (tt != nullptr && sim::is_enterable_service_building(tt->cls) &&
                         sim::tile_in_footprint(*tgt, *tt, tx, ty)) {
                         continue;
+                    }
+                } else if (f.resident->step == sim::ResidentStep::ToHome) {
+                    if (const auto* r_isl = world.island_at(tx, ty); r_isl != nullptr) {
+                        const auto ti = r_isl->tile_index(tx, ty);
+                        const std::uint32_t oid = ti != sim::kNoSlot ? r_isl->tiles.object(ti) : 0u;
+                        const auto* obt = oid != 0u ? types.find(sim::TypeId{oid}) : nullptr;
+                        if (obt != nullptr && sim::is_enterable_service_building(obt->cls)) {
+                            continue;
+                        }
                     }
                 }
             }
@@ -2032,6 +2045,122 @@ void FigureLayer::ensure_combat_vfx_sprites() {
         }
         vfx_fire_smokes_.push_back(std::move(sp));
     }
+    // 7. High-pressure firefighter water stream segments (6 animated frames: luminous whitewater
+    //    core -> crisp cyan-aqua stream -> feathered spray halo)
+    for (std::uint32_t v = 0; v < 6u; ++v) {
+        const double phase = static_cast<double>(v) * 1.0471975;
+        render::UnitSprite sp;
+        for (std::size_t g = 0; g < render::kGroups; ++g) {
+            const int r = (g == 0 ? (6 + static_cast<int>(v % 3u)) : (g == 1 ? 4 : 3));
+            sp.frames.push_back(make_circle(
+                r, kVfxWaterStreamFigId, v, g,
+                [phase](double nx, double ny, double d) -> std::array<std::uint8_t, 4> {
+                    const double ripple = 0.14 * std::sin(phase + nx * 4.5 + ny * 3.0);
+                    const double ed = d + ripple * d;
+                    if (ed > 1.0) {
+                        return {0, 0, 0, 0};
+                    }
+                    const double core = std::clamp(1.0 - ed * 1.45, 0.0, 1.0);
+                    const double body = std::clamp(1.0 - ed * ed, 0.0, 1.0);
+                    // Pure glistening white center -> bright sky-aqua stream -> soft cobalt edge.
+                    const auto rr = static_cast<std::uint8_t>(
+                        std::clamp(155.0 + 100.0 * core + 35.0 * body, 0.0, 255.0));
+                    const auto gg = static_cast<std::uint8_t>(
+                        std::clamp(215.0 + 40.0 * core + 20.0 * body, 0.0, 255.0));
+                    const auto bb = static_cast<std::uint8_t>(
+                        std::clamp(242.0 + 13.0 * core, 0.0, 255.0));
+                    const auto aa = static_cast<std::uint8_t>(
+                        std::clamp((0.35 * body + 0.65 * std::pow(body, 0.7)) * 228.0, 0.0, 228.0));
+                    return {rr, gg, bb, aa};
+                }));
+            sp.shadows.emplace_back();
+        }
+        vfx_water_stream_.push_back(std::move(sp));
+    }
+    // 8. Fine sparkling atomized spray droplets & mist veil along the water arc (4 frames)
+    for (std::uint32_t v = 0; v < 4u; ++v) {
+        const double ph = static_cast<double>(v) * 1.5707963;
+        render::UnitSprite sp;
+        for (std::size_t g = 0; g < render::kGroups; ++g) {
+            const int r = (g == 0 ? 9 : (g == 1 ? 6 : 3));
+            sp.frames.push_back(make_circle(
+                r, kVfxWaterSprayFigId, v, g,
+                [ph](double nx, double ny, double d) -> std::array<std::uint8_t, 4> {
+                    if (d > 1.0) {
+                        return {0, 0, 0, 0};
+                    }
+                    // Cluster of crisp droplets inside a faint mist halo.
+                    const double d1 = std::hypot(nx - 0.35 * std::cos(ph), ny - 0.30 * std::sin(ph));
+                    const double d2 = std::hypot(nx + 0.42 * std::sin(ph), ny + 0.24 * std::cos(ph));
+                    const double d3 = std::hypot(nx - 0.15 * std::sin(ph * 1.7), ny + 0.44 * std::cos(ph * 1.3));
+                    const double drop =
+                        std::max({0.0, 1.0 - d1 * 3.4, 1.0 - d2 * 3.8, 1.0 - d3 * 4.0});
+                    const double mist = std::pow(1.0 - d, 1.8) * 0.28;
+                    const double a = std::clamp(drop * 0.85 + mist, 0.0, 0.85);
+                    if (a < 0.06) {
+                        return {0, 0, 0, 0};
+                    }
+                    const auto rr = static_cast<std::uint8_t>(std::clamp(205.0 + 50.0 * drop, 0.0, 255.0));
+                    const auto gg = static_cast<std::uint8_t>(std::clamp(236.0 + 19.0 * drop, 0.0, 255.0));
+                    const auto bb = 255u;
+                    return {rr, gg, bb, static_cast<std::uint8_t>(a * 215.0)};
+                }));
+            sp.shadows.emplace_back();
+        }
+        vfx_water_spray_.push_back(std::move(sp));
+    }
+    // 9. Frothy multi-lobed impact splash crown where the pressurized water hits the fire (6 frames)
+    for (std::uint32_t v = 0; v < 6u; ++v) {
+        const double ph = static_cast<double>(v) * 1.0471975;
+        render::UnitSprite sp;
+        for (std::size_t g = 0; g < render::kGroups; ++g) {
+            const int r = (g == 0 ? 16 : (g == 1 ? 10 : 6));
+            sp.frames.push_back(make_circle(
+                r, kVfxWaterImpactFigId, v, g,
+                [ph](double nx, double ny, double d) -> std::array<std::uint8_t, 4> {
+                    const double ang = std::atan2(ny, nx);
+                    const double petals = 0.72 + 0.28 * std::cos(ang * 5.0 + ph) * std::sin(ang * 3.0 - ph * 0.7);
+                    const double ed = d / std::max(0.35, petals);
+                    if (ed > 1.0) {
+                        return {0, 0, 0, 0};
+                    }
+                    const double foam = std::clamp(1.0 - ed * 0.92, 0.0, 1.0);
+                    const double ring = std::exp(-std::pow((ed - 0.68) * 5.2, 2.0));
+                    const double val = std::clamp(foam * 0.65 + ring * 0.55, 0.0, 1.0);
+                    const auto rr = static_cast<std::uint8_t>(std::clamp(192.0 + 63.0 * val, 0.0, 255.0));
+                    const auto gg = static_cast<std::uint8_t>(std::clamp(232.0 + 23.0 * val, 0.0, 255.0));
+                    const auto bb = 255u;
+                    const auto aa = static_cast<std::uint8_t>(std::clamp(val * 225.0, 0.0, 225.0));
+                    return {rr, gg, bb, aa};
+                }));
+            sp.shadows.emplace_back();
+        }
+        vfx_water_impact_.push_back(std::move(sp));
+    }
+    // 10. Soft white extinguishing steam puffs rising from doused flames (4 frames)
+    for (std::uint32_t v = 0; v < 4u; ++v) {
+        const int vi = static_cast<int>(v);
+        render::UnitSprite sp;
+        for (std::size_t g = 0; g < render::kGroups; ++g) {
+            const int r = (g == 0 ? (11 + vi * 3) : (g == 1 ? (7 + vi * 2) : (4 + vi)));
+            sp.frames.push_back(make_circle(
+                r, kVfxWaterSteamFigId, v, g,
+                [vi](double nx, double ny, double d) -> std::array<std::uint8_t, 4> {
+                    const double l1 = std::hypot(nx + 0.20, ny + 0.10) * 1.18;
+                    const double l2 = std::hypot(nx - 0.22, ny - 0.12) * 1.20;
+                    const double cd = std::min({d, l1, l2});
+                    if (cd > 1.0) {
+                        return {0, 0, 0, 0};
+                    }
+                    const double puff = std::pow(1.0 - cd, 1.45);
+                    const double fade = 1.0 - static_cast<double>(vi) * 0.20;
+                    const auto aa = static_cast<std::uint8_t>(std::clamp(puff * fade * 150.0, 0.0, 150.0));
+                    return {236u, 245u, 250u, aa};
+                }));
+            sp.shadows.emplace_back();
+        }
+        vfx_water_steam_.push_back(std::move(sp));
+    }
 }
 
 bool FigureLayer::set_building_fire(const assets::Rgba& sheet) {
@@ -2238,8 +2367,9 @@ void FigureLayer::append_burning_buildings(std::vector<render::UnitSprite>& out,
                                            std::uint64_t ambient_ms, const render::Scene* scene,
                                            const sim::World& world, std::uint8_t cam_rot) {
     using namespace std::chrono_literals;
-    constexpr std::ptrdiff_t kPainters = 3;      // pictures painted at the same time
+    constexpr std::ptrdiff_t kPainters = 8;      // pictures painted at the same time
     constexpr std::uint64_t kForgetMs = 10'000u; // out of view this long, a picture is dropped
+    int sync_painted_this_frame = 0;
     // shortcut: with more fires in view than this, the walls stop flickering and the steps fade
     // quickly, or their pictures crowd the flames out of the GPU's room for figures; revisit when
     // that room (hot_atlas_max_layers) grows.
@@ -2283,7 +2413,7 @@ void FigureLayer::append_burning_buildings(std::vector<render::UnitSprite>& out,
         const float ahead = burn_step(damage + 1.0f / 22.0f);
         if (gone) {
             e.house.to(0.0f, 0.8f);
-            e.flames.to(0.0f, 4.0f);
+            e.flames.to(0.0f, 3.5f);
             e.burnt.to(e.burnt.now, 1.0f);
         } else if (fire != nullptr) {
             e.burnt.to(ahead, 3.0f);
@@ -2305,20 +2435,22 @@ void FigureLayer::append_burning_buildings(std::vector<render::UnitSprite>& out,
             (centre.first < (*view_box)[0] - 8.0 || centre.first > (*view_box)[2] + 8.0 ||
              centre.second < (*view_box)[1] - 8.0 || centre.second > (*view_box)[3] + 8.0)) {
             if (ambient_ms > e.seen_ms + kForgetMs) {
-                e.pictures.clear();
+                for (auto& pm : e.pictures) {
+                    pm.clear();
+                }
             }
             continue;
         }
         e.seen_ms = ambient_ms;
+        const std::uint8_t rot_slot = cam_rot & 3u;
+        e.cam_rot = rot_slot;
+        auto& pics = e.pictures[rot_slot];
 
-        if (std::exchange(e.cam_rot, cam_rot) != cam_rot) {
-            e.pictures.clear();
-        }
         // It never gets past the pictures there are: when one is late, the fire waits for it.
-        e.burnt.now = e.pictures.empty()
+        e.burnt.now = pics.empty()
                           ? std::round(e.burnt.now)
-                          : std::clamp(e.burnt.now, static_cast<float>(e.pictures.begin()->first),
-                                       static_cast<float>(e.pictures.rbegin()->first));
+                          : std::clamp(e.burnt.now, static_cast<float>(pics.begin()->first),
+                                       static_cast<float>(pics.rbegin()->first));
         const int from = static_cast<int>(e.burnt.now);
         const int to = static_cast<int>(std::ceil(e.burnt.now));
         // It takes the two pictures around it and soon the one after them.
@@ -2326,34 +2458,48 @@ void FigureLayer::append_burning_buildings(std::vector<render::UnitSprite>& out,
                          : e.burnt.goal < static_cast<float>(from) ? from - 1
                                                                    : to;
         const auto [first, last] = std::minmax({from, to, then});
-        e.pictures.erase(e.pictures.begin(), e.pictures.lower_bound(first));
-        e.pictures.erase(e.pictures.upper_bound(last), e.pictures.end());
+        pics.erase(pics.begin(), pics.lower_bound(first));
+        pics.erase(pics.upper_bound(last), pics.end());
         const std::uint32_t seed = (static_cast<std::uint32_t>(e.x) * 73856093u ^
                                     static_cast<std::uint32_t>(e.y) * 19349663u) *
                                        2654435761u >>
                                    12;
-        const int missing = !e.pictures.contains(from) ? from
-                            : !e.pictures.contains(to) ? to
-                                                       : then;
-        if (!gone && !e.pictures.contains(missing) && !e.next.valid() &&
+        if (e.next.valid() && e.next.wait_for(0s) != std::future_status::timeout) {
+            BurntBuilding picture = e.next.get();
+            e.pictures[e.next_look.first & 3u].insert_or_assign(e.next_look.second,
+                                                                std::move(picture));
+        }
+        // On a camera rotation to a not-yet-cached orientation, synchronously paint the initial
+        // step (bounded per frame) so burning houses never blink out for 2+ frames on rotation!
+        if (!gone && pics.empty() && !e.next.valid() && sync_painted_this_frame < 6) {
+            if (auto view = view_building(*b, world, scene, rot_slot)) {
+                pics.insert_or_assign(from,
+                                      burn_building(*std::move(view), seed, from, burnt_pictures_));
+                burnt_pictures_ += kBurntPictureIds;
+                ++sync_painted_this_frame;
+            }
+        }
+        const int missing2 = !pics.contains(from) ? from
+                             : !pics.contains(to) ? to
+                                                  : then;
+        if (!gone && !pics.contains(missing2) && !e.next.valid() &&
             std::count_if(burning_.begin(), burning_.end(),
                           [](const auto& o) { return o.second.next.valid(); }) < kPainters) {
-            if (auto view = view_building(*b, world, scene, cam_rot)) {
-                e.next_look = {cam_rot, missing};
+            if (auto view = view_building(*b, world, scene, rot_slot)) {
+                e.next_look = {rot_slot, missing2};
                 e.next =
                     std::async(async_only_ ? std::launch::async : std::launch::deferred,
-                               burn_building, *std::move(view), seed, missing, burnt_pictures_);
+                               burn_building, *std::move(view), seed, missing2, burnt_pictures_);
                 burnt_pictures_ += kBurntPictureIds;
             }
         }
         if (e.next.valid() && e.next.wait_for(0s) != std::future_status::timeout) {
             BurntBuilding picture = e.next.get();
-            if (e.next_look.first == cam_rot) {
-                e.pictures.insert_or_assign(e.next_look.second, std::move(picture));
-            }
+            e.pictures[e.next_look.first & 3u].insert_or_assign(e.next_look.second,
+                                                                std::move(picture));
         }
-        const auto less = e.pictures.find(from), more = e.pictures.find(to);
-        if (less == e.pictures.end() || more == e.pictures.end()) {
+        const auto less = pics.find(from), more = pics.find(to);
+        if (less == pics.end() || more == pics.end()) {
             continue; // its first picture from this side is still being painted
         }
 
@@ -2496,8 +2642,6 @@ void FigureLayer::append_combat_vfx(std::vector<render::UnitSprite>& out, std::u
         original_fire ? ensure_loaded(kFireSmokeFigKind, FigureAction::Idle, 0u, 0u) : nullptr;
     const AnimSet* auth_water_splash =
         has_fires ? ensure_loaded(kFireWaterSplashFigKind, FigureAction::Idle, 0u, 0u) : nullptr;
-    const AnimSet* auth_water_jet =
-        has_fires ? ensure_loaded(kFireWaterJetFigKind, FigureAction::Idle, 0u, 0u) : nullptr;
     constexpr double kPi = 3.14159265358979323846;
 
     for (const ActiveCombatVfx& entry : combat_vfx_) {
@@ -2801,8 +2945,8 @@ void FigureLayer::append_combat_vfx(std::vector<render::UnitSprite>& out, std::u
             }
         }
 
-        // 3. Authentic Firefighter water stream (1614) & splash (1613) arc from every actively
-        //    dousing kJobFirefighter (TransportStep::Load) onto its target burning building!
+        // 3. Realistic pressurized Firefighter parabolic water jet + sparkling mist + frothy
+        //    impact splash + white extinguishing steam from every actively dousing kJobFirefighter!
         for (const auto& fslot : world->figures().list.slots) {
             if (!fslot || fslot->expiry_stamp || fslot->job != kJobFirefighter ||
                 fslot->transport.step != sim::TransportStep::Load ||
@@ -2818,27 +2962,100 @@ void FigureLayer::append_combat_vfx(std::vector<render::UnitSprite>& out, std::u
                                         ? sim::footprint(*tbt, tb->rotation)
                                         : std::pair<std::uint32_t, std::uint32_t>{2u, 2u};
             const auto [fx, fy] = to_view(fslot->pos);
-            const auto [tx, ty] = to_view(sim::FixedPos{
+            const auto [cx, cy] = to_view(sim::FixedPos{
                 static_cast<std::int32_t>(tb->x * 256 + static_cast<int>(tfw) * 128),
                 static_cast<std::int32_t>(tb->y * 256 + static_cast<int>(tfh) * 128)});
-            if (auth_water_jet != nullptr && !auth_water_jet->frames.empty()) {
-                const std::size_t nj = auth_water_jet->frames.size();
-                for (int k = 0; k < 4; ++k) {
-                    const float u = static_cast<float>((ambient_ms / 40u + static_cast<std::uint64_t>(k) * 3u) % 12u) / 12.0f;
-                    const float wx = fx + (tx - fx) * u;
-                    const float wy = fy + (ty - fy) * u;
-                    const float arc = 14.0f + 22.0f * 4.0f * u * (1.0f - u);
-                    const std::size_t ji =
-                        static_cast<std::size_t>((ambient_ms / 55u + static_cast<std::uint64_t>(k)) % nj);
-                    emit_lifted(auth_water_jet->frames[ji], wx + 0.12f, wy + 0.12f, arc, false,
+            const float dx = cx - fx;
+            const float dy = cy - fy;
+            const float dist = std::hypot(dx, dy);
+            const float ux = dist > 0.01f ? dx / dist : 0.707f;
+            const float uy = dist > 0.01f ? dy / dist : 0.707f;
+            // Perpendicular vector for subtle pressurized nozzle sway & mist spread.
+            const float px = -uy;
+            const float py = ux;
+            // Start at firefighter's held nozzle (~0.24 tile ahead, chest height) and aim at the
+            // near roof/facade of the burning building (~0.45 tile short of far center).
+            const float nx0 = fx + ux * 0.22f;
+            const float ny0 = fy + uy * 0.22f;
+            const float pull = std::min(0.45f, dist * 0.22f);
+            const float tx = cx - ux * pull;
+            const float ty = cy - uy * pull;
+            const float arc_peak = std::clamp(16.0f + dist * 6.5f, 18.0f, 38.0f);
+            const double t_sec = static_cast<double>(ambient_ms) * 0.001;
+            const double flow_phase = std::fmod(t_sec * 3.8 + static_cast<double>(fslot->id.v % 7u) * 0.19, 1.0);
+
+            // Continuous pressurized water core: 20 tightly overlapping droplets/segments forming a
+            // gleaming unbroken parabolic stream with lively hydraulic pulsing near the landing tip.
+            if (!vfx_water_stream_.empty()) {
+                constexpr int kSegs = 20;
+                const std::size_t ns = vfx_water_stream_.size();
+                for (int i = 0; i < kSegs; ++i) {
+                    const float u_base =
+                        (static_cast<float>(i) + static_cast<float>(flow_phase)) /
+                        static_cast<float>(kSegs);
+                    const float u = std::clamp(u_base, 0.02f, 0.99f);
+                    const float sway =
+                        static_cast<float>(std::sin(t_sec * 11.0 - static_cast<double>(u) * 7.5)) *
+                        (0.055f * u * u);
+                    const float wx = nx0 + (tx - nx0) * u + px * sway;
+                    const float wy = ny0 + (ty - ny0) * u + py * sway;
+                    const float z = 14.0f + 10.0f * u + arc_peak * 4.0f * u * (1.0f - u);
+                    const std::size_t fi = static_cast<std::size_t>(
+                        (static_cast<std::uint64_t>(i) + ambient_ms / 45u) % ns);
+                    emit_lifted(vfx_water_stream_[fi], wx + 0.08f, wy + 0.08f, z, false,
                                 /*decorative=*/false);
                 }
             }
-            if (auth_water_splash != nullptr && !auth_water_splash->frames.empty()) {
+            // Atomized spray mist & sparkling stray droplets trailing along the outer half of the arc.
+            if (!vfx_water_spray_.empty()) {
+                constexpr int kMist = 7;
+                const std::size_t nm = vfx_water_spray_.size();
+                for (int m = 0; m < kMist; ++m) {
+                    const float mu =
+                        0.32f +
+                        0.66f * static_cast<float>(std::fmod(
+                                    flow_phase * 1.15 + static_cast<double>(m) / kMist, 1.0));
+                    const float side =
+                        static_cast<float>(std::sin(t_sec * 7.5 + static_cast<double>(m) * 2.1)) *
+                        (0.16f * mu);
+                    const float mx = nx0 + (tx - nx0) * mu + px * side;
+                    const float my = ny0 + (ty - ny0) * mu + py * side;
+                    const float mz =
+                        11.0f + 9.0f * mu + arc_peak * 4.0f * mu * (1.0f - mu) - 5.0f * mu * mu;
+                    const std::size_t mi =
+                        static_cast<std::size_t>((ambient_ms / 60u + static_cast<std::uint64_t>(m)) % nm);
+                    emit_lifted(vfx_water_spray_[mi], mx + 0.10f, my + 0.10f, mz, false,
+                                /*decorative=*/false);
+                }
+            }
+            // Multi-layered frothy impact splash crown at fire contact point (+ optional authentic 1613).
+            if (!vfx_water_impact_.empty()) {
+                const std::size_t ni = vfx_water_impact_.size();
+                const std::size_t ii0 = static_cast<std::size_t>((ambient_ms / 50u) % ni);
+                const std::size_t ii1 = static_cast<std::size_t>((ambient_ms / 65u + 3u) % ni);
+                emit_lifted(vfx_water_impact_[ii0], tx + 0.14f, ty + 0.14f, 23.0f, false,
+                            /*decorative=*/false);
+                emit_lifted(vfx_water_impact_[ii1], tx + px * 0.16f + 0.12f,
+                            ty + py * 0.16f + 0.12f, 20.0f, false, /*decorative=*/false);
+            } else if (auth_water_splash != nullptr && !auth_water_splash->frames.empty()) {
                 const std::size_t si =
                     static_cast<std::size_t>((ambient_ms / 70u) % auth_water_splash->frames.size());
-                emit_lifted(auth_water_splash->frames[si], tx + 0.14f, ty + 0.14f, 18.0f, false,
+                emit_lifted(auth_water_splash->frames[si], tx + 0.14f, ty + 0.14f, 20.0f, false,
                             /*decorative=*/false);
+            }
+            // Rising white extinguishing steam mist where pressurized water meets burning timber.
+            if (!vfx_water_steam_.empty()) {
+                const std::size_t nst = vfx_water_steam_.size();
+                for (std::size_t s = 0u; s < 3u; ++s) {
+                    const std::uint64_t cyc = (ambient_ms + s * 320u) % 960u;
+                    const float su = static_cast<float>(cyc) / 960.0f;
+                    const std::size_t si = std::min<std::size_t>(nst - 1u, (cyc * nst) / 960u);
+                    const float drift =
+                        static_cast<float>(std::sin(t_sec * 2.5 + static_cast<double>(s) * 2.0)) *
+                        0.12f;
+                    emit_lifted(vfx_water_steam_[si], tx + drift + 0.10f, ty - drift + 0.10f,
+                                25.0f + su * 28.0f, false, /*decorative=*/false);
+                }
             }
         }
     }
@@ -3552,8 +3769,18 @@ FigureLayer::build_sprites(const std::vector<LiveFigureSnapshot>& figs,
             if (!reset_tracks) {
                 if (auto it = interp_tracks_.find(f.id); it != interp_tracks_.end()) {
                     InterpTrack& old = it->second;
+                    // If this figure was hidden on the previous sim step (e.g. a resident inside a
+                    // Tavern/House/Chapel re-emerging at its doorway), SNAP directly to `cur` so it
+                    // never pops outside and gets pulled backward into the building!
+                    const bool reappeared =
+                        (old.last_sim_gen > 0u && old.last_sim_gen + 1u < sim_gen);
                     old.last_seen_ms = now_ms;
-                    if (cur != old.curr) {
+                    old.last_sim_gen = sim_gen;
+                    if (reappeared) {
+                        old.prev = cur;
+                        old.curr = cur;
+                        old.start_ms = now_ms;
+                    } else if (cur != old.curr) {
                         const auto start_p = track_pos(old, now_ms, 1.0f);
                         const double raw_dt =
                             (now_ms > old.start_ms && old.start_ms > 0)
@@ -3562,12 +3789,12 @@ FigureLayer::build_sprites(const std::vector<LiveFigureSnapshot>& figs,
                         const double ema = 0.80 * old.ema_dt_ms + 0.20 * raw_dt;
                         const std::uint64_t dur = static_cast<std::uint64_t>(
                             std::clamp(std::lround(ema * 1.08), 30l, 300l));
-                        old = InterpTrack{start_p, cur, now_ms, dur, ema, now_ms};
+                        old = InterpTrack{start_p, cur, now_ms, dur, ema, now_ms, sim_gen};
                     }
                     continue;
                 }
             }
-            interp_tracks_.emplace(f.id, InterpTrack{cur, cur, now_ms, 100u, 100.0, now_ms});
+            interp_tracks_.emplace(f.id, InterpTrack{cur, cur, now_ms, 100u, 100.0, now_ms, sim_gen});
         }
         // Prune only genuinely stale tracks (> 6s unseen) so frustum panning never resets motion.
         if (now_ms > 6000u) {

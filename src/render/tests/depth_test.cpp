@@ -419,6 +419,17 @@ TEST_CASE("depth B8/B9a: sz_corr, coast_slack band, flip_diag saddle, and metada
         auto t_shore = depth::Target::from_terrain(rect, p, {static_cast<std::uint16_t>(48 * 64)});
         CHECK_FALSE(depth::test(t_shore, 0, 0, px_buried, 0, 0, d_slack));
     }
+    // Fisher Hut pier anchored at h=32 must NOT be occluded by flat beach sand at h=48 (th <= 48*64).
+    {
+        depth::Draw d_fisher = depth::draw(p, 0, 32u, fig::FrameFormat::RgbAZ, 0);
+        d_fisher.coast_slack = true;
+        const depth::Draw d_fisher_norm = depth::draw(p, 0, 32u, fig::FrameFormat::RgbAZ, 0);
+        auto t_beach = depth::Target::from_terrain(rect, p, {static_cast<std::uint16_t>(48 * 64)});
+        CHECK(depth::test(t_beach, 0, 0, px0, 0, 0, d_fisher));
+        auto t_beach_norm =
+            depth::Target::from_terrain(rect, p, {static_cast<std::uint16_t>(48 * 64)});
+        CHECK_FALSE(depth::test(t_beach_norm, 0, 0, px0, 0, 0, d_fisher_norm));
+    }
 
     // Saddle quad (A=10, B=0, C=0, D=10): B-C split gives 0 at centre, A-D split gives 10 at centre.
     const std::uint8_t saddle_v[4] = {10, 0, 0, 10};

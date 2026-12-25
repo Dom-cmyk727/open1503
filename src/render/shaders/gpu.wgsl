@@ -2388,29 +2388,78 @@ fn scale_sample(src: vec2<f32>) -> vec4<f32> {
     return scale_texel(vec2<i32>(floor(src)));
 }
 
+fn catmull_weights(t: f32) -> vec4<f32> {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    return vec4<f32>(
+        -0.5 * t + t2 - 0.5 * t3,
+        1.0 - 2.5 * t2 + 1.5 * t3,
+        0.5 * t + 2.0 * t2 - 1.5 * t3,
+        -0.5 * t2 + 0.5 * t3
+    );
+}
+
+// Phase-invariant anti-ringed 4x4 Catmull-Rom bicubic resample: eliminates the 2:1 bilinear/area
+// sub-pixel contrast beat wave that radiates outward as an expanding ring during smooth zoom!
+fn scale_bicubic(src: vec2<f32>) -> vec4<f32> {
+    let f = src - vec2<f32>(0.5, 0.5);
+    let i0 = vec2<i32>(floor(f));
+    let t = f - floor(f);
+    let wx = catmull_weights(t.x);
+    let wy = catmull_weights(t.y);
+    var sum = vec4<f32>(0.0);
+    for (var j = -1; j <= 2; j = j + 1) {
+        let row = scale_texel(i0 + vec2<i32>(-1, j)) * wx.x +
+                  scale_texel(i0 + vec2<i32>(0, j)) * wx.y +
+                  scale_texel(i0 + vec2<i32>(1, j)) * wx.z +
+                  scale_texel(i0 + vec2<i32>(2, j)) * wx.w;
+        var wj = wy.w;
+        if j == -1 { wj = wy.x; }
+        else if j == 0 { wj = wy.y; }
+        else if j == 1 { wj = wy.z; }
+        sum = sum + row * wj;
+    }
+    // Gentle anti-ringing clamp against the 2x2 neighborhood prevents pixel-art halos while
+    // keeping crisp edges uniform across integer and half-pixel phases.
+    let c00 = scale_texel(i0);
+    let c10 = scale_texel(i0 + vec2<i32>(1, 0));
+    let c01 = scale_texel(i0 + vec2<i32>(0, 1));
+    let c11 = scale_texel(i0 + vec2<i32>(1, 1));
+    let lo = min(min(c00.rgb, c10.rgb), min(c01.rgb, c11.rgb)) - vec3<f32>(0.04);
+    let hi = max(max(c00.rgb, c10.rgb), max(c01.rgb, c11.rgb)) + vec3<f32>(0.04);
+    return vec4<f32>(clamp(sum.rgb, max(lo, vec3<f32>(0.0)), min(hi, vec3<f32>(1.0))),
+                     clamp(sum.a, 0.0, 1.0));
+}
+
 @fragment
 fn scale_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     // pos.xy is the target pixel's centre; src is its centre in grid pixels.
     let src = vec2<f32>(scale_u.off_x, scale_u.off_y) + pos.xy / scale_u.scale;
-    let col = scale_sample(src);
-    if scale_u.sharpen > 0.0 && scale_u.mode != 0u {
-        // Phase-aligned contrast-adaptive sharpening (CAS) at 1 target pixel step:
-        // restores roof/grass/ship crispness at fractional zoom scales without ringing.
-        let step = 1.0 / scale_u.scale;
-        let n = scale_bilerp(src + vec2<f32>(0.0, -step)).rgb;
-        let s = scale_bilerp(src + vec2<f32>(0.0, step)).rgb;
-        let w = scale_bilerp(src + vec2<f32>(-step, 0.0)).rgb;
-        let e = scale_bilerp(src + vec2<f32>(step, 0.0)).rgb;
-        let mn = min(col.rgb, min(min(n, s), min(w, e)));
-        let mx = max(col.rgb, max(max(n, s), max(w, e)));
-        let amp = sqrt(clamp(min(mn, vec3<f32>(1.0) - mx) / max(mx, vec3<f32>(1e-4)),
-                             vec3<f32>(0.0), vec3<f32>(1.0)));
-        let k = amp * (-0.125 * clamp(scale_u.sharpen, 0.0, 1.5));
-        let sharp = clamp((col.rgb + (n + s + w + e) * k) / (vec3<f32>(1.0) + 4.0 * k),
-                          vec3<f32>(0.0), vec3<f32>(1.0));
-        return vec4<f32>(sharp, col.a);
+    // Bit-exact CPU parity path whenever sharpen == 0.0 (headless renders & tests).
+    if scale_u.sharpen <= 0.0 || scale_u.mode == 0u {
+        return scale_sample(src);
     }
-    return col;
+    // Interactive fractional zoom path:
+    // - Near-unity and upscaling (>= 0.78): anti-ringed Catmull-Rom bicubic (zero expanding
+    //   concentric blur/sharpness beat wave and zero mismatched Area-vs-bilerp CAS ringing!).
+    // - Strong minification (< 0.78): exact coverage-weighted Area/Box with matched CAS taps.
+    if scale_u.scale >= 0.78 {
+        return scale_bicubic(src);
+    }
+    let col = scale_sample(src);
+    let step = 1.0 / scale_u.scale;
+    let n = scale_sample(src + vec2<f32>(0.0, -step)).rgb;
+    let s = scale_sample(src + vec2<f32>(0.0, step)).rgb;
+    let w = scale_sample(src + vec2<f32>(-step, 0.0)).rgb;
+    let e = scale_sample(src + vec2<f32>(step, 0.0)).rgb;
+    let mn = min(col.rgb, min(min(n, s), min(w, e)));
+    let mx = max(col.rgb, max(max(n, s), max(w, e)));
+    let amp = sqrt(clamp(min(mn, vec3<f32>(1.0) - mx) / max(mx, vec3<f32>(1e-4)),
+                         vec3<f32>(0.0), vec3<f32>(1.0)));
+    let k = amp * (-0.10 * clamp(scale_u.sharpen, 0.0, 0.5));
+    let sharp = clamp((col.rgb + (n + s + w + e) * k) / (vec3<f32>(1.0) + 4.0 * k),
+                      vec3<f32>(0.0), vec3<f32>(1.0));
+    return vec4<f32>(sharp, col.a);
 }
 
 // ---- UI overlay (ADR 0004 R1, the GPU path): one straight-alpha RGBA image, exactly the
@@ -3299,7 +3348,8 @@ fn chunk_build_cs(@builtin(global_invocation_id) gid: vec3<u32>) {
                 var cmp_dz = dz;
                 if (flags & CB_COAST_SLACK) != 0u && !dz_obj && th != CB_NO_TERRAIN {
                     let h64 = i32(64u * ((flags >> 8u) & 0xFFu));
-                    if i32(th) > h64 && i32(th) < h64 + 1024 {
+                    if i32(th) > h64 &&
+                       (i32(th) < h64 + 1024 || (i32(th) <= 3072 && i32(th) <= h64 + 1024)) {
                         cmp_dz = cb_depth_at(2 * i32(y) + 1, h64);
                     }
                 }

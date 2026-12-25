@@ -55,8 +55,8 @@ zoom_min_tile_for_grid(int width, int height,
 }
 
 /// Below this the easing treats the remaining distance (a logarithm) as zero:
-/// 0.01 % of a tile width, far below a pixel.
-inline constexpr double kZoomSnap = 1e-4;
+/// 0.3 % of a tile width (< 0.25 px at zoom 0), avoiding a long near-1.0 resampling tail.
+inline constexpr double kZoomSnap = 3e-3;
 
 /// Derived zoom levels with at most this many chunks stay built for the whole session of the
 /// ship-start opening (FrameRenderer::resident_level_chunks), built in the background while the

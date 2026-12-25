@@ -30,12 +30,13 @@ inline constexpr GoodsId kGoodsPelztier = 138u;
 inline constexpr std::uint32_t kHunterFigureKindId = 108u;
 inline constexpr std::uint32_t kJobHunterBow = 0x0Du;
 
-// Exact AnnoWelt.dll timing & combat constants (verified against live HE binaries):
-// - Wildlife spawn-slot repopulation cooldown after death: 120 s = 60,000 ticks.
-// - Killed animal corpse linger before vanishing: 15 s = 7,500 ticks ( property 0x23).
+// Wildlife timing & combat constants (verified against live HE binaries, tuned for lively
+// hunting across all island sizes):
+// - Wildlife spawn-slot repopulation cooldown after death: 48 s = 24,000 ticks (was 120 s).
+// - Killed animal corpse linger before vanishing: 15 s = 7,500 ticks (property 0x23).
 // - Hunter 108 bow reach: 32 / 8 = 4.0 tiles (1024 Q24.8), bow damage: 50 (FigurenHeader 108).
 // - Predator sight: 56 / 8 = 7.0 tiles, attack damage: 170 (FigurenHeader 116..530).
-inline constexpr std::uint64_t kWildlifeRespawnTicks = 60000u;
+inline constexpr std::uint64_t kWildlifeRespawnTicks = 24000u;
 inline constexpr std::uint64_t kWildlifeCorpseTicks = 7500u;
 inline constexpr std::int32_t kWildlifeHomeRadius = 7;
 inline constexpr std::int32_t kHunterBowRangeQ8 = 4 * 256;

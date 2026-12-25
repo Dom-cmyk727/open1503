@@ -363,6 +363,10 @@ class FigureLayer {
     std::vector<render::UnitSprite> vfx_splashes_;
     std::vector<render::UnitSprite> vfx_fire_flames_;
     std::vector<render::UnitSprite> vfx_fire_smokes_;
+    std::vector<render::UnitSprite> vfx_water_stream_;
+    std::vector<render::UnitSprite> vfx_water_spray_;
+    std::vector<render::UnitSprite> vfx_water_impact_;
+    std::vector<render::UnitSprite> vfx_water_steam_;
     /// The loop: full size, the same without smoke, half size, the same without smoke.
     std::array<std::vector<render::UnitSprite>, 4> building_fire_;
     std::vector<float> fire_light_; ///< per frame: how bright it burns, 0 .. 1
@@ -392,8 +396,8 @@ class FigureLayer {
         Glide flames;                           ///< the strength of the fire, 0 .. 1
         Glide glow;                             ///< 0: cold, 1: lit by the fire
         Glide house{1, 1};                      ///< 1: it stands, 0: it has fallen
-        std::uint8_t cam_rot = 0;               ///< of the view that `pictures` are for
-        std::map<int, BurntBuilding> pictures;  ///< by step, without gaps, around `burnt`
+        std::uint8_t cam_rot = 0;               ///< of the view last drawn
+        std::array<std::map<int, BurntBuilding>, 4> pictures; ///< cached per cam_rot (zero blink!)
         std::pair<std::uint8_t, int> next_look; ///< view and step of `next`
         std::future<BurntBuilding> next;        ///< being painted
         std::uint64_t seen_ms = 0;
@@ -422,6 +426,7 @@ class FigureLayer {
         std::uint64_t duration_ms = 100;
         double ema_dt_ms = 100.0;
         std::uint64_t last_seen_ms = 0;
+        std::uint64_t last_sim_gen = 0;
     };
     struct ShipHeadingTrack {
         std::uint8_t shown_dir16 = 0;

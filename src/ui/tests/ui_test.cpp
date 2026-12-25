@@ -558,10 +558,11 @@ TEST_CASE("ui: 4h-6h gaps - multi-stop trade route editor, research tree, shipya
     auto r = render_and_handle_ui(target, st, game, mp, {}, 4000);
     CHECK(r.any_drawn);
     CHECK(st.route_draft_stops.size() == 2u);
-    // Panel bottom = 52 + 588 = 640; Apply button at y = 640 - 36 = 604, x = 30..240
+    // Panel is centered on 1280x720 (use_he_hud=false): px=370, py=66, pw=540, ph=588.
+    // Apply button sits at x = 370 + 14 = 384 (w=210), y = 66 + 588 - 36 = 618 (h=26).
     UiInput apply_click;
-    apply_click.mouse_x = 120;
-    apply_click.mouse_y = 616;
+    apply_click.mouse_x = 489;
+    apply_click.mouse_y = 631;
     apply_click.mouse_clicked = true;
     r = render_and_handle_ui(target, st, game, mp, apply_click, 4050);
     bool got_assign = false;

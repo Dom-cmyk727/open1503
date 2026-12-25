@@ -45,10 +45,89 @@ void grow_chunk(const TickContext& ctx, Island& island, std::uint32_t x, std::ui
     const std::uint64_t x_end = std::min<std::uint64_t>(std::uint64_t{x} + ctx.cfg.chunk_edge, w);
     const std::uint64_t y_end =
         std::min<std::uint64_t>(std::uint64_t{y} + ctx.cfg.chunk_edge, tiles.height());
+    const BuildingType* meadow_grass =
+        (ctx.rules.forestry_claim_hygiene && island.terrain != nullptr)
+            ? site::find_climate_grass_type(ctx.types, island.climate, /*ripe=*/false)
+            : nullptr;
+    // Collect pasture-grazing buildings (Small Farm, Sheep Farm, Cattle Farm — input goods 69 GRAS)
+    // near this 8x8 chunk so bare fertile Prairie/meadow turf around pastures naturally sprouts GRAS.
+    struct GrazeAnchor {
+        std::int64_t cx = 0;
+        std::int64_t cy = 0;
+        std::int64_t r2 = 0;
+    };
+    std::vector<GrazeAnchor> graze_anchors;
+    if (meadow_grass != nullptr) {
+        const std::int64_t bx0 = tiles.x0() + static_cast<std::int64_t>(x);
+        const std::int64_t by0 = tiles.y0() + static_cast<std::int64_t>(y);
+        const std::int64_t bx1 = tiles.x0() + static_cast<std::int64_t>(x_end);
+        const std::int64_t by1 = tiles.y0() + static_cast<std::int64_t>(y_end);
+        for (const auto& copt : island.cities) {
+            if (!copt.has_value()) continue;
+            for (const auto& list : copt->index.lists) {
+                for (const auto& bs : list.slots) {
+                    if (!bs.has_value()) continue;
+                    const BuildingType* bbt = ctx.types.find(bs->type);
+                    if (bbt == nullptr || bbt->action_radius == 0u) continue;
+                    bool needs_grass = false;
+                    for (const GoodsId ig : bbt->input_goods) {
+                        if (ig == 69u) {
+                            needs_grass = true;
+                            break;
+                        }
+                    }
+                    if (!needs_grass) continue;
+                    const auto [fw, fh] = footprint(*bbt, bs->rotation);
+                    const std::int64_t cx = bs->x + static_cast<std::int64_t>(fw / 2u);
+                    const std::int64_t cy = bs->y + static_cast<std::int64_t>(fh / 2u);
+                    const std::int64_t rad = static_cast<std::int64_t>(bbt->action_radius) + 1;
+                    if (cx + rad < bx0 || cx - rad > bx1 || cy + rad < by0 || cy - rad > by1) {
+                        continue;
+                    }
+                    graze_anchors.push_back(GrazeAnchor{cx, cy, rad * rad});
+                }
+            }
+        }
+    }
     for (std::uint64_t row = y; row < y_end; ++row) {
         for (std::uint64_t col = x; col < x_end; ++col) {
             const std::uint64_t idx = row * w + col;
             const std::uint32_t object = tiles.object(idx);
+            if (object == 0u) {
+                // Natural pasture grass regrowth on bare fertile flat ground within reach of a
+                // Small Farm, Sheep Farm, or Cattle Farm (fixes Prairie zero-food pastures!).
+                if (!graze_anchors.empty() && meadow_grass != nullptr &&
+                    row + 1u < tiles.height() && col + 1u < w &&
+                    island.terrain->height.size() == std::size_t{w} * tiles.height() &&
+                    island.terrain->fertility.size() == std::size_t{w} * tiles.height() &&
+                    island.terrain->height[idx] == 48u &&
+                    island.terrain->height[idx + 1u] == 48u &&
+                    island.terrain->height[idx + w] == 48u &&
+                    island.terrain->height[idx + w + 1u] == 48u &&
+                    (island.terrain->fertility[idx] & 0x0Fu) >= 5u) {
+                    const std::int64_t wx = tiles.x0() + static_cast<std::int64_t>(col);
+                    const std::int64_t wy = tiles.y0() + static_cast<std::int64_t>(row);
+                    bool in_pasture = false;
+                    for (const GrazeAnchor& ga : graze_anchors) {
+                        const std::int64_t dx = wx - ga.cx;
+                        const std::int64_t dy = wy - ga.cy;
+                        if (dx * dx + dy * dy <= ga.r2) {
+                            in_pasture = true;
+                            break;
+                        }
+                    }
+                    if (in_pasture && !site::crop_dry(island, ctx.types, wx, wy, *meadow_grass)) {
+                        tiles.set_object(idx, meadow_grass->id.v);
+                        tiles.set_foot_dx(idx, 0u);
+                        tiles.set_foot_dy(idx, 0u);
+                        tiles.set_foot_rotation(idx, 0u);
+                        tiles.set_phase(idx, 0u);
+                        tiles.set_item_height(idx, 48u);
+                        tiles.set_foot_anchor(idx, 1u);
+                    }
+                }
+                continue;
+            }
             // The type through game slot +0x70; a tile without one, or whose type has no
             // growth period, is skipped (grow() returns at once for P / 2 = 0).
             const BuildingType* type = ctx.types.find_growing(object);

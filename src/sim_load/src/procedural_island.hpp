@@ -106,6 +106,13 @@ struct SuperIslandRequest {
     std::vector<std::size_t>* used_templates_out = nullptr;
 };
 
+/// Smooths out isolated unfertile 1x1 speckles and boosts overly arid flat-land patches on
+/// randomly generated islands (all climates and sizes) so plains are reliably fertile while
+/// keeping any remaining arid zones organic and cohesive. Pure deterministic integer math.
+void smooth_and_boost_island_fertility(std::uint16_t w, std::uint16_t h, std::uint8_t climate,
+                                       const std::vector<std::uint8_t>& height,
+                                       std::vector<std::uint8_t>& fertility);
+
 /// Composes a complete, deterministic INSEL5 chunk buffer (ANNO -> INSEL5) by fusing real shipped
 /// .scp templates of `req.climate` onto a `req.width x req.height` canvas.
 [[nodiscard]] std::optional<std::vector<std::uint8_t>>

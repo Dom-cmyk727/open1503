@@ -124,13 +124,17 @@ std::vector<std::uint8_t> unwrap_app_save(std::vector<std::uint8_t> raw) {
     if (u32() != 0x53333531u) {
         return raw;
     }
-    u32();     // version
-    take(2);   // map origin, enhanced rules
-    u32();     // local player
-    str();     // map name
-    str();     // scenario path
+    const std::uint32_t ver = u32(); // version (1 = file-linked, 2 = optional inline island bytes)
+    take(2);                         // map origin, enhanced rules
+    u32();                           // local player
+    str();                           // map name
+    str();                           // scenario path
     for (std::uint32_t n = u32(), i = 0; ok && i < n; ++i) {
         u32(), u32(), u32(), str();
+        if (ver >= 2u) {
+            const std::uint32_t inline_len = u32();
+            take(inline_len);
+        }
     }
     for (std::uint32_t n = u32(), i = 0; ok && i < n; ++i) {
         u32(), str();

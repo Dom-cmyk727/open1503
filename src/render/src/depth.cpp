@@ -203,8 +203,11 @@ bool test(Target& t, int sx, int sy, const Rgba& img, int col, int row, const Dr
     std::int32_t cmp_dz = t.d[i];
     if (d.coast_slack && on_terrain && i < t.terrain.size()) {
         const std::uint16_t th_px = t.terrain[i];
+        // Include flat dry beach (<= 48*64) at the exact +16*64 boundary so h=32 piers/Fisher Huts
+        // never get occluded by adjacent h=48 sand, while keeping steep hills (> 48*64) strict.
         if (th_px != kNoTerrain && std::int64_t{th_px} > d.h64 &&
-            std::int64_t{th_px} < d.h64 + 16 * 64) {
+            (std::int64_t{th_px} < d.h64 + 16 * 64 ||
+             (std::int64_t{th_px} <= 48 * 64 && std::int64_t{th_px} <= d.h64 + 16 * 64))) {
             cmp_dz = at(t.params, y2, d.h64);
         }
     }
