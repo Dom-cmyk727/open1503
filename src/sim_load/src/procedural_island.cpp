@@ -7,7 +7,6 @@
 #include <cstdint>
 #include <map>
 #include <queue>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -496,21 +495,27 @@ std::optional<LoadedScpTemplate> parse_scp_template(std::size_t idx,
         }
     }
 
+    std::uint32_t mtn_rock_objs = 0u;
     if (auto gel = isl.objects("GELAENDE"); gel.ok()) {
         out.gelaende = std::move(gel).value();
-        if (out.flat48_tiles > 0u) {
-            std::uint32_t flat_gel = 0u;
-            for (const auto& g : out.gelaende) {
-                if (g.height() == 48u) ++flat_gel;
+        std::uint32_t flat_gel = 0u;
+        for (const auto& g : out.gelaende) {
+            if (g.height() == 48u) {
+                ++flat_gel;
+            } else if (g.height() >= 64u) {
+                ++mtn_rock_objs;
             }
+        }
+        if (out.flat48_tiles > 0u) {
             out.foliage_permille = static_cast<std::uint16_t>(
                 std::min<std::uint32_t>(1000u, (flat_gel * 1000u) / out.flat48_tiles));
         }
     }
     // Edition-neutral terrain quality score:
-    // - Rewards soaring monolithic Anno 1503 pyramidal massifs (h>=112..144) & open h=48 meadows
+    // - Rewards soaring monolithic Anno 1503 pyramidal massifs (h>=112..144) with rich 3D crag
+    //   rock scenery & open h=48 meadows
     // - Penalizes sawblade steep32 cliff walls, bloated flat h=64 grey scree plateaus,
-    //   scattered spike pimples (>3 peak clusters), and wall-to-wall >68% pine confetti.
+    //   bare un-peaked rock domes with sparse 3D rocks, scattered spike pimples, and >68% confetti.
     {
         std::int32_t q = 0;
         if (out.max_height >= 128u) {
@@ -527,6 +532,9 @@ std::optional<LoadedScpTemplate> parse_scp_template(std::size_t idx,
             static_cast<std::int32_t>(h64_tiles) - static_cast<std::int32_t>(h96_tiles) * 3;
         if (excess_h64 > 600) {
             q -= (excess_h64 - 600) / 10;
+        }
+        if (out.mountain_tiles > 400u && mtn_rock_objs * 10u < out.mountain_tiles) {
+            q -= 220;
         }
         if (peak_clusters > 3u) {
             q -= static_cast<std::int32_t>(peak_clusters - 3u) * 55;
@@ -825,7 +833,10 @@ compose_super_island(const SuperIslandRequest& req, const AuthenticTemplatePool&
                                       static_cast<int>(anchor.foliage_permille));
             const int fd_b = std::abs(static_cast<int>(tb.foliage_permille) -
                                       static_cast<int>(anchor.foliage_permille));
-            if (std::abs(fd_a - fd_b) >= 120) return fd_a < fd_b;
+            // Strict weak ordering (bucketized by 120 permille) for 100% MSVC/GCC parity.
+            const int bucket_a = fd_a / 120;
+            const int bucket_b = fd_b / 120;
+            if (bucket_a != bucket_b) return bucket_a < bucket_b;
             return false;
         });
     }
@@ -1018,32 +1029,107 @@ compose_super_island(const SuperIslandRequest& req, const AuthenticTemplatePool&
     }
 
     // 3. Instantiate lobes (prefer rot == 0 to preserve 100% original artist mountain lighting and
-    //    rock layering; use rot == 2 only when needed to aim a river mouth toward open ocean or
-    //    when reusing a template in a small pool).
+    //    rock layering; use rot == 2 or small snapped-to-3 offset adjustments when needed to aim
+    //    a river mouth toward open ocean OR prevent two lobes' mountains from colliding and
+    //    stripping each other's 3D spires!).
     std::vector<PlacedLobe> lobes;
     lobes.reserve(slots.size());
     for (std::size_t si = 0; si < slots.size(); ++si) {
         const std::size_t tpl_i = order[si % order.size()];
         const LoadedScpTemplate& tpl = src_list[tpl_i];
-        std::uint8_t rot = (si >= order.size()) ? 2u : 0u;
+        std::uint8_t base_rot = (si >= order.size()) ? 2u : 0u;
+        int riv_pref = 0; // >0 prefers rot 0, <0 prefers rot 2
         if (tpl.river_exit_mask != 0u && slots[si].ocean_mask != 0u) {
-            const int s0 = popcount4(static_cast<std::uint8_t>(tpl.river_exit_mask & slots[si].ocean_mask));
+            const int s0 =
+                popcount4(static_cast<std::uint8_t>(tpl.river_exit_mask & slots[si].ocean_mask));
             const int s2 = popcount4(static_cast<std::uint8_t>(
                 rotate_exit_mask_180(tpl.river_exit_mask) & slots[si].ocean_mask));
+            riv_pref = s0 - s2;
             if (s2 > s0) {
-                rot = 2u;
+                base_rot = 2u;
             } else if (s0 >= s2 && si < order.size()) {
-                rot = 0u;
+                base_rot = 0u;
             }
         }
-        lobes.push_back(make_placed_lobe(tpl, slots[si].ox, slots[si].oy, rot, types));
+        std::int32_t best_ox = slots[si].ox;
+        std::int32_t best_oy = slots[si].oy;
+        std::uint8_t best_rot = base_rot;
+        if (si > 0u && tpl.mountain_tiles > 0u) {
+            const std::int32_t min_c = 6;
+            const std::int32_t max_c =
+                std::max<std::int32_t>(min_c, static_cast<std::int32_t>(W) -
+                                                  static_cast<std::int32_t>(tpl.width) - min_c);
+            auto eval_mtn_clash = [&](std::int32_t cand_ox, std::int32_t cand_oy,
+                                      std::uint8_t cand_rot, std::uint32_t& dry_overlap) {
+                std::uint32_t clash = 0u;
+                dry_overlap = 0u;
+                const std::int32_t tw = static_cast<std::int32_t>(tpl.width);
+                const std::int32_t th = static_cast<std::int32_t>(tpl.height);
+                for (std::int32_t ly = 0; ly < th; ly += 4) {
+                    const std::int32_t cy = cand_oy + ly;
+                    if (cy < 0 || cy >= static_cast<std::int32_t>(H)) continue;
+                    const std::int32_t sy = (cand_rot == 2u) ? (th - 1 - ly) : ly;
+                    for (std::int32_t lx = 0; lx < tw; lx += 4) {
+                        const std::int32_t cx = cand_ox + lx;
+                        if (cx < 0 || cx >= static_cast<std::int32_t>(W)) continue;
+                        const std::int32_t sx = (cand_rot == 2u) ? (tw - 1 - lx) : lx;
+                        const std::uint8_t ch =
+                            tpl.heights[static_cast<std::size_t>(sy) * tpl.width + sx];
+                        if (ch < 48u) continue;
+                        bool prev_dry = false;
+                        bool prev_mtn = false;
+                        for (const PlacedLobe& pl : lobes) {
+                            const std::uint8_t ph = pl.h_at(cx, cy);
+                            if (ph >= 48u) prev_dry = true;
+                            if (ph > 48u || pl.halo_at(cx, cy) >= 3u) prev_mtn = true;
+                        }
+                        if (prev_dry) ++dry_overlap;
+                        if (ch > 48u && prev_mtn) ++clash;
+                    }
+                }
+                return clash;
+            };
+            std::uint32_t base_dry = 0u;
+            std::uint32_t best_clash = eval_mtn_clash(best_ox, best_oy, best_rot, base_dry);
+            if (best_clash > 0u) {
+                static constexpr std::array<std::pair<std::int32_t, std::int32_t>, 9> kShifts{{
+                    {0, 0}, {12, 0}, {-12, 0}, {0, 12}, {0, -12},
+                    {9, 9}, {-9, 9}, {9, -9}, {-9, -9},
+                }};
+                const std::uint32_t min_dry = std::max<std::uint32_t>(24u, (base_dry * 7u) / 10u);
+                std::int32_t best_pen = static_cast<std::int32_t>(best_clash) * 100;
+                for (const std::uint8_t cr : {base_rot, static_cast<std::uint8_t>(base_rot ^ 2u)}) {
+                    const int rot_pen =
+                        (cr == base_rot) ? 0 : (riv_pref != 0 ? 450 : 40);
+                    for (const auto [dx, dy] : kShifts) {
+                        const std::int32_t cox = snap3(slots[si].ox + dx, min_c, max_c);
+                        const std::int32_t coy = snap3(slots[si].oy + dy, min_c, max_c);
+                        std::uint32_t dry_ov = 0u;
+                        const std::uint32_t cl = eval_mtn_clash(cox, coy, cr, dry_ov);
+                        if (dry_ov < min_dry) continue;
+                        const std::int32_t pen =
+                            static_cast<std::int32_t>(cl) * 100 + rot_pen +
+                            (std::abs(dx) + std::abs(dy));
+                        if (pen < best_pen) {
+                            best_pen = pen;
+                            best_clash = cl;
+                            best_ox = cox;
+                            best_oy = coy;
+                            best_rot = cr;
+                        }
+                    }
+                }
+            }
+        }
+        lobes.push_back(make_placed_lobe(tpl, best_ox, best_oy, best_rot, types));
     }
 
     // 4. Build authentic climate lookup tables from the chosen real .scp lobes:
-    //    - exact 4-corner height signature -> most frequent genuine GFXID
+    //    - exact 4-corner height signature -> most frequent genuine GFXID (std::map for 100%
+    //      cross-platform MSVC/GCC iteration parity!)
     //    - deep-interior h=48 flat meadow GFXIDs (zero coast/cliff transition edge tiles!)
-    //    - an intact 16x16 deep-interior h=48 meadow patch (GFXID + GELAENDE) for valley fills.
-    std::unordered_map<std::uint32_t, std::map<std::uint16_t, std::uint32_t>> corner_gfx_counts;
+    //    - organic BiomeFloraPalette mined from all lobes' real flat h=48 1x1 GELAENDE flora.
+    std::map<std::uint32_t, std::map<std::uint16_t, std::uint32_t>> corner_gfx_counts;
     std::vector<std::uint16_t> flat48_interior_gfx;
     constexpr std::uint32_t kFlat48Sig = pack_corners(48u, 48u, 48u, 48u);
 
@@ -1101,8 +1187,7 @@ compose_super_island(const SuperIslandRequest& req, const AuthenticTemplatePool&
         }
     }
 
-    std::unordered_map<std::uint32_t, std::uint16_t> corner_to_gfx;
-    corner_to_gfx.reserve(corner_gfx_counts.size());
+    std::map<std::uint32_t, std::uint16_t> corner_to_gfx;
     std::vector<std::pair<std::uint32_t, std::uint16_t>> corner_table_list;
     corner_table_list.reserve(corner_gfx_counts.size());
     for (const auto& [sig, gmap] : corner_gfx_counts) {
@@ -1129,66 +1214,84 @@ compose_super_island(const SuperIslandRequest& req, const AuthenticTemplatePool&
         }
     }
 
-    // Find an intact 16x16 deep-interior h=48 meadow patch (no river tiles) from lobe 0 for
-    // natural biome-matched valley fills if any enclosed sea pocket forms between lobes.
-    struct MeadowPatch16 {
-        bool valid = false;
-        std::array<std::uint16_t, 256> gfx{};
-        std::array<std::optional<PlacedItem>, 256> gel{};
-    } patch16;
+    // Mine an organic, edition-neutral flat-meadow flora palette from ALL chosen lobes' deep
+    // non-river h=48 1x1 GELAENDE scenery (replacing tiled 16x16 patches so filled valleys and
+    // healed river corridors NEVER exhibit periodic 16-tile striping or straight forest walls!).
+    struct BiomeFloraPalette {
+        std::vector<PlacedItem> core_woods;   // >= 3 adjacent 1x1 flora (dense canopy groves)
+        std::vector<PlacedItem> edge_woods;   // 1..2 adjacent 1x1 flora (woodland taper/saplings)
+        std::vector<PlacedItem> meadow_decor; // isolated 0-neighbor bushes/grasses/flowers
+        std::uint32_t target_foliage_permille = 320u;
+    } flora;
     {
-        const PlacedLobe& lb0 = lobes.front();
-        std::vector<std::uint8_t> lb0_riv(std::size_t{lb0.sw} * lb0.sh, 0u);
-        for (const auto& r : lb0.river_items) {
-            const std::int32_t rx = static_cast<std::int32_t>(r.x) - lb0.ox;
-            const std::int32_t ry = static_cast<std::int32_t>(r.y) - lb0.oy;
-            for (std::int32_t dy = -5; dy <= 7; ++dy) {
-                for (std::int32_t dx = -5; dx <= 7; ++dx) {
-                    const std::int32_t nx = rx + dx;
+        std::uint64_t fsum = 0u;
+        for (const PlacedLobe& lb : lobes) {
+            if (lb.src != nullptr) fsum += lb.src->foliage_permille;
+            const std::size_t ln = std::size_t{lb.sw} * lb.sh;
+            std::vector<std::uint8_t> lb_riv(ln, 0u);
+            for (const auto& r : lb.river_items) {
+                const std::int32_t rx = static_cast<std::int32_t>(r.x) - lb.ox;
+                const std::int32_t ry = static_cast<std::int32_t>(r.y) - lb.oy;
+                for (std::int32_t dy = -5; dy <= 7; ++dy) {
                     const std::int32_t ny = ry + dy;
-                    if (nx >= 0 && ny >= 0 && nx < static_cast<std::int32_t>(lb0.sw) &&
-                        ny < static_cast<std::int32_t>(lb0.sh)) {
-                        lb0_riv[static_cast<std::size_t>(ny) * lb0.sw + nx] = 1u;
-                    }
-                }
-            }
-        }
-        for (std::int32_t py = 24; py + 20 < static_cast<std::int32_t>(lb0.sh) && !patch16.valid;
-             py += 8) {
-            for (std::int32_t px = 24; px + 20 < static_cast<std::int32_t>(lb0.sw) && !patch16.valid;
-                 px += 8) {
-                bool ok = true;
-                for (std::int32_t dy = -1; dy <= 16 && ok; ++dy) {
-                    for (std::int32_t dx = -1; dx <= 16; ++dx) {
-                        const std::size_t idx =
-                            static_cast<std::size_t>(py + dy) * lb0.sw + (px + dx);
-                        if (lb0.heights[idx] != 48u || lb0_riv[idx] != 0u ||
-                            (dx >= 0 && dx < 16 && dy >= 0 && dy < 16 && lb0.gfx[idx] == 0u)) {
-                            ok = false;
-                            break;
-                        }
-                    }
-                }
-                if (ok) {
-                    patch16.valid = true;
-                    for (std::int32_t dy = 0; dy < 16; ++dy) {
-                        for (std::int32_t dx = 0; dx < 16; ++dx) {
-                            patch16.gfx[static_cast<std::size_t>(dy) * 16u + dx] =
-                                lb0.gfx[static_cast<std::size_t>(py + dy) * lb0.sw + (px + dx)];
-                        }
-                    }
-                    for (const auto& g : lb0.gelaende) {
-                        const auto [fw, fh] = object_footprint(types, g.anlage, g.rotation);
-                        if (fw != 1u || fh != 1u) continue;
-                        const std::int32_t lx = static_cast<std::int32_t>(g.x) - lb0.ox;
-                        const std::int32_t ly = static_cast<std::int32_t>(g.y) - lb0.oy;
-                        if (lx >= px && lx < px + 16 && ly >= py && ly < py + 16) {
-                            patch16.gel[static_cast<std::size_t>(ly - py) * 16u + (lx - px)] = g;
+                    if (ny < 0 || ny >= static_cast<std::int32_t>(lb.sh)) continue;
+                    for (std::int32_t dx = -5; dx <= 7; ++dx) {
+                        const std::int32_t nx = rx + dx;
+                        if (nx >= 0 && nx < static_cast<std::int32_t>(lb.sw)) {
+                            lb_riv[static_cast<std::size_t>(ny) * lb.sw + nx] = 1u;
                         }
                     }
                 }
             }
+            std::vector<std::uint8_t> has_gel(ln, 0u);
+            std::vector<std::pair<std::size_t, PlacedItem>> flat1x1;
+            flat1x1.reserve(lb.gelaende.size() / 2u);
+            for (const PlacedItem& g : lb.gelaende) {
+                if ((g.state >> 8) != 48u) continue;
+                const auto [fw, fh] = object_footprint(types, g.anlage, g.rotation);
+                if (fw != 1u || fh != 1u) continue;
+                const std::int32_t lx = static_cast<std::int32_t>(g.x) - lb.ox;
+                const std::int32_t ly = static_cast<std::int32_t>(g.y) - lb.oy;
+                if (lx < 2 || ly < 2 || lx + 2 >= static_cast<std::int32_t>(lb.sw) ||
+                    ly + 2 >= static_cast<std::int32_t>(lb.sh)) {
+                    continue;
+                }
+                const std::size_t li = static_cast<std::size_t>(ly) * lb.sw + lx;
+                if (lb.heights[li] != 48u || lb.heights[li + 1u] != 48u ||
+                    lb.heights[li + lb.sw] != 48u || lb.heights[li + lb.sw + 1u] != 48u ||
+                    lb_riv[li] != 0u || lb.mtn_halo[li] != 0u) {
+                    continue;
+                }
+                has_gel[li] = 1u;
+                flat1x1.emplace_back(li, g);
+            }
+            for (const auto& [li, g] : flat1x1) {
+                const int nbrs = has_gel[li - lb.sw - 1u] + has_gel[li - lb.sw] +
+                                 has_gel[li - lb.sw + 1u] + has_gel[li - 1u] + has_gel[li + 1u] +
+                                 has_gel[li + lb.sw - 1u] + has_gel[li + lb.sw] +
+                                 has_gel[li + lb.sw + 1u];
+                if (nbrs >= 3) {
+                    if (flora.core_woods.size() < 4096u) flora.core_woods.push_back(g);
+                } else if (nbrs >= 1) {
+                    if (flora.edge_woods.size() < 2048u) flora.edge_woods.push_back(g);
+                } else {
+                    if (flora.meadow_decor.size() < 1024u) flora.meadow_decor.push_back(g);
+                }
+            }
         }
+        if (!lobes.empty()) {
+            flora.target_foliage_permille =
+                std::clamp<std::uint32_t>(static_cast<std::uint32_t>(fsum / lobes.size()), 120u, 520u);
+        }
+        // Sort core_woods by (anlage, rotation, state) so low-frequency stand noise groups similar
+        // tree species into natural groves rather than uniform salt-and-pepper confetti.
+        auto by_species = [](const PlacedItem& a, const PlacedItem& b) {
+            if (a.anlage != b.anlage) return a.anlage < b.anlage;
+            if (a.rotation != b.rotation) return a.rotation < b.rotation;
+            return a.state < b.state;
+        };
+        std::sort(flora.core_woods.begin(), flora.core_woods.end(), by_species);
+        if (flora.edge_woods.empty()) flora.edge_woods = flora.core_woods;
     }
 
     struct LowChoices {
@@ -1205,10 +1308,11 @@ compose_super_island(const SuperIslandRequest& req, const AuthenticTemplatePool&
         std::uint8_t phase_y = 0u;
         std::array<bool, 256> is_coast_riv_tex{};
         std::array<bool, 256> can_touch_base{};
+        std::array<bool, 256> is_3x3_tex{};
         std::array<std::uint8_t, 256> bridge_to_base{};
-        std::unordered_map<std::uint16_t, LowChoices> mask8_to_low; // (tex<<8)|m8 -> top low bytes
-        std::unordered_map<std::uint16_t, LowChoices> mask4_to_low; // (tex<<4)|m4 -> top low bytes
-        std::unordered_map<std::uint16_t, std::uint32_t> pair_counts; // (lo<<8)|hi -> count
+        std::map<std::uint16_t, LowChoices> mask8_to_low; // (tex<<8)|m8 -> top low bytes
+        std::map<std::uint16_t, LowChoices> mask4_to_low; // (tex<<4)|m4 -> top low bytes
+        std::map<std::uint16_t, std::uint32_t> pair_counts; // (lo<<8)|hi -> count
 
         std::uint32_t pair_cnt(std::uint8_t a, std::uint8_t b) const {
             if (a == b) return 1000000u;
@@ -1353,8 +1457,12 @@ compose_super_island(const SuperIslandRequest& req, const AuthenticTemplatePool&
                 autotile.bridge_to_base[t] = best_b;
             }
         }
-        if (autotile.base_tex != 0u && base_int_total[autotile.base_tex] >= 16u &&
-            base_3x3_hits[autotile.base_tex] * 10u >= base_int_total[autotile.base_tex] * 6u) {
+        for (std::size_t t = 1u; t < 256u; ++t) {
+            if (base_int_total[t] >= 16u && base_3x3_hits[t] * 10u >= base_int_total[t] * 6u) {
+                autotile.is_3x3_tex[t] = true;
+            }
+        }
+        if (autotile.base_tex != 0u && autotile.is_3x3_tex[autotile.base_tex]) {
             autotile.base_is_3x3 = true;
             std::array<std::uint32_t, 3> px_cnt{}, py_cnt{};
             const PlacedLobe& lb0 = lobes.front();
@@ -1385,8 +1493,8 @@ compose_super_island(const SuperIslandRequest& req, const AuthenticTemplatePool&
         }
         // Second pass: mine 8-neighbor and 4-neighbor transition histograms using `same_or_inner`
         // so bridge rings (e.g. 66 around 64) orient cleanly outward toward `base_tex` (13)!
-        std::unordered_map<std::uint16_t, std::map<std::uint8_t, std::uint32_t>> m8_hist;
-        std::unordered_map<std::uint16_t, std::map<std::uint8_t, std::uint32_t>> m4_hist;
+        std::map<std::uint16_t, std::map<std::uint8_t, std::uint32_t>> m8_hist;
+        std::map<std::uint16_t, std::map<std::uint8_t, std::uint32_t>> m4_hist;
         for (std::size_t ti = 0; ti < src_list.size(); ++ti) {
             const LoadedScpTemplate& t = src_list[ti];
             const std::int32_t tw = static_cast<std::int32_t>(t.width);
@@ -1757,20 +1865,32 @@ compose_super_island(const SuperIslandRequest& req, const AuthenticTemplatePool&
                     }
                 }
             } else {
-                // Dropped colliding/inward river: mark its 6-tile riverbank corridor; Step 6B below
-                // lifts 100% of its inland h < 48 riverbed canyon cleanly to h = 48 meadow!
+                // Dropped colliding/inward river: mark ONLY the actual riverbed (h < 48) and
+                // genuine riverbank mud/shore textures (is_coast_riv_tex on h == 48) within +-3
+                // tiles — NEVER mark mountain slopes/peaks (h > 48) or healthy surrounding forest
+                // so 3D mountain spires and foothill woods remain 100% intact!
                 for (const std::size_t ri : idxs) {
                     const PlacedItem& it = lb.river_items[ri];
                     const auto [fw, fh] = object_footprint(types, it.anlage, it.rotation);
-                    for (std::int32_t dy = -6; dy <= static_cast<std::int32_t>(fh) + 6; ++dy) {
+                    for (std::int32_t dy = -3; dy <= static_cast<std::int32_t>(fh) + 3; ++dy) {
                         const std::int32_t ny = static_cast<std::int32_t>(it.y) + dy;
                         if (ny < 1 || ny + 1 >= static_cast<std::int32_t>(H)) continue;
-                        for (std::int32_t dx = -6; dx <= static_cast<std::int32_t>(fw) + 6; ++dx) {
+                        for (std::int32_t dx = -3; dx <= static_cast<std::int32_t>(fw) + 3; ++dx) {
                             const std::int32_t nx = static_cast<std::int32_t>(it.x) + dx;
                             if (nx < 1 || nx + 1 >= static_cast<std::int32_t>(W)) continue;
                             const std::size_t ni = static_cast<std::size_t>(ny) * W + nx;
-                            if (!kept_river_protect[ni]) {
+                            if (kept_river_protect[ni] || height[ni] > 48u) continue;
+                            const bool in_foot =
+                                (dx >= -1 && dx <= static_cast<std::int32_t>(fw) &&
+                                 dy >= -1 && dy <= static_cast<std::int32_t>(fh));
+                            if (height[ni] < 48u || in_foot) {
                                 dropped_river_zone[ni] = 1u;
+                            } else if (owner[ni] < lobes.size()) {
+                                const std::uint8_t stex =
+                                    static_cast<std::uint8_t>(lobes[owner[ni]].gfx_at(nx, ny) >> 8);
+                                if (autotile.is_coast_riv_tex[stex]) {
+                                    dropped_river_zone[ni] = 1u;
+                                }
                             }
                         }
                     }
@@ -1828,18 +1948,17 @@ compose_super_island(const SuperIslandRequest& req, const AuthenticTemplatePool&
                 is_outer_sea[i] = 0u;
             }
         }
-        // Expand meadow repaint halo 3 tiles around every filled valley onto flat h==48 rim tiles,
-        // and extend to 5 tiles strictly for leftover coastal/riverbank dirt textures
-        // (`is_coast_riv_tex`) so ZERO 1-tile-wide zigzag orange-brown dirt ribbons survive around
-        // filled double-beach valleys or dropped riverbeds!
+        // Expand meadow repaint ONLY 1 tile around filled valleys plus up to 4 tiles strictly on
+        // leftover coastal/riverbank dirt textures (`is_coast_riv_tex`) — never stripping wide
+        // bald moats out of healthy woodland or mountain foothills!
         for (std::int32_t y = 1; y + 1 < static_cast<std::int32_t>(H); ++y) {
             for (std::int32_t x = 1; x + 1 < static_cast<std::int32_t>(W); ++x) {
                 const std::size_t idx = static_cast<std::size_t>(y) * W + x;
                 if (!filled_valley[idx]) continue;
-                for (std::int32_t dy = -5; dy <= 5; ++dy) {
+                for (std::int32_t dy = -4; dy <= 4; ++dy) {
                     const std::int32_t ny = y + dy;
                     if (ny < 1 || ny + 1 >= static_cast<std::int32_t>(H)) continue;
-                    for (std::int32_t dx = -5; dx <= 5; ++dx) {
+                    for (std::int32_t dx = -4; dx <= 4; ++dx) {
                         const std::int32_t nx = x + dx;
                         if (nx < 1 || nx + 1 >= static_cast<std::int32_t>(W)) continue;
                         const std::size_t ni = static_cast<std::size_t>(ny) * W + nx;
@@ -1847,7 +1966,7 @@ compose_super_island(const SuperIslandRequest& req, const AuthenticTemplatePool&
                             continue;
                         }
                         const int cheb = std::max(std::abs(dx), std::abs(dy));
-                        if (cheb <= 3) {
+                        if (cheb <= 1) {
                             dropped_river_zone[ni] = 1u;
                         } else if (owner[ni] < lobes.size()) {
                             const std::uint8_t stex =
@@ -1957,6 +2076,7 @@ compose_super_island(const SuperIslandRequest& req, const AuthenticTemplatePool&
         return best_g;
     };
 
+    std::vector<std::uint8_t> needs_meadow_fill(N, 0u);
     for (std::int32_t y = 0; y + 1 < static_cast<std::int32_t>(H); ++y) {
         for (std::int32_t x = 0; x + 1 < static_cast<std::int32_t>(W); ++x) {
             const std::size_t idx = static_cast<std::size_t>(y) * W + x;
@@ -1973,14 +2093,7 @@ compose_super_island(const SuperIslandRequest& req, const AuthenticTemplatePool&
                 (dropped_river_zone[idx] || dropped_river_zone[idx + 1u] ||
                  dropped_river_zone[idx + W] || dropped_river_zone[idx + W + 1u]);
             if ((valley_tile || dropped_riv_tile) && sig == kFlat48Sig) {
-                if (autotile.base_is_3x3 && autotile.base_tex != 0u) {
-                    gfx[idx] = autotile.base_gfx_at(x, y);
-                } else if (patch16.valid) {
-                    gfx[idx] = patch16.gfx[static_cast<std::size_t>(y & 15) * 16u + (x & 15)];
-                } else {
-                    gfx[idx] = flat48_interior_gfx[hash2d(x, y, fill_seed) %
-                                                   flat48_interior_gfx.size()];
-                }
+                needs_meadow_fill[idx] = 1u;
                 fertility[idx] = 10u;
                 continue;
             }
@@ -2029,10 +2142,7 @@ compose_super_island(const SuperIslandRequest& req, const AuthenticTemplatePool&
 
             // Crossing seam tile (~0.3% of tiles): exact real-.scp 4-corner texture lookup!
             if (sig == kFlat48Sig) {
-                gfx[idx] = (autotile.base_is_3x3 && autotile.base_tex != 0u)
-                               ? autotile.base_gfx_at(x, y)
-                               : flat48_interior_gfx[hash2d(x, y, fill_seed) %
-                                                     flat48_interior_gfx.size()];
+                needs_meadow_fill[idx] = 1u;
                 fertility[idx] = 10u;
             } else {
                 gfx[idx] = lookup_nearest_corner_gfx(sig);
@@ -2041,6 +2151,114 @@ compose_super_island(const SuperIslandRequest& req, const AuthenticTemplatePool&
                                                     static_cast<std::uint8_t>((sig >> 16) & 0xFFu),
                                                     static_cast<std::uint8_t>((sig >> 24) & 0xFFu)});
                 fertility[idx] = (hmin >= 48u) ? 10u : ((hmin >= 32u) ? 6u : 0u);
+            }
+        }
+    }
+
+    // 10A. Locally-matched organic ground fill for filled valleys & healed river corridors:
+    //      Propagate the nearest unmodified healthy non-river flat h=48 texture class (e.g. lush
+    //      dark forest floor or natural meadow) via multi-source BFS so healed rivers/valleys
+    //      blend organically into their surrounding turf instead of painting a uniform neon-lime
+    //      mowed-lawn moat or runway!
+    {
+        std::vector<std::uint8_t> prop_tex(N, 0u);
+        std::vector<std::uint8_t> prop_dist(N, 255u);
+        std::queue<std::uint32_t> fq;
+        for (std::int32_t y = 1; y + 2 < static_cast<std::int32_t>(H); ++y) {
+            for (std::int32_t x = 1; x + 2 < static_cast<std::int32_t>(W); ++x) {
+                const std::size_t idx = static_cast<std::size_t>(y) * W + x;
+                if (needs_meadow_fill[idx] || merged_tile_sig(x, y) != kFlat48Sig ||
+                    kept_river_protect[idx]) {
+                    continue;
+                }
+                const std::uint8_t tex = static_cast<std::uint8_t>(gfx[idx] >> 8);
+                if (tex == 0u || autotile.is_coast_riv_tex[tex] ||
+                    (tex != autotile.base_tex && !autotile.can_touch_base[tex])) {
+                    continue;
+                }
+                // Only seed non-base turf from coherent patches (not isolated 1-tile speckles).
+                if (tex != autotile.base_tex) {
+                    const int same_n =
+                        (static_cast<std::uint8_t>(gfx[idx - 1u] >> 8) == tex) +
+                        (static_cast<std::uint8_t>(gfx[idx + 1u] >> 8) == tex) +
+                        (static_cast<std::uint8_t>(gfx[idx - W] >> 8) == tex) +
+                        (static_cast<std::uint8_t>(gfx[idx + W] >> 8) == tex);
+                    if (same_n < 2) continue;
+                }
+                if (needs_meadow_fill[idx - 1u] || needs_meadow_fill[idx + 1u] ||
+                    needs_meadow_fill[idx - W] || needs_meadow_fill[idx + W]) {
+                    prop_tex[idx] = tex;
+                    prop_dist[idx] = 0u;
+                    fq.push(static_cast<std::uint32_t>(idx));
+                }
+            }
+        }
+        static constexpr std::int32_t kDx[4] = {1, -1, 0, 0};
+        static constexpr std::int32_t kDy[4] = {0, 0, 1, -1};
+        while (!fq.empty()) {
+            const std::uint32_t cur = fq.front();
+            fq.pop();
+            const std::uint8_t dc = prop_dist[cur];
+            if (dc >= 12u) continue;
+            const std::int32_t cx = static_cast<std::int32_t>(cur % W);
+            const std::int32_t cy = static_cast<std::int32_t>(cur / W);
+            for (int d = 0; d < 4; ++d) {
+                const std::int32_t nx = cx + kDx[d];
+                const std::int32_t ny = cy + kDy[d];
+                if (nx < 1 || ny < 1 || nx + 2 >= static_cast<std::int32_t>(W) ||
+                    ny + 2 >= static_cast<std::int32_t>(H)) {
+                    continue;
+                }
+                const std::uint32_t ni = static_cast<std::uint32_t>(ny) * W + nx;
+                if (!needs_meadow_fill[ni] || prop_dist[ni] != 255u) continue;
+                prop_tex[ni] = prop_tex[cur];
+                prop_dist[ni] = static_cast<std::uint8_t>(dc + 1u);
+                fq.push(ni);
+            }
+        }
+        std::vector<std::uint16_t> base_only_gfx;
+        if (autotile.base_tex != 0u) {
+            for (const std::uint16_t g : flat48_interior_gfx) {
+                if ((g >> 8) == autotile.base_tex) base_only_gfx.push_back(g);
+            }
+        }
+        const auto& fallback_gfx = base_only_gfx.empty() ? flat48_interior_gfx : base_only_gfx;
+        const std::uint64_t turf_seed = fill_seed ^ 0x705F1234ULL;
+        for (std::int32_t y = 0; y + 1 < static_cast<std::int32_t>(H); ++y) {
+            for (std::int32_t x = 0; x + 1 < static_cast<std::int32_t>(W); ++x) {
+                const std::size_t idx = static_cast<std::size_t>(y) * W + x;
+                if (!needs_meadow_fill[idx]) continue;
+                const std::uint8_t ptex = prop_tex[idx];
+                const std::uint8_t pdist = prop_dist[idx];
+                const std::int32_t n_fade = smooth_noise_1024(x, y, 18, turf_seed);
+                // Keep surrounding non-base lush turf smoothly across narrow healed corridors
+                // (dist <= 6 + organic noise warp), then transition cleanly to base meadow.
+                const bool use_prop =
+                    (ptex != 0u && ptex != autotile.base_tex &&
+                     static_cast<int>(pdist) * 120 < 480 + (n_fade * 5) / 10);
+                if (use_prop) {
+                    if (autotile.is_3x3_tex[ptex]) {
+                        const std::uint8_t u =
+                            static_cast<std::uint8_t>((x + autotile.phase_x) % 3);
+                        const std::uint8_t v =
+                            static_cast<std::uint8_t>((y + autotile.phase_y) % 3);
+                        gfx[idx] = formats::insel::GroundCell{ptex, u, v, 0u}.to_gfx_id();
+                        continue;
+                    }
+                    const std::uint16_t kfull =
+                        static_cast<std::uint16_t>((std::uint16_t{ptex} << 8) | 0xFFu);
+                    if (const auto it = autotile.mask8_to_low.find(kfull);
+                        it != autotile.mask8_to_low.end() && it->second.count > 0u) {
+                        gfx[idx] = static_cast<std::uint16_t>(
+                            (std::uint16_t{ptex} << 8) | it->second.pick(x, y, turf_seed));
+                        continue;
+                    }
+                }
+                if (autotile.base_is_3x3 && autotile.base_tex != 0u) {
+                    gfx[idx] = autotile.base_gfx_at(x, y);
+                } else {
+                    gfx[idx] = fallback_gfx[hash2d(x, y, fill_seed) % fallback_gfx.size()];
+                }
             }
         }
     }
@@ -2076,12 +2294,14 @@ compose_super_island(const SuperIslandRequest& req, const AuthenticTemplatePool&
                 }
             }
         }
-        for (int dil = 0; dil < 6; ++dil) {
+        for (int dil = 0; dil < 4; ++dil) {
             std::vector<std::uint8_t> next_sz = seam_zone;
             for (std::int32_t y = 1; y + 2 < static_cast<std::int32_t>(H); ++y) {
                 for (std::int32_t x = 1; x + 2 < static_cast<std::int32_t>(W); ++x) {
                     const std::size_t idx = static_cast<std::size_t>(y) * W + x;
-                    if (!flat48_tile[idx] || seam_zone[idx]) continue;
+                    // Protect intact artist-painted mountain-base foothill skirts from being chewed
+                    // away by seam dilation!
+                    if (!flat48_tile[idx] || seam_zone[idx] || mtn_halo_out[idx] != 0u) continue;
                     if (seam_zone[idx - 1u] || seam_zone[idx + 1u] || seam_zone[idx - W] ||
                         seam_zone[idx + W]) {
                         next_sz[idx] = 1u;
@@ -2255,30 +2475,50 @@ compose_super_island(const SuperIslandRequest& req, const AuthenticTemplatePool&
     }
 
     // 11. Copy authentic GELAENDE scenery (biome forests, palms, snowy firs, mountain/coastal rocks)
-    //     strictly where every tile in the object's footprint belongs to its owning lobe with
-    //     unmodified corners — preserving 100% of same-lobe stacked mountain rock layers while
-    //     preventing cross-lobe collisions, river collisions, or submerged trees!
+    //     preserving 100% of same-lobe stacked 3D mountain peaks/crags while preventing cross-lobe
+    //     collisions, river collisions, or submerged trees!
     std::vector<PlacedItem> gel_items;
     gel_items.reserve(N / 3u);
+    std::vector<std::uint8_t> has_flat_flora(N, 0u);
     for (std::size_t k = 0; k < lobes.size(); ++k) {
         const PlacedLobe& lb = lobes[k];
         const std::uint8_t lobe_tag = static_cast<std::uint8_t>(k + 1u);
         for (const PlacedItem& it : lb.gelaende) {
             const auto [fw, fh] = object_footprint(types, it.anlage, it.rotation);
             if (it.x == 0u || it.y == 0u || it.x + fw + 1u >= W || it.y + fh + 1u >= H) continue;
-            const bool originally_dry = ((it.state >> 8) >= 32u);
+            const std::uint8_t orig_h = static_cast<std::uint8_t>(it.state >> 8);
+            const bool originally_dry = (orig_h >= 32u);
+            const bool is_mountain_obj = (orig_h > 48u);
             bool ok = true;
             for (std::uint16_t dy = 0u; dy < fh && ok; ++dy) {
                 for (std::uint16_t dx = 0u; dx < fw; ++dx) {
                     const std::int32_t tx = static_cast<std::int32_t>(it.x + dx);
                     const std::int32_t ty = static_cast<std::int32_t>(it.y + dy);
                     const std::size_t ti = static_cast<std::size_t>(ty) * W + tx;
-                    if ((owner_occ[ti] != 0u && owner_occ[ti] != lobe_tag) || owner[ti] != k ||
-                        filled_valley[ti] != 0u || dropped_river_zone[ti] != 0u ||
-                        (originally_dry && is_outer_sea[ti] != 0u) ||
-                        merged_tile_sig(tx, ty) != lb.tile_corners_sig(tx, ty)) {
+                    if (owner_occ[ti] != 0u && owner_occ[ti] != lobe_tag) {
                         ok = false;
                         break;
+                    }
+                    if (originally_dry && is_outer_sea[ti] != 0u) {
+                        ok = false;
+                        break;
+                    }
+                    if (is_mountain_obj) {
+                        // Preserve 3D mountain spires/rocks even if a dropped waterfall touched the
+                        // slope or a flat h==48 fringe tile shifted owner, requiring exact height
+                        // match on all elevated vertices.
+                        if (height[ti] > 48u &&
+                            merged_tile_sig(tx, ty) != lb.tile_corners_sig(tx, ty)) {
+                            ok = false;
+                            break;
+                        }
+                    } else {
+                        if (owner[ti] != k || filled_valley[ti] != 0u ||
+                            dropped_river_zone[ti] != 0u ||
+                            merged_tile_sig(tx, ty) != lb.tile_corners_sig(tx, ty)) {
+                            ok = false;
+                            break;
+                        }
                     }
                 }
             }
@@ -2286,15 +2526,72 @@ compose_super_island(const SuperIslandRequest& req, const AuthenticTemplatePool&
                 gel_items.push_back(it);
                 for (std::uint16_t dy = 0u; dy < fh; ++dy) {
                     for (std::uint16_t dx = 0u; dx < fw; ++dx) {
-                        owner_occ[static_cast<std::size_t>(it.y + dy) * W + (it.x + dx)] = lobe_tag;
+                        const std::size_t ti =
+                            static_cast<std::size_t>(it.y + dy) * W + (it.x + dx);
+                        owner_occ[ti] = lobe_tag;
+                        if (orig_h == 48u) {
+                            has_flat_flora[ti] = 1u;
+                        }
                     }
                 }
             }
         }
     }
-    // Populate any filled valley or erased dropped-river meadow tiles using lobe 0's intact 16x16
-    // biome meadow patch so erased river corridors blend seamlessly into forest & grass!
-    if (patch16.valid) {
+    // Populate filled valleys & healed river corridors with organic, zero-periodicity woodland &
+    // meadow flora: blend surrounding real .scp canopy density (smooth 5-tile box blur) with
+    // isotropic multi-octave smooth value noise (scales 28, 13, 5) so adjacent real forests flow
+    // organically across seams without ANY 16-tile grid stripes, straight walls, or bald runways!
+    if (!flora.core_woods.empty()) {
+        // O(N) separable 1D box blur (radius 5) of unmodified flat .scp flora density -> 0..1023
+        constexpr std::int32_t kR = 5;
+        std::vector<std::uint16_t> hblur(N, 0u);
+        std::vector<std::uint16_t> canopy(N, 0u);
+        for (std::int32_t y = 0; y < static_cast<std::int32_t>(H); ++y) {
+            std::int32_t sum = 0;
+            const std::size_t row = static_cast<std::size_t>(y) * W;
+            for (std::int32_t x = 0; x < static_cast<std::int32_t>(W); ++x) {
+                if (x == 0) {
+                    for (std::int32_t k = 0; k <= kR && k < static_cast<std::int32_t>(W); ++k) {
+                        sum += has_flat_flora[row + k];
+                    }
+                } else {
+                    if (x + kR < static_cast<std::int32_t>(W)) sum += has_flat_flora[row + x + kR];
+                    if (x - kR - 1 >= 0) sum -= has_flat_flora[row + x - kR - 1];
+                }
+                hblur[row + x] = static_cast<std::uint16_t>(sum);
+            }
+        }
+        for (std::int32_t x = 0; x < static_cast<std::int32_t>(W); ++x) {
+            std::int32_t sum = 0;
+            for (std::int32_t y = 0; y < static_cast<std::int32_t>(H); ++y) {
+                if (y == 0) {
+                    for (std::int32_t k = 0; k <= kR && k < static_cast<std::int32_t>(H); ++k) {
+                        sum += hblur[static_cast<std::size_t>(k) * W + x];
+                    }
+                } else {
+                    if (y + kR < static_cast<std::int32_t>(H)) {
+                        sum += hblur[static_cast<std::size_t>(y + kR) * W + x];
+                    }
+                    if (y - kR - 1 >= 0) {
+                        sum -= hblur[static_cast<std::size_t>(y - kR - 1) * W + x];
+                    }
+                }
+                const std::uint32_t scaled =
+                    std::min<std::uint32_t>(1023u, (static_cast<std::uint32_t>(sum) * 1023u) / 72u);
+                canopy[static_cast<std::size_t>(y) * W + x] = static_cast<std::uint16_t>(scaled);
+            }
+        }
+
+        const std::uint64_t fseed1 = fill_seed ^ 0x51A7BEEFULL;
+        const std::uint64_t fseed2 = fill_seed ^ 0xC0FFEE99ULL;
+        const std::uint64_t fseed3 = fill_seed ^ 0x91827364ULL;
+        const std::uint64_t sp_seed = fill_seed ^ 0x4242F00DULL;
+        // Adjust forest threshold to match the island's authentic foliage density.
+        const std::int32_t core_thresh =
+            std::clamp<std::int32_t>(760 - static_cast<std::int32_t>(flora.target_foliage_permille),
+                                     380, 620);
+        const std::int32_t edge_thresh = core_thresh - 140;
+
         for (std::int32_t y = 2; y + 2 < static_cast<std::int32_t>(H); ++y) {
             for (std::int32_t x = 2; x + 2 < static_cast<std::int32_t>(W); ++x) {
                 const std::size_t ti = static_cast<std::size_t>(y) * W + x;
@@ -2302,18 +2599,50 @@ compose_super_island(const SuperIslandRequest& req, const AuthenticTemplatePool&
                     kept_river_protect[ti] != 0u || merged_tile_sig(x, y) != kFlat48Sig) {
                     continue;
                 }
-                // Deterministic per-16x16-block offset jitter breaks periodic grid repetition
-                // when refilling large filled valleys (e.g. Jungle 384x384 clearings).
-                const std::uint32_t bh = hash2d(x >> 4, y >> 4, fill_seed ^ 0x51A7BEEFULL);
-                const std::size_t px = static_cast<std::size_t>((x + static_cast<int>(bh & 15u)) & 15);
-                const std::size_t py =
-                    static_cast<std::size_t>((y + static_cast<int>((bh >> 4) & 15u)) & 15);
-                const auto& pg = patch16.gel[py * 16u + px];
-                if (pg) {
-                    PlacedItem copy = *pg;
-                    copy.x = static_cast<std::uint16_t>(x);
-                    copy.y = static_cast<std::uint16_t>(y);
-                    gel_items.push_back(copy);
+                const std::int32_t n_macro = smooth_noise_1024(x, y, 28, fseed1);
+                const std::int32_t n_mid = smooth_noise_1024(x, y, 13, fseed2);
+                const std::int32_t n_fine = smooth_noise_1024(x, y, 5, fseed3);
+                const std::int32_t noise_val = (n_macro * 5 + n_mid * 3 + n_fine * 2) / 10;
+                const std::int32_t loc = static_cast<std::int32_t>(canopy[ti]);
+                // Blend local surrounding real .scp forest smoothly with organic noise so
+                // woods continue seamlessly across healed seams while forming natural glades.
+                const std::int32_t blend = (loc * 55 + noise_val * 45) / 100;
+                const std::uint32_t roll = hash2d(x, y, sp_seed);
+                std::optional<PlacedItem> pick;
+                if (blend >= core_thresh) {
+                    // Dense woodland interior (~78..92% tree fill, slight natural breathing holes).
+                    const std::uint32_t fill_p =
+                        std::min<std::uint32_t>(940u, 760u + static_cast<std::uint32_t>(blend - core_thresh));
+                    if (roll < fill_p) {
+                        // Low-frequency species-stand noise selects natural groves from sorted core_woods.
+                        const std::int32_t stand_n =
+                            (smooth_noise_1024(x, y, 22, sp_seed ^ 0x1111ULL) * 7 +
+                             static_cast<std::int32_t>(hash2d(x, y, sp_seed ^ 0x2222ULL)) * 3) /
+                            10;
+                        const std::size_t idx_s =
+                            (static_cast<std::size_t>(std::clamp(stand_n, 0, 1023)) *
+                             flora.core_woods.size()) /
+                            1024u;
+                        pick = flora.core_woods[std::min(idx_s, flora.core_woods.size() - 1u)];
+                    }
+                } else if (blend >= edge_thresh) {
+                    // Feathered woodland edge: smooth probability taper from ~65% down to ~8%.
+                    const std::uint32_t prob =
+                        80u + static_cast<std::uint32_t>((blend - edge_thresh) * 580 / 140);
+                    if (roll < prob) {
+                        const std::size_t idx_e =
+                            hash2d(x, y, sp_seed ^ 0x3333ULL) % flora.edge_woods.size();
+                        pick = flora.edge_woods[idx_e];
+                    }
+                } else if (!flora.meadow_decor.empty() && roll < 38u) {
+                    const std::size_t idx_m =
+                        hash2d(x, y, sp_seed ^ 0x4444ULL) % flora.meadow_decor.size();
+                    pick = flora.meadow_decor[idx_m];
+                }
+                if (pick) {
+                    pick->x = static_cast<std::uint16_t>(x);
+                    pick->y = static_cast<std::uint16_t>(y);
+                    gel_items.push_back(*pick);
                     owner_occ[ti] = 254u;
                 }
             }

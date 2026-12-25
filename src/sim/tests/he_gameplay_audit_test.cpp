@@ -957,6 +957,32 @@ TEST_CASE("he_audit: authentic Huge 384/448 super-continents have massive flatla
         CHECK(polar_128_shapes.size() >= 2u); // Polar ice islands never all copy-paste one shape!
     }
     CHECK(r1.value().world.check_invariants().empty());
+
+    // Exact MP playtest seed (Large World / Huge Islands / 4 seats / 50000g): verify deterministic
+    // turn-0 hash and invariants across platforms (Windows MSVC == Linux GCC).
+    EndlessGenParams ep_mp;
+    ep_mp.seed = 3515636591u;
+    ep_mp.player_count = 4u;
+    ep_mp.human_count = 2u;
+    ep_mp.map_size = GenMapSize::Large;
+    ep_mp.island_size = GenIslandSize::Huge;
+    ep_mp.island_density = GenIslandDensity::Normal;
+    ep_mp.resources = GenResources::Regular;
+    ep_mp.pirates = GenPirates::Mild;
+    ep_mp.starting_gold = 50000;
+    ep_mp.enhanced_rules = true;
+    ep_mp.multiplayer = true;
+    auto r_mp1 = anno::sim_load::create_endless_world(*gdir, ep_mp);
+    auto r_mp2 = anno::sim_load::create_endless_world(*gdir, ep_mp);
+    REQUIRE_MESSAGE(r_mp1.ok(), r_mp1.error());
+    REQUIRE_MESSAGE(r_mp2.ok(), r_mp2.error());
+    const std::uint64_t h_mp1 = r_mp1.value().world.state_hash();
+    const std::uint64_t h_mp2 = r_mp2.value().world.state_hash();
+    CHECK(h_mp1 == h_mp2);
+    CHECK(r_mp1.value().world.check_invariants().empty());
+    char hbuf[32];
+    std::snprintf(hbuf, sizeof(hbuf), "0x%016llx", static_cast<unsigned long long>(h_mp1));
+    MESSAGE("seed3515636591_large_huge_turn0_hash=" << hbuf);
 }
 
 TEST_CASE("he_audit: wildlife strictly avoids town roads and settled building blocks") {

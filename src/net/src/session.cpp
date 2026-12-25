@@ -1308,8 +1308,16 @@ void MpSession::handle_packet(const Endpoint& from, const Packet& pkt, std::uint
                 push_system_chat(now_ms, peer->name + " left the session");
                 host_broadcast_lobby();
             } else {
-                // Host left gracefully -> trigger immediate host migration
-                if (phase_ == SessionPhase::Playing) {
+                WireReader r(pkt.payload);
+                (void)r.u32();
+                (void)r.u8();
+                const std::string reason = (r.remaining() > 0u) ? r.str(256) : std::string{};
+                if (!reason.empty()) {
+                    // Explicit host abort (e.g. start mismatch) -> exit cleanly with exact error.
+                    last_error_ = reason;
+                    phase_ = SessionPhase::Disconnected;
+                } else if (phase_ == SessionPhase::Playing) {
+                    // Host left gracefully -> trigger immediate host migration
                     begin_host_migration(now_ms);
                 } else {
                     last_error_ = "Host closed the lobby";
@@ -3062,8 +3070,34 @@ void MpSession::host_check_start_barrier(std::uint64_t now_ms) {
             mismatch = "turn0_world_hash";
         }
         if (!mismatch.empty()) {
-            last_error_ = "Start mismatch with " + peer.name + " (" + mismatch + ")";
+            char hbuf[96];
+            if (mismatch == "turn0_world_hash") {
+                std::snprintf(hbuf, sizeof(hbuf), " local=0x%016llx remote=0x%016llx",
+                              static_cast<unsigned long long>(local_start_turn0_hash_),
+                              static_cast<unsigned long long>(peer.start_turn0_hash));
+            } else {
+                hbuf[0] = '\0';
+            }
+            last_error_ = "Start mismatch with " + peer.name + " (" + mismatch + hbuf + ")";
             push_system_chat(now_ms, last_error_);
+            // Notify every connected peer immediately so clients never stay stranded in-game
+            // seeing "MP OK" after the host aborts a mismatched start!
+            if (transport_ && transport_->is_open()) {
+                WireWriter w;
+                w.u32(local_peer_id_);
+                w.u8(local_seat_);
+                w.str(last_error_.substr(0, 220));
+                for (const auto& [opid, opeer] : peers_) {
+                    if (!opeer.dropped) {
+                        send_raw(opeer.endpoint, Channel::Telemetry, MsgType::LeaveNotice, 0, 0, 0,
+                                 w.data());
+                    }
+                }
+            }
+            if (advertiser_) {
+                advertiser_->stop();
+                advertiser_.reset();
+            }
             start_barrier_pending_ = false;
             phase_ = SessionPhase::Disconnected;
             return;

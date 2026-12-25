@@ -471,7 +471,7 @@ create_endless_world(const fs::path& game_dir, const sim::EndlessGenParams& para
     const std::uint32_t kMaxNativePlayer = npc_base + 5u;
     std::set<std::uint32_t> used_native_volks;
     auto path_upper = [](const fs::path& p) {
-        std::string s = p.string();
+        std::string s = p.filename().string();
         for (char& ch : s) {
             ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
         }

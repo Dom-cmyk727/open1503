@@ -7151,16 +7151,19 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                 const std::string err = driver.mp_session()->last_error();
                 const std::string msg =
                     err.empty() ? "Disconnected from multiplayer session" : ("MP: " + err);
+                std::erase_if(ui_state.toasts, [](const anno::ui::ToastNotice& t) {
+                    return t.text == "Multiplayer match started!";
+                });
                 if (ui_state.screen == anno::ui::AppScreen::MultiplayerLobby ||
                     ui_state.screen == anno::ui::AppScreen::MultiplayerHome) {
                     driver.leave_multiplayer();
                     ui_state.screen = anno::ui::AppScreen::MultiplayerHome;
-                    ui_state.push_toast(msg, now_ms, true);
+                    ui_state.push_toast(msg, now_ms, true, 12000);
                 } else if (ui_state.screen == anno::ui::AppScreen::InGame) {
                     driver.leave_multiplayer();
                     driver.stop_world();
                     ui_state.screen = anno::ui::AppScreen::MultiplayerHome;
-                    ui_state.push_toast(msg, now_ms, true);
+                    ui_state.push_toast(msg, now_ms, true, 12000);
                 }
             }
         }

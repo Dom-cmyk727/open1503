@@ -1499,8 +1499,9 @@ void render_mp_lobby(UiCanvas& c, UiState& st, const GameHudView& game, const Mp
             out.actions.push_back(ActLobbyReady{!local_ready});
         }
     } else {
+        const bool all_ready = (cnt_human > 0u && cnt_ready >= cnt_human);
         if (c.button(Rect{p.right() - 238, fy, 220, 34}, "Launch Match!", base_in, true,
-                     theme::kAccentGreen)) {
+                     all_ready ? theme::kAccentGreen : Color{138, 108, 44, 255})) {
             out.actions.push_back(ActLobbyStart{});
         }
     }

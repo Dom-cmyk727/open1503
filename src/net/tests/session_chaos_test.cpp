@@ -1252,6 +1252,8 @@ TEST_CASE("MpSession N8+§7.3+N4: start barrier catches mismatch, speed survives
         tick2(15);
         CHECK(h.phase() == SessionPhase::Disconnected);
         CHECK(h.last_error().find("turn0_world_hash") != std::string::npos);
+        CHECK(c.phase() == SessionPhase::Disconnected);
+        CHECK(c.last_error().find("turn0_world_hash") != std::string::npos);
     }
 
     // Part B: 12-seat lobby with 12 unique colours + speed 200% preserved across host migration + seat 12 JIP
