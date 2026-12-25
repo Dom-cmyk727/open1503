@@ -26,6 +26,7 @@
 
 #include <anno/app/burning_building.hpp>
 #include <anno/app/dev_tool.hpp>
+#include <anno/app/fallen.hpp>
 #include <anno/app/opening_ui.hpp>
 #include <anno/assets/unit.hpp>
 #include <anno/formats/figuren.hpp>
@@ -60,6 +61,7 @@ struct LiveFigureSnapshot {
     std::uint32_t job = 0;
     /// Milliseconds elapsed since a combat figure died (UINT32_MAX = hold final fallen frame).
     std::uint32_t die_elapsed_ms = 0xFFFFFFFFu;
+    FigureAction before_death = FigureAction::Idle; ///< Die: what he was doing until then
     /// For a disembarked Pack Mule (718), the paired Scout (717) FigureId.
     std::optional<sim::FigureId> linked_scout;
 };
@@ -129,6 +131,10 @@ class FigureLayer {
     /// Enqueues world-space naval combat VFX events (broadside muzzle flash, smoke, parabolic
     /// cannonballs, hull impacts, water splashes, and ship-sink bursts).
     void push_combat_vfx(std::span<const sim::CombatVfxEvent> events, std::uint64_t sim_ms);
+
+    /// Whether killed soldiers are thrown by the hit instead of dying as the original draws it, and
+    /// whether they bleed and lose limbs then. Returns whether that is new.
+    bool set_ragdolls(bool on, bool blood) { return fallen_.set(on, blood); }
 
     /// Takes the loop every burning building shows from its sheet, data/effects/building_fire.png.
     /// False (and the original's fire stays) when the sheet does not have the expected size.
@@ -274,6 +280,9 @@ class FigureLayer {
     const AnimSet* ensure_loaded(std::uint32_t kind, FigureAction action, std::uint8_t colour,
                                  std::uint8_t lift_mode = 0, bool* out_used_fallback = nullptr,
                                  bool* out_invalid_art = nullptr);
+    std::optional<FrameSides> frame_sides(std::uint32_t kind, std::uint8_t colour,
+                                          const Fallen::Act& act, std::uint8_t cam_rot,
+                                          bool& never);
     const render::UnitSprite& min_proxy_sprite(bool is_ship, std::uint8_t colour);
     void ensure_rings();
     render::UnitSprite make_hp_bar_sprite(float x, float y, float frac,
@@ -401,6 +410,7 @@ class FigureLayer {
         std::uint64_t start_ms = 0;
     };
     std::vector<ActiveCombatVfx> combat_vfx_;
+    Fallen fallen_;
     void ensure_combat_vfx_sprites();
     void append_combat_vfx(std::vector<render::UnitSprite>& out, std::uint64_t ambient_ms,
                            const render::Scene* scene, const sim::World* world,

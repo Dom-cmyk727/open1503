@@ -3699,6 +3699,15 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
             win_w = std::max(320, win_w);
             win_h = std::max(240, win_h);
         }
+        if (!automated) {
+            const auto saved = [&](std::string_view key, bool otherwise) {
+                const auto value = anno::app::load_profile_value(driver.saves_dir(), key);
+                return value ? *value != "0" : otherwise;
+            };
+            ui_state.graphics.ragdolls = saved("ragdolls", ui_state.graphics.ragdolls);
+            ui_state.graphics.blood = saved("blood", ui_state.graphics.blood);
+        }
+        (void)figures.set_ragdolls(ui_state.graphics.ragdolls, ui_state.graphics.blood);
     }
     if (opt.name_from_cli) {
         ui_state.mp_player_name = opt.player_name;
@@ -7983,6 +7992,12 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                 : "Only the host can change this match rule during multiplayer.",
                             now_ms, true);
                     }
+                }
+                if (figures.set_ragdolls(act_gfx->settings.ragdolls, act_gfx->settings.blood)) {
+                    (void)anno::app::save_profile_value(driver.saves_dir(), "ragdolls",
+                                                        act_gfx->settings.ragdolls ? "1" : "0");
+                    (void)anno::app::save_profile_value(driver.saves_dir(), "blood",
+                                                        act_gfx->settings.blood ? "1" : "0");
                 }
                 he_hud.mark_dirty();
                 const auto rf_mode = act_gfx->settings.river_flow

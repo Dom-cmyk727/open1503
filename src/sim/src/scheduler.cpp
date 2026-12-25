@@ -1087,6 +1087,18 @@ void Scheduler::merge(World& w, Effects& fx, std::uint64_t tick, std::uint32_t t
                 const bool was_scout = (tf->kind == 717u);
                 tf->hp = 0u;
                 tf->stamp = static_cast<std::uint16_t>(t);
+                if (ce.killed.has_value()) {
+                    SimEvent sev;
+                    sev.kind = SimEventKind::CombatVfx;
+                    sev.tick = tick;
+                    sev.player = tf->owner;
+                    sev.figure = dead_id;
+                    sev.combat_vfx = ce.killed;
+                    if (in_advance) {
+                        w.out_.events.push_back(sev);
+                    }
+                    w.host_events_.push(sev);
+                }
                 Effects end_fx;
                 end_figure(w.figures_, *tf, t, end_fx);
                 if (was_scout) {

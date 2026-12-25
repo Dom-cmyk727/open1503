@@ -431,6 +431,13 @@ enum class CombatVfxKind : std::uint8_t {
     ShipSink = 2,
     HunterArrow = 3,
     BuildingFire = 4,
+    /// A land unit was killed: by a hand weapon, an arrow or bolt, a catapult's stone, a cannon.
+    /// `from` = where that came from, `to` = where it was aimed, which with a splash is not where
+    /// the victim stands.
+    KilledByBlade = 5,
+    KilledByArrow = 6,
+    KilledByStone = 7,
+    KilledByCannon = 8,
 };
 struct CombatVfxEvent {
     CombatVfxKind kind = CombatVfxKind::ShipBroadside;
@@ -438,6 +445,8 @@ struct CombatVfxEvent {
     FixedPos to{};
     std::uint8_t attacker_dir16 = 0;
     std::uint8_t shots = 1;
+    FigureId victim{};   ///< KilledBy...
+    FigureId attacker{}; ///< KilledBy...; invalid for a tower or ships
     friend bool operator==(const CombatVfxEvent&, const CombatVfxEvent&) = default;
 };
 struct SimEvent {
@@ -527,6 +536,7 @@ struct CombatEffect {
     BuildingId target_building;
     PlayerId attacker;
     std::uint32_t amount = 0;
+    std::optional<CombatVfxEvent> killed{}; ///< DamageFigure: reported if it kills
 };
 
 struct Effects {

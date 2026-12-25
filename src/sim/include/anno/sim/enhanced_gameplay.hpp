@@ -321,6 +321,11 @@ struct LandUnitCombatStats {
                                                BuildingId ignore_target_building,
                                                TileXY ignore_target_tile);
 
+/// Whether land units can stand on world tile (wx, wy): no sea, cliff, rock, tree or building.
+/// `through_plants`: or could if nothing grew there.
+[[nodiscard]] bool land_walkable(const World& world, std::int32_t wx, std::int32_t wy,
+                                 bool through_plants = false);
+
 /// Authentic Anno 1503 research technology entry ( + AnnoGame.dll).
 struct ResearchSpec {
     std::uint32_t id = 0;

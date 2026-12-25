@@ -1,0 +1,198 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>OPEN1503 ragdoll showcase</title>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later
+     Source of the interactive showcase; build.py bundles it with the engine and the art into cache/ragdoll_showcase/ragdoll.html. -->
+<style>
+  html, body { margin: 0; height: 100%; }
+  body { display: flex; flex-direction: column; background: #14110e; font: 14px/1.4 system-ui, sans-serif; color: #f0e6d2; }
+  #view { position: relative; flex: 1; min-height: 240px; overflow: hidden; }
+  canvas { position: absolute; left: 0; top: 0; image-rendering: pixelated; }
+  .tag, #msg { position: absolute; left: 12px; margin: 0; padding: 3px 9px; background: #1d1813d9; border-radius: 4px; }
+  #msg { top: 10px; max-width: calc(100% - 42px); } #msg:empty { display: none; }
+  .tag { transform: translateY(calc(-100% - 10px)); } [hidden] { display: none; }
+  #bar { display: flex; flex-wrap: wrap; gap: 8px 18px; justify-content: center; align-items: center; padding: 10px 16px; background: #1d1813; border-top: 1px solid #6b573a; }
+  fieldset { border: 0; margin: 0; padding: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 4px; min-width: 0; }
+  fieldset:disabled { opacity: .4; }
+  legend { float: left; padding: 0 6px 0 0; color: #c9b48c; }
+  label.opt { position: relative; }
+  label.opt input { position: absolute; opacity: 0; inset: 0; margin: 0; cursor: pointer; }
+  label.opt span, button, select { display: block; padding: 4px 10px; border: 1px solid #6b573a; border-radius: 4px; background: #1d1813; color: inherit; font: inherit; }
+  label.opt input:checked + span { background: #d98a2b; border-color: #d98a2b; color: #1a1209; }
+  label.opt input:focus-visible + span, :is(button, select, input[type=range]):focus-visible { outline: 2px solid #ffd27a; outline-offset: 2px; }
+  button { cursor: pointer; }
+  label.pick, label.pull { display: flex; align-items: center; gap: 6px; color: #c9b48c; } label.pick select { color: #f0e6d2; padding: 4px 6px; }
+  input[type=range] { width: 90px; accent-color: #d98a2b; } output { min-width: 2.4em; color: #f0e6d2; font-variant-numeric: tabular-nums; }
+</style>
+<main id="view">
+  <canvas id="c" role="img" aria-label="Soldiers fighting in the game's view"></canvas>
+  <p class="tag" id="above">Today</p><p class="tag" id="below">Ragdoll</p>
+  <p id="msg" role="status">Loading</p>
+</main>
+<form id="bar">
+  <fieldset><legend>Ragdoll physics</legend>
+    <label class="opt"><input type="radio" name="ragdoll" value="on"><span>On</span></label>
+    <label class="opt"><input type="radio" name="ragdoll" value="off"><span>Off</span></label>
+    <label class="opt"><input type="radio" name="ragdoll" value="both" checked><span>Compare</span></label></fieldset>
+  <fieldset id="gore"><legend>Blood and gore</legend>
+    <label class="opt"><input type="radio" name="blood" value="on" checked><span>On</span></label>
+    <label class="opt"><input type="radio" name="blood" value="off"><span>Off</span></label></fieldset>
+  <fieldset><legend>Scene</legend>
+    <label class="opt"><input type="radio" name="scene" value="duel" checked><span>One soldier</span></label>
+    <label class="opt"><input type="radio" name="scene" value="group"><span>Cannon into a group</span></label>
+    <label class="opt"><input type="radio" name="scene" value="battle"><span>Battle</span></label></fieldset>
+  <fieldset id="duel">
+    <label class="pick">Killed by <select name="by"></select></label>
+    <label class="pick">Victim <select name="victim"></select></label>
+    <label class="pick">who <select name="pose"><option value="fights">fights</option><option value="stands">stands</option><option value="walks">walks</option></select></label>
+    <label class="pick">hit from <select name="side"><option value="10">the front</option><option value="2">behind</option><option value="14">the left</option><option value="6">the right</option></select></label></fieldset>
+  <fieldset><legend>Speed</legend>
+    <label class="opt"><input type="radio" name="speed" value="1" checked><span>Normal</span></label>
+    <label class="opt"><input type="radio" name="speed" value="0.25"><span>Slow motion</span></label></fieldset>
+  <fieldset><legend>Zoom</legend>
+    <label class="opt"><input type="radio" name="zoom" value="0" checked><span>Near</span></label>
+    <label class="opt"><input type="radio" name="zoom" value="1"><span>Middle</span></label>
+    <label class="opt"><input type="radio" name="zoom" value="2"><span>Far</span></label></fieldset>
+  <fieldset><legend>Thrown, in tiles</legend>
+    <label class="pull">Melee <input type="range" name="melee" min="0.1" max="2" step="0.05"><output></output></label>
+    <label class="pull">Ranged <input type="range" name="ranged" min="0.1" max="3" step="0.05"><output></output></label>
+    <label class="pull">Cannon <input type="range" name="cannon" min="0.5" max="6" step="0.1"><output></output></label>
+    <button type="button" id="reset">Reset</button></fieldset>
+  <fieldset>
+    <button type="button" id="turn">Turn view</button>
+    <button type="button" id="pause">Pause</button>
+    <button type="button" id="again">New fall</button></fieldset>
+</form>
+<script src="ragdoll.js"></script>
+<script src="blood.js"></script>
+<script src="stage.js"></script>
+<script src="data.js"></script>
+<script>
+'use strict';
+const K = RagdollKit, S = RagdollStage, $ = id => document.getElementById(id), bar = $('bar'), ctx = $('c').getContext('2d');
+const THROW = { melee: K.HITS.melee.throw, ranged: K.HITS.ranged.throw, cannon: K.HITS.cannon.throw };
+const GROUP = [700, 704, 701, 703, 702, 709, 708, 713, 700, 704, 703], PLAY = { duel: 3000, group: 3000, battle: 20000 };       // ms in which soldiers die
+
+const art = new K.Art(Uint8Array.from(atob(DATA.art), c => c.charCodeAt(0)).buffer), ground = [[], [], [], []], stage = new S.Stage(art, ground);
+let world = null, view = { rot: 0, group: 0, x: 0, y: 0 }, away = 4, seed = 1, turn = 0, job = 0, paused = false, left = 0, last = 0, W = 0, H = 0, img, px;
+
+for (const [hit, label] of [['melee', 'Melee'], ['ranged', 'Ranged'], ['cannon', 'Cannon']]) {
+    const g = document.createElement('optgroup');
+    g.label = label;
+    for (const [kind, u] of Object.entries(S.UNITS)) if (u.hit === hit && kind !== '713') g.append(new Option(u.name, kind));
+    bar.by.append(g);
+}
+for (const [kind, u] of Object.entries(S.UNITS)) if (kind !== '710') bar.victim.append(new Option(u.name, kind));
+bar.by.value = 710; bar.victim.value = 704;
+if (innerWidth < 700) bar.zoom.value = 1;
+
+const val = name => bar.elements[name].value;
+const make = () => val('scene') === 'duel' ? S.duel(art, +val('by'), +val('victim'), val('pose'), 10, +val('side'), seed, away) : val('scene') === 'group' ? S.volley(art, 10, GROUP, seed) : S.battle(art, seed);
+const deaths = w => w.men.filter(m => m.dead), breathe = () => new Promise(ok => setTimeout(ok));
+const both = () => val('ragdoll') === 'both', blood = () => val('blood') === 'on', fly = hit => 1.2 * K.HITS[hit].throw + .7;           // tiles from a victim to beyond where he ends
+
+/** Where the scene ends along the shot, in tiles from the victim: behind the attacker, and beyond the farthest body. */
+function ends() {
+    const hit = S.UNITS[val('by')].hit;
+    return val('scene') === 'battle' ? [6.7, 6.7] : val('scene') === 'group' ? [6.8, fly('cannon') + 1.7] : [hit === 'melee' ? 1.6 : away + .8, fly(hit)];
+}
+/** The tile to put in the middle of the picture: the middle of the scene, or if it is too long, closer to where the bodies fall. */
+function middle() {
+    const [back, front] = ends(), step = K.TILE_W[view.group] * Math.SQRT1_2, room = view.rot & 1 ? (both() ? H / 2 : H) / step * 2 - 2 : W / step;
+    const c = Math.max((front - back) / 2, front - room / 2);
+    return { x: -c * Math.SQRT1_2, y: c * Math.SQRT1_2 };
+}
+
+/** Makes the bodies and falls of what is about to be shown, then shows it: from the start, or (`keep`) from where it is. */
+async function show(keep) {
+    const me = ++job, next = { rot: turn, group: +val('zoom') }, hit = S.UNITS[val('by')].hit;
+    size();
+    if (!keep) {         // another scene: the old bodies must not fall in it
+        world = null; stage.clear();
+        away = Math.min(hit === 'cannon' ? 5.6 : 4.6, Math.max(2.4, W / K.TILE - fly(hit) - .8));
+    }
+    if (!ground[next.rot][next.group]) {
+        const im = new Image();
+        im.src = DATA.ground[next.rot][next.group];
+        await im.decode();
+        const c = document.createElement('canvas'), x = c.getContext('2d');
+        c.width = im.width; c.height = im.height; x.drawImage(im, 0, 0);
+        ground[next.rot][next.group] = { w: im.width, h: im.height, px: new Uint32Array(x.getImageData(0, 0, im.width, im.height).data.buffer) };
+    }
+    if (me !== job) return;
+    if (!world) { view = next; picture(make()); }        // its first moment, while the bodies are made
+    const jobs = val('ragdoll') === 'off' ? [] : stage.prepare(make(), PLAY[val('scene')], next, blood());
+    for (let i = 0; i < jobs.length; ++i) {
+        if (jobs.length > 1) $('msg').textContent = `Making the bodies: ${i + 1} of ${jobs.length}`;
+        await breathe();
+        if (me !== job) return;         // something newer was chosen
+        jobs[i]();
+    }
+    if (me !== job) return;
+    view = next;
+    if (!world) { world = make(); left = 0; }
+    $('msg').textContent = '';
+}
+/** The next fall, different from the last one. */
+function again() { ++seed; show(); }
+
+function size() {
+    const box = $('view'), dpr = devicePixelRatio || 1, w = box.clientWidth * dpr, h = box.clientHeight * dpr;
+    // Whole screen pixels per game pixel: as large as the scene allows. The landscape pictures end at about 1300 x 860.
+    const tiles = { duel: 3.2 + fly('cannon'), group: 8.5 + fly('cannon'), battle: 13.4 }[val('scene')], rows = both() ? 2 : 1;
+    const zoom = Math.max(1, Math.floor(Math.min(w / tiles / K.TILE, h / rows / 200))), nw = Math.min(1300, Math.ceil(w / zoom)), nh = Math.min(860 * rows, Math.ceil(h / zoom));
+    const x = Math.max(0, (w - nw * zoom) / 2 / dpr), y = Math.max(0, (h - nh * zoom) / 2 / dpr), high = nh * zoom / dpr;
+    $('above').hidden = $('below').hidden = !both();
+    $('below').textContent = blood() ? 'Ragdoll with blood and gore' : 'Ragdoll';
+    Object.assign($('above').style, { left: x + 12 + 'px', top: y + high / 2 + 'px' }); Object.assign($('below').style, { left: x + 12 + 'px', top: y + high + 'px' });
+    Object.assign(ctx.canvas.style, { left: x + 'px', top: y + 'px', width: nw * zoom / dpr + 'px', height: high + 'px' });
+    if (W === nw && H === nh) return;
+    W = ctx.canvas.width = nw; H = ctx.canvas.height = nh;
+    img = ctx.createImageData(W, H); px = new Uint32Array(img.data.buffer);
+}
+
+function picture(w) {
+    const how = val('ragdoll'), every = +val('speed') < 1 ? 1 : 4;
+    size();
+    Object.assign(view, middle());
+    if (how === 'both') {
+        const h = H >> 1;
+        stage.paint(px.subarray(0, W * h), W, h, w, view, false);
+        stage.paint(px.subarray(W * h, 2 * W * h), W, h, w, view, true, every, blood());
+        px.fill(0xff0e1114, W * (h - 1), W * (h + 1));
+    } else stage.paint(px, W, H, w, view, how === 'on', every, blood());
+    ctx.putImageData(img, 0, 0);
+}
+
+function frame(t) {
+    requestAnimationFrame(frame);
+    const dt = Math.min(50, t - last);
+    last = t;
+    if (!world) return;
+    const dead = deaths(world), falling = dead.some(m => world.now > m.dead.lands - 120 && world.now < m.dead.lands + 2200);
+    if (!paused) for (left += dt * (falling ? +val('speed') : 1); left >= S.STEP; left -= S.STEP) world.step(S.STEP);
+    picture(world);
+    if (dead.length && world.now > (val('scene') === 'battle' ? PLAY.battle : Math.max(...dead.map(m => m.dead.t)) + (blood() ? 7500 : 5200))) again();         // the blood outlasts the body
+}
+
+function sliders() { for (const hit in THROW) { bar[hit].value = K.HITS[hit].throw; bar[hit].nextElementSibling.textContent = K.HITS[hit].throw.toFixed(2); } }
+bar.addEventListener('input', e => { if (e.target.name in THROW) e.target.nextElementSibling.textContent = (+e.target.value).toFixed(2); });
+bar.addEventListener('change', e => {
+    const name = e.target.name;
+    if (name in THROW) K.HITS[name].throw = +e.target.value;
+    $('duel').disabled = val('scene') !== 'duel';
+    $('gore').disabled = val('ragdoll') === 'off';
+    if (name !== 'speed') show(name === 'zoom' || name === 'blood');
+});
+bar.addEventListener('submit', e => e.preventDefault());
+$('reset').onclick = () => { for (const hit in THROW) K.HITS[hit].throw = THROW[hit]; sliders(); show(); };
+$('turn').onclick = () => { turn = (turn + 1) & 3; show(true); };
+$('pause').onclick = () => { paused = !paused; $('pause').textContent = paused ? 'Go on' : 'Pause'; };
+$('again').onclick = again;
+sliders();
+show();
+requestAnimationFrame(frame);
+</script>
+</html>

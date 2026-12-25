@@ -1931,6 +1931,15 @@ void render_ingame_menu(UiCanvas& c, UiState& st, const GameHudView& game, const
                       game.enhanced_water_active ? (is_german() ? "Verbessert" : "Enhanced")
                                                  : "Original");
         c.draw_text(x + bw - UiCanvas::measure_text(perf), y + 7, perf, theme::kInkMuted);
+        y += 36;
+        if (c.checkbox(Rect{x, y, bw / 2, 28}, "Ragdoll Physics for Killed Soldiers", g.ragdolls,
+                       in)) {
+            changed = true;
+        }
+        if (g.ragdolls &&
+            c.checkbox(Rect{x + bw / 2, y, bw / 2, 28}, "Blood & Gore", g.blood, in)) {
+            changed = true;
+        }
 
         if (changed) {
             out.actions.push_back(ActApplyGraphics{g});

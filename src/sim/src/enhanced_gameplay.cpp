@@ -1070,7 +1070,8 @@ std::uint64_t det_mix(std::uint64_t a, std::uint64_t b, std::uint64_t c) {
 }
 
 bool tile_walkable_land(const Island& isl, const TypeRegistry& types, const SimConfig& cfg,
-                        std::int32_t wx, std::int32_t wy, bool avoid_roads, bool strict_inland) {
+                        std::int32_t wx, std::int32_t wy, bool avoid_roads, bool strict_inland,
+                        bool through_plants = false) {
     const TileRect r = isl.rect();
     const std::int32_t pad = strict_inland ? 3 : 1;
     if (wx < r.x0 + pad || wy < r.y0 + pad ||
@@ -1162,7 +1163,8 @@ bool tile_walkable_land(const Island& isl, const TypeRegistry& types, const SimC
     }
     const std::uint16_t wc = isl.tiles.walk_code(idx);
     // Roads (Anlagen 2500-2537) have walk_code == 0 and are walkable when !avoid_roads.
-    if ((isl.tiles.walk_mask(idx) & 0x1ffu) == 0x1ffu || wc == 3u || (avoid_roads && wc == 0u)) {
+    if ((!through_plants && ((isl.tiles.walk_mask(idx) & 0x1ffu) == 0x1ffu || wc == 3u)) ||
+        (avoid_roads && wc == 0u)) {
         return false;
     }
     const std::int32_t rpad = strict_inland ? 2 : 0;
@@ -1177,7 +1179,7 @@ bool tile_walkable_land(const Island& isl, const TypeRegistry& types, const SimC
                 return false; // river, waterfall, or river mouth
             }
             const std::uint16_t nwc = isl.tiles.walk_code(nidx);
-            if (nwc == 3u || (avoid_roads && nwc == 0u)) {
+            if ((!through_plants && nwc == 3u) || (avoid_roads && nwc == 0u)) {
                 return false;
             }
         }
@@ -2491,6 +2493,11 @@ void enhanced_figure_tick(void* /*ctx*/, const TickContext& tc, SerialWorld& sw,
                         }
                     }
 
+                    const CombatVfxKind weapon = !my_stats.ranged   ? CombatVfxKind::KilledByBlade
+                                                 : fig.kind == 706u ? CombatVfxKind::KilledByStone
+                                                 : my_stats.splash_radius_q8 > 0
+                                                     ? CombatVfxKind::KilledByCannon
+                                                     : CombatVfxKind::KilledByArrow;
                     auto apply_land_hit = [&](const Figure& victim, std::uint32_t raw_dmg) {
                         if (raw_dmg == 0u) {
                             return;
@@ -2506,7 +2513,9 @@ void enhanced_figure_tick(void* /*ctx*/, const TickContext& tc, SerialWorld& sw,
                         d = apply_land_armor_mitigation(std::max<std::uint32_t>(1u, d), victim.kind,
                                                         def_pl);
                         sw.fx.combat_effects.push_back(CombatEffect{
-                            CombatEffect::Kind::DamageFigure, victim.id, BuildingId{}, fig.owner, d});
+                            CombatEffect::Kind::DamageFigure, victim.id, BuildingId{}, fig.owner, d,
+                            CombatVfxEvent{weapon, fig.pos, target_unit->pos, fig.dir16, 1u,
+                                           victim.id, fig.id}});
                     };
 
                     if (target_unit != nullptr) {
@@ -2721,6 +2730,7 @@ void enhanced_figure_tick(void* /*ctx*/, const TickContext& tc, SerialWorld& sw,
                 // 3. Coastal ship bombardment & Medicus Clinic (1337) radius-bound healing (1.0s cadence).
                 if (ai_detail::crossed_period(tc.tick, fig.stamp, 500u)) {
                     std::uint32_t naval_dmg = 0u;
+                    FixedPos naval_from = fig.pos;
                     const std::int64_t ship_range_sq =
                         (static_cast<std::int64_t>(kShipCannonRangeTiles) * 256LL) *
                         (static_cast<std::int64_t>(kShipCannonRangeTiles) * 256LL);
@@ -2751,13 +2761,16 @@ void enhanced_figure_tick(void* /*ctx*/, const TickContext& tc, SerialWorld& sw,
                         }
                         hit = apply_land_armor_mitigation(hit, fig.kind, my_pl);
                         naval_dmg += hit;
+                        naval_from = sship.pos;
                         return true;
                     });
                     if (naval_dmg > 0u) {
                         if (fig.hp <= naval_dmg) {
                             sw.fx.combat_effects.push_back(CombatEffect{
                                 CombatEffect::Kind::DamageFigure, fig.id, BuildingId{}, PlayerId{},
-                                naval_dmg});
+                                naval_dmg,
+                                CombatVfxEvent{CombatVfxKind::KilledByCannon, naval_from, fig.pos,
+                                               0u, 1u, fig.id, FigureId{}}});
                             fig.stamp = static_cast<std::uint16_t>(tc.t);
                             return;
                         }
@@ -3520,7 +3533,11 @@ void enhanced_wildlife_player_pass(void* /*ctx*/, const TickContext& tc, SerialW
                                 const Player* vpl = sw.players().find(v.owner);
                                 const std::uint32_t d = apply_land_armor_mitigation(raw, v.kind, vpl);
                                 sw.fx.combat_effects.push_back(CombatEffect{
-                                    CombatEffect::Kind::DamageFigure, v.id, bs->id, player.index, d});
+                                    CombatEffect::Kind::DamageFigure, v.id, bs->id, player.index, d,
+                                    CombatVfxEvent{is_cannon ? CombatVfxKind::KilledByCannon
+                                                             : CombatVfxKind::KilledByArrow,
+                                                   tpos, best_target->pos, 0u, 1u, v.id,
+                                                   FigureId{}}});
                             };
                             hit_unit(*best_target, base_dmg);
                             if (is_cannon) {
@@ -7855,6 +7872,13 @@ CannonLosResult check_cannon_los(const World& world, FixedPos from, std::int32_t
     };
     return check_cannon_los_core(lookup, world.types(), from, from_h, to, to_h, arc_peak_h,
                                  ignore_target_building, ignore_target_tile);
+}
+
+bool land_walkable(const World& world, std::int32_t wx, std::int32_t wy, bool through_plants) {
+    const Island* isl = world.island_at(wx, wy);
+    return isl != nullptr &&
+           tile_walkable_land(*isl, world.types(), world.config(), wx, wy, /*avoid_roads=*/false,
+                              /*strict_inland=*/false, through_plants);
 }
 
 Body make_discover_island_cmd(const DiscoverIslandPayload& p) {

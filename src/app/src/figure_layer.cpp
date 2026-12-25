@@ -758,6 +758,9 @@ FigureLayer::snapshot_world(const sim::World& world,
             const std::uint16_t age_ticks =
                 static_cast<std::uint16_t>(world_t - *f.expiry_stamp);
             s.die_elapsed_ms = static_cast<std::uint32_t>(age_ticks) * 2u;
+            sim::Figure alive = f;
+            alive.expiry_stamp.reset();
+            s.before_death = figure_visible_action(alive).value_or(FigureAction::Idle);
         }
         if (f.kind == 718u && f.job == kJobScoutMule) {
             const std::uint64_t linked = static_cast<std::uint64_t>(f.home_counter) |
@@ -1386,6 +1389,41 @@ const FigureLayer::AnimSet* FigureLayer::ensure_loaded(std::uint32_t kind, Figur
     return &it->second;
 }
 
+std::optional<FrameSides> FigureLayer::frame_sides(std::uint32_t kind, std::uint8_t colour,
+                                                   const Fallen::Act& act, std::uint8_t cam_rot,
+                                                   bool& never) {
+    bool other_pose = false;
+    const AnimSet* anim = ensure_loaded(kind, act.action, colour, 0u, &other_pose, &never);
+    if (anim == nullptr || other_pose) {
+        return std::nullopt;
+    }
+    never = anim->facings != 8u;
+    if (never) {
+        return std::nullopt;
+    }
+    const std::size_t step =
+        static_cast<std::uint32_t>(act.ms / anim->frame_ms) % anim->frames_per_facing;
+    const auto frame = [&](std::size_t side) -> const render::UnitSprite& {
+        return anim->frames[side * anim->frames_per_facing + step];
+    };
+    const auto picture = [](const std::vector<std::optional<render::UnitFrame>>& from,
+                            std::size_t group) -> ragdoll::Picture {
+        if (group >= from.size() || !from[group]) {
+            return {};
+        }
+        const render::UnitFrame& f = *from[group];
+        return {f.image, f.frame.anchor_x, f.frame.anchor_y};
+    };
+    FrameSides out;
+    for (std::size_t g = 0; g < render::kGroups; ++g) {
+        for (std::size_t side = 0; side < 8u; ++side) {
+            out.sides[g][side] = picture(frame(side).frames, g);
+        }
+        out.shadow[g] = picture(frame(world_to_view_dir16(act.dir16, cam_rot) / 2u).shadows, g);
+    }
+    return out;
+}
+
 const render::UnitSprite& FigureLayer::min_proxy_sprite(bool is_ship, std::uint8_t colour) {
     const std::size_t col_idx = static_cast<std::size_t>(colour) % kExtPlayerPalette.size();
     const std::size_t slot = (is_ship ? 12u : 0u) + col_idx;
@@ -1700,6 +1738,7 @@ void FigureLayer::clear_ambient_cache() {
     ship_headings_.clear();
     ship_wakes_.clear();
     combat_vfx_.clear();
+    fallen_.clear();
     burning_.clear();
 }
 
@@ -1710,6 +1749,10 @@ void FigureLayer::push_combat_vfx(std::span<const sim::CombatVfxEvent> events,
     }
     const std::uint64_t t0 = (sim_ms > 0u) ? sim_ms : last_ambient_ms_;
     for (const auto& ev : events) {
+        if (ev.victim.valid()) {
+            fallen_.report(ev, t0);
+            continue;
+        }
         if (combat_vfx_.size() >= 64u) {
             combat_vfx_.erase(combat_vfx_.begin());
         }
@@ -2471,11 +2514,9 @@ void FigureLayer::append_combat_vfx(std::vector<render::UnitSprite>& out, std::u
             }
         }
         if (entry.ev.kind == sim::CombatVfxKind::HunterArrow) {
-            constexpr std::uint64_t kDrawMs = 240u;
-            constexpr std::uint64_t kArrowFlightMs = 380u;
-            if (elapsed >= kDrawMs && elapsed <= kDrawMs + kArrowFlightMs) {
-                const float u = static_cast<float>(elapsed - kDrawMs) /
-                                static_cast<float>(kArrowFlightMs);
+            if (elapsed >= kBowDrawMs && elapsed <= kBowDrawMs + kArrowFlightMs) {
+                const float u =
+                    static_cast<float>(elapsed - kBowDrawMs) / static_cast<float>(kArrowFlightMs);
                 const float ax = fx + (tx - fx) * u;
                 const float ay = fy + (ty - fy) * u;
                 const float lift = 14.0f + 10.0f * 4.0f * u * (1.0f - u);
@@ -2574,8 +2615,7 @@ void FigureLayer::append_combat_vfx(std::vector<render::UnitSprite>& out, std::u
             side_y = -side_y;
         }
         const int shots = std::clamp<int>(entry.ev.shots, 1, 4);
-        const std::uint64_t flight_ms =
-            static_cast<std::uint64_t>(std::clamp(230.0 + dist * 40.0, 240.0, 560.0));
+        const std::uint64_t flight_ms = ball_flight_ms(dist);
         const float peak_px = std::clamp(16.0f + dist * 4.5f, 18.0f, 52.0f);
         const float deck_px = (entry.ev.kind == sim::CombatVfxKind::TowerCannon) ? 30.0f : 14.0f;
 
@@ -3607,6 +3647,25 @@ FigureLayer::build_sprites(const std::vector<LiveFigureSnapshot>& figs,
         return std::pair<float, float>{static_cast<float>(wx), static_cast<float>(wy)};
     };
 
+    // Pause-aware, MP-synchronized ambient clock (2 ms/tick + smooth sub-tick extrapolation,
+    // monotonic across pause): freezes cleanly when paused, scales with game speed, and falls
+    // back to wall-clock `now_ms` at tick 0 (static previews / unit tests).
+    std::uint64_t ambient_ms = now_ms;
+    if (world != nullptr && world->clock().tick() > 0u) {
+        const std::uint64_t raw_ms = static_cast<std::uint64_t>(
+            std::max(0.0, (static_cast<double>(world->clock().tick()) + sub_ticks) * 2.0));
+        if (last_wildlife_world_ == world && raw_ms < last_ambient_ms_) {
+            ambient_ms = last_ambient_ms_;
+        } else {
+            ambient_ms = raw_ms;
+            last_ambient_ms_ = raw_ms;
+        }
+    }
+    const Fallen::View fallen_view{scene, world, cam_rot, ambient_ms, view_box, !async_only_};
+    fallen_.update(fallen_view, now_ms,
+                   [&](std::uint32_t kind, std::uint8_t colour, const Fallen::Act& act,
+                       bool& never) { return frame_sides(kind, colour, act, cam_rot, never); });
+
     std::vector<render::UnitSprite> out;
     out.reserve(figs.size() + 32);
     published_.reserve(figs.size());
@@ -3625,6 +3684,15 @@ FigureLayer::build_sprites(const std::vector<LiveFigureSnapshot>& figs,
         // (purely visual; sim movement, cargo, docking and picking are untouched).
         FigureAction draw_action = f.action;
         std::uint8_t draw_dir16 = f.dir16 & 15u;
+        std::uint64_t anim_ms = now_ms + f.id.v * 173u;
+        if (fallen_.fell(f.id)) {
+            continue;
+        }
+        if (const auto act = fallen_.act(f, ambient_ms)) {
+            draw_action = act->action;
+            draw_dir16 = world_to_view_dir16(act->dir16, cam_rot);
+            anim_ms = act->ms;
+        }
         if (f.is_ship && now_ms > 0) {
             auto [it, ins] = ship_headings_.emplace(
                 f.id, ShipHeadingTrack{draw_dir16, now_ms, draw_action, now_ms});
@@ -3777,14 +3845,14 @@ FigureLayer::build_sprites(const std::vector<LiveFigureSnapshot>& figs,
                                            16u) %
                 anim->facings;
             const std::uint32_t step =
-                f.action == FigureAction::Die
+                draw_action == FigureAction::Die
                     ? (anim->frames_per_facing > 0u
                            ? std::min<std::uint32_t>(
                                  anim->frames_per_facing - 1u,
                                  f.die_elapsed_ms / std::max<std::uint32_t>(1u, anim->frame_ms))
                            : 0u)
                     : (anim->frames_per_facing > 1u
-                           ? static_cast<std::uint32_t>((now_ms + f.id.v * 173u) / anim->frame_ms) %
+                           ? static_cast<std::uint32_t>(anim_ms / anim->frame_ms) %
                                  anim->frames_per_facing
                            : 0u);
             sp = anim->frames[facing_idx * anim->frames_per_facing + step];
@@ -3874,20 +3942,6 @@ FigureLayer::build_sprites(const std::vector<LiveFigureSnapshot>& figs,
             std::max(last_stats_.fallback_wall_max_ms, wall_ms - it->second.wall_ms);
         it = fallback_first_ms_.erase(it);
     }
-    // Pause-aware, MP-synchronized ambient clock (2 ms/tick + smooth sub-tick extrapolation,
-    // monotonic across pause): freezes cleanly when paused, scales with game speed, and falls
-    // back to wall-clock `now_ms` at tick 0 (static previews / unit tests).
-    std::uint64_t ambient_ms = now_ms;
-    if (world != nullptr && world->clock().tick() > 0u) {
-        const std::uint64_t raw_ms = static_cast<std::uint64_t>(
-            std::max(0.0, (static_cast<double>(world->clock().tick()) + sub_ticks) * 2.0));
-        if (last_wildlife_world_ == world && raw_ms < last_ambient_ms_) {
-            ambient_ms = last_ambient_ms_;
-        } else {
-            ambient_ms = raw_ms;
-            last_ambient_ms_ = raw_ms;
-        }
-    }
     const auto first_ambient = out.size();
     // Suppress client-only decorative land herds when authoritative sim wildlife is active so
     // every deer/boar/wolf/bear on screen is a real huntable sim figure.
@@ -3899,6 +3953,7 @@ FigureLayer::build_sprites(const std::vector<LiveFigureSnapshot>& figs,
     if (world != nullptr && has_building_fire()) {
         append_burning_buildings(out, ambient_ms, scene, *world, cam_rot);
     }
+    fallen_.append(out, fallen_view);
     append_combat_vfx(out, ambient_ms, scene, world, cam_rot);
     for (auto i = first_ambient; i < out.size(); ++i) {
         out[i].decorative = true;

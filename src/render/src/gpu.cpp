@@ -999,6 +999,12 @@ struct GpuFrame::Impl {
 
     /// (layer, x, y, width, height) of a frame image in the atlas.
     using Place = std::array<std::uint32_t, 5>;
+    /// Where a unit frame lies. One whose image changes has room to grow.
+    struct UnitPlace {
+        Place at;
+        std::uint32_t room_w = 0, room_h = 0;
+        std::uint32_t revision = 0;
+    };
     struct AtlasLayer {
         std::uint32_t x = 0, y = 0, shelf = 0;
         std::uint64_t last_used = 0;
@@ -1023,7 +1029,7 @@ struct GpuFrame::Impl {
         /// Permanent decode/oversize failures for sprites (never transient capacity misses).
         std::set<SpriteKey> bad_sprites;
         /// Resident unit frames (ships/figures), keyed by semantic FrameKey.
-        std::map<FrameKey, Place> unit_place;
+        std::map<FrameKey, UnitPlace> unit_place;
     };
     std::optional<Atlas> atlas;
     /// Monotonic frame sequence for pinning active layers of the dynamic sprite atlas.
@@ -3759,14 +3765,15 @@ struct GpuFrame::Impl {
         return std::nullopt;
     }
 
-    /// Packs `img` into the atlas; nullopt if it is empty, larger than a
-    /// layer, or the atlas is full.
-    std::optional<Place> pack_image(const Rgba& img) {
+    /// Packs `img` into the atlas, in room of the given size if that is larger; nullopt if it is
+    /// empty, larger than a layer, or the atlas is full.
+    std::optional<Place> pack_image(const Rgba& img, std::uint32_t room_w = 0,
+                                    std::uint32_t room_h = 0) {
         const std::uint32_t w = img.width, h = img.height;
         if (w == 0 || h == 0 || w > limits.atlas_size || h > limits.atlas_size) {
             return std::nullopt;
         }
-        const auto at = atlas_alloc(w, h);
+        const auto at = atlas_alloc(std::max(w, room_w), std::max(h, room_h));
         if (!at) {
             return std::nullopt;
         }
@@ -3909,17 +3916,34 @@ struct GpuFrame::Impl {
         const auto key = unit_key(f, group, shadow);
         if (atlas) {
             if (const auto it = atlas->unit_place.find(key); it != atlas->unit_place.end()) {
-                touch_hot_layer(it->second[0], it->second[3], it->second[4]);
-                return it->second;
+                UnitPlace& old = it->second;
+                auto& [layer, x, y, w, h] = old.at;
+                const std::uint32_t new_w = f.image->width, new_h = f.image->height;
+                if (old.revision == f.revision || (new_w <= old.room_w && new_h <= old.room_h)) {
+                    if (old.revision != f.revision) {
+                        std::tie(w, h, old.revision) = std::tuple(new_w, new_h, f.revision);
+                        write_layer(queue(), atlas->texture.get(), layer, x, y, w, h, 4,
+                                    f.image->pixels.data(), f.image->pixels.size());
+                        ++unit_atlas_uploads;
+                        unit_atlas_bytes += std::uint64_t{w} * h * 4u;
+                    }
+                    touch_hot_layer(layer, w, h);
+                    return old.at;
+                }
             }
         }
         const auto t0 = Clock::now();
-        std::optional<Place> place = pack_image(*f.image);
+        // In steps, so that an image that grows bit by bit does not move each time.
+        const auto room = [&](std::uint32_t size) {
+            return f.revision != 0 ? std::min((size + 63u) / 64u * 64u, limits.atlas_size) : size;
+        };
+        const std::uint32_t room_w = room(f.image->width), room_h = room(f.image->height);
+        std::optional<Place> place = pack_image(*f.image, room_w, room_h);
         atlas_ms += ms_since(t0);
         if (place && atlas) {
             ++unit_atlas_uploads;
             unit_atlas_bytes += std::uint64_t{(*place)[3]} * (*place)[4] * 4u;
-            atlas->unit_place.insert_or_assign(key, *place);
+            atlas->unit_place.insert_or_assign(key, UnitPlace{*place, room_w, room_h, f.revision});
             auto& layer = atlas->layer_state[(*place)[0]];
             layer.unit_keys.push_back(key);
             layer.has_optional_art |= shadow || decorative;
@@ -4096,7 +4120,7 @@ struct GpuFrame::Impl {
             }
         }
         const auto sort_key = [](const UnitSprite* u) {
-            return u->on_building ? -1.0e9F : u->x + u->y;
+            return u->on_building || u->lies_on ? -1.0e9F : u->x + u->y;
         };
         std::stable_sort(order.begin(), order.end(), [&](const UnitSprite* a, const UnitSprite* b) {
             return total_less(sort_key(a), sort_key(b));
@@ -4210,7 +4234,7 @@ struct GpuFrame::Impl {
             // + bit 6 (exact 1/64-HEIGHT fig_h64 packed into src.x >> 16) so sprite_fs occludes
             // ships, fishing boats, and walkers cleanly behind foreground roofs without slope bias.
             const bool fig_depth = !derived && u->depth_test && scene.depth_test;
-            const float raw_hf = u->z.has_value() ? *u->z : static_cast<float>(kSeaLevel);
+            const float raw_hf = u->lies_on.value_or(u->z.value_or(static_cast<float>(kSeaLevel)));
             // Clamp packed integer height in bits 8..14 to 0..127 so bit 15 stays exclusively
             // reserved for submerged_marine (exact 1/64 height lives in fig_h64 / src.x >> 16).
             const std::uint32_t fig_h =
@@ -4235,8 +4259,9 @@ struct GpuFrame::Impl {
                 !u->z && !u->decorative && !u->submerged_marine && !is_synthetic_overlay;
             // Selection rings (0xFFFE) and wake foams (0xFFFC) sit flat on the ground/water plane.
             const bool is_flat_deco =
-                u->frames[base]->id.known &&
-                (u->frames[base]->id.figure == 0xFFFEu || u->frames[base]->id.figure == 0xFFFCu);
+                u->lies_on ||
+                (u->frames[base]->id.known &&
+                 (u->frames[base]->id.figure == 0xFFFEu || u->frames[base]->id.figure == 0xFFFCu));
             const auto anchor_y = static_cast<std::uint32_t>(
                 std::clamp<int>(u->frames[base]->frame.anchor_y, 0, (1 << 14) - 1));
             // A picture on a building is tested as pack_animated_sprite_one's Class::Z frames are.

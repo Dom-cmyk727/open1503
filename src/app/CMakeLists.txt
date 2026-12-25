@@ -15,15 +15,18 @@ add_library(anno_app_core
   src/dev_session.cpp
   src/dev_input.cpp
   src/dev_tool.cpp
+  src/fallen.cpp
   src/fertility_indicator.cpp
   src/figure_layer.cpp
   src/frame_projection.cpp
+  src/gore.cpp
   src/he_selection_panel.cpp
   src/hud_tabs.cpp
   src/info_preview.cpp
   src/legal_workload.cpp
   src/minimap.cpp
   src/mp_play_driver.cpp
+  src/ragdoll.cpp
   src/sim_pool.cpp
   src/cli.cpp
   src/loader.cpp
@@ -104,7 +107,7 @@ endif()
 if(ANNO_BUILD_TESTS)
   add_executable(anno_app_tests tests/main.cpp tests/app_test.cpp tests/play_test.cpp
     tests/building_delta_test.cpp tests/building_mailbox_test.cpp tests/commands_file_test.cpp
-    tests/burning_building_test.cpp
+    tests/burning_building_test.cpp tests/fallen_test.cpp tests/ragdoll_test.cpp
     tests/play_load_test.cpp tests/input_test.cpp tests/scene_probe_test.cpp
     tests/scene_picture_test.cpp tests/scene_backing_test.cpp
     tests/scene_picture_recovery_test.cpp tests/scene_picture_ownership_test.cpp

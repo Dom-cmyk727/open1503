@@ -185,6 +185,9 @@ struct UnitFrame {
     /// Which frame this is; frames with the same identity share one entry in
     /// the frame table (and one atlas copy). Unknown: keyed by the image.
     UnitFrameId id;
+    /// For live units, on the GPU: counts up whenever the image of an identity changes. It is
+    /// then painted over the last one instead of taking new room in the atlas. 0: never changes.
+    std::uint32_t revision = 0;
 };
 
 /// The render form of a decoded unit frame of figure entry `figure`, with the
@@ -219,6 +222,8 @@ struct UnitSprite {
     /// Lies on the picture of a building: drawn before the other units, and hidden per pixel by the
     /// depths of its own images, as the building itself is.
     bool on_building = false;
+    /// Lies flat on the ground, which has this HEIGHT under it: drawn before the other units.
+    std::optional<float> lies_on;
     /// For live units, on the GPU: how opaque the pictures are, and how many times their size they
     /// are drawn (at most 1; their anchors then count in drawn pixels).
     float opacity = 1.0F, scale = 1.0F;

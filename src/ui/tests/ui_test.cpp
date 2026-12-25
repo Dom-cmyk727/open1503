@@ -1227,6 +1227,50 @@ TEST_CASE("ui U9: German localization translates custom chrome with umlauts and 
     CHECK(active_language() == UiLanguage::English);
 }
 
+TEST_CASE("ui: the options menu switches ragdolls on and off, and blood only along with them") {
+    anno::assets::Rgba target;
+    target.width = 1280;
+    target.height = 720;
+    target.pixels.assign(static_cast<std::size_t>(target.width) * target.height * 4, 0);
+    UiState st;
+    st.screen = AppScreen::InGame;
+    st.overlay = InGameOverlay::InGameMenu;
+    st.menu_tab = InGameMenuTab::GraphicsWater;
+    const auto click_at = [&](int x, int y) {
+        UiInput in;
+        in.mouse_x = x;
+        in.mouse_y = y;
+        in.mouse_clicked = true;
+        const auto res = render_and_handle_ui(target, st, GameHudView{}, MpHudView{}, in, 100);
+        return std::ranges::any_of(res.actions, [&](const auto& action) {
+            const auto* apply = std::get_if<ActApplyGraphics>(&action);
+            return apply != nullptr && apply->settings.ragdolls == st.graphics.ragdolls &&
+                   apply->settings.blood == st.graphics.blood;
+        });
+    };
+    CHECK(st.graphics.ragdolls);
+    CHECK_FALSE(st.graphics.blood);
+    // Both are in the last row: from the bottom up, the first whose left half switches something.
+    constexpr int kRagdolls = 400, kBlood = 700;
+    int row = 580;
+    while (row > 200 && st.graphics.ragdolls) {
+        (void)click_at(kRagdolls, row -= 10);
+    }
+    REQUIRE_FALSE(st.graphics.ragdolls);
+    const auto click = [&](int x) { return click_at(x, row); };
+
+    CHECK(click(kRagdolls));
+    CHECK(st.graphics.ragdolls);
+    CHECK(click(kBlood));
+    CHECK(st.graphics.blood);
+    CHECK(click(kRagdolls));
+    CHECK_FALSE(st.graphics.ragdolls);
+    CHECK_FALSE(click(kBlood)); // not there now, and as it was when it comes back
+    CHECK(st.graphics.blood);
+    CHECK(click(kRagdolls));
+    CHECK(st.graphics.ragdolls);
+}
+
 TEST_CASE("ui: deferred tooltips, Kontor per-good price editing, toast dedup, and SP chat suppression") {
     anno::assets::Rgba target;
     target.width = 1280;
