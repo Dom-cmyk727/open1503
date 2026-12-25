@@ -1,11 +1,8 @@
 # ADR 0005: The game edition a player owns does not matter (GOG or History Edition)
 
-- **Status:** Accepted by the owner, 2026-11-12 (proposal and approval in the session that wrote
-  [`docs/orchestration/reviews/2026-11-12-project-analysis.md`](../orchestration/reviews/2026-11-12-project-analysis.md)).
-  Not implemented yet.
+- **Status:** Accepted and implemented (`src/formats/include/anno/formats/game_source.hpp`, `src/sim/`)
 - **Date:** 2026-11-12
-- **Evidence:** (../research/he-vs-gog-comparison.md). The primary evidence
-  base stays GOG 2.0.0.5 in `game/app`; History Edition facts are HE build evidence (Steam app 2820110).
+- **Implementation notes (2026-12):** `GameSource` auto-detects Steam History Edition and GOG Classic layouts, selects the 921-entry add-on buildings file (`Anlagen.addon` / `Anlagen.dat`), and multiplayer compares parsed content digests rather than raw edition files so mixed-edition and mixed-language sessions run cleanly.
 
 ## Context
 

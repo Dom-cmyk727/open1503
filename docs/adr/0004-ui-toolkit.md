@@ -1,6 +1,7 @@
 # ADR 0004: The UI toolkit
 
-- **Status:** Proposed
+- **Status:** Implemented (`src/ui/`, `src/app/src/ui_mock.cpp`, `src/app/src/open1503_main.cpp`; design originally Proposed 2026-11-07)
+- **Implementation notes (2026-12):** Both the data-driven classic HUD layer (`data/ui/*.txt` + `.tex`/`.zei` composited via `ui_overlay_fs`) and the standalone `open1503` parchment menus/overlays (Main Menu, Endless Setup, Scenarios, Save/Load, Multiplayer Lobby, Kontor, Trade Routes, Research, Diplomacy, Statistics, Chronicle, Controls, Chat) are implemented over SDL3 + WebGPU with no third-party UI library.
 - **Date:** 2026-11-07
 
 ## Decision

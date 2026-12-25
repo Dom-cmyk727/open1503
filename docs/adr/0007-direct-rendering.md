@@ -1,10 +1,8 @@
 # ADR 0007: The camera moves over resident content; the world is drawn directly every frame
 
-- **Status:** **Accepted by the owner, 2026-11-13** ("Approve it", as proposed). Proposed the same day by the Claude Code
-  orchestrator. Not implemented yet: ZOOM-MEASURE-1 and ZOOM-SMOOTH-1 come first, then RENDER-DIRECT-1 to 6.
+- **Status:** Accepted and implemented (`src/render/src/gpu.cpp`, `src/render/src/gpu.wgsl`, `src/app/src/scene_picture.cpp`)
 - **Date:** 2026-11-13
-- **Evidence:**: the root causes, with the owner's log,
-  the design documents and the code read, and the external research with sources.
+- **Implementation notes (2026-12):** Resident GPU sprite atlases, per-island chunk instance lists with live delta patching, continuous cursor-anchored zoom (Catmull-Rom cubic resample), world-space enhanced water (GPU shallow-water solver, surf, wakes), and Huge-map streaming/culling optimizations are live in `open1503`. Historical proposal context is preserved below.
 
 ## Context
 

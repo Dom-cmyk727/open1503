@@ -1,13 +1,8 @@
 # ADR 0006: Optional features add state without a new state number; pins regenerate by one command
 
-- **Status:** **Accepted by the owner, 2026-11-13** ("Approve it", as proposed). Drafted the same day by the Claude Code
-  orchestrator at the owner's request. Not implemented yet: PINS-1, SAVE-SECTIONS-1 and FIXTURES-TRIM-1 come first.
+- **Status:** Accepted and implemented (`src/sim/include/anno/sim/extension_context.hpp`, `src/sim/include/anno/sim/extensions.hpp`, `tools/pins.py`)
 - **Date:** 2026-11-13
-- **Evidence:**
-  - the [MAP-INTEGRATE-2 review](../orchestration/reviews/2026-11-12-map-integrate-2-review.md), finding E1;
-  - the [project analysis](../orchestration/reviews/2026-11-12-project-analysis.md) §3.2 item 5;
-  - the code read at `main` `961a9d4a` (`state_fields.hpp`, `world.hpp`, `replay.hpp`) and
-     §9.
+- **Implementation notes (2026-12):** Implemented at `kStateHashVersion = 139` across 10 sections (`Header`, `ClockRng`, `Settings`, `Ids`, `Players`, `Islands`, `Figures`, `Events`, `TimersMonopoly`, `Script`) with 16 production tagged extensions (`fisher_rules`, `road_rules`, `ai_rules`, `storage_rules`, `road_access_rules`, `ai_state`, `ai_profiles`, `freight_receipts`, `city_taxes`, `hunting`, `hunt_orders`, `whaling`, `siege_arsenal`, `wildlife`, `fires`, `figure_names`) and `tools/pins.py`. Historical proposal context is preserved below.
 
 ## Context
 

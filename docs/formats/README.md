@@ -1,8 +1,8 @@
 # Format specifications
 
-One spec per original file format, written as the format is confirmed. Every field must carry evidence (see legend). Anything not yet proven goes to and is linked from the spec as `?` — never stated as fact.
+One spec per original file format, written as the format is confirmed. Every field must carry evidence (see legend). Anything not yet proven is marked as `?` — never stated as fact.
 
-Counts refer to GOG 2.0.0.5 (`game/app/`), from.
+Counts refer to GOG 2.0.0.5 (`game/app/`).
 
 ## Index
 
@@ -18,8 +18,9 @@ Counts refer to GOG 2.0.0.5 (`game/app/`), from.
 | Figures / sprites | `FigurenHeader.dat`, `Figuren*.dat` (16) | [`figuren.md`](figuren.md) | partial — index parses and round-trips byte-identically, all frames decode; record semantics, `z`/`level` open (OQ-023) |
 | Plain-text data | `Data/*.dat` (10 text ones + 2 `.bat`), `Texte.dat` | [`data-text.md`](data-text.md) | partial — line grammar of every file, byte-identical round trip; `Texte.dat` sections and `[ANLAGEN]` names decoded; record meaning open (OQ-029) |
 | Player profile | `SaveGame/*/user.dat` (created at first start) | [`user-dat.md`](user-dat.md) | partial — chunk layout documented; volume order/scale and speech bits open |
-| Scenario script | `BIGBROTHER` chunk of `.sze` (50) and savegames | [`bigbrother.md`](bigbrother.md) | partial — grammar complete, all 50 parse and re-emit byte-identically (`tools/bigbrother.py`, C++ `anno::formats::bigbrother`, `anno-dump bigbrother`; T20 stage 1); `&&`/` || ` grouping and missing `;` traced ( §12, T19); handler semantics open (OQ-122, OQ-123) |
-| Walk tables | `AnnoWelt.dll` (1) | [`annowelt-walk-tables.md`](annowelt-walk-tables.md) | partial — PE identity and the three table RVAs for GOG 2.0.0.5 (`anno::formats::annowelt`, `anno-dump walk-tables`; T33.1); table meanings in §5.9 |
+| Scenario script | `BIGBROTHER` chunk of `.sze` (50) and savegames | [`bigbrother.md`](bigbrother.md) | partial — grammar complete, all 50 parse and re-emit byte-identically (`tools/bigbrother.py`, C++ `anno::formats::bigbrother`, `anno-dump bigbrother`); `&&`/`||` grouping and missing `;` documented; handler semantics open (OQ-122, OQ-123) |
+| Endless presets | `Scenes/0010SingleEndlos*/*.sze` (12) | [`endless-presets.md`](endless-presets.md) | partial — world size, HEAD fields, parties, limits, islands, and city stock catalogued across all 12 presets |
+| Walk tables | `AnnoWelt.dll` (1) | [`annowelt-walk-tables.md`](annowelt-walk-tables.md) | partial — PE identity and the three table RVAs for GOG 2.0.0.5 (`anno::formats::annowelt`, `anno-dump walk-tables`) |
 
 Third-party formats (`.wav` RIFF, `.bik` Bink, `.jpg`) get no spec; note only how the game uses them.
 
@@ -62,12 +63,12 @@ All integers little-endian unless stated otherwise; offsets relative to <payload
 - `<field>` — OQ-NNN
 
 ## Tests
-- Round-trip test: `crates/formats/<path>::<test name>` (parse → write → byte-identical)
+- Round-trip test: `src/formats/tests/<file>.cpp` (parse → write → byte-identical)
 - Corpus test: `<test name>` over `<glob>` (needs `ANNO1503_GAME_DIR`, skips otherwise)
 - Reference tool output: `tools/chunks.py` / `anno-dump <subcommand>`
 ```
 
-Reminder: a field without P or D evidence is a hypothesis. Log it in first, then reference the OQ number in the Evidence column.
+Reminder: a field without P or D evidence is a hypothesis — mark it `?` and reference its OQ number in the Evidence column.
 
 ## Result contract
 

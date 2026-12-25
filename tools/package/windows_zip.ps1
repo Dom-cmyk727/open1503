@@ -88,21 +88,27 @@ Useful CLI Options
 ------------------
 - open1503.exe                           Launch into Main Menu
 - open1503.exe --endless --players 4     Start an Endless match immediately
+  (add --map-size / --island-size small|medium|large|huge, --seed <n>)
+- open1503.exe --load <file.o153save>    Load a save file directly
 - open1503.exe --lang de                 Force German (or en for English)
+- open1503.exe --skip-intro              Skip the intro video
 - open1503.exe --host --name Governor    Host a Multiplayer Lobby (UDP 15030)
 - open1503.exe --join <ip> --name Name   Join a Multiplayer Lobby
-- open1503.exe --mp-self-test            Run local 6-peer UDP lockstep check
+- open1503.exe --mp-self-test            Run local 6-peer (5+1 JIP) UDP lockstep check
 
 Controls
 --------
-- Arrow keys / WASD / Right-drag : Pan camera
-- Mouse wheel / Home             : Smooth zoom / reset zoom
-- Q / E or , / .                 : Rotate view 90 degrees
-- Esc                            : In-Game Menu (Save/Load, MP, Water/Gfx, Audio)
-- K / D / F2                     : Kontor & Trade / Diplomacy / Statistics
-- F3                             : Toggle Enhanced Water vs Original Water
-- P / F8 / F5 / F6               : Pause / 50% / 100% / 200% speed
-- F10 / F9                       : Quick Save / Quick Load
+- Arrow keys / WASD (+ Shift) / R-drag : Pan camera
+- Mouse wheel / + - / Home             : Smooth zoom / reset zoom to 1:1
+- Q / E                                : Rotate camera 90 degrees
+- B / R (, . MClick) / F / X           : Build Menu / rotate ghost / auto-fill / demolish
+- Right-click (Shift + R-click)        : Move/sail/attack (hold Shift to queue waypoints)
+- G / M / F4                           : Land/board Scout / build Market / cycle ships
+- K (C) / T / U / L                    : Kontor / Trade Routes / Research / Chronicle
+- F11 / F2 (Tab) / F1 (Shift+F1)       : Diplomacy / Statistics / Hotkeys (FPS overlay)
+- F3                                   : Toggle Enhanced Water vs Original Water
+- P / F5 / F6 / F7 / F8                : Pause / 1x / 2x / 4x / 8x speed (MP max 2x)
+- F10 / F9 / Enter / Esc               : Quick Save / Quick Load / MP Chat / Menu
 
 Early Alpha Disclaimer
 ----------------------

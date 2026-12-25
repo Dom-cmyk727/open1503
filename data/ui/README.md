@@ -31,13 +31,13 @@ whole field means “absent”.
 | `dat.txt` | `anno1503-ui-dat 1` | Every `[TEXTURE]` ACCESS record in `Data/*.dat` that names a `.tex`. `segments` is `-` or one or more integers from the file (not truncated) |
 | `inc.txt` | `anno1503-ui-inc 1` | Every `ToolGfx/*.inc` ACCESS record, with texture width/height when the matching `.tex` parses |
 | `groups.txt` | `anno1503-ui-groups 1` | Filename groups with evidence (a `Data/*.dat` `[FILE]` pointer, or a stem that is a documented HUD/construction graphic) |
-| `hud.txt` | `anno1503-ui-hud 1` | Pixel rectangles at 1024 x 768 for the HUD and build-test surface, each naming the screenshot and the method (sprite-sad, sprite-565, glyph-match, pixel-row, atlas-right, view-dll, inc-size). `align centre` marks a text box ( section 2.5); `turn <n>` marks a button that turns the armed type's rotation by n quarter turns (the rotate arrows, UI-INFO-2); `figure <id>` names the FigurenHeader.dat entry an element draws (`info_preview_arrows`: the entrance arrows of the info panel picture, UI-INFO-2b); `panel <a,b>` the tab panels an element is drawn on; `view <v>` on a main tab names the view it shows, `view <v> subtab <k> body <panel>` with `frame_idle`/`frame_selected` (and an optional `hotkey`) makes an element sub-tab k of view v, which shows panel `<panel>` (UI-TABS-1, section 5.4; a view's count is its sub-tab elements); `value <name> page <panel>` makes an element a live figure row drawn while that panel shows, with `align right` (text right edge on pos x + size w), `text_dy <signed>` (text top below pos y), `clip box` (only the text inside pos/size) and `negative_rgb RRGGBB` (font level 1 in that colour below 0) (UI-TABS-1 stage B, section 5.5) |
+| `hud.txt` | `anno1503-ui-hud 1` | Pixel rectangles at 1024 x 768 for the HUD and build-test surface, each naming the screenshot and the method (sprite-sad, sprite-565, glyph-match, pixel-row, atlas-right, view-dll, inc-size). `align centre` marks a text box; `turn <n>` marks a button that turns the armed type's rotation by n quarter turns (the rotate arrows, UI-INFO-2); `figure <id>` names the FigurenHeader.dat entry an element draws (`info_preview_arrows`: the entrance arrows of the info panel picture, UI-INFO-2b); `panel <a,b>` the tab panels an element is drawn on; `view <v>` on a main tab names the view it shows, `view <v> subtab <k> body <panel>` with `frame_idle`/`frame_selected` (and an optional `hotkey`) makes an element sub-tab k of view v, which shows panel `<panel>` (UI-TABS-1; a view's count is its sub-tab elements); `value <name> page <panel>` makes an element a live figure row drawn while that panel shows, with `align right` (text right edge on pos x + size w), `text_dy <signed>` (text top below pos y), `clip box` (only the text inside pos/size) and `negative_rgb RRGGBB` (font level 1 in that colour below 0) (UI-TABS-1 stage B) |
 | `construction.txt` | `anno1503-ui-construction 1` | Construction-menu categories, `THUMBNAIL*` / `TOOLTIP:BAUMENU_*` binds, `thumb_tex` (icon = thumb_tex + 3*record_index), and every cell id from `View.dll` tables plus HEAD costs |
 | `masks.txt` | `anno1503-ui-masks 1` | Rectangles the oracle skips in `compare` (live map, digits, portraits, clipped category column, live banner text) |
-| `minimap.txt` | `anno1503-ui-minimap 1` | The minimap's numbers (UI-MINIMAP-1): image size, palette (base colours, shades, the transparent ones, the scale), the shade rule, the rectangle, the diamond transform, the parchment, the view box; B2: the owner rule, the markers, the alert slots. One `key value...` per line, colours as hex `RRGGBB`; each line cites its address ( section 2.9). Hand-written, not generated |
+| `minimap.txt` | `anno1503-ui-minimap 1` | The minimap's numbers (UI-MINIMAP-1): image size, palette (base colours, shades, the transparent ones, the scale), the shade rule, the rectangle, the diamond transform, the parchment, the view box; B2: the owner rule, the markers, the alert slots. One `key value...` per line, colours as hex `RRGGBB`. Hand-written, not generated |
 
 `write-inventory` rewrites only `dat.txt`, `inc.txt` and `groups.txt`. `hud.txt`
-is measured from specification shots ( section 7). `construction.txt`
+is measured from specification shots. `construction.txt`
 cell ids come from View.dll 8-byte tables plus Anlagen.dat HEAD costs; occupancy
 and confirmation shots are from the runner. Inventory reruns leave both files
 byte-stable.
@@ -49,9 +49,8 @@ The rectangles are measured at 1024 x 768. In a larger UI layer (`src/app` `ui_t
 absent = stays; `right` = x + (layer width - 1024); `bottom` = y + (layer height - 768);
 `right-bottom` = both; `after-statusbar` = x is where the status bar's span ends, y as
 `bottom`. `for_width <w>` marks the status-bar graphic the original picks at display width
-`<w>`. Method `annoframe-dll` cites the `AnnoFrame.dll` code that picks the graphic
-( section 5.1).
+`<w>`. Method `annoframe-dll` marks graphics selected by display width.
 
 `mock --screen` / `compare --screen` compose a PNG from the original textures at
 these rectangles and diff it against a named specification shot over the unmasked
-chrome ( section 2.8). Outputs stay in `cache/ui-mock/`.
+chrome. Outputs stay in `cache/ui-mock/`.
