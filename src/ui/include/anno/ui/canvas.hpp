@@ -80,10 +80,15 @@ struct UiInput {
     bool right_clicked = false;
     int wheel_y = 0;
     std::string text_chars;      // typed printable UTF-8 ASCII chars this frame
+    std::string paste_text;      // clipboard text pasted via Ctrl+V / Cmd+V this frame
     bool key_backspace = false;
+    bool key_delete = false;
     bool key_enter = false;
     bool key_escape = false;
     bool key_tab = false;
+    bool key_copy = false;       // Ctrl+C / Cmd+C
+    bool key_cut = false;        // Ctrl+X / Cmd+X
+    bool key_select_all = false; // Ctrl+A / Cmd+A
     bool shift_down = false;
 };
 
@@ -135,6 +140,12 @@ class UiCanvas {
                       const UiInput& in);
     bool text_field(Rect r, std::string& value, std::string_view placeholder, bool& focused,
                     const UiInput& in, std::size_t max_len = 48);
+    void set_text_select_all(bool* flag) { select_all_ = flag; }
+    [[nodiscard]] std::string take_copy_request() {
+        std::string out = std::move(copy_request_);
+        copy_request_.clear();
+        return out;
+    }
 
     // Deferred hover tooltip rendered above all panels at end of frame (last matching rect wins).
     void set_tooltip(Rect r, const UiInput& in, std::string text);
@@ -162,6 +173,8 @@ class UiCanvas {
     int dirty_y0_ = 0x3FFFFFFF;
     int dirty_y1_ = 0;
     std::string tooltip_text_;
+    std::string copy_request_;
+    bool* select_all_ = nullptr;
 };
 
 /// Composite a straight-alpha RGBA UI overlay over an XRGB8888 (0x00RRGGBB) framebuffer.

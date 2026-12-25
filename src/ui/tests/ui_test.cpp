@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <anno/ui/screens.hpp>
+#include <anno/ui/version.hpp>
 #include <doctest/doctest.h>
 
 using namespace anno::ui;
@@ -1658,5 +1659,54 @@ TEST_CASE("ui: reworked Multiplayer Home/Lobby tabs and road settings render cle
         st.graphics.show_road_markers = false;
         st.graphics.any_side_road_access = true;
         CHECK(render_and_handle_ui(target, st, game, mp, UiInput{}, 300).any_drawn);
+    }
+
+    // Version string stamped by CMake and non-empty
+    CHECK(std::string_view(kAppVersion).size() >= 2u);
+    CHECK(kAppVersion[0] == 'v');
+
+    // Clipboard copy/paste & ip:port auto-split in text_field / Multiplayer Home / Lobby
+    {
+        std::string ip = "127.0.0.1";
+        std::string port = "15030";
+        split_ip_and_port("  192.168.1.42:15044 \r\n", ip, port);
+        CHECK(ip == "192.168.1.42");
+        CHECK(port == "15044");
+
+        // Clicking an unfocused field selects all; Ctrl+V immediately replaces existing text.
+        anno::assets::Rgba target;
+        target.width = 400;
+        target.height = 120;
+        target.pixels.assign(static_cast<std::size_t>(target.width) * target.height * 4u, 0u);
+        UiCanvas c(target);
+        bool focused = false;
+        bool sel_all = false;
+        c.set_text_select_all(&sel_all);
+        std::string val = "127.0.0.1";
+        const Rect fld{40, 40, 220, 28};
+        UiInput click_in;
+        click_in.mouse_x = 80;
+        click_in.mouse_y = 54;
+        click_in.mouse_clicked = true;
+        (void)c.text_field(fld, val, "IP", focused, click_in, 64);
+        CHECK(focused);
+        CHECK(sel_all);
+
+        UiInput paste_in;
+        paste_in.paste_text = " 10.0.0.88\n";
+        CHECK(c.text_field(fld, val, "IP", focused, paste_in, 64));
+        CHECK(val == "10.0.0.88");
+        CHECK_FALSE(sel_all);
+
+        UiInput copy_in;
+        copy_in.key_copy = true;
+        (void)c.text_field(fld, val, "IP", focused, copy_in, 64);
+        CHECK(c.take_copy_request() == "10.0.0.88");
+
+        UiInput cut_in;
+        cut_in.key_cut = true;
+        CHECK(c.text_field(fld, val, "IP", focused, cut_in, 64));
+        CHECK(val.empty());
+        CHECK(c.take_copy_request() == "10.0.0.88");
     }
 }

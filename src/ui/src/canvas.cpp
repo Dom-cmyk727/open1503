@@ -711,20 +711,85 @@ bool UiCanvas::cycle_button(Rect r, std::string_view label, std::string_view cur
 bool UiCanvas::text_field(Rect r, std::string& value, std::string_view placeholder, bool& focused,
                           const UiInput& in, std::size_t max_len) {
     bool changed = false;
+    const bool was_focused = focused;
     if (in.mouse_clicked) {
         focused = r.contains(in.mouse_x, in.mouse_y);
+        if (focused && select_all_ != nullptr) {
+            // Clicking into an unfocused field selects its text so Ctrl+V immediately replaces it;
+            // clicking again while focused clears selection to edit at the end.
+            *select_all_ = !was_focused && !value.empty();
+        }
     }
+    const auto is_all_sel = [&]() {
+        return focused && select_all_ != nullptr && *select_all_ && !value.empty();
+    };
+    const auto clear_sel = [&]() {
+        if (select_all_ != nullptr) {
+            *select_all_ = false;
+        }
+    };
     if (focused) {
-        for (char c : in.text_chars) {
-            if (static_cast<unsigned char>(c) >= 0x20 && static_cast<unsigned char>(c) <= 0x7E &&
-                value.size() < max_len) {
-                value.push_back(c);
-                changed = true;
+        if (in.key_select_all && select_all_ != nullptr) {
+            *select_all_ = !value.empty();
+        }
+        if (in.key_copy && !value.empty()) {
+            copy_request_ = value;
+        }
+        if (in.key_cut && !value.empty()) {
+            copy_request_ = value;
+            value.clear();
+            clear_sel();
+            changed = true;
+        }
+        if (!in.paste_text.empty()) {
+            std::string clean;
+            clean.reserve(in.paste_text.size());
+            for (char c : in.paste_text) {
+                if (static_cast<unsigned char>(c) >= 0x20 &&
+                    static_cast<unsigned char>(c) <= 0x7E) {
+                    clean.push_back(c);
+                }
+            }
+            while (!clean.empty() && clean.front() == ' ') {
+                clean.erase(clean.begin());
+            }
+            while (!clean.empty() && clean.back() == ' ') {
+                clean.pop_back();
+            }
+            if (!clean.empty()) {
+                if (is_all_sel()) {
+                    value.clear();
+                    clear_sel();
+                }
+                for (char c : clean) {
+                    if (value.size() < max_len) {
+                        value.push_back(c);
+                        changed = true;
+                    }
+                }
             }
         }
-        if (in.key_backspace && !value.empty()) {
-            value.pop_back();
-            changed = true;
+        for (char c : in.text_chars) {
+            if (static_cast<unsigned char>(c) >= 0x20 && static_cast<unsigned char>(c) <= 0x7E) {
+                if (is_all_sel()) {
+                    value.clear();
+                    clear_sel();
+                }
+                if (value.size() < max_len) {
+                    value.push_back(c);
+                    changed = true;
+                }
+            }
+        }
+        if ((in.key_backspace || in.key_delete) && !value.empty()) {
+            if (is_all_sel()) {
+                value.clear();
+                clear_sel();
+                changed = true;
+            } else if (in.key_backspace) {
+                value.pop_back();
+                changed = true;
+            }
         }
     }
     fill_rect(r, focused ? Color{252, 246, 230, 255} : Color{242, 232, 206, 255});
@@ -732,6 +797,12 @@ bool UiCanvas::text_field(Rect r, std::string& value, std::string_view placehold
     set_clip(Rect{r.x + 4, r.y + 2, std::max(0, r.w - 8), std::max(0, r.h - 4)});
     if (value.empty() && !focused) {
         draw_text(r.x + 8, r.y + (r.h - 14) / 2, tr(placeholder), theme::kInkMuted, 1, false);
+    } else if (is_all_sel()) {
+        const int tw = measure_text(value, 1);
+        const int ty = r.y + (r.h - 14) / 2;
+        fill_rect(Rect{r.x + 6, ty - 2, std::min(std::max(0, r.w - 12), tw + 4), 18},
+                  Color{44, 108, 168, 220});
+        draw_text(r.x + 8, ty, value, theme::kCreamText, 1, false);
     } else {
         std::string shown = value;
         if (focused) {

@@ -42,6 +42,7 @@ const std::unordered_map<std::string_view, std::string_view>& german_table() {
         {"Use Default", "Standard"},
         {"THE NEW WORLD  -  ENHANCED EDITION", "DIE NEUE WELT  -  ENHANCED EDITION"},
         {"OPEN1503 Enhanced Edition  |  Source: ", "OPEN1503 Enhanced Edition  |  Quelle: "},
+        {"  |  Source: ", "  |  Quelle: "},
         {"Enhanced Water + Lockstep MP", "Verbessertes Wasser + Lockstep-MP"},
         {"Click or press Esc to skip", "Klicken oder Esc dr\xC3\xBC""cken zum \xC3\x9C""berspringen"},
 
@@ -106,6 +107,8 @@ const std::unordered_map<std::string_view, std::string_view>& german_table() {
         {"JOIN BY DIRECT IP", "PER DIREKT-IP BEITRETEN"},
         {"LOCAL NETWORK (LAN) GAMES", "LOKALES NETZWERK (LAN)-PARTIEN"},
         {"Join Direct IP", "Direkt-IP beitreten"},
+        {"Copy IP", "IP kopieren"},
+        {"Paste", "Einfügen"},
         {"Refresh LAN", "LAN aktualisieren"},
         {"Refresh", "Aktualisieren"},
         {"Join IP", "IP beitreten"},

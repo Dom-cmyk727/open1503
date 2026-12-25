@@ -691,6 +691,10 @@ struct ActLobbyName {
 struct ActSetPlayerName {
     std::string name;
 };
+struct ActCopyClipboard {
+    std::string text;
+};
+struct ActPasteIp {};
 struct ActLobbyStart {};
 struct ActSendChat {
     std::string text;
@@ -742,6 +746,7 @@ using UiAction =
     std::variant<ActStartEndless, ActStartScenario, ActLoadSave, ActSaveGame, ActQuickSave,
                  ActQuickLoad, ActHostMp, ActJoinMp, ActRefreshLan, ActLeaveMp, ActLobbyReady,
                  ActLobbyColour, ActLobbySeatKind, ActLobbyConfig, ActLobbyName, ActSetPlayerName,
+                 ActCopyClipboard, ActPasteIp,
                  ActLobbyStart, ActSendChat, ActSetPause, ActSetSpeed, ActApplyGraphics,
                  ActApplyAudio, ActSimCommand, ActArmFounding, ActArmBuild, ActCancelTool,
                  ActToggleDemolish, ActMinimapPan, ActZoomStep, ActJumpToShip, ActJumpToCity,
@@ -813,6 +818,7 @@ struct UiState {
     std::uint8_t mp_host_max_players = 5; // 5-player LAN ready by default
     std::string mp_join_ip = "127.0.0.1";
     bool mp_ip_focused = false;
+    bool text_select_all = false;
     std::string mp_port_str = "15030";
     bool mp_port_focused = false;
     std::string mp_chat_input;
@@ -924,6 +930,48 @@ struct UiState {
         out.pop_back();
     }
     return out.empty() ? "Colony" : out;
+}
+
+/// Trims whitespace/control chars from a pasted or typed IP/host string and, if a trailing
+/// `:port` (1..65535) is present on an IPv4/hostname, splits it into `ip_out` and `port_out`.
+inline void split_ip_and_port(std::string_view raw, std::string& ip_out, std::string& port_out) {
+    std::string clean;
+    clean.reserve(raw.size());
+    for (char c : raw) {
+        if (static_cast<unsigned char>(c) >= 0x20 && static_cast<unsigned char>(c) <= 0x7E) {
+            clean.push_back(c);
+        }
+    }
+    while (!clean.empty() && clean.front() == ' ') {
+        clean.erase(clean.begin());
+    }
+    while (!clean.empty() && clean.back() == ' ') {
+        clean.pop_back();
+    }
+    if (clean.empty()) {
+        return;
+    }
+    const std::size_t colon = clean.find(':');
+    if (colon != std::string::npos && colon > 0u && clean.find(':', colon + 1u) == std::string::npos) {
+        const std::string_view psv = std::string_view(clean).substr(colon + 1u);
+        if (!psv.empty() && psv.size() <= 5u) {
+            unsigned long pv = 0;
+            bool digits = true;
+            for (char c : psv) {
+                if (c < '0' || c > '9') {
+                    digits = false;
+                    break;
+                }
+                pv = pv * 10ul + static_cast<unsigned long>(c - '0');
+            }
+            if (digits && pv >= 1ul && pv <= 65535ul) {
+                ip_out = clean.substr(0, colon);
+                port_out = std::string(psv);
+                return;
+            }
+        }
+    }
+    ip_out = std::move(clean);
 }
 
 } // namespace anno::ui

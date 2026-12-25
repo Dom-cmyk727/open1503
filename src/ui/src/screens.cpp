@@ -8,6 +8,7 @@
 #include <sstream>
 
 #include <anno/ui/screens.hpp>
+#include <anno/ui/version.hpp>
 
 namespace anno::ui {
 
@@ -276,7 +277,8 @@ void draw_maritime_backdrop(UiCanvas& c, std::uint64_t now_ms, std::string_view 
         bc.fill_rect(Rect{0, H - 28, W, 28}, Color{12, 18, 28, 255});
         bc.fill_rect(Rect{0, H - 28, W, 1}, theme::kGoldBorder);
         bc.draw_text(16, H - 21,
-                     std::string(tr("OPEN1503 Enhanced Edition  |  Source: ")) + cached_edition,
+                     std::string("OPEN1503 ") + kAppVersion + std::string(tr("  |  Source: ")) +
+                         cached_edition,
                      theme::kGoldBorder, 1, false);
         const std::string_view right_lbl = tr("Enhanced Water + Lockstep MP");
         const int right_w = UiCanvas::measure_text(right_lbl, 1);
@@ -845,8 +847,15 @@ void render_mp_home(UiCanvas& c, UiState& st, const GameHudView& game, const MpH
 
     c.draw_text(join_card.x + 12, join_card.y + 38, tr("Host IP / Address:"), theme::kInk);
     const bool ip_was_foc = st.mp_ip_focused;
-    c.text_field(Rect{join_card.x + 12, join_card.y + 58, join_card.w - 24, 28}, st.mp_join_ip,
-                 "e.g. 192.168.1.10 or 127.0.0.1", st.mp_ip_focused, in, 96);
+    const int paste_w = 84;
+    if (c.text_field(Rect{join_card.x + 12, join_card.y + 58, join_card.w - 24 - paste_w - 6, 28},
+                     st.mp_join_ip, "e.g. 192.168.1.10 or 127.0.0.1", st.mp_ip_focused, in, 96)) {
+        split_ip_and_port(st.mp_join_ip, st.mp_join_ip, st.mp_port_str);
+    }
+    if (c.button(Rect{join_card.right() - 12 - paste_w, join_card.y + 58, paste_w, 28}, "Paste",
+                 in)) {
+        out.actions.push_back(ActPasteIp{});
+    }
     c.draw_text(join_card.x + 12, join_card.y + 92,
                 is_german() ? "Nutzt den UDP-Port oben (Standard: 15030)"
                             : "Uses the UDP Port above (default: 15030)",
@@ -856,6 +865,7 @@ void render_mp_home(UiCanvas& c, UiState& st, const GameHudView& game, const MpH
                  "Join Direct IP", in, true, theme::kAccentBlue);
     if (join_click || (ip_was_foc && in.key_enter && !st.mp_join_ip.empty())) {
         st.mp_ip_focused = false;
+        split_ip_and_port(st.mp_join_ip, st.mp_join_ip, st.mp_port_str);
         out.actions.push_back(ActJoinMp{st.mp_join_ip, parse_port_or(st.mp_port_str, 15030),
                                         st.mp_player_name.empty() ? "Player" : st.mp_player_name});
     }
@@ -966,6 +976,11 @@ void render_mp_lobby(UiCanvas& c, UiState& st, const GameHudView& game, const Mp
                : ((is_german() ? "MEHRSPIELER-LOBBY (VERBUNDEN)"
                                : "MULTIPLAYER LOBBY (CONNECTED)") +
                   ep_suffix));
+    if (!mp.local_endpoint_text.empty() &&
+        c.button(Rect{p.right() - 124, p.y + 8, 114, 24}, "Copy IP", in, true,
+                 theme::kAccentBlue)) {
+        out.actions.push_back(ActCopyClipboard{mp.local_endpoint_text});
+    }
 
     net::LobbyConfig cfg = mp.config;
     const bool de = is_german();
@@ -5760,6 +5775,7 @@ UiRenderResult render_and_handle_ui(assets::Rgba& target, UiState& state, const 
     }
     set_active_language(state.language);
     UiCanvas canvas(target, state.graphics.ui_scale);
+    canvas.set_text_select_all(&state.text_select_all);
     // The HE HUD is already in the target. Without panels, MP chrome or a match
     // result, the notification stack is the only part of the window we touch.
     const bool toasts_only = state.screen == AppScreen::InGame && state.use_he_hud &&
@@ -5836,6 +5852,9 @@ UiRenderResult render_and_handle_ui(assets::Rgba& target, UiState& state, const 
             }
         }
         state.dragging_panel = InGameOverlay::None;
+    }
+    if (auto copied = canvas.take_copy_request(); !copied.empty()) {
+        res.actions.push_back(ActCopyClipboard{std::move(copied)});
     }
     const auto toast_rows = draw_toasts(canvas, state, now_ms);
     if (toasts_only) {

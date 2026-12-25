@@ -6510,6 +6510,22 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                     }
                 } else if (k == SDLK_BACKSPACE) {
                     uin.key_backspace = true;
+                } else if (k == SDLK_DELETE) {
+                    uin.key_delete = true;
+                } else if ((ev.key.mod & (SDL_KMOD_CTRL | SDL_KMOD_GUI)) != 0 && !ev.key.repeat &&
+                           (k == SDLK_V || k == SDLK_C || k == SDLK_X || k == SDLK_A)) {
+                    if (k == SDLK_V) {
+                        if (char* clip = SDL_GetClipboardText()) {
+                            uin.paste_text = clip;
+                            SDL_free(clip);
+                        }
+                    } else if (k == SDLK_C) {
+                        uin.key_copy = true;
+                    } else if (k == SDLK_X) {
+                        uin.key_cut = true;
+                    } else if (k == SDLK_A) {
+                        uin.key_select_all = true;
+                    }
                 } else if (k == SDLK_RETURN || k == SDLK_KP_ENTER) {
                     uin.key_enter = true;
                     if (driver.is_multiplayer() &&
@@ -7903,6 +7919,19 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                 const std::string clean = anno::app::sanitize_profile_name(act_pname->name);
                 if (!clean.empty()) {
                     (void)anno::app::save_player_name(driver.saves_dir(), clean);
+                }
+            } else if (const auto* act_copy = std::get_if<anno::ui::ActCopyClipboard>(&act)) {
+                if (!act_copy->text.empty() && SDL_SetClipboardText(act_copy->text.c_str())) {
+                    ui_state.push_toast(
+                        (anno::ui::is_german() ? "Kopiert: " : "Copied: ") + act_copy->text,
+                        now_ms, false, 2500);
+                }
+            } else if (std::holds_alternative<anno::ui::ActPasteIp>(act)) {
+                if (char* clip = SDL_GetClipboardText()) {
+                    anno::ui::split_ip_and_port(clip, ui_state.mp_join_ip, ui_state.mp_port_str);
+                    SDL_free(clip);
+                    ui_state.mp_ip_focused = true;
+                    ui_state.text_select_all = false;
                 }
             } else if (std::holds_alternative<anno::ui::ActLobbyStart>(act)) {
                 if (auto* mp = driver.mp_session()) {
