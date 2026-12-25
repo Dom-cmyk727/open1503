@@ -2031,8 +2031,8 @@ struct HeHudShell {
                     int cr_x = fits ? 708 : 130;
                     int cr_y = t.ui_h - (fits ? 30 : 63);
                     if (!fits && counters.armed_cost.has_value()) {
-                        if (408 + width <= t.ui_w - 282) {
-                            cr_x = 408;
+                        if (452 + width <= t.ui_w - 282) {
+                            cr_x = 452;
                             cr_y = t.ui_h - 63;
                         } else {
                             cr_x = 130;
@@ -3673,6 +3673,15 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
     const auto saved_name = anno::app::load_saved_player_name(driver.saves_dir());
     if (const auto saved_kp = anno::app::load_profile_value(driver.saves_dir(), "kontor_pos")) {
         ui_state.kontor_norm_pos = anno::app::parse_normalized_panel_pos(*saved_kp);
+    }
+    if (const auto saved_rm =
+            anno::app::load_profile_value(driver.saves_dir(), "show_road_markers")) {
+        ui_state.graphics.show_road_markers = (*saved_rm != "0");
+    }
+    if (const auto saved_as =
+            anno::app::load_profile_value(driver.saves_dir(), "any_side_road_access")) {
+        ui_state.graphics.any_side_road_access = (*saved_as == "1");
+        ui_state.endless_params.any_side_road_access = ui_state.graphics.any_side_road_access;
     }
     // Borderless fullscreen by default, remembered in the profile; --window and the automated
     // modes keep a window, --fullscreen forces it.
@@ -7736,6 +7745,9 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
             figs.clear();
             frame_pf.reset();
             hover_pick.reset();
+            if (const auto* nw = driver.world()) {
+                ui_state.graphics.any_side_road_access = nw->any_side_road_access();
+            }
         };
 
         // 4. Execute OPEN1503 UI Actions (Main Menu, Modals, Ship Panel, Kontor, Settings)
@@ -7766,7 +7778,8 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                 }
             } else if (const auto* act_scen = std::get_if<anno::ui::ActStartScenario>(&act)) {
                 auto r = driver.start_scenario(act_scen->file, act_scen->enhanced_rules, true,
-                                               false, 0u, act_scen->ai_mode, act_scen->ai_subsidy);
+                                               false, 0u, act_scen->ai_mode, act_scen->ai_subsidy,
+                                               ui_state.graphics.any_side_road_access);
                 if (r) {
                     ui_state.screen = anno::ui::AppScreen::InGame;
                     ui_state.overlay = anno::ui::InGameOverlay::None;
@@ -7912,6 +7925,32 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                     SDL_SetWindowFullscreen(window, act_gfx->settings.fullscreen)) {
                     (void)anno::app::save_profile_value(driver.saves_dir(), "fullscreen",
                                                         act_gfx->settings.fullscreen ? "1" : "0");
+                }
+                (void)anno::app::save_profile_value(
+                    driver.saves_dir(), "show_road_markers",
+                    act_gfx->settings.show_road_markers ? "1" : "0");
+                (void)anno::app::save_profile_value(
+                    driver.saves_dir(), "any_side_road_access",
+                    act_gfx->settings.any_side_road_access ? "1" : "0");
+                ui_state.endless_params.any_side_road_access =
+                    act_gfx->settings.any_side_road_access;
+                if (const auto* live_w = driver.world();
+                    live_w != nullptr &&
+                    live_w->any_side_road_access() != act_gfx->settings.any_side_road_access) {
+                    const bool can_change_rule =
+                        !driver.is_multiplayer() ||
+                        (driver.mp_session() != nullptr && driver.mp_session()->is_host());
+                    if (can_change_rule) {
+                        driver.submit_command(anno::sim::make_set_road_access_cmd(
+                            act_gfx->settings.any_side_road_access));
+                    } else {
+                        ui_state.graphics.any_side_road_access = live_w->any_side_road_access();
+                        ui_state.push_toast(
+                            anno::ui::is_german()
+                                ? "Nur der Host kann diese Spielregel in einer MP-Partie \xC3\xA4ndern."
+                                : "Only the host can change this match rule during multiplayer.",
+                            now_ms, true);
+                    }
                 }
                 he_hud.mark_dirty();
                 const auto rf_mode = act_gfx->settings.river_flow
@@ -10169,10 +10208,18 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                                             }
                                                             const auto vg_rd =
                                                                 anno::sim::VertexGrid::of(*isl_rd);
-                                                            for (const auto& dt :
-                                                                 anno::sim::collect_door_tiles(
-                                                                     *bbt, bsl->x, bsl->y,
-                                                                     bsl->rotation)) {
+                                                            if (!ui_state.graphics.show_road_markers) {
+                                                                continue;
+                                                            }
+                                                            const auto doors_rd =
+                                                                w_rd->any_side_road_access()
+                                                                    ? anno::sim::collect_any_side_door_tiles(
+                                                                          *bbt, bsl->x, bsl->y,
+                                                                          bsl->rotation)
+                                                                    : anno::sim::collect_door_tiles(
+                                                                          *bbt, bsl->x, bsl->y,
+                                                                          bsl->rotation);
+                                                            for (const auto& dt : doors_rd) {
                                                                 const auto ti =
                                                                     isl_rd->tile_index(dt.x, dt.y);
                                                                 if (ti == anno::sim::kNoSlot) {
@@ -10342,14 +10389,19 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                     // ONLY for buildings that actually use Market/Kontor Layer-3
                                     // carts (never Tavern/School/Chapel/Quarry/Shipyard/House),
                                     // depth-tested on terrain in GPU Pass 2c with cached BFS reach.
-                                    if (gs != anno::app::GhostState::Refused && rbt != nullptr &&
+                                    if (ui_state.graphics.show_road_markers &&
+                                        gs != anno::app::GhostState::Refused && rbt != nullptr &&
                                         anno::app::building_uses_market_cart_road(*rbt) &&
                                         driver.world() != nullptr &&
                                         driver.world()->rules().forestry_claim_hygiene) {
                                         const auto* w_d = driver.world();
                                         const auto* isl_d = w_d->island_at(rec.x, rec.y);
-                                        const auto doors = anno::sim::collect_door_tiles(
-                                            *rbt, rec.x, rec.y, rec.rotation);
+                                        const auto doors =
+                                            w_d->any_side_road_access()
+                                                ? anno::sim::collect_any_side_door_tiles(
+                                                      *rbt, rec.x, rec.y, rec.rotation)
+                                                : anno::sim::collect_door_tiles(
+                                                      *rbt, rec.x, rec.y, rec.rotation);
                                         if (!doors.empty() && isl_d != nullptr) {
                                             bool has_mkt = false;
                                             const std::vector<std::uint8_t>* cart_reach_ptr = nullptr;
@@ -10824,7 +10876,8 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                             win_w - static_cast<int>(std::lround(268.0 * ht_tf.k));
                         const bool bottom_bar_tip = (mouse_y >= win_h - 64 && mouse_x < panel_left);
                         const int max_box_w =
-                            std::max(160, bottom_bar_tip ? (win_w - 16) : (panel_left - 16));
+                            std::max(160, bottom_bar_tip ? std::min(win_w - 16, 480)
+                                                         : std::min(panel_left - 16, 440));
                         const int max_text_w = std::max(80, max_box_w - 18);
                         std::vector<std::string> tip_lines;
                         if (anno::ui::UiCanvas::measure_text(*tip, 1) <= max_text_w) {

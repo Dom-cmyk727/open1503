@@ -858,3 +858,198 @@ TEST_CASE("playtest_fixes: building_door_has_any_road separates physical road co
     REQUIRE(ws_b2 != nullptr);
     CHECK_FALSE(app::building_door_has_any_road(isl2, wres2.value().types(), *ws_b2, *ws_bt));
 }
+
+TEST_CASE("diagnose_farm_live: stonemason distinguishes Needs quarry, Inaccessible, and Reserved") {
+    sim::TypeRegistry::Builder b;
+    sim::BuildingType mbt;
+    mbt.id = sim::TypeId{804};
+    mbt.cls = sim::RuntimeClass::Farm;
+    mbt.prodtype = 8u; // STEINMETZ
+    mbt.width = 3u;
+    mbt.height = 3u;
+    mbt.action_radius = 12u;
+    mbt.has_prod = true;
+    mbt.prod.kind = sim::BuildingClass::Farm;
+    mbt.prod.prodtype = "STEINMETZ";
+    mbt.prod.outputs = {"ZIEGEL"};
+    mbt.prod.inputs = {"STEINE"};
+    mbt.prod.output_per_step = {43u};
+    mbt.prod.input_per_step = {21u};
+    mbt.prod.capacity = {5u * sim::kTon};
+    mbt.prod.max_figures = {1u};
+    mbt.input_goods = {5u};  // STEINE
+    mbt.output_goods = {43u}; // ZIEGEL
+    mbt.entrances = {sim::EntrancePoint{7u, 9u}};
+    b.add(mbt);
+    sim::BuildingType qbt;
+    qbt.id = sim::TypeId{1201};
+    qbt.cls = sim::RuntimeClass::Quarry;
+    qbt.prodtype = 13u; // STEINBRUCH
+    qbt.width = 3u;
+    qbt.height = 4u;
+    qbt.output_goods = {5u}; // STEINE
+    qbt.entrances = {sim::EntrancePoint{11u, 15u}, sim::EntrancePoint{7u, 15u}};
+    b.add(qbt);
+    auto reg_res = b.build();
+    REQUIRE_MESSAGE(reg_res.ok(), reg_res.error());
+    auto reg = reg_res.value();
+
+    sim::Farm starved;
+    starved.switched_on = true;
+    starved.blocked = true;
+    starved.status = with_icons(0x02);
+    starved.status.code = sim::Status::MissingInput;
+
+    auto make_spec = [&](std::optional<sim::Quarry> quarry) {
+        sim::ScenarioSpec spec = syn::basic_scenario();
+        spec.islands[0].w = 32u;
+        spec.islands[0].h = 32u;
+        spec.islands[0].objects.clear();
+        spec.islands[0].owner_runs = {{0u, 32u * 32u}};
+        spec.islands[0].cities[0].buildings = {
+            place(sim::TypeId{804}, 110, 110, sim::Payload{starved}),
+        };
+        if (quarry.has_value()) {
+            spec.islands[0].cities[0].buildings.push_back(
+                place(sim::TypeId{1201}, 114, 108, sim::Payload{*quarry}));
+        }
+        return spec;
+    };
+
+    auto check_badge = [&](bool has_quarry, bool claimed_all, const char* expect) {
+        std::optional<sim::Quarry> q;
+        if (has_quarry) {
+            sim::Quarry qv;
+            qv.claims = {0u, 0u};
+            q = qv;
+        }
+        auto wres = sim::World::create(make_spec(q), reg);
+        REQUIRE_MESSAGE(wres.ok(), wres.error());
+        sim::World w = std::move(wres).value();
+        if (has_quarry && claimed_all) {
+            const sim::Building* qb =
+                w.building_at(sim::CityRef{sim::IslandId{0}, sim::CityNo{0}}, 114, 108);
+            REQUIRE(qb != nullptr);
+            auto* qr = const_cast<sim::Quarry*>(std::get_if<sim::Quarry>(&qb->payload));
+            REQUIRE(qr != nullptr);
+            qr->claims = {1u, 1u};
+        }
+        const sim::Building* mb =
+            w.building_at(sim::CityRef{sim::IslandId{0}, sim::CityNo{0}}, 110, 110);
+        REQUIRE(mb != nullptr);
+        const auto diag = app::diagnose_farm_live(w, &*w.islands()[0], *mb,
+                                                  *w.types().find(mb->type),
+                                                  std::get<sim::Farm>(mb->payload), true);
+        CHECK(diag.status_badge == expect);
+    };
+
+    check_badge(false, false, "Needs quarry");
+    check_badge(true, false, "Inaccessible");
+    check_badge(true, true, "Reserved");
+}
+
+TEST_CASE("any_side_road_access: closed back-wall road connects and clears NoRoad when enabled") {
+    sim::TypeRegistry::Builder b;
+    sim::BuildingType mkt;
+    mkt.id = sim::TypeId{1301};
+    mkt.cls = sim::RuntimeClass::Market;
+    mkt.prodtype = 33u;
+    mkt.width = 2u;
+    mkt.height = 2u;
+    mkt.action_radius = 20u;
+    mkt.entrances = {{0, 0}};
+    b.add(std::move(mkt));
+
+    sim::BuildingType ws;
+    ws.id = sim::TypeId{1001};
+    ws.cls = sim::RuntimeClass::Workshop;
+    ws.prodtype = 10u;
+    ws.width = 2u;
+    ws.height = 2u;
+    // 2x2 building -> 6 subcell rows (bits 0..5): block all of top tile row & bottom-left tile so
+    // only bottom-right tile (1,1) is open (closed back wall at x=109, y=108).
+    ws.walk_mask = {0x3Fu, 0x3Fu, 0x3Fu, 0x07u, 0x07u, 0x07u};
+    ws.entrances = {{9, 9}}; // subcell center of tile (1, 1) in 1/6-tile units (x=1.5, y=1.5)
+    ws.has_prod = true;
+    ws.prod.kind = sim::BuildingClass::Workshop;
+    ws.prod.outputs = {"TOOL"};
+    ws.prod.capacity = {4u * sim::kTon};
+    b.add(std::move(ws));
+
+    sim::BuildingType rd;
+    rd.id = sim::TypeId{2520};
+    rd.prodtype = 194u;
+    rd.walk_class = 1u;
+    rd.flags_word = sim::kRoadFlag;
+    rd.width = 1u;
+    rd.height = 1u;
+    b.add(std::move(rd));
+
+    auto reg = std::move(b).build();
+    REQUIRE(reg.ok());
+
+    sim::ScenarioSpec spec = sim::synthetic::empty_scenario();
+    sim::ScenarioSpec::PlayerSpec ps;
+    ps.id = sim::PlayerId{0};
+    ps.kind = 8u;
+    spec.players.push_back(ps);
+    sim::ScenarioSpec::IslandSpec isl_spec;
+    isl_spec.slot = sim::IslandId{0};
+    isl_spec.x0 = 100;
+    isl_spec.y0 = 100;
+    isl_spec.w = 32;
+    isl_spec.h = 32;
+    isl_spec.climate = 2u;
+    isl_spec.owner_runs = {{0u, 32u * 32u}};
+    isl_spec.terrain = sim::make_terrain(std::vector<std::uint8_t>(32u * 32u, 48u), {}, {});
+    // Road runs from Market (104, 108) straight to the CLOSED back wall (109, 108) of Workshop
+    // at (110, 108) (its only classic door is on the bottom-right at (111, 109)).
+    for (std::uint32_t x = 6u; x <= 9u; ++x) {
+        isl_spec.objects.push_back(sim::ScenarioSpec::TileObjectSpec{8u * 32u + x, 2520u, 0u, 0u, 48u});
+    }
+    sim::Workshop full_ws = sim::make_workshop(reg.value()->find(sim::TypeId{1001})->prod);
+    full_ws.switched_on = true;
+    full_ws.out[0] = 4u * sim::kTon;
+    full_ws.blocked = true;
+    full_ws.status = with_icons(0x04);
+    full_ws.status.code = sim::Status::StorageFull;
+    sim::ScenarioSpec::CitySpec cs;
+    cs.no = sim::CityNo{0};
+    cs.owner = sim::PlayerId{0};
+    cs.buildings = {
+        place(sim::TypeId{1301}, 104, 108, sim::Payload{sim::Market{}}),
+        place(sim::TypeId{1001}, 110, 108, sim::Payload{full_ws}),
+    };
+    isl_spec.cities.push_back(std::move(cs));
+    spec.islands.push_back(std::move(isl_spec));
+
+    // Classic (any_side = 0): closed wall road is NOT connected -> emits NoRoad.
+    auto w_classic = sim::World::create(spec, reg.value());
+    REQUIRE(w_classic.ok());
+    const auto& ic = *w_classic.value().islands()[0];
+    const auto* wb = w_classic.value().building_at(sim::CityRef{sim::IslandId{0}, sim::CityNo{0}}, 110, 108);
+    REQUIRE(wb != nullptr);
+    const auto* wbt = w_classic.value().types().find(wb->type);
+    REQUIRE(wbt != nullptr);
+    bool has_mkt = false;
+    const auto reach = app::build_city_cart_road_reach(ic, *ic.city(sim::CityNo{0}), w_classic.value().types(), has_mkt);
+    CHECK(has_mkt);
+    CHECK_FALSE(app::building_connected_to_road(ic, reach, *wb, *wbt, false));
+    CHECK(app::building_connected_to_road(ic, reach, *wb, *wbt, true));
+    CHECK(app::building_door_has_any_road(ic, w_classic.value().types(), *wb, *wbt, true));
+
+    // Any-side enabled (header tag 5): collect_status_icons keeps StorageFull instead of NoRoad!
+    sim::ExtensionContext ext;
+    ext.road_access_rules.any_side = 1u;
+    auto w_any = sim::World::create(spec, reg.value(), {}, {}, {}, sim::serial_executor(), ext);
+    REQUIRE(w_any.ok());
+    const auto icons = app::collect_status_icons(w_any.value(), sim::PlayerId{0}, true);
+    bool saw_ws = false;
+    for (const auto& iv : icons) {
+        if (iv.x == 110 && iv.y == 108) {
+            CHECK(iv.icon == app::StatusIcon::StorageFull);
+            saw_ws = true;
+        }
+    }
+    CHECK(saw_ws);
+}

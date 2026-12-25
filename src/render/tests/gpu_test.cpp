@@ -7621,6 +7621,40 @@ TEST_CASE("GPU land figure depth_test occludes behind upright buildings but stay
         }
         CHECK(sample_px(draw(230, 220, 1.0F), 230, 215) == sample_px(none, 230, 215));
     }
+    // 9) Upscaling (scale > 1): premultiplied bilinear interpolation blends smoothly between
+    //    neighbouring texels instead of nearest-neighbour stairstepping.
+    {
+        auto img = std::make_shared<render::Rgba>();
+        img->width = 4;
+        img->height = 4;
+        img->pixels.assign(4u * 4u * 4u, 0u);
+        for (std::size_t y = 0; y < 4; ++y) {
+            for (std::size_t x = 0; x < 4; ++x) {
+                std::uint8_t* p = &img->pixels[(y * 4 + x) * 4];
+                p[0] = x < 2 ? 240u : 20u;
+                p[1] = 40u;
+                p[2] = x < 2 ? 20u : 240u;
+                p[3] = 255u;
+            }
+        }
+        auto up = wf;
+        up.width = 4;
+        up.height = 4;
+        up.anchor_x = 0;
+        up.anchor_y = 0;
+        auto u = make_walker(300, 220, false);
+        u.frames[kGroup] = render::UnitFrame{up, img, render::UnitFrameId{true, 1504u, 0u, 0u}};
+        u.scale = 2.0F;
+        static_cast<void>(g.render(fr, *es.scene, view, kGroup, 0, render::WaterStyle::Original,
+                                   rt.second.get(), nullptr, {}, std::span(&u, 1)));
+        const auto seen = g.read_back(rt.first.get(), kSide, kSide);
+        // At 2x scale, local x=3 maps to p = (3.5)*0.5 - 0.5 = 1.25 (75% red x=1 + 25% blue x=2).
+        const auto mid = sample_px(seen, 303, 223);
+        CHECK(mid[0] > 140);
+        CHECK(mid[0] < 220);
+        CHECK(mid[2] > 50);
+        CHECK(mid[2] < 120);
+    }
     CHECK(g.errors() == 0);
 }
 
@@ -7904,6 +7938,62 @@ TEST_CASE("gpu: RangeOverlaySpec FocusDisc dims outside disc and draws cyan bord
     CHECK(lit_cnt > 100u);
     CHECK(cyan_cnt > 20u);
     CHECK(yellow_cnt > 20u);
+    g.set_range_overlay(nullptr);
+    CHECK(g.errors() == 0);
+}
+
+TEST_CASE("gpu: FocusDisc dims sea-level water and beach pixels outside building radius") {
+    auto ctx = device_or_skip();
+    if (!ctx) {
+        return;
+    }
+    constexpr std::uint32_t kSide = 128;
+    constexpr std::size_t kGroup = 0;
+    const render::Rect view{-64, -64, static_cast<int>(kSide), static_cast<int>(kSide)};
+    auto sc = render::Scene::create("focus_water_dim", {}, anno::assets::island::GroundTextures{},
+                                    anno::formats::anlagen::AnlagenFile{}, render::Lift{});
+    auto made = gpu::GpuFrame::create(*ctx, WGPUTextureFormat_RGBA8Unorm);
+    REQUIRE(made);
+    gpu::GpuFrame& g = *made.value();
+    g.set_world_size(64.0F, 64.0F);
+    const auto rt = g.offscreen_target(kSide, kSide);
+
+    // Chunks with sea-level terrain (th = 2048 = beach/river level) and open ocean (0xFFFF).
+    auto make_water_chunk = [](std::uint16_t th_val) {
+        render::Chunk ch;
+        const std::size_t n = std::size_t{render::kChunk} * render::kChunk;
+        ch.ground.assign(n, 0x00C8C8C8u);
+        ch.field.assign(n * 4, 0u);
+        ch.terrain.assign(n, th_val);
+        return ch;
+    };
+    render::FrameRenderer fr(1, false);
+    fr.insert_chunk({kGroup, -1, -1}, make_water_chunk(2048u));
+    fr.insert_chunk({kGroup, 0, -1}, make_water_chunk(0xFFFFu));
+    fr.insert_chunk({kGroup, -1, 0}, make_water_chunk(2048u));
+    fr.insert_chunk({kGroup, 0, 0}, make_water_chunk(2048u));
+
+    render::RangeOverlaySpec ro;
+    ro.dim_mode = render::RangeOverlaySpec::DimMode::FocusDisc;
+    ro.has_disc = true;
+    ro.cx0 = 10;
+    ro.cx1 = 10;
+    ro.cy0 = 10;
+    ro.cy1 = 10;
+    ro.radius = 2;
+    ro.half[0] = 2;
+    ro.half[1] = 2;
+    ro.half[2] = 1;
+    g.set_range_overlay(&ro);
+
+    (void)g.render(fr, sc, view, kGroup, 0, render::WaterStyle::Original, rt.second.get());
+    const auto fb = g.read_back(rt.first.get(), kSide, kSide);
+    REQUIRE(fb.size() == std::size_t{kSide} * kSide * 4);
+    // Pixels well outside disc (10,10) r=2 MUST be dimmed (~120, NOT un-dimmed 200) even when
+    // terrain height is 2048 (beach/river) or 0xFFFF (ocean)!
+    const std::size_t p_beach = (std::size_t{96} * kSide + 64) * 4; // inside world (x>=0,y>=0), th=2048
+    CHECK(fb[p_beach + 0] >= 114);
+    CHECK(fb[p_beach + 0] <= 126);
     g.set_range_overlay(nullptr);
     CHECK(g.errors() == 0);
 }

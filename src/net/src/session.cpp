@@ -3321,6 +3321,8 @@ std::vector<std::uint8_t> MpSession::encode_lobby_state() const {
         w.u64(s.last_executed_turn);
         w.u64(s.last_verified_turn);
     }
+    // Trailing v5 field: optional any-side building road access rule
+    w.u8(config_.any_side_road_access ? 1u : 0u);
     return w.take();
 }
 
@@ -3395,7 +3397,13 @@ bool MpSession::decode_lobby_state(std::span<const std::uint8_t> payload) {
             next[i].last_executed_turn = r.u64();
             next[i].last_verified_turn = r.u64();
         }
+        if (r.remaining() >= 1u) {
+            config_.any_side_road_access = r.u8() != 0;
+        } else {
+            config_.any_side_road_access = false;
+        }
     } else {
+        config_.any_side_road_access = false;
         for (std::uint8_t i = 0; i < n; ++i) {
             next[i].player_id = static_cast<std::uint32_t>(next[i].seat_index + 1u);
         }

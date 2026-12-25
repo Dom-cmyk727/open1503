@@ -543,25 +543,31 @@ void render_sp_setup(UiCanvas& c, UiState& st, const GameHudView& game, const Ui
         ep.seed = static_cast<std::uint32_t>((ep.seed * 1664525u + 1013904223u) ^
                                              static_cast<std::uint32_t>(now_ms));
     }
-    y += step;
-    c.checkbox(Rect{x, y, rw / 2, rh}, "Enhanced Gameplay Mode", ep.enhanced_rules, in);
+    y += step + 4;
+    const int right_col_x = x + rw / 2 + 4;
+    const int right_col_w = rw - (rw / 2 + 4);
+    c.checkbox(Rect{x, y, rw / 2 - 4, rh}, "Enhanced Gameplay Mode", ep.enhanced_rules, in);
     bool enh_water = (st.graphics.water_style == render::WaterStyle::Enhanced);
-    if (c.checkbox(Rect{x + rw / 2, y, rw / 2, rh}, "Enhanced Water Graphics", enh_water, in)) {
+    if (c.checkbox(Rect{right_col_x, y, right_col_w, rh}, "Enhanced Water Graphics", enh_water,
+                   in)) {
         st.graphics.water_style =
             enh_water ? render::WaterStyle::Enhanced : render::WaterStyle::Original;
         out.actions.push_back(ActApplyGraphics{st.graphics});
     }
-    y += step;
-    if (c.cycle_button(Rect{x, y, rw / 2 - 4, rh}, "AI:",
-                       ep.ai_mode != 0u ? "Improved" : "Classic", in)) {
+    y += step + 4;
+    c.draw_text(x, y + (rh - 14) / 2, tr("AI:"), theme::kInk);
+    if (c.button(Rect{x + 36, y + 2, 148, rh - 4},
+                 ep.ai_mode != 0u ? "Improved" : "Classic", in)) {
         ep.ai_mode = ep.ai_mode != 0u ? 0u : 1u;
     }
     if (ep.ai_mode != 0u) {
-        c.checkbox(Rect{x + rw / 2 + 4, y, rw / 2 - 4, rh}, "AI Gold Bonus (Subsidy)",
+        c.checkbox(Rect{right_col_x, y, right_col_w, rh}, "AI Gold Bonus (Subsidy)",
                    ep.ai_subsidy, in);
     }
-    y += step;
-    c.checkbox(Rect{x, y, rw, rh}, "Sandbox Test Mode (10,000,000 Gold + 5,000t of Every Good)",
+    y += step + 4;
+    c.checkbox(Rect{x, y, rw / 2 - 4, rh}, "Any-Side Road Access", ep.any_side_road_access, in);
+    c.checkbox(Rect{right_col_x, y, right_col_w, rh},
+               is_german() ? "Sandbox-Modus (10M Gold + 5k)" : "Sandbox Mode (10M Gold + 5k)",
                ep.sandbox_mode, in);
 
     const int fy = p.bottom() - 50;
@@ -711,110 +717,232 @@ void render_mp_home(UiCanvas& c, UiState& st, const GameHudView& game, const MpH
     draw_maritime_backdrop(c, now_ms, game.edition_label);
     const int cx = c.width() / 2;
     const int cy = c.height() / 2;
-    const Rect p{cx - 380, std::max(20, cy - 275), 760, 550};
+    const int pw = std::min(c.width() - 32, 860);
+    const int ph = std::min(c.height() - 32, 600);
+    const Rect p{cx - pw / 2, std::max(16, cy - ph / 2), pw, ph};
     c.draw_parchment_panel(p, "MULTIPLAYER  -  LAN & DIRECT IP (UDP LOCKSTEP)");
 
-    int y = p.y + 50;
-    const int x = p.x + 24;
-    const int w = p.w - 48;
+    const int x = p.x + 22;
+    const int w = p.w - 44;
+    int y = p.y + 46;
 
-    c.draw_text(x, y + 7, "Your Name:", theme::kInk);
+    // 1. Governor Profile & Network Port Bar
+    const Rect prof_bar{x, y, w, 46};
+    c.fill_rect(prof_bar, theme::kParchmentDeep);
+    c.stroke_rect(prof_bar, theme::kTimberLight, 1);
+    c.draw_text(prof_bar.x + 12, prof_bar.y + 16, tr("Governor Name:"), theme::kInk);
+    const int name_x = prof_bar.x + 162;
     const bool mp_name_was_foc = st.mp_name_focused;
-    if (c.text_field(Rect{x + 88, y, 180, 28}, st.mp_player_name, "Governor", st.mp_name_focused,
-                     in, 24) ||
+    if (c.text_field(Rect{name_x, prof_bar.y + 9, 218, 28}, st.mp_player_name, "Governor",
+                     st.mp_name_focused, in, 24) ||
         (mp_name_was_foc && in.key_enter)) {
         if (in.key_enter) {
             st.mp_name_focused = false;
         }
         out.actions.push_back(ActSetPlayerName{st.mp_player_name});
     }
-    c.draw_text(x + 276, y + 7, "Port:", theme::kInk);
-    c.text_field(Rect{x + 318, y, 72, 28}, st.mp_port_str, "15030", st.mp_port_focused, in, 5);
-    if (c.button(Rect{x + 398, y, 96, 28},
-                 "Seats: " + std::to_string(st.mp_host_max_players), in)) {
-        st.mp_host_max_players = static_cast<std::uint8_t>(
-            (st.mp_host_max_players % net::kMaxLobbySeats) + 1u);
-        if (st.mp_host_max_players < 2u) {
-            st.mp_host_max_players = 2u;
-        }
+    const int port_lbl_x = name_x + 234;
+    c.draw_text(port_lbl_x, prof_bar.y + 16, tr("UDP Port:"), theme::kInk);
+    c.text_field(Rect{port_lbl_x + 86, prof_bar.y + 9, 82, 28}, st.mp_port_str, "15030",
+                 st.mp_port_focused, in, 5);
+    const char* net_badge = mp.phase == net::SessionPhase::Connecting
+                                ? (is_german() ? "Verbinde..." : "Connecting...")
+                            : mp.phase == net::SessionPhase::CatchingUp
+                                ? (is_german() ? "Snapshot l\xC3\xA4" "dt..." : "Syncing JIP...")
+                                : (is_german() ? "UDP Bereit" : "UDP Ready");
+    const Color badge_col = (mp.phase == net::SessionPhase::Connecting ||
+                             mp.phase == net::SessionPhase::CatchingUp)
+                                ? theme::kAccentBlue
+                                : theme::kAccentGreen;
+    const Rect nbadge{prof_bar.right() - 144, prof_bar.y + 10, 132, 26};
+    c.fill_rect(nbadge, Color{badge_col.r, badge_col.g, badge_col.b, 32});
+    c.stroke_rect(nbadge, badge_col, 1);
+    c.draw_text_centered(nbadge, net_badge, badge_col);
+
+    // 2. Two Clear Side-by-Side Action Cards: Host New Match | Join Direct IP
+    y = prof_bar.bottom() + 14;
+    const int gap = 16;
+    const int card_w = (w - gap) / 2;
+    const int card_h = 152;
+    const Rect host_card{x, y, card_w, card_h};
+    const Rect join_card{x + card_w + gap, y, w - card_w - gap, card_h};
+
+    // Left Card: Host a New Match (with quick bidirectional steppers for Seats & World Size)
+    c.fill_rect(host_card, theme::kParchmentDeep);
+    c.stroke_rect(host_card, theme::kTimberLight, 1);
+    c.fill_rect(Rect{host_card.x + 1, host_card.y + 1, host_card.w - 2, 26}, theme::kTimberMid);
+    c.draw_text(host_card.x + 12, host_card.y + 6, tr("HOST A NEW MATCH"), theme::kGoldBright);
+
+    auto draw_home_stepper = [&](int ry, const char* label, const std::string& val,
+                                 bool& dec, bool& inc) {
+        c.draw_text(host_card.x + 12, ry + 7, tr(label), theme::kInk);
+        const int ctl_w = 184;
+        const int cx0 = host_card.right() - 12 - ctl_w;
+        dec = c.button(Rect{cx0, ry, 28, 28}, "<", in);
+        const Rect vbox{cx0 + 30, ry, ctl_w - 60, 28};
+        c.fill_rect(vbox, theme::kParchment);
+        c.stroke_rect(vbox, theme::kTimberLight, 1);
+        c.draw_text_centered(vbox, val, theme::kInk);
+        inc = c.button(Rect{vbox.right() + 2, ry, 28, 28}, ">", in);
+    };
+
+    bool dec_seats = false, inc_seats = false;
+    draw_home_stepper(host_card.y + 36, "Seats (2-12):",
+                      std::to_string(st.mp_host_max_players) +
+                          (is_german() ? " Spieler" : " Players"),
+                      dec_seats, inc_seats);
+    if (dec_seats) {
+        st.mp_host_max_players =
+            st.mp_host_max_players > 2u
+                ? static_cast<std::uint8_t>(st.mp_host_max_players - 1u)
+                : static_cast<std::uint8_t>(net::kMaxLobbySeats);
+    } else if (inc_seats) {
+        st.mp_host_max_players =
+            st.mp_host_max_players < net::kMaxLobbySeats
+                ? static_cast<std::uint8_t>(st.mp_host_max_players + 1u)
+                : 2u;
     }
-    if (c.button(Rect{p.right() - 210, y - 2, 186, 32}, "Host New Match", in, true,
-                 theme::kAccentGreen)) {
+
+    bool dec_map = false, inc_map = false;
+    draw_home_stepper(host_card.y + 70, "World Size:",
+                      std::string(tr(map_size_name(st.endless_params.map_size))), dec_map, inc_map);
+    if (dec_map) {
+        st.endless_params.map_size = static_cast<sim::GenMapSize>(
+            (static_cast<int>(st.endless_params.map_size) + 3) % 4);
+    } else if (inc_map) {
+        st.endless_params.map_size = static_cast<sim::GenMapSize>(
+            (static_cast<int>(st.endless_params.map_size) + 1) % 4);
+    }
+
+    if (c.button(Rect{host_card.x + 12, host_card.bottom() - 42, host_card.w - 24, 32},
+                 "Host New Match", in, true, theme::kAccentGreen)) {
         net::LobbyConfig cfg;
         cfg.host_name = st.mp_player_name.empty() ? "Host" : st.mp_player_name;
         cfg.max_players = std::clamp<std::uint8_t>(
             st.mp_host_max_players, 2u, static_cast<std::uint8_t>(net::kMaxLobbySeats));
         cfg.map_seed = st.endless_params.seed;
-        cfg.enhanced_rules = true;
+        cfg.map_size = static_cast<std::uint8_t>(st.endless_params.map_size);
+        cfg.island_size = static_cast<std::uint8_t>(st.endless_params.island_size);
+        cfg.island_qty = static_cast<std::uint8_t>(st.endless_params.island_density);
+        cfg.resources = static_cast<std::uint8_t>(st.endless_params.resources);
+        cfg.start_mode = st.endless_params.start_mode == sim::GenStartMode::Together
+                             ? net::StartMode::Together
+                             : net::StartMode::Spread;
+        cfg.pirates =
+            static_cast<net::PirateLevel>(static_cast<std::uint8_t>(st.endless_params.pirates) % 3);
+        cfg.starting_gold = st.endless_params.starting_gold;
+        cfg.enhanced_rules = st.endless_params.enhanced_rules;
         cfg.allow_jip = true;
+        cfg.any_side_road_access = st.endless_params.any_side_road_access;
         out.actions.push_back(ActHostMp{parse_port_or(st.mp_port_str, 15030), cfg.host_name, cfg});
     }
 
-    y += 44;
-    c.draw_divider(x, y, w);
-    y += 12;
+    // Right Card: Join by Direct IP
+    c.fill_rect(join_card, theme::kParchmentDeep);
+    c.stroke_rect(join_card, theme::kTimberLight, 1);
+    c.fill_rect(Rect{join_card.x + 1, join_card.y + 1, join_card.w - 2, 26}, theme::kTimberMid);
+    c.draw_text(join_card.x + 12, join_card.y + 6, tr("JOIN BY DIRECT IP"), theme::kGoldBright);
 
-    c.draw_text(x, y + 6, "Direct IP:", theme::kInk);
-    c.text_field(Rect{x + 96, y, 250, 28}, st.mp_join_ip, "IP or hostname (e.g. 127.0.0.1)",
-                 st.mp_ip_focused, in, 96);
-    if (c.button(Rect{x + 360, y - 2, 160, 32}, "Join Direct IP", in, true, theme::kAccentBlue)) {
+    c.draw_text(join_card.x + 12, join_card.y + 38, tr("Host IP / Address:"), theme::kInk);
+    const bool ip_was_foc = st.mp_ip_focused;
+    c.text_field(Rect{join_card.x + 12, join_card.y + 58, join_card.w - 24, 28}, st.mp_join_ip,
+                 "e.g. 192.168.1.10 or 127.0.0.1", st.mp_ip_focused, in, 96);
+    c.draw_text(join_card.x + 12, join_card.y + 92,
+                is_german() ? "Nutzt den UDP-Port oben (Standard: 15030)"
+                            : "Uses the UDP Port above (default: 15030)",
+                theme::kInkMuted);
+    const bool join_click =
+        c.button(Rect{join_card.x + 12, join_card.bottom() - 42, join_card.w - 24, 32},
+                 "Join Direct IP", in, true, theme::kAccentBlue);
+    if (join_click || (ip_was_foc && in.key_enter && !st.mp_join_ip.empty())) {
+        st.mp_ip_focused = false;
         out.actions.push_back(ActJoinMp{st.mp_join_ip, parse_port_or(st.mp_port_str, 15030),
                                         st.mp_player_name.empty() ? "Player" : st.mp_player_name});
     }
-    if (c.button(Rect{p.right() - 168, y - 2, 144, 32}, "Refresh LAN", in)) {
+
+    // 3. Local Network (LAN) Discovery Card
+    y = host_card.bottom() + 14;
+    const int footer_top = p.bottom() - 56;
+    const Rect lan_box{x, y, w, std::max(120, footer_top - y - 10)};
+    c.fill_rect(lan_box, theme::kParchmentDeep);
+    c.stroke_rect(lan_box, theme::kTimberLight, 1);
+    c.fill_rect(Rect{lan_box.x + 1, lan_box.y + 1, lan_box.w - 2, 30}, theme::kTimberMid);
+    c.draw_text(lan_box.x + 12, lan_box.y + 8, tr("LOCAL NETWORK (LAN) GAMES"), theme::kGoldBright);
+    if (c.button(Rect{lan_box.right() - 186, lan_box.y + 4, 178, 24}, "Refresh LAN", in)) {
         out.actions.push_back(ActRefreshLan{});
     }
 
-    y += 44;
-    c.draw_text(x, y, "Local Network (LAN) Games Discovered Automatically:", theme::kInk);
-    y += 22;
-
-    const Rect lan_box{x, y, w, 260};
-    c.fill_rect(lan_box, theme::kParchmentDeep);
-    c.stroke_rect(lan_box, theme::kTimberLight, 1);
+    // Structured LAN Column Headers (spaced for full IPv4:port + German Join button)
+    const int hdr_y = lan_box.y + 36;
+    const int col_host = lan_box.x + 16;
+    const int col_map = lan_box.x + 168;
+    const int col_seats = lan_box.x + 368;
+    const int col_state = lan_box.x + 434;
+    const int col_addr = lan_box.x + 536;
+    c.draw_text(col_host, hdr_y, "HOST", theme::kInkMuted);
+    c.draw_text(col_map, hdr_y, is_german() ? "KARTE" : "MAP", theme::kInkMuted);
+    c.draw_text(col_seats, hdr_y, is_german() ? "SPIELER" : "SEATS", theme::kInkMuted);
+    c.draw_text(col_state, hdr_y, is_german() ? "STATUS" : "STATE", theme::kInkMuted);
+    c.draw_text(col_addr, hdr_y, is_german() ? "ADRESSE" : "ADDRESS", theme::kInkMuted);
+    c.draw_divider(lan_box.x + 8, hdr_y + 17, lan_box.w - 16);
 
     if (mp.lan_games.empty()) {
-        c.draw_text_centered(lan_box,
-                             "Listening on UDP 15031 for LAN hosts... (or Host / Join Direct IP)",
-                             theme::kInkMuted);
+        const Rect empty_r{lan_box.x + 8, hdr_y + 24, lan_box.w - 16,
+                           std::max(32, lan_box.bottom() - hdr_y - 32)};
+        c.draw_text_centered(
+            empty_r,
+            is_german()
+                ? "Suche auf UDP 15031 nach LAN-Hosts... (oder oben Hosten / Direkt-IP)"
+                : "Listening on UDP 15031 for LAN hosts... (or Host / Join Direct IP above)",
+            theme::kInkMuted);
     } else {
-        int ry = lan_box.y + 8;
+        int ry = hdr_y + 24;
+        const Color kLiveAmber{166, 92, 12, 255};
         for (const auto& g : mp.lan_games) {
-            if (ry + 34 > lan_box.bottom()) {
+            if (ry + 34 > lan_box.bottom() - 4) {
                 break;
             }
             const Rect row{lan_box.x + 8, ry, lan_box.w - 16, 32};
             c.fill_rect(row, theme::kParchment);
             c.stroke_rect(row, theme::kTimberLight, 1);
-            char buf[160];
-            std::snprintf(buf, sizeof(buf), "%s  |  %s  |  %u/%u  |  %s  [%s]",
-                          g.host_name.c_str(), g.map_name.c_str(), g.current_players, g.max_players,
-                          g.in_progress ? "IN PROGRESS (JIP)" : "LOBBY",
-                          g.host_endpoint.to_string().c_str());
-            c.draw_text(row.x + 10, row.y + 9, buf, theme::kInk);
-            if (c.button(Rect{row.right() - 90, row.y + 3, 82, 26}, "Join", in, true,
+            c.draw_text(col_host, row.y + 9, g.host_name.substr(0, 17), theme::kInk);
+            c.draw_text(col_map, row.y + 9, g.map_name.substr(0, 23), theme::kInk);
+            char pbuf[24];
+            std::snprintf(pbuf, sizeof(pbuf), "%u / %u", g.current_players, g.max_players);
+            c.draw_text(col_seats, row.y + 9, pbuf, theme::kInk);
+            c.draw_text(col_state, row.y + 9,
+                        g.in_progress ? (is_german() ? "L\xC3\x84UFT (JIP)" : "LIVE (JIP)")
+                                      : "LOBBY",
+                        g.in_progress ? kLiveAmber : theme::kAccentGreen);
+            c.draw_text(col_addr, row.y + 9, g.host_endpoint.to_string(), theme::kInkMuted);
+            if (c.button(Rect{row.right() - 104, row.y + 3, 96, 26}, "Join", in, true,
                          theme::kAccentBlue)) {
                 out.actions.push_back(ActJoinMp{
                     g.host_endpoint.ip_string(), g.host_endpoint.port,
                     st.mp_player_name.empty() ? "Player" : st.mp_player_name});
             }
-            ry += 38;
+            ry += 36;
         }
     }
 
-    if (!mp.last_error.empty()) {
-        c.draw_text(x, lan_box.bottom() + 10, "Status: " + mp.last_error, theme::kAccentRed);
-    } else if (mp.phase == net::SessionPhase::Connecting) {
-        c.draw_text(x, lan_box.bottom() + 10, "Connecting to host...", theme::kAccentBlue);
-    } else if (mp.phase == net::SessionPhase::CatchingUp) {
-        c.draw_text(x, lan_box.bottom() + 10,
-                    "Joining match in progress (downloading authoritative snapshot)...",
-                    theme::kAccentBlue);
-    }
-
-    if (c.button(Rect{x, p.bottom() - 50, 140, 36}, "< Back", in)) {
+    // 4. Footer: Back + Live Status
+    const int fy = p.bottom() - 48;
+    if (c.button(Rect{x, fy, 140, 34}, "< Back", in)) {
         out.actions.push_back(ActLeaveMp{});
         st.screen = AppScreen::MainMenu;
+    }
+    if (!mp.last_error.empty()) {
+        c.draw_text(x + 158, fy + 10, "Status: " + mp.last_error, theme::kAccentRed);
+    } else if (mp.phase == net::SessionPhase::Connecting) {
+        c.draw_text(x + 158, fy + 10,
+                    is_german() ? "Verbinde zum Host..." : "Connecting to host...",
+                    theme::kAccentBlue);
+    } else if (mp.phase == net::SessionPhase::CatchingUp) {
+        c.draw_text(x + 158, fy + 10,
+                    is_german()
+                        ? "Trete laufender Partie bei (lade Spielstand-Snapshot)..."
+                        : "Joining match in progress (downloading authoritative snapshot)...",
+                    theme::kAccentBlue);
     }
 }
 
@@ -823,40 +951,109 @@ void render_mp_lobby(UiCanvas& c, UiState& st, const GameHudView& game, const Mp
     draw_maritime_backdrop(c, now_ms, game.edition_label);
     const int cx = c.width() / 2;
     const int cy = c.height() / 2;
-    const bool show_preview = (c.width() >= 1220);
-    const int prev_w = show_preview ? 340 : 0;
-    const int main_w = 900;
+    const bool show_preview = (c.width() >= 1290);
+    const int prev_w = show_preview ? 320 : 0;
+    const int main_w = std::min(c.width() - (show_preview ? (prev_w + 38) : 24), 940);
+    const int main_h = std::min(c.height() - 24, 680);
     const int total_w = main_w + (show_preview ? (14 + prev_w) : 0);
-    const Rect p{cx - total_w / 2, std::max(12, cy - 335), main_w, 670};
+    const Rect p{cx - total_w / 2, std::max(10, cy - main_h / 2), main_w, main_h};
+    const std::string ep_suffix =
+        mp.local_endpoint_text.empty() ? std::string{} : ("  -  " + mp.local_endpoint_text);
     c.draw_parchment_panel(
-        p, mp.is_host ? ("MULTIPLAYER LOBBY (HOST)  -  " + mp.local_endpoint_text)
-                      : "MULTIPLAYER LOBBY (CONNECTED)");
+        p, mp.is_host
+               ? ((is_german() ? "MEHRSPIELER-LOBBY (HOST)" : "MULTIPLAYER LOBBY (HOST)") +
+                  ep_suffix)
+               : ((is_german() ? "MEHRSPIELER-LOBBY (VERBUNDEN)"
+                               : "MULTIPLAYER LOBBY (CONNECTED)") +
+                  ep_suffix));
 
-    // Build preview EndlessGenParams from live LobbyConfig
+    net::LobbyConfig cfg = mp.config;
+    const bool de = is_german();
+
+    // Live World Preview Panel (right of lobby when viewport allows)
     if (show_preview) {
         sim::EndlessGenParams preview_ep;
-        preview_ep.seed = mp.config.map_seed;
+        preview_ep.seed = cfg.map_seed;
         preview_ep.player_count =
-            std::clamp<std::uint32_t>(mp.config.max_players, 2u, sim::kMaxEndlessPlayers);
-        preview_ep.map_size = static_cast<sim::GenMapSize>(mp.config.map_size % 4u);
-        preview_ep.island_size = static_cast<sim::GenIslandSize>(mp.config.island_size % 4u);
-        preview_ep.island_density = static_cast<sim::GenIslandDensity>(mp.config.island_qty % 3u);
-        preview_ep.resources = static_cast<sim::GenResources>(mp.config.resources % 3u);
-        preview_ep.start_mode = mp.config.start_mode == net::StartMode::Together
+            std::clamp<std::uint32_t>(cfg.max_players, 2u, sim::kMaxEndlessPlayers);
+        preview_ep.map_size = static_cast<sim::GenMapSize>(cfg.map_size % 4u);
+        preview_ep.island_size = static_cast<sim::GenIslandSize>(cfg.island_size % 4u);
+        preview_ep.island_density = static_cast<sim::GenIslandDensity>(cfg.island_qty % 3u);
+        preview_ep.resources = static_cast<sim::GenResources>(cfg.resources % 3u);
+        preview_ep.start_mode = cfg.start_mode == net::StartMode::Together
                                     ? sim::GenStartMode::Together
                                     : sim::GenStartMode::Spread;
         preview_ep.pirates =
-            static_cast<sim::GenPirates>(static_cast<std::uint8_t>(mp.config.pirates) % 3u);
+            static_cast<sim::GenPirates>(static_cast<std::uint8_t>(cfg.pirates) % 3u);
         draw_world_preview_panel(c, Rect{p.right() + 14, p.y, prev_w, p.h}, preview_ep);
     }
 
-    // Left: 2..12 Seat Roster (compact row pitch when >8 seats so all 12 fit above name editor)
-    const Rect left{p.x + 20, p.y + 46, 470, 398};
+    // 1. Top At-a-Glance Match Summary Strip (always visible to BOTH Host and Clients!)
+    const Rect sum_bar{p.x + 18, p.y + 42, p.w - 36, 28};
+    c.fill_rect(sum_bar, theme::kTimberDark);
+    c.stroke_rect(sum_bar, theme::kGoldBorder, 1);
+    const std::string summary_txt =
+        std::string(tr(map_size_name(static_cast<sim::GenMapSize>(cfg.map_size % 4u)))) +
+        (de ? " Welt  |  Insel: " : " World  |  Islands: ") +
+        std::string(tr(island_size_name(static_cast<sim::GenIslandSize>(cfg.island_size % 4u)))) +
+        (de ? "  |  Piraten: " : "  |  Pirates: ") +
+        std::string(tr(pirates_name(
+            static_cast<sim::GenPirates>(static_cast<std::uint8_t>(cfg.pirates) % 3u)))) +
+        "  |  " + format_gold(cfg.starting_gold) + "g  |  " +
+        (cfg.enhanced_rules ? (de ? "Erweitert" : "Enhanced") : "Original") +
+        (cfg.any_side_road_access
+             ? (de ? "  |  Stra\xC3\x9F""en: Alle Seiten" : "  |  Any-Side Roads")
+             : "") +
+        (cfg.sandbox_mode ? "  |  Sandbox" : "");
+    c.draw_text_centered(sum_bar, summary_txt, theme::kCreamText);
+
+    const int cols_y = sum_bar.bottom() + 10;
+    const int chat_h = 122;
+    const int footer_h = 48;
+    const int cols_h = std::max(260, p.bottom() - footer_h - chat_h - 14 - cols_y);
+    const int col_gap = 14;
+    const int left_w = (p.w - 36 - col_gap) / 2;
+    const int right_w = p.w - 36 - col_gap - left_w;
+
+    // 2. Left Column: Players & Seats Card
+    const Rect left{p.x + 18, cols_y, left_w, cols_h};
     c.fill_rect(left, theme::kParchmentDeep);
     c.stroke_rect(left, theme::kTimberLight, 1);
-    c.draw_text(left.x + 10, left.y + 6, "SEAT   COLOR   NAME               ROLE         READY",
-                theme::kInk);
-    c.draw_divider(left.x + 6, left.y + 24, left.w - 12);
+    c.fill_rect(Rect{left.x + 1, left.y + 1, left.w - 2, 26}, theme::kTimberMid);
+
+    std::size_t cnt_human = 0, cnt_ai = 0, cnt_open = 0, cnt_ready = 0;
+    for (const auto& s : mp.seats) {
+        if (s.kind == net::SeatKind::Human) {
+            ++cnt_human;
+            if (s.ready) ++cnt_ready;
+        } else if (s.kind == net::SeatKind::Ai) {
+            ++cnt_ai;
+        } else {
+            ++cnt_open;
+        }
+    }
+    char seat_hdr[96];
+    std::snprintf(seat_hdr, sizeof(seat_hdr),
+                  de ? "SPIELER & PL\xC3\x84TZE  (%zu Mensch, %zu KI, %zu Offen)"
+                     : "PLAYERS & SEATS  (%zu Human, %zu AI, %zu Open)",
+                  cnt_human, cnt_ai, cnt_open);
+    c.draw_text(left.x + 10, left.y + 6, seat_hdr, theme::kGoldBright);
+
+    const int row_x0 = left.x + 8;
+    const int row_w0 = left.w - 16;
+    const int col_num_x = row_x0 + 6;
+    const int col_sw_x = row_x0 + 32;
+    const int col_name_x = row_x0 + 78;
+    const int role_w = 122;
+    const int status_w = 66;
+    const int col_st_x = row_x0 + row_w0 - status_w - 6;
+    const int col_role_x = col_st_x - role_w - 6;
+    c.draw_text(col_num_x, left.y + 32, "#", theme::kInkMuted);
+    c.draw_text(col_sw_x - 6, left.y + 32, de ? "FARBE" : "COL", theme::kInkMuted);
+    c.draw_text(col_name_x, left.y + 32, "NAME", theme::kInkMuted);
+    c.draw_text(col_role_x + 4, left.y + 32, de ? "ROLLE" : "ROLE", theme::kInkMuted);
+    c.draw_text(col_st_x + 6, left.y + 32, "STATUS", theme::kInkMuted);
+    c.draw_divider(left.x + 8, left.y + 48, left.w - 16);
 
     Rect local_swatch_rect{};
     std::uint8_t local_cur_colour = 0;
@@ -864,22 +1061,28 @@ void render_mp_lobby(UiCanvas& c, UiState& st, const GameHudView& game, const Mp
     hover_only.mouse_x = in.mouse_x;
     hover_only.mouse_y = in.mouse_y;
     const UiInput base_in = st.mp_colour_picker_open ? hover_only : in;
-    const bool compact_rows = mp.seats.size() > 8u;
-    const int row_h = compact_rows ? 22 : 30;
-    const int row_stride = compact_rows ? 25 : 34;
-    const int text_yoff = compact_rows ? 4 : 8;
-    int ry = left.y + 28;
-    for (std::size_t i = 0; i < mp.seats.size() && i < net::kMaxLobbySeats; ++i) {
+
+    const int name_bar_h = 46;
+    const int seats_avail_h = std::max(120, left.h - 54 - name_bar_h - 6);
+    const std::size_t n_seats = std::min<std::size_t>(mp.seats.size(), net::kMaxLobbySeats);
+    const int row_stride = n_seats > 0 ? std::clamp(seats_avail_h / static_cast<int>(n_seats), 22, 34) : 30;
+    const int row_h = std::max(20, row_stride - 3);
+    const int text_yoff = std::max(3, (row_h - 14) / 2);
+
+    int ry = left.y + 52;
+    const Color kWaitAmber{166, 92, 12, 255};
+    for (std::size_t i = 0; i < n_seats; ++i) {
         const auto& s = mp.seats[i];
-        const Rect row{left.x + 6, ry, left.w - 12, row_h};
+        const Rect row{row_x0, ry, row_w0, row_h};
         const bool is_me = (s.seat_index == mp.local_seat);
         c.fill_rect(row, is_me ? Color{245, 232, 198, 255} : theme::kParchment);
         c.stroke_rect(row, is_me ? theme::kGoldBorder : theme::kParchmentDeep, 1);
 
-        c.draw_text(row.x + 8, row.y + text_yoff, "#" + std::to_string(s.seat_index + 1), theme::kInk);
+        c.draw_text(col_num_x, row.y + text_yoff, "#" + std::to_string(s.seat_index + 1),
+                    is_me ? theme::kInk : theme::kInkMuted);
 
-        // Color swatch: left-click opens the non-colliding 12-colour picker popup!
-        const Rect sw{row.x + 54, row.y + (compact_rows ? 2 : 5), 22, compact_rows ? 18 : 20};
+        const int sw_h = std::min(20, row_h - 4);
+        const Rect sw{col_sw_x, row.y + (row_h - sw_h) / 2, 22, sw_h};
         c.fill_rect(sw, theme::kPlayerColors[s.colour % theme::kPlayerColors.size()]);
         c.stroke_rect(sw, is_me ? theme::kGoldBright : theme::kTimberDark, is_me ? 2 : 1);
         if (is_me) {
@@ -891,10 +1094,15 @@ void render_mp_lobby(UiCanvas& c, UiState& st, const GameHudView& game, const Mp
             }
         }
 
-        c.draw_text(row.x + 88, row.y + text_yoff, s.name.substr(0, 17), theme::kInk);
+        const std::string disp_name =
+            s.kind == net::SeatKind::Open
+                ? std::string(de ? "(Offener Platz)" : "(Open Slot)")
+                : s.name.substr(0, 15);
+        c.draw_text(col_name_x, row.y + text_yoff, disp_name,
+                    s.kind == net::SeatKind::Open ? theme::kInkMuted : theme::kInk);
 
-        // Role button (host can toggle non-host seats between Open / AI)
-        const Rect role_r{row.x + 244, row.y + (compact_rows ? 1 : 3), 118, compact_rows ? 20 : 24};
+        // Role button (Host toggles Open <-> AI Opponent cleanly on non-human seats)
+        const Rect role_r{col_role_x, row.y + 1, role_w, row_h - 2};
         if (mp.is_host && s.seat_index != mp.local_seat && s.kind != net::SeatKind::Human) {
             if (c.button(role_r, seat_kind_name(s.kind), base_in)) {
                 const net::SeatKind next =
@@ -902,22 +1110,33 @@ void render_mp_lobby(UiCanvas& c, UiState& st, const GameHudView& game, const Mp
                 out.actions.push_back(ActLobbySeatKind{s.seat_index, next});
             }
         } else {
-            c.draw_text(role_r.x + 6, row.y + text_yoff,
-                        s.kind == net::SeatKind::Human ? (s.seat_index == 0 ? "Host" : "Human")
-                                                       : seat_kind_name(s.kind),
-                        theme::kInk);
+            std::string role_lbl =
+                s.kind == net::SeatKind::Human
+                    ? (s.seat_index == 0 ? "Host" : std::string(tr("Human")))
+                    : std::string(tr(seat_kind_name(s.kind)));
+            if (s.kind == net::SeatKind::Human && s.ping_ms > 0u) {
+                role_lbl += " " + std::to_string(s.ping_ms) + "ms";
+            }
+            c.draw_text(role_r.x + 4, row.y + text_yoff, role_lbl, theme::kInk);
         }
 
-        const char* status = s.kind == net::SeatKind::Human ? (s.ready ? "READY" : "WAITING")
+        // Status pill
+        const Rect st_r{col_st_x, row.y + 2, status_w, row_h - 4};
+        const char* status = s.kind == net::SeatKind::Human
+                                 ? (s.ready ? (de ? "BEREIT" : "READY") : (de ? "WARTET" : "WAIT"))
                              : (s.kind == net::SeatKind::Ai ? "BOT" : "-");
         const Color scol = s.kind == net::SeatKind::Human
-                               ? (s.ready ? theme::kAccentGreen : theme::kAccentAmber)
+                               ? (s.ready ? theme::kAccentGreen : kWaitAmber)
                                : theme::kInkMuted;
-        c.draw_text(row.x + 372, row.y + text_yoff, status, scol);
+        if (s.kind == net::SeatKind::Human) {
+            c.fill_rect(st_r, Color{scol.r, scol.g, scol.b, 32});
+            c.stroke_rect(st_r, scol, 1);
+        }
+        c.draw_text_centered(st_r, status, scol);
         ry += row_stride;
     }
 
-    // Live Name Editor inside Lobby footer of left panel
+    // Local Player Profile Footer inside Left Card (Name + Apply + Pick Colour button)
     if (!st.mp_lobby_name_focused) {
         if (mp.local_seat < mp.seats.size() && !mp.seats[mp.local_seat].name.empty()) {
             st.mp_lobby_name_draft = mp.seats[mp.local_seat].name;
@@ -925,199 +1144,370 @@ void render_mp_lobby(UiCanvas& c, UiState& st, const GameHudView& game, const Mp
             st.mp_lobby_name_draft = st.mp_player_name;
         }
     }
-    const int nry = left.bottom() - 36;
-    c.draw_text(left.x + 10, nry - 18, "Your Governor Name (click swatch to pick colour):",
-                theme::kInk);
+    const int nby = left.bottom() - name_bar_h;
+    c.draw_divider(left.x + 8, nby, left.w - 16);
+    const int nry = nby + 10;
+    const int btn_col_w = 120;
+    const int btn_app_w = 112;
+    const int fld_w = std::max(96, left.w - 20 - btn_col_w - btn_app_w - 12);
     const bool lnf_was = st.mp_lobby_name_focused;
-    c.text_field(Rect{left.x + 10, nry, left.w - 102, 28}, st.mp_lobby_name_draft, "Governor",
+    c.text_field(Rect{left.x + 10, nry, fld_w, 28}, st.mp_lobby_name_draft, "Governor",
                  st.mp_lobby_name_focused, base_in, 24);
-    const bool apply_name =
-        c.button(Rect{left.right() - 86, nry, 76, 28}, "Apply", base_in, true, theme::kAccentBlue);
+    const bool apply_name = c.button(Rect{left.x + 10 + fld_w + 6, nry, btn_app_w, 28}, "Apply",
+                                     base_in, true, theme::kAccentBlue);
     if ((apply_name || (lnf_was && in.key_enter)) && !st.mp_lobby_name_draft.empty()) {
         st.mp_lobby_name_focused = false;
         st.mp_player_name = st.mp_lobby_name_draft;
         out.actions.push_back(ActLobbyName{st.mp_lobby_name_draft});
         out.actions.push_back(ActSetPlayerName{st.mp_lobby_name_draft});
     }
+    const Rect pick_col_btn{left.right() - 10 - btn_col_w, nry, btn_col_w, 28};
+    if (c.button(pick_col_btn, "Pick Colour", base_in)) {
+        st.mp_colour_picker_open = !st.mp_colour_picker_open;
+    }
 
-    // Right: Full Endless Match Settings (host editable, client read-only)
-    const Rect right{left.right() + 14, p.y + 46, p.right() - left.right() - 34, 398};
+    // 3. Right Column: Categorized Match & World Settings Card (Intuitive Steppers & Toggles!)
+    const Rect right{left.right() + col_gap, cols_y, right_w, cols_h};
     c.fill_rect(right, theme::kParchmentDeep);
     c.stroke_rect(right, theme::kTimberLight, 1);
-    c.draw_text(right.x + 12, right.y + 6, "MATCH & WORLD SETTINGS", theme::kInk);
-    c.draw_divider(right.x + 8, right.y + 24, right.w - 16);
+    c.fill_rect(Rect{right.x + 1, right.y + 1, right.w - 2, 26}, theme::kTimberMid);
+    c.draw_text(right.x + 12, right.y + 6, tr("MATCH & WORLD SETTINGS"), theme::kGoldBright);
+    const std::string_view perm_badge = mp.is_host ? tr("HOST CONTROLS") : tr("VIEW ONLY");
+    const Color perm_col = mp.is_host ? Color{162, 238, 174, 255} : theme::kCreamText;
+    c.draw_text(right.right() - 12 - UiCanvas::measure_text(perm_badge), right.y + 6, perm_badge,
+                perm_col);
 
-    net::LobbyConfig cfg = mp.config;
+    // Two clean tabs: World & Map (0) | Rules & Gameplay (1)
+    const int tab_y = right.y + 32;
+    const int tab_w = (right.w - 20) / 2;
+    if (c.tab_button(Rect{right.x + 8, tab_y, tab_w - 2, 28}, "World & Map",
+                     st.mp_lobby_settings_tab == 0u, base_in)) {
+        st.mp_lobby_settings_tab = 0u;
+    }
+    if (c.tab_button(Rect{right.x + 10 + tab_w, tab_y, right.w - 18 - tab_w, 28},
+                     "Rules & Gameplay", st.mp_lobby_settings_tab == 1u, base_in)) {
+        st.mp_lobby_settings_tab = 1u;
+    }
+
     bool cfg_changed = false;
-    int sy = right.y + 32;
-    const int sx = right.x + 10;
-    const int sw = right.w - 20;
-    constexpr int srh = 23;
-    constexpr int sstep = 28;
+    const int sx = right.x + 12;
+    const int sw = right.w - 24;
+    const int body_y0 = tab_y + 36;
+    const int body_avail = std::max(210, right.bottom() - body_y0 - 8);
+    const int row_pitch = std::clamp(body_avail / 7, 30, 42);
+    const int ctl_h = std::min(30, row_pitch - 6);
+    const int ctl_w = std::min(206, sw / 2 + 12);
 
-    if (mp.is_host) {
-        if (c.cycle_button(Rect{sx, sy, sw, srh}, "Max Seats:", std::to_string(cfg.max_players),
-                           base_in)) {
-            cfg.max_players =
-                static_cast<std::uint8_t>((cfg.max_players % net::kMaxLobbySeats) + 1u);
-            if (cfg.max_players < 2) {
-                cfg.max_players = 2;
+    auto draw_setting_stepper = [&](int row_i, const char* label, const std::string& val,
+                                    bool enabled, bool& dec, bool& inc) {
+        dec = false;
+        inc = false;
+        const int y0 = body_y0 + row_i * row_pitch;
+        const Rect bg{sx, y0, sw, ctl_h + 2};
+        c.fill_rect(bg, (row_i & 1) ? theme::kParchment : Color{234, 222, 194, 255});
+        c.stroke_rect(bg, theme::kParchmentDeep, 1);
+        c.draw_text(bg.x + 10, bg.y + (bg.h - 14) / 2, tr(label),
+                    enabled ? theme::kInk : theme::kInkMuted);
+        const int cx0 = bg.right() - 6 - ctl_w;
+        if (mp.is_host && enabled) {
+            dec = c.button(Rect{cx0, bg.y + 2, 28, bg.h - 4}, "<", base_in);
+            const Rect vbox{cx0 + 30, bg.y + 2, ctl_w - 60, bg.h - 4};
+            c.fill_rect(vbox, theme::kParchmentDeep);
+            c.stroke_rect(vbox, theme::kTimberLight, 1);
+            c.draw_text_centered(vbox, val, theme::kInk);
+            inc = c.button(Rect{vbox.right() + 2, bg.y + 2, 28, bg.h - 4}, ">", base_in);
+        } else {
+            const Rect vbox{cx0, bg.y + 2, ctl_w, bg.h - 4};
+            c.fill_rect(vbox, theme::kParchmentDeep);
+            c.stroke_rect(vbox, theme::kTimberLight, 1);
+            c.draw_text_centered(vbox, val, enabled ? theme::kInk : theme::kInkMuted);
+        }
+    };
+
+    auto draw_setting_toggle = [&](int row_i, const char* label, bool& val, bool enabled) -> bool {
+        const int y0 = body_y0 + row_i * row_pitch;
+        const Rect bg{sx, y0, sw, ctl_h + 2};
+        c.fill_rect(bg, (row_i & 1) ? theme::kParchment : Color{234, 222, 194, 255});
+        c.stroke_rect(bg, theme::kParchmentDeep, 1);
+        c.draw_text(bg.x + 10, bg.y + (bg.h - 14) / 2, tr(label),
+                    enabled ? theme::kInk : theme::kInkMuted);
+        const int pill_w = 104;
+        const Rect pill{bg.right() - 6 - pill_w, bg.y + 2, pill_w, bg.h - 4};
+        const char* state_lbl = val ? (de ? "AN" : "ON") : (de ? "AUS" : "OFF");
+        const Color col = !enabled ? theme::kButtonNorm
+                                   : (val ? theme::kAccentGreen : theme::kTimberMid);
+        if (mp.is_host && enabled) {
+            if (c.button(pill, state_lbl, base_in, true, col)) {
+                val = !val;
+                return true;
             }
+        } else {
+            c.fill_rect(pill, Color{col.r, col.g, col.b, 60});
+            c.stroke_rect(pill, col, 1);
+            c.draw_text_centered(pill, state_lbl, enabled ? theme::kInk : theme::kInkMuted);
+        }
+        return false;
+    };
+
+    if (st.mp_lobby_settings_tab == 0u) {
+        // Tab 0: World & Map (7 clear bidirectional steppers + Randomize Seed)
+        bool dec = false, inc = false;
+        draw_setting_stepper(0, "Max Seats", std::to_string(cfg.max_players), true, dec, inc);
+        if (dec) {
+            cfg.max_players = cfg.max_players > 2u
+                                  ? static_cast<std::uint8_t>(cfg.max_players - 1u)
+                                  : static_cast<std::uint8_t>(net::kMaxLobbySeats);
+            cfg_changed = true;
+        } else if (inc) {
+            cfg.max_players = cfg.max_players < net::kMaxLobbySeats
+                                  ? static_cast<std::uint8_t>(cfg.max_players + 1u)
+                                  : 2u;
             cfg_changed = true;
         }
-        sy += sstep;
-        if (c.cycle_button(Rect{sx, sy, sw, srh}, "World Size:",
-                           map_size_name(static_cast<sim::GenMapSize>(cfg.map_size % 4)),
-                           base_in)) {
-            cfg.map_size = static_cast<std::uint8_t>((cfg.map_size + 1) % 4);
+
+        draw_setting_stepper(
+            1, "World Size",
+            std::string(tr(map_size_name(static_cast<sim::GenMapSize>(cfg.map_size % 4)))), true,
+            dec, inc);
+        if (dec || inc) {
+            cfg.map_size = static_cast<std::uint8_t>((cfg.map_size + (inc ? 1 : 3)) % 4);
             cfg_changed = true;
         }
-        sy += sstep;
-        if (c.cycle_button(Rect{sx, sy, sw, srh}, "Island Size:",
-                           island_size_name(static_cast<sim::GenIslandSize>(cfg.island_size % 4)),
-                           base_in)) {
-            cfg.island_size = static_cast<std::uint8_t>((cfg.island_size + 1) % 4);
+
+        draw_setting_stepper(
+            2, "Island Size",
+            std::string(tr(island_size_name(static_cast<sim::GenIslandSize>(cfg.island_size % 4)))),
+            true, dec, inc);
+        if (dec || inc) {
+            cfg.island_size = static_cast<std::uint8_t>((cfg.island_size + (inc ? 1 : 3)) % 4);
             cfg_changed = true;
         }
-        sy += sstep;
-        if (c.cycle_button(Rect{sx, sy, sw, srh}, "Island Density:",
-                           island_density_name(static_cast<sim::GenIslandDensity>(cfg.island_qty % 3)),
-                           base_in)) {
-            cfg.island_qty = static_cast<std::uint8_t>((cfg.island_qty + 1) % 3);
+
+        draw_setting_stepper(
+            3, "Island Density",
+            std::string(
+                tr(island_density_name(static_cast<sim::GenIslandDensity>(cfg.island_qty % 3)))),
+            true, dec, inc);
+        if (dec || inc) {
+            cfg.island_qty = static_cast<std::uint8_t>((cfg.island_qty + (inc ? 1 : 2)) % 3);
             cfg_changed = true;
         }
-        sy += sstep;
-        if (c.cycle_button(Rect{sx, sy, sw, srh}, "Resources:",
-                           resources_name(static_cast<sim::GenResources>(cfg.resources % 3)),
-                           base_in)) {
-            cfg.resources = static_cast<std::uint8_t>((cfg.resources + 1) % 3);
+
+        draw_setting_stepper(
+            4, "Resources",
+            std::string(tr(resources_name(static_cast<sim::GenResources>(cfg.resources % 3)))),
+            true, dec, inc);
+        if (dec || inc) {
+            cfg.resources = static_cast<std::uint8_t>((cfg.resources + (inc ? 1 : 2)) % 3);
             cfg_changed = true;
         }
-        sy += sstep;
-        if (c.cycle_button(Rect{sx, sy, sw, srh}, "Start Mode:",
-                           start_mode_name(cfg.start_mode == net::StartMode::Together
+
+        draw_setting_stepper(
+            5, "Fleet Start",
+            std::string(tr(start_mode_name(cfg.start_mode == net::StartMode::Together
                                                ? sim::GenStartMode::Together
-                                               : sim::GenStartMode::Spread),
-                           base_in)) {
+                                               : sim::GenStartMode::Spread))),
+            true, dec, inc);
+        if (dec || inc) {
             cfg.start_mode = cfg.start_mode == net::StartMode::Spread ? net::StartMode::Together
                                                                       : net::StartMode::Spread;
             cfg_changed = true;
         }
-        sy += sstep;
-        if (c.cycle_button(Rect{sx, sy, sw, srh}, "Pirates:",
-                           pirates_name(static_cast<sim::GenPirates>(
-                               static_cast<std::uint8_t>(cfg.pirates) % 3)),
-                           base_in)) {
-            cfg.pirates =
-                static_cast<net::PirateLevel>((static_cast<std::uint8_t>(cfg.pirates) + 1) % 3);
+
+        // Row 6: World Seed display + Randomize button
+        const int y6 = body_y0 + 6 * row_pitch;
+        const Rect bg6{sx, y6, sw, ctl_h + 2};
+        c.fill_rect(bg6, Color{234, 222, 194, 255});
+        c.stroke_rect(bg6, theme::kParchmentDeep, 1);
+        c.draw_text(bg6.x + 10, bg6.y + (bg6.h - 14) / 2, tr("World Seed"), theme::kInk);
+        const int cx0 = bg6.right() - 6 - ctl_w;
+        if (mp.is_host) {
+            const Rect sbox{cx0, bg6.y + 2, ctl_w - 76, bg6.h - 4};
+            c.fill_rect(sbox, theme::kParchmentDeep);
+            c.stroke_rect(sbox, theme::kTimberLight, 1);
+            c.draw_text_centered(sbox, std::to_string(cfg.map_seed), theme::kInk);
+            if (c.button(Rect{sbox.right() + 4, bg6.y + 2, 72, bg6.h - 4}, "Random", base_in,
+                         true, theme::kAccentBlue)) {
+                cfg.map_seed = static_cast<std::uint32_t>((cfg.map_seed * 1664525u + 1013904223u) ^
+                                                          static_cast<std::uint32_t>(now_ms));
+                cfg_changed = true;
+            }
+        } else {
+            const Rect sbox{cx0, bg6.y + 2, ctl_w, bg6.h - 4};
+            c.fill_rect(sbox, theme::kParchmentDeep);
+            c.stroke_rect(sbox, theme::kTimberLight, 1);
+            c.draw_text_centered(sbox, std::to_string(cfg.map_seed), theme::kInk);
+        }
+    } else {
+        // Tab 1: Rules & Gameplay (Pirates, Treasury, Ruleset, AI, AI Bonus, Any-Side Roads, JIP/Sandbox)
+        bool dec = false, inc = false;
+        draw_setting_stepper(
+            0, "Pirates",
+            std::string(tr(pirates_name(
+                static_cast<sim::GenPirates>(static_cast<std::uint8_t>(cfg.pirates) % 3)))),
+            true, dec, inc);
+        if (dec || inc) {
+            cfg.pirates = static_cast<net::PirateLevel>(
+                (static_cast<std::uint8_t>(cfg.pirates) + (inc ? 1 : 2)) % 3);
             cfg_changed = true;
         }
-        sy += sstep;
-        if (c.cycle_button(Rect{sx, sy, sw, srh}, "Treasury:",
-                           format_gold(cfg.starting_gold) + "g", base_in)) {
-            cfg.starting_gold =
-                cfg.starting_gold < 40000 ? 40000 : (cfg.starting_gold < 80000 ? 80000 : 20000);
+
+        draw_setting_stepper(1, "Starting Treasury", format_gold(cfg.starting_gold) + "g", true,
+                             dec, inc);
+        if (dec || inc) {
+            static constexpr std::array<std::int64_t, 4> kGolds{20000, 40000, 60000, 80000};
+            std::size_t gi = 1;
+            for (std::size_t k = 0; k < kGolds.size(); ++k) {
+                if (cfg.starting_gold <= kGolds[k]) {
+                    gi = k;
+                    break;
+                }
+            }
+            gi = (gi + (inc ? 1u : (kGolds.size() - 1u))) % kGolds.size();
+            cfg.starting_gold = kGolds[gi];
             cfg_changed = true;
         }
-        sy += sstep;
-        if (c.cycle_button(Rect{sx, sy, sw, srh}, "Seed:", std::to_string(cfg.map_seed),
-                           base_in)) {
-            cfg.map_seed = static_cast<std::uint32_t>((cfg.map_seed * 1664525u + 1013904223u) ^
-                                                      static_cast<std::uint32_t>(now_ms));
+
+        draw_setting_stepper(2, "Ruleset",
+                             cfg.enhanced_rules ? (de ? "Erweitert" : "Enhanced") : "Original",
+                             true, dec, inc);
+        if (dec || inc) {
+            cfg.enhanced_rules = !cfg.enhanced_rules;
             cfg_changed = true;
         }
-        sy += sstep;
-        if (c.checkbox(Rect{sx, sy, sw / 2, srh}, "Enhanced Rules", cfg.enhanced_rules, base_in)) {
-            cfg_changed = true;
-        }
-        if (c.checkbox(Rect{sx + sw / 2, sy, sw / 2, srh}, "Join-In-Progress", cfg.allow_jip,
-                       base_in)) {
-            cfg_changed = true;
-        }
-        sy += sstep;
-        if (c.cycle_button(Rect{sx, sy, sw / 2 - 4, srh}, "AI:",
-                           cfg.ai_mode != 0u ? "Improved" : "Classic", base_in)) {
+
+        draw_setting_stepper(3, "AI Behaviour",
+                             cfg.ai_mode != 0u ? (de ? "Verbessert" : "Improved")
+                                               : (de ? "Klassisch" : "Classic"),
+                             true, dec, inc);
+        if (dec || inc) {
             cfg.ai_mode = cfg.ai_mode != 0u ? 0u : 1u;
             cfg_changed = true;
         }
-        if (cfg.ai_mode != 0u &&
-            c.checkbox(Rect{sx + sw / 2 + 4, sy, sw / 2 - 4, srh}, "AI Bonus", cfg.ai_subsidy,
-                       base_in)) {
+
+        if (draw_setting_toggle(4, "AI Gold Bonus", cfg.ai_subsidy, cfg.ai_mode != 0u)) {
             cfg_changed = true;
         }
-        sy += sstep;
-        if (c.checkbox(Rect{sx, sy, sw, srh}, "Sandbox Mode (10M Gold + 5,000t Goods)",
-                       cfg.sandbox_mode, base_in)) {
+        if (draw_setting_toggle(5, "Any-Side Roads", cfg.any_side_road_access, true)) {
             cfg_changed = true;
         }
-        if (cfg_changed) {
-            out.actions.push_back(ActLobbyConfig{cfg});
+
+        // Row 6: Compact side-by-side JIP & Sandbox toggle pills
+        const int y6 = body_y0 + 6 * row_pitch;
+        const int left_hw = (sw - 8) / 2 + 8;
+        const int right_hw = sw - 8 - left_hw;
+        auto draw_half_toggle = [&](int hx, int hw, const char* lbl, bool& val) -> bool {
+            const Rect bg{hx, y6, hw, ctl_h + 2};
+            c.fill_rect(bg, Color{234, 222, 194, 255});
+            c.stroke_rect(bg, theme::kParchmentDeep, 1);
+            c.draw_text(bg.x + 8, bg.y + (bg.h - 14) / 2, tr(lbl), theme::kInk);
+            const Rect pill{bg.right() - 50, bg.y + 2, 46, bg.h - 4};
+            const char* sl = val ? (de ? "AN" : "ON") : (de ? "AUS" : "OFF");
+            const Color col = val ? theme::kAccentGreen : theme::kTimberMid;
+            if (mp.is_host) {
+                if (c.button(pill, sl, base_in, true, col)) {
+                    val = !val;
+                    return true;
+                }
+            } else {
+                c.fill_rect(pill, Color{col.r, col.g, col.b, 60});
+                c.stroke_rect(pill, col, 1);
+                c.draw_text_centered(pill, sl, theme::kInk);
+            }
+            return false;
+        };
+        if (draw_half_toggle(sx, left_hw, "Join-In-Progress", cfg.allow_jip)) {
+            cfg_changed = true;
         }
-    } else {
-        c.draw_text(sx, sy, "Max Players: " + std::to_string(cfg.max_players), theme::kInk);
-        sy += 24;
-        c.draw_text(sx, sy,
-                    std::string("World Size: ") +
-                        map_size_name(static_cast<sim::GenMapSize>(cfg.map_size % 4)),
-                    theme::kInk);
-        sy += 24;
-        c.draw_text(sx, sy,
-                    std::string("Island Size: ") +
-                        island_size_name(static_cast<sim::GenIslandSize>(cfg.island_size % 4)),
-                    theme::kInk);
-        sy += 24;
-        c.draw_text(sx, sy,
-                    std::string("Island Density: ") +
-                        island_density_name(static_cast<sim::GenIslandDensity>(cfg.island_qty % 3)),
-                    theme::kInk);
-        sy += 24;
-        c.draw_text(sx, sy,
-                    std::string("Resources: ") +
-                        resources_name(static_cast<sim::GenResources>(cfg.resources % 3)),
-                    theme::kInk);
-        sy += 24;
-        c.draw_text(sx, sy,
-                    std::string("Pirates: ") +
-                        pirates_name(static_cast<sim::GenPirates>(
-                            static_cast<std::uint8_t>(cfg.pirates) % 3)),
-                    theme::kInk);
-        sy += 24;
-        c.draw_text(sx, sy, "Treasury: " + format_gold(cfg.starting_gold) + " Gold", theme::kInk);
-        sy += 24;
-        c.draw_text(sx, sy, "World Seed: " + std::to_string(cfg.map_seed), theme::kInk);
-        sy += 24;
-        c.draw_text(sx, sy,
-                    std::string("Rules: ") + (cfg.enhanced_rules ? "Enhanced" : "Original") +
-                        (cfg.ai_mode != 0u ? " | AI: Improved" : " | AI: Classic") +
-                        (cfg.sandbox_mode ? " + Sandbox" : ""),
-                    theme::kInk);
-        sy += 24;
-        c.draw_text(sx, sy, std::string("Join-In-Progress: ") + (cfg.allow_jip ? "On" : "Off"),
-                    theme::kInk);
+        if (draw_half_toggle(sx + left_hw + 8, right_hw, "Sandbox Mode", cfg.sandbox_mode)) {
+            cfg_changed = true;
+        }
     }
 
-    if (!mp.last_error.empty()) {
-        c.draw_text(p.x + 190, p.bottom() - 42, mp.last_error, theme::kAccentRed);
+    if (mp.is_host && cfg_changed) {
+        out.actions.push_back(ActLobbyConfig{cfg});
     }
 
-    // Bottom: Lobby Chat
-    const Rect chat_box{p.x + 20, left.bottom() + 12, p.w - 40, 148};
+    // 4. Bottom: Lobby Chat
+    const Rect chat_box{p.x + 18, left.bottom() + 10, p.w - 36, chat_h};
     c.fill_rect(chat_box, theme::kChatBg);
     c.stroke_rect(chat_box, theme::kGoldBorder, 1);
 
-    // Floating Non-Colliding 12-Colour Picker Popup (6x2 grid with colour numbers as second cue!)
-    if (st.mp_colour_picker_open && local_swatch_rect.w > 0) {
-        const Rect pop{local_swatch_rect.x, local_swatch_rect.bottom() + 4, 248, 96};
+    const std::size_t max_lines = 4;
+    const std::size_t start_i =
+        mp.chat_log.size() > max_lines ? mp.chat_log.size() - max_lines : 0;
+    int cy_line = chat_box.y + 8;
+    for (std::size_t i = start_i; i < mp.chat_log.size(); ++i) {
+        const auto& m = mp.chat_log[i];
+        c.draw_text(chat_box.x + 10, cy_line, m.sender_name + ": " + m.text,
+                    chat_text_color(m.sender_seat), 1, true);
+        cy_line += 19;
+    }
+
+    const Rect chat_in{chat_box.x + 6, chat_box.bottom() - 32, chat_box.w - 102, 26};
+    c.text_field(chat_in, st.mp_chat_input,
+                 de ? "Chatnachricht eingeben und Enter dr\xC3\xBC""cken..."
+                    : "Type chat message and press Enter...",
+                 st.mp_chat_focused, base_in, 120);
+    const bool send_click =
+        c.button(Rect{chat_in.right() + 6, chat_in.y, 84, 26}, "Send", base_in);
+    if ((send_click || (st.mp_chat_focused && in.key_enter)) && !st.mp_chat_input.empty()) {
+        out.actions.push_back(ActSendChat{st.mp_chat_input});
+        st.mp_chat_input.clear();
+    }
+
+    // 5. Footer: Leave Lobby | Ready Status / Error | Launch Match / Mark Ready
+    const int fy = p.bottom() - 44;
+    if (c.button(Rect{p.x + 18, fy, 150, 34}, "Leave Lobby", base_in, true, theme::kAccentRed)) {
+        out.actions.push_back(ActLeaveMp{});
+        st.screen = AppScreen::MultiplayerHome;
+    }
+
+    if (!mp.last_error.empty()) {
+        c.draw_text(p.x + 184, fy + 10, mp.last_error, theme::kAccentRed);
+    } else {
+        char rbuf[64];
+        std::snprintf(rbuf, sizeof(rbuf),
+                      de ? "%zu / %zu Spieler bereit" : "%zu / %zu Players Ready", cnt_ready,
+                      cnt_human);
+        c.draw_text_centered(Rect{p.x + 180, fy, p.w - 430, 34}, rbuf, theme::kInkMuted);
+    }
+
+    bool local_ready = false;
+    if (mp.local_seat < mp.seats.size()) {
+        local_ready = mp.seats[mp.local_seat].ready;
+    }
+    if (!mp.is_host) {
+        if (c.button(Rect{p.right() - 270, fy, 252, 34},
+                     local_ready ? "Ready! (Click to Unready)" : "Mark Ready", base_in, true,
+                     local_ready ? Color{162, 110, 18, 255} : theme::kAccentGreen)) {
+            out.actions.push_back(ActLobbyReady{!local_ready});
+        }
+    } else {
+        if (c.button(Rect{p.right() - 238, fy, 220, 34}, "Launch Match!", base_in, true,
+                     theme::kAccentGreen)) {
+            out.actions.push_back(ActLobbyStart{});
+        }
+    }
+
+    // Floating Non-Colliding 12-Colour Picker Popup (rendered last so it floats cleanly above all)
+    if (st.mp_colour_picker_open) {
+        const int anchor_x = local_swatch_rect.w > 0 ? local_swatch_rect.x : pick_col_btn.x;
+        const int anchor_y =
+            local_swatch_rect.w > 0 ? (local_swatch_rect.bottom() + 4) : (pick_col_btn.y - 100);
+        const Rect pop{std::clamp(anchor_x, p.x + 12, p.right() - 260),
+                       std::clamp(anchor_y, p.y + 44, p.bottom() - 108), 248, 96};
         c.fill_rect(pop, theme::kParchment);
         c.stroke_rect(pop, theme::kGoldBright, 2);
-        c.draw_text(pop.x + 8, pop.y + 6, "Select Available Colour (1-12):", theme::kInk);
-        bool clicked_inside = pop.contains(in.mouse_x, in.mouse_y);
+        c.draw_text(pop.x + 8, pop.y + 6,
+                    de ? "Freie Wappenfarbe w\xC3\xA4hlen (1-12):" : "Select Available Colour (1-12):",
+                    theme::kInk);
+        const bool clicked_inside = pop.contains(in.mouse_x, in.mouse_y);
         constexpr std::uint8_t kNumCols = static_cast<std::uint8_t>(theme::kPlayerColors.size());
         for (std::uint8_t ci = 0; ci < kNumCols; ++ci) {
             const int col = ci % 6;
             const int row_i = ci / 6;
             const Rect sr{pop.x + 12 + col * 38, pop.y + 26 + row_i * 32, 30, 26};
-            // Taken if another OCCUPIED (Human or AI) seat uses this colour; Open slots don't block!
             bool taken = false;
             for (const auto& s : mp.seats) {
                 if (s.seat_index != mp.local_seat && s.kind != net::SeatKind::Open &&
@@ -1134,7 +1524,9 @@ void render_mp_lobby(UiCanvas& c, UiState& st, const GameHudView& game, const Mp
                                              200}
                                      : theme::kPlayerColors[ci];
             c.fill_rect(sr, fill);
-            c.stroke_rect(sr, is_cur ? theme::kGoldBright : (hov && !taken ? theme::kCreamText : theme::kTimberDark),
+            c.stroke_rect(sr,
+                          is_cur ? theme::kGoldBright
+                                 : (hov && !taken ? theme::kCreamText : theme::kTimberDark),
                           is_cur ? 2 : 1);
             const Color fg = (ci == 2 || ci == 7) ? theme::kInk : theme::kCreamText;
             if (taken) {
@@ -1149,53 +1541,10 @@ void render_mp_lobby(UiCanvas& c, UiState& st, const GameHudView& game, const Mp
                 st.mp_colour_picker_open = false;
             }
         }
-        if (in.mouse_clicked && !clicked_inside && !local_swatch_rect.contains(in.mouse_x, in.mouse_y)) {
+        if (in.mouse_clicked && !clicked_inside &&
+            !local_swatch_rect.contains(in.mouse_x, in.mouse_y) &&
+            !pick_col_btn.contains(in.mouse_x, in.mouse_y)) {
             st.mp_colour_picker_open = false;
-        }
-    }
-
-    const std::size_t max_lines = 6;
-    const std::size_t start_i =
-        mp.chat_log.size() > max_lines ? mp.chat_log.size() - max_lines : 0;
-    int cy_line = chat_box.y + 8;
-    for (std::size_t i = start_i; i < mp.chat_log.size(); ++i) {
-        const auto& m = mp.chat_log[i];
-        c.draw_text(chat_box.x + 10, cy_line, m.sender_name + ": " + m.text,
-                    chat_text_color(m.sender_seat), 1, true);
-        cy_line += 18;
-    }
-
-    const Rect chat_in{chat_box.x + 6, chat_box.bottom() - 32, chat_box.w - 102, 26};
-    c.text_field(chat_in, st.mp_chat_input, "Type chat message and press Enter...",
-                 st.mp_chat_focused, in, 120);
-    const bool send_click =
-        c.button(Rect{chat_in.right() + 6, chat_in.y, 84, 26}, "Send", in);
-    if ((send_click || (st.mp_chat_focused && in.key_enter)) && !st.mp_chat_input.empty()) {
-        out.actions.push_back(ActSendChat{st.mp_chat_input});
-        st.mp_chat_input.clear();
-    }
-
-    // Footer buttons
-    const int fy = p.bottom() - 52;
-    if (c.button(Rect{p.x + 20, fy, 150, 36}, "Leave Lobby", in, true, theme::kAccentRed)) {
-        out.actions.push_back(ActLeaveMp{});
-        st.screen = AppScreen::MultiplayerHome;
-    }
-
-    bool local_ready = false;
-    if (mp.local_seat < mp.seats.size()) {
-        local_ready = mp.seats[mp.local_seat].ready;
-    }
-    if (!mp.is_host) {
-        if (c.button(Rect{p.right() - 220, fy, 200, 36},
-                     local_ready ? "Ready! (Click to Unready)" : "Mark Ready", in, true,
-                     local_ready ? theme::kAccentAmber : theme::kAccentGreen)) {
-            out.actions.push_back(ActLobbyReady{!local_ready});
-        }
-    } else {
-        if (c.button(Rect{p.right() - 240, fy, 220, 36}, "Launch Match!", in, true,
-                     theme::kAccentGreen)) {
-            out.actions.push_back(ActLobbyStart{});
         }
     }
 }
@@ -1504,57 +1853,68 @@ void render_ingame_menu(UiCanvas& c, UiState& st, const GameHudView& game, const
         bool changed = false;
         auto& g = st.graphics;
         bool enh = (g.water_style == render::WaterStyle::Enhanced);
-        if (c.checkbox(Rect{x, y, bw, 30},
+        if (c.checkbox(Rect{x, y, bw, 28},
                        "Enhanced Water Graphics (Real-Time Waves, Breakers & Sun Sparkle)", enh,
                        in)) {
             g.water_style = enh ? render::WaterStyle::Enhanced : render::WaterStyle::Original;
             changed = true;
         }
-        y += 38;
-        if (c.checkbox(Rect{x, y, bw, 30}, "GPU Coastal Wave Simulation (Shallow-Water Solver)",
+        y += 32;
+        if (c.checkbox(Rect{x, y, bw, 28}, "GPU Coastal Wave Simulation (Shallow-Water Solver)",
                        g.wave_simulation, in)) {
             changed = true;
         }
-        y += 38;
-        if (c.checkbox(Rect{x, y, bw, 30}, "Enhanced Flowing Rivers & Rapids", g.river_flow, in)) {
+        y += 32;
+        if (c.checkbox(Rect{x, y, bw, 28}, "Enhanced Flowing Rivers & Rapids", g.river_flow, in)) {
             changed = true;
         }
-        y += 42;
+        y += 36;
         char gbuf[24];
         std::snprintf(gbuf, sizeof(gbuf), "%.2fx", g.river_gain);
-        if (c.slider(Rect{x, y, bw, 30}, "River Flow Speed:", g.river_gain, 0.25f, 2.5f, in,
+        if (c.slider(Rect{x, y, bw, 28}, "River Flow Speed:", g.river_gain, 0.25f, 2.5f, in,
                      gbuf)) {
             changed = true;
         }
-        y += 42;
+        y += 36;
         char ubuf[24];
         std::snprintf(ubuf, sizeof(ubuf), "%.2fx", g.ui_scale);
-        if (c.slider(Rect{x, y, bw, 30}, "Interface Scale:", g.ui_scale, 1.0f, 2.0f, in, ubuf)) {
+        if (c.slider(Rect{x, y, bw, 28}, "Interface Scale:", g.ui_scale, 1.0f, 2.0f, in, ubuf)) {
             changed = true;
         }
-        y += 42;
-        if (c.checkbox(Rect{x, y, bw / 2, 30}, "Fullscreen Window", g.fullscreen, in)) {
+        y += 36;
+        if (c.checkbox(Rect{x, y, bw / 2, 28}, "Fullscreen Window", g.fullscreen, in)) {
             changed = true;
         }
-        if (c.checkbox(Rect{x + bw / 2, y, bw / 2, 30}, "Show FPS & Telemetry", g.show_fps, in)) {
+        if (c.checkbox(Rect{x + bw / 2, y, bw / 2, 28}, "Show FPS & Telemetry", g.show_fps, in)) {
             changed = true;
         }
-        y += 38;
-        if (c.cycle_button(Rect{x, y, bw / 2, 28}, "Language:",
+        y += 32;
+        c.draw_divider(x, y, bw);
+        y += 8;
+        if (c.checkbox(Rect{x, y, bw, 28}, "Show Road Connection Markers on Buildings",
+                       g.show_road_markers, in)) {
+            changed = true;
+        }
+        y += 32;
+        if (c.checkbox(Rect{x, y, bw, 28}, "Any-Side Building Road Access (Production Buildings)",
+                       g.any_side_road_access, in)) {
+            changed = true;
+        }
+        y += 36;
+        if (c.cycle_button(Rect{x, y, bw / 2 - 12, 28}, "Language:",
                            st.language == UiLanguage::German ? "Deutsch" : "English", in)) {
             st.language = (st.language == UiLanguage::German) ? UiLanguage::English
                                                               : UiLanguage::German;
             set_active_language(st.language);
         }
-        y += 42;
         char perf[128];
         std::snprintf(perf, sizeof(perf),
-                      is_german() ? "Renderer: %s  |  FPS: %.1f  |  Wasser: %s"
-                                  : "Renderer: %s  |  FPS: %.1f  |  Water: %s",
-                      game.gpu_active ? "WebGPU Hardware (wgpu)" : "CPU Software", game.fps,
+                      is_german() ? "%s  |  %.0f FPS  |  Wasser: %s"
+                                  : "%s  |  %.0f FPS  |  Water: %s",
+                      game.gpu_active ? "WebGPU" : "CPU", game.fps,
                       game.enhanced_water_active ? (is_german() ? "Verbessert" : "Enhanced")
                                                  : "Original");
-        c.draw_text(x, y, perf, theme::kInkMuted);
+        c.draw_text(x + bw - UiCanvas::measure_text(perf), y + 7, perf, theme::kInkMuted);
 
         if (changed) {
             out.actions.push_back(ActApplyGraphics{g});

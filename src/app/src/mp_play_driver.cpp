@@ -413,6 +413,7 @@ sim::EndlessGenParams lobby_to_endless_params(const net::LobbyConfig& cfg,
     ep.sandbox_mode = cfg.sandbox_mode;
     ep.ai_mode = cfg.ai_mode;
     ep.ai_subsidy = cfg.ai_subsidy;
+    ep.any_side_road_access = cfg.any_side_road_access;
     ep.multiplayer = true;
 
     // Preserve strict 1:1 mapping seat_index -> PlayerId{seat_index + 1} across ALL max_players
@@ -596,6 +597,7 @@ GameSessionDriver::compute_match_digests(const net::LobbyConfig& cfg) const {
     fnv_mix(rules_h, cfg.enhanced_rules ? 1u : 0u);
     fnv_mix(rules_h, cfg.ai_mode);
     fnv_mix(rules_h, cfg.ai_subsidy ? 1u : 0u);
+    fnv_mix(rules_h, cfg.any_side_road_access ? 1u : 0u);
     fnv_mix(rules_h, cfg.sandbox_mode ? 1u : 0u);
     fnv_mix(rules_h, cfg.resources);
     fnv_mix(rules_h, static_cast<std::uint64_t>(cfg.starting_gold));
@@ -1221,7 +1223,7 @@ formats::Result<bool, std::string>
 GameSessionDriver::start_scenario(const std::filesystem::path& scenario_file, bool enhanced_rules,
                                   bool with_scene, bool multiplayer,
                                   std::uint32_t mp_human_seat_mask, std::uint8_t ai_mode,
-                                  bool ai_subsidy) {
+                                  bool ai_subsidy, bool any_side_road_access) {
     with_scene_ = with_scene;
     enhanced_rules_ = enhanced_rules;
     sandbox_mode_ = false;
@@ -1242,6 +1244,7 @@ GameSessionDriver::start_scenario(const std::filesystem::path& scenario_file, bo
         // Review #9: Strict/Parity scenario play uses HE market-count storage & trade-slot growth.
         opt.extensions.storage_rules.enabled = true;
     }
+    opt.extensions.road_access_rules.any_side = any_side_road_access ? 1u : 0u;
     auto loaded = load_play(game_dir_, scenario_file, opt);
     if (!loaded) {
         return loaded.error();
@@ -1488,7 +1491,8 @@ GameSessionDriver::start_world_from_lobby(const net::LobbyConfig& cfg,
             }
         }
         auto r = start_scenario(game_dir_ / cfg.scenario_rel, cfg.enhanced_rules, with_scene,
-                                /*multiplayer=*/true, human_mask, cfg.ai_mode, cfg.ai_subsidy);
+                                /*multiplayer=*/true, human_mask, cfg.ai_mode, cfg.ai_subsidy,
+                                cfg.any_side_road_access);
         if (preserve_scene_policy) {
             with_scene_ = saved_with_scene;
         }
@@ -7148,11 +7152,13 @@ ui::GameHudView GameSessionDriver::build_game_hud_view(
                         bool has_mkt = false;
                         const auto reach =
                             build_city_cart_road_reach(*b_isl, *building_city, w.types(), has_mkt);
-                        if (!(has_mkt && building_connected_to_road(*b_isl, reach, *b, *bt))) {
+                        const bool any_side = w.any_side_road_access();
+                        if (!(has_mkt &&
+                              building_connected_to_road(*b_isl, reach, *b, *bt, any_side))) {
                             ws_full_badge =
-                                building_door_has_any_road(*b_isl, w.types(), *b, *bt)
+                                building_door_has_any_road(*b_isl, w.types(), *b, *bt, any_side)
                                     ? "Outside Market Range"
-                                    : "No Road at Entrance";
+                                    : (any_side ? "No Road Connection" : "No Road at Entrance");
                         }
                     }
                 }
@@ -7353,12 +7359,13 @@ ui::GameHudView GameSessionDriver::build_game_hud_view(
                 if (any_line_full && bt != nullptr && building_city != nullptr) {
                     const sim::Island* b_isl = w.island_at(b->x, b->y);
                     bool door_has_road = false;
+                    const bool any_side = w.any_side_road_access();
                     if (b_isl != nullptr) {
                         bool has_mkt = false;
                         const auto reach = build_city_cart_road_reach(*b_isl, *building_city,
                                                                       w.types(), has_mkt);
                         door_has_road =
-                            has_mkt && building_connected_to_road(*b_isl, reach, *b, *bt);
+                            has_mkt && building_connected_to_road(*b_isl, reach, *b, *bt, any_side);
                     }
                     bool tavern_in_range = false;
                     if (line0_full && !line1_full && !bt->output_goods.empty()) {
@@ -7393,9 +7400,11 @@ ui::GameHudView GameSessionDriver::build_game_hud_view(
                     if (!door_has_road && !tavern_in_range) {
                         sf_full_badge =
                             (b_isl != nullptr &&
-                             building_door_has_any_road(*b_isl, w.types(), *b, *bt))
+                             building_door_has_any_road(*b_isl, w.types(), *b, *bt,
+                                                        w.any_side_road_access()))
                                 ? "Outside Market Range"
-                                : "No Road at Entrance";
+                                : (w.any_side_road_access() ? "No Road Connection"
+                                                            : "No Road at Entrance");
                     } else if ((line0_full && wh_full_for(0u) && (!line1_full || wh_full_for(1u))) ||
                                (line1_full && wh_full_for(1u) && !line0_full)) {
                         sf_full_badge = "Warehouse Full";
@@ -7598,7 +7607,8 @@ ui::GameHudView GameSessionDriver::build_game_hud_view(
             } else if (bt != nullptr && bt->cls == sim::RuntimeClass::FireBrigade) {
                 const sim::Island* b_isl = w.island_at(b->x, b->y);
                 const bool has_road =
-                    b_isl != nullptr && building_door_has_any_road(*b_isl, w.types(), *b, *bt);
+                    b_isl != nullptr &&
+                    building_door_has_any_road(*b_isl, w.types(), *b, *bt, true);
                 bool dispatched = false;
                 for (const auto& fsl : w.figures().list.slots) {
                     if (fsl && !fsl->expiry_stamp.has_value() && fsl->job == sim::kJobFirefighter &&

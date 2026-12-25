@@ -310,6 +310,11 @@ class World {
     [[nodiscard]] bool fisher_enabled() const { return extensions_.fisher_rules.enabled == 1; }
     [[nodiscard]] const RoadRules& road_rules() const { return extensions_.road_rules; }
     [[nodiscard]] bool road_drag_enabled() const { return extensions_.road_rules.enabled == 1; }
+    /// Optional QoL rule (header tag 5): roads touching ANY orthogonal side of a production or
+    /// market building enable cart/carrier pickup and delivery.
+    [[nodiscard]] bool any_side_road_access() const {
+        return extensions_.road_access_rules.any_side != 0;
+    }
     /// The computer players play "improved" (header extension ai_rules, mode 1).
     [[nodiscard]] bool ai_improved() const { return extensions_.ai_rules.mode == 1; }
     /// Whether the gold subsidy is active for computer players (header extension ai_rules).

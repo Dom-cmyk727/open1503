@@ -29,6 +29,7 @@
 #include <anno/sim/terrain_view.hpp>
 #include <anno/sim/tick.hpp>
 #include <anno/sim/transport.hpp>
+#include <anno/sim/walk_cells.hpp>
 #include <anno/sim/wildlife.hpp>
 #include <anno/sim/world.hpp>
 
@@ -519,6 +520,10 @@ void enhanced_on_placed(void* /*ctx*/, const TickContext& tc, Island& island, Ci
     }
     // Mountain Mines & Quarries claim a tight 2-tile apron around their footprint so roads/ramps
     // can always connect right up to their downhill entrance even at the edge of city territory.
+    // Also clean stale OR'd walk_mask bits on their own open ramp/apron tiles (overlay bit 0x10
+    // preserves prior 0x1ff masks from replaced bushes) and clear impassable scrub bushes or 1x1
+    // foothill boulders sitting squarely on their downhill door tiles so off-road Stonemasons and
+    // carriers never need a road just to bulldoze a bush blocking the entrance.
     if (bt->cls == RuntimeClass::Mine || bt->cls == RuntimeClass::Quarry) {
         const auto [fw, fh] = footprint(*bt, b.rotation);
         const territory::Footprint fp{b.x, b.y, fw, fh};
@@ -526,6 +531,59 @@ void enhanced_on_placed(void* /*ctx*/, const TickContext& tc, Island& island, Ci
             territory::claim_neutral_disc(island.tiles, tc.cfg.neutral_owner, city.number.v, fp, 2u, 2u));
         static_cast<void>(
             territory::claim_neutral_rect(island.tiles, tc.cfg.neutral_owner, city.number.v, fp));
+        const auto is_1x1_rock = [](const BuildingType& t) {
+            const std::uint32_t grp = ((t.prodtype - 1u) & ~0x1fu) + 1u;
+            return grp == 0x141u && t.width == 1u && t.height == 1u;
+        };
+        const std::uint16_t b_wc = walk_code(*bt, b.rotation);
+        for (std::uint32_t dy = 0u; dy < fh; ++dy) {
+            for (std::uint32_t dx = 0u; dx < fw; ++dx) {
+                const std::uint16_t own_mask = walk_mask(*bt, dx, dy, b.rotation);
+                if (own_mask == 0x1ffu) {
+                    continue;
+                }
+                const Slot ti = island.tile_index(b.x + static_cast<std::int32_t>(dx),
+                                                  b.y + static_cast<std::int32_t>(dy));
+                if (ti == kNoSlot) {
+                    continue;
+                }
+                const std::uint32_t oid = island.tiles.object(ti);
+                if (oid == bt->id.v) {
+                    island.tiles.set_walk_mask(ti, own_mask);
+                } else if (oid != 0u) {
+                    const BuildingType* obt = tc.types.find(TypeId{oid});
+                    if (obt != nullptr && is_1x1_rock(*obt)) {
+                        island.tiles.set_object(ti, bt->id.v);
+                        island.tiles.set_foot_dx(ti, static_cast<std::uint16_t>(dx));
+                        island.tiles.set_foot_dy(ti, static_cast<std::uint16_t>(dy));
+                        island.tiles.set_foot_rotation(ti, b.rotation);
+                        island.tiles.set_foot_anchor(ti, 0u);
+                        island.tiles.set_phase(ti, 0u);
+                        island.tiles.set_item_height(ti, b.byte0f);
+                        island.tiles.set_walk_code(ti, b_wc);
+                        island.tiles.set_walk_mask(ti, own_mask);
+                    }
+                }
+            }
+        }
+        for (const TileXY dt : collect_door_tiles(*bt, b.x, b.y, b.rotation)) {
+            const Slot ti = island.tile_index(dt.x, dt.y);
+            if (ti == kNoSlot || (island.tiles.walk_mask(ti) & 0x1ffu) != 0x1ffu) {
+                continue;
+            }
+            const std::uint32_t oid = island.tiles.object(ti);
+            if (oid == 0u) {
+                continue;
+            }
+            const BuildingType* obt = tc.types.find(TypeId{oid});
+            if (obt == nullptr || tc.cfg.layout.list_for(obt->prodtype).has_value()) {
+                continue;
+            }
+            const bool blocking_bush = (obt->flags_word & 0x20u) != 0u && obt->output_goods.empty();
+            if (blocking_bush || is_1x1_rock(*obt)) {
+                clear_object_record(island.tiles, tc.types, dt.x, dt.y);
+            }
+        }
         return;
     }
     if (bt->action_radius == 0u) {
@@ -5983,6 +6041,19 @@ struct EnhancedCommands {
             return res;
         }
 
+        if (raw.type == kWireSetRoadAccess) {
+            if (bytes.size() != 1 || bytes[0] > 1u) {
+                res.status = Reject::BadValue;
+                return res;
+            }
+            if (w.config_.multiplayer && cmd.issuer != w.config_.host_player) {
+                res.status = Reject::UnknownIssuer;
+                return res;
+            }
+            w.extensions_.road_access_rules.any_side = bytes[0];
+            return res;
+        }
+
         if (raw.type == kWireRenameCity) {
             if (bytes.size() < 9) {
                 res.status = Reject::BadValue;
@@ -7835,6 +7906,13 @@ Body make_rename_ship_cmd(const RenameShipPayload& p) {
     const std::string clean = sanitize_custom_name(p.name);
     raw.payload.push_back(static_cast<std::uint8_t>(clean.size()));
     raw.payload.insert(raw.payload.end(), clean.begin(), clean.end());
+    return raw;
+}
+
+Body make_set_road_access_cmd(bool any_side) {
+    LegacyRawCmd raw;
+    raw.type = kWireSetRoadAccess;
+    raw.payload.push_back(any_side ? 1u : 0u);
     return raw;
 }
 

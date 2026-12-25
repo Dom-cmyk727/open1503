@@ -357,6 +357,9 @@ class FigureLayer {
     /// The loop: full size, the same without smoke, half size, the same without smoke.
     std::array<std::vector<render::UnitSprite>, 4> building_fire_;
     std::vector<float> fire_light_; ///< per frame: how bright it burns, 0 .. 1
+    std::size_t fire_frames_ = 0;   ///< frames per loop in building_fire_ (150 @ 60 Hz or 60 @ 20 Hz)
+    double fire_fps_ = 20.0;        ///< playback rate of building_fire_
+    float fire_scale_ = 1.0f;       ///< base scale factor (1.5 for 56-px tiles, 1.0 for 84-px tiles)
     /// Goes evenly to where it should be instead of jumping there.
     struct Glide {
         float now = 0, goal = 0, speed = 0;

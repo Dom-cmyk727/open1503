@@ -140,16 +140,20 @@ struct StatusIconView {
 /// houses, quarries, shipyards, military structures, monuments, or ornamentals).
 [[nodiscard]] bool building_uses_market_cart_road(const sim::BuildingType& bt);
 
-/// Returns true iff any door entrance tile of `b` touches a cart-reachable tile in `reach`.
+/// Returns true iff any usable door tile of `b` (or any orthogonal perimeter tile when
+/// `any_side_road_access` is true) touches a cart-reachable tile in `reach`.
 [[nodiscard]] bool building_connected_to_road(const sim::Island& island,
                                               const std::vector<std::uint8_t>& reach,
-                                              const sim::Building& b, const sim::BuildingType& bt);
+                                              const sim::Building& b, const sim::BuildingType& bt,
+                                              bool any_side_road_access = false);
 
-/// Returns true iff any door entrance tile of `b` physically touches a Layer-3 road/ramp/bridge/pier
-/// tile (ignoring Market cart distance), separating "No Road" from "Outside Market Range".
+/// Returns true iff any usable door tile of `b` (or any orthogonal perimeter tile when
+/// `any_side_road_access` is true) physically touches a Layer-3 road/ramp/bridge/pier tile
+/// (ignoring Market cart distance), separating "No Road" from "Outside Market Range".
 [[nodiscard]] bool building_door_has_any_road(const sim::Island& island,
                                               const sim::TypeRegistry& types,
-                                              const sim::Building& b, const sim::BuildingType& bt);
+                                              const sim::Building& b, const sim::BuildingType& bt,
+                                              bool any_side_road_access = false);
 
 /// Returns per-tile cart-reachable road mask for `city`: `1` iff connected via Layer-3 passable
 /// road/bridge/pier/ramp/plaza/gate tiles (including optional planned `extra_roads`) to an owned

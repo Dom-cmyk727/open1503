@@ -9,6 +9,7 @@
 #include <anno/app/loader.hpp>
 #include <anno/app/status_icons.hpp>
 #include <anno/sim/harvest.hpp>
+#include <anno/sim/mason.hpp>
 #include <anno/sim/placement.hpp>
 #include <anno/sim/tick.hpp>
 #include <anno/sim/transport.hpp>
@@ -150,10 +151,13 @@ bool building_uses_market_cart_road(const sim::BuildingType& bt) {
 }
 
 bool building_connected_to_road(const sim::Island& island, const std::vector<std::uint8_t>& reach,
-                                const sim::Building& b, const sim::BuildingType& bt) {
-    // Use the exact subcell-flooded door connection tiles (S-04) so a road touching a closed wall
-    // tile 1 lane away from a Small Farm's actual entrance accurately reports NoRoad.
-    const auto doors = sim::collect_door_tiles(bt, b.x, b.y, b.rotation);
+                                const sim::Building& b, const sim::BuildingType& bt,
+                                bool any_side_road_access) {
+    // Use either all orthogonal perimeter tiles (when any_side_road_access is ON) or exact
+    // subcell-flooded door connection tiles (S-04 classic HE rule).
+    const auto doors = any_side_road_access
+                           ? sim::collect_any_side_door_tiles(bt, b.x, b.y, b.rotation)
+                           : sim::collect_door_tiles(bt, b.x, b.y, b.rotation);
     if (!doors.empty()) {
         for (const sim::TileXY& dt : doors) {
             const auto ti = island.tile_index(dt.x, dt.y);
@@ -182,7 +186,8 @@ bool building_connected_to_road(const sim::Island& island, const std::vector<std
 }
 
 bool building_door_has_any_road(const sim::Island& island, const sim::TypeRegistry& types,
-                                const sim::Building& b, const sim::BuildingType& bt) {
+                                const sim::Building& b, const sim::BuildingType& bt,
+                                bool any_side_road_access) {
     auto is_road_at = [&](std::int32_t wx, std::int32_t wy) -> bool {
         const auto ti = island.tile_index(wx, wy);
         if (ti == sim::kNoSlot) {
@@ -198,11 +203,14 @@ bool building_door_has_any_road(const sim::Island& island, const sim::TypeRegist
         }
         return obt->walk_class == 1u || (obt->flags_word & sim::kRoadFlag) != 0u ||
                sim::is_land_road(*obt) || sim::is_road_ramp(*obt) || sim::is_road_pier(*obt) ||
-               obt->prodtype == 195u || obt->prodtype == 198u || obt->prodtype == 199u ||
-               obt->prodtype == 200u || obt->cls == sim::RuntimeClass::Market ||
+               obt->prodtype == 194u || obt->prodtype == 195u || obt->prodtype == 198u ||
+               obt->prodtype == 199u || obt->prodtype == 200u ||
+               obt->cls == sim::RuntimeClass::Market ||
                obt->cls == sim::RuntimeClass::MarketCombi;
     };
-    const auto doors = sim::collect_door_tiles(bt, b.x, b.y, b.rotation);
+    const auto doors = any_side_road_access
+                           ? sim::collect_any_side_door_tiles(bt, b.x, b.y, b.rotation)
+                           : sim::collect_door_tiles(bt, b.x, b.y, b.rotation);
     if (!doors.empty()) {
         for (const sim::TileXY& dt : doors) {
             if (is_road_at(dt.x, dt.y)) {
@@ -417,8 +425,9 @@ FarmLiveDiagnostic diagnose_farm_live(const sim::World& world, const sim::Island
         out.kind = FarmDiagKind::StorageFull;
         out.status_badge = "Storage Full";
         if (island != nullptr && building_uses_market_cart_road(bt)) {
-            if (!building_door_has_any_road(*island, world.types(), b, bt)) {
-                out.status_badge = "No Road at Entrance";
+            const bool any_side = world.any_side_road_access();
+            if (!building_door_has_any_road(*island, world.types(), b, bt, any_side)) {
+                out.status_badge = any_side ? "No Road Connection" : "No Road at Entrance";
             } else {
                 const sim::City* city = nullptr;
                 for (const auto& c : island->cities) {
@@ -431,7 +440,7 @@ FarmLiveDiagnostic diagnose_farm_live(const sim::World& world, const sim::Island
                     bool has_mkt = false;
                     const auto reach =
                         build_city_cart_road_reach(*island, *city, world.types(), has_mkt);
-                    if (!has_mkt || !building_connected_to_road(*island, reach, b, bt)) {
+                    if (!has_mkt || !building_connected_to_road(*island, reach, b, bt, any_side)) {
                         out.status_badge = "Outside Market Range";
                     }
                 }
@@ -474,7 +483,39 @@ FarmLiveDiagnostic diagnose_farm_live(const sim::World& world, const sim::Island
     const bool is_land_gatherer =
         (bt.cls == sim::RuntimeClass::Farm) && ((bt.flags_word & 0x7000u) != 0x2000u) &&
         !bt.input_goods.empty() && bt.action_radius > 0u && island != nullptr;
-    if (is_land_gatherer) {
+    const bool is_stonemason = is_land_gatherer && bt.has_prod && bt.prod.prodtype == "STEINMETZ";
+    if (is_stonemason) {
+        const sim::GoodsId want = bt.input_goods[0];
+        const auto area = sim::search_area(b, bt);
+        const sim::TileRect sq = area.square();
+        const auto it = island->cache.by_id.find(b.id);
+        if (it != island->cache.by_id.end()) {
+            std::vector<sim::BuildingId> ids;
+            world.rect_query(it->second.city, sq, sim::kMasonMask, ids);
+            for (const sim::BuildingId qid : ids) {
+                if (qid == b.id) {
+                    continue;
+                }
+                const sim::Building* qb = world.find_building(qid);
+                const sim::BuildingType* qt = qb != nullptr ? world.types().find(qb->type) : nullptr;
+                if (qt == nullptr || !sim::mason_output_matches(*qt, want)) {
+                    continue;
+                }
+                const auto* qr = std::get_if<sim::Quarry>(&qb->payload);
+                const auto pts = sim::entrance_walk_points(*qb, *qt);
+                for (std::size_t i = 0; i < pts.size(); ++i) {
+                    if (!area.contains(pts[i].tile.x, pts[i].tile.y)) {
+                        continue;
+                    }
+                    if (qr != nullptr && i < qr->claims.size() && qr->claims[i] != 0u) {
+                        ++out.mature_claimed;
+                    } else {
+                        ++out.mature_unclaimed;
+                    }
+                }
+            }
+        }
+    } else if (is_land_gatherer) {
         const sim::GoodsId want = bt.input_goods[0];
         const bool skip_uncut = world.rules().forestry_skip_uncuttable;
         const auto [fw, fh] = sim::footprint(bt, b.rotation);
@@ -906,11 +947,13 @@ std::vector<StatusIconView> collect_status_icons(const sim::World& world, sim::P
                                                                   city_has_market);
                                 road_mask_built = true;
                             }
-                            // Only show "No Road" (1571) when the entrance actually lacks a road;
+                            // Only show "No Road" (1571) when the building actually lacks a road;
                             // a road-connected building outside Market cart range keeps StorageFull.
+                            const bool any_side = world.any_side_road_access();
                             if (city_has_market &&
-                                !building_connected_to_road(*island, road_reach, *b, *t) &&
-                                !building_door_has_any_road(*island, world.types(), *b, *t)) {
+                                !building_connected_to_road(*island, road_reach, *b, *t, any_side) &&
+                                !building_door_has_any_road(*island, world.types(), *b, *t,
+                                                            any_side)) {
                                 icon = StatusIcon::NoRoad;
                             }
                         }

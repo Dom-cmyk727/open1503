@@ -1390,41 +1390,53 @@ std::string draw_live_screen_xrgb(std::uint32_t* dst, int dst_w, int dst_h, cons
                            pos->first, pos->second);
         }
     }
+    // Keep 1024x768 1-2 digit oracle shots pixel-exact while giving 3-4 digit build materials
+    // (100..9999 t) full-size crisp spacing inside [132..545] (before rosh_0 at 547) with zero
+    // shrinking and zero overlap on live resolutions (>1024px) or whenever any material >= 100.
+    const auto mat_ge_100 = [](const std::optional<std::int64_t>& v) {
+        return v.has_value() && (*v >= 100 || *v <= -10);
+    };
+    const bool wide_mat_slots =
+        (dst_w > hud.resolution_w) || mat_ge_100(counters.tools) || mat_ge_100(counters.wood) ||
+        mat_ge_100(counters.bricks) || mat_ge_100(counters.marble);
+    auto blit_el_dx = [&](const std::string& name, int dx_px,
+                          std::optional<int> tex_id_override = std::nullopt) {
+        const UiElement* el = hud.element(name);
+        if (!el || !el->has_pos || el->file.empty())
+            return;
+        const int tid = tex_id_override.value_or(el->tex_id.value_or(0));
+        const auto sprite = cache.decode(el->file, tid);
+        if (!sprite)
+            return;
+        const auto [x, y] = placement.place(el->anchor, el->pos_x, el->pos_y);
+        if (el->has_size && (el->size_w < sprite->width || el->size_h < sprite->height))
+            blit_xrgb(dst, dst_w, dst_h, crop_to_element(*sprite, *el), x + dx_px, y);
+        else
+            blit_xrgb(dst, dst_w, dst_h, *sprite, x + dx_px, y);
+    };
     if (materials_shown) {
-        blit_el("baumat_tools");
-        blit_el("baumat_wood");
-        blit_el("baumat_bricks");
-        blit_el("baumat_marble");
-        // H2: the four build-material counters - construction-screen only (OQ-538, resolved:
-        // "tools/wood/bricks digits are absent" from the idle HUD). masks.txt
-        // baumat_{tools,wood,bricks,marble}_d, in that order (OQ-538's own segment order). Values
-        // are the caller's (whole tons, already converted from the city's 8.8-fixed-point stock
-        // by goods identity - HudCounters's own doc comment); this function only formats and
-        // draws.
-        if (counters.tools) {
-            if (const auto pos = digit_origin("baumat_tools_d")) {
-                draw_text_xrgb(dst, dst_w, dst_h, digit_font, std::to_string(*counters.tools),
-                               pos->first, pos->second);
+        const int mat_dx[4] = {0, wide_mat_slots ? 18 : 0, wide_mat_slots ? 36 : 0,
+                               wide_mat_slots ? 54 : 0};
+        blit_el_dx("baumat_tools", mat_dx[0]);
+        blit_el_dx("baumat_wood", mat_dx[1]);
+        blit_el_dx("baumat_bricks", mat_dx[2]);
+        blit_el_dx("baumat_marble", mat_dx[3]);
+        const auto draw_mat_xrgb = [&](const char* mask_name, int dx_px,
+                                       const std::optional<std::int64_t>& val) {
+            if (!val)
+                return;
+            if (const auto pos = digit_origin(mask_name)) {
+                const std::string txt =
+                    (*val >= 10000) ? (std::to_string((*val + 500) / 1000) + "k")
+                                    : std::to_string(*val);
+                draw_text_xrgb(dst, dst_w, dst_h, digit_font, txt,
+                               pos->first + dx_px + (wide_mat_slots ? 2 : 0), pos->second);
             }
-        }
-        if (counters.wood) {
-            if (const auto pos = digit_origin("baumat_wood_d")) {
-                draw_text_xrgb(dst, dst_w, dst_h, digit_font, std::to_string(*counters.wood),
-                               pos->first, pos->second);
-            }
-        }
-        if (counters.bricks) {
-            if (const auto pos = digit_origin("baumat_bricks_d")) {
-                draw_text_xrgb(dst, dst_w, dst_h, digit_font, std::to_string(*counters.bricks),
-                               pos->first, pos->second);
-            }
-        }
-        if (counters.marble) {
-            if (const auto pos = digit_origin("baumat_marble_d")) {
-                draw_text_xrgb(dst, dst_w, dst_h, digit_font, std::to_string(*counters.marble),
-                               pos->first, pos->second);
-            }
-        }
+        };
+        draw_mat_xrgb("baumat_tools_d", mat_dx[0], counters.tools);
+        draw_mat_xrgb("baumat_wood_d", mat_dx[1], counters.wood);
+        draw_mat_xrgb("baumat_bricks_d", mat_dx[2], counters.bricks);
+        draw_mat_xrgb("baumat_marble_d", mat_dx[3], counters.marble);
     }
     blit_el("fragezeichen");
     // UI-STATUS-1 B: the fertility row, slot k the k-th segment the caller gives (tex_id + segment,
@@ -1435,7 +1447,8 @@ std::string draw_live_screen_xrgb(std::uint32_t* dst, int dst_w, int dst_h, cons
             blit_el(el->name, el->tex_id.value_or(0) + static_cast<int>(counters.fertility[k]));
     }
     if (residents_shown) {
-        blit_el("einwohner");
+        const int res_dx = (materials_shown && wide_mat_slots) ? 45 : 0;
+        blit_el_dx("einwohner", res_dx);
         // H2: the residents counter - construction-screen only, same as the icon itself
         // (`STATUSBAR_EINWOHNER` is "absent from pass-2 idle"). masks.txt
         // `einwohner_digits` - a real measured rectangle; what format the original draws inside
@@ -1444,7 +1457,7 @@ std::string draw_live_screen_xrgb(std::uint32_t* dst, int dst_w, int dst_h, cons
         if (counters.residents) {
             if (const auto pos = digit_origin("einwohner_digits")) {
                 draw_text_xrgb(dst, dst_w, dst_h, digit_font, std::to_string(*counters.residents),
-                               pos->first, pos->second);
+                               pos->first + res_dx + (res_dx != 0 ? 2 : 0), pos->second);
             }
         }
     }
@@ -1677,10 +1690,35 @@ std::string draw_live_screen_rgba_into(
     constexpr std::array<std::uint8_t, 3> kCostOkMat{255, 255, 255};
     constexpr std::array<std::uint8_t, 3> kCostShort{255, 76, 68};
     const auto fmt_mat = [](std::int64_t v) -> std::string {
-        if (v >= 1000) {
+        if (v >= 10000) {
             return std::to_string((v + 500) / 1000) + "k";
         }
         return std::to_string(v);
+    };
+    const auto mat_ge_100 = [](const std::optional<std::int64_t>& v) {
+        return v.has_value() && (*v >= 100 || *v <= -10);
+    };
+    // Give each of the four build-material slots 44px of crisp full-size digit width inside
+    // [132..545] (ending strictly before rosh_0 at 547) on live resolutions (>1024px) or whenever
+    // any material hits 3+ digits so 100..9999 t render at full readable size without overlapping
+    // neighboring icons. 1024x768 oracle frames with <100t keep pixel-exact hud.txt positions.
+    const bool wide_mat_slots =
+        (w > hud.resolution_w) || mat_ge_100(counters.tools) || mat_ge_100(counters.wood) ||
+        mat_ge_100(counters.bricks) || mat_ge_100(counters.marble);
+    auto blit_el_dx = [&](const std::string& name, int dx_px,
+                          std::optional<int> tex_id_override = std::nullopt) {
+        const UiElement* el = hud.element(name);
+        if (!el || !el->has_pos || el->file.empty())
+            return;
+        const int tid = tex_id_override.value_or(el->tex_id.value_or(0));
+        const auto sprite = cache.decode(el->file, tid);
+        if (!sprite)
+            return;
+        const auto [x, y] = placement.place(el->anchor, el->pos_x, el->pos_y);
+        if (el->has_size && (el->size_w < sprite->width || el->size_h < sprite->height))
+            blit_rgba_over(canvas, crop_to_element(*sprite, *el), x + dx_px, y);
+        else
+            blit_rgba_over(canvas, *sprite, x + dx_px, y);
     };
     const auto fill_cost_pill = [&](int px, int py, int pw, int ph, bool alert) {
         const int x0 = std::max(0, px);
@@ -1707,7 +1745,8 @@ std::string draw_live_screen_rgba_into(
         }
     };
     const auto draw_res_counter = [&](const char* mask_name, const std::optional<std::int64_t>& have,
-                                      std::int64_t cost, bool is_gold) {
+                                      std::int64_t cost, bool is_gold, int dx_px = 0,
+                                      int width_override = 0) {
         if (!have || digit_font == nullptr) {
             return;
         }
@@ -1715,8 +1754,9 @@ std::string draw_live_screen_rgba_into(
         if (m == nullptr) {
             return;
         }
-        const auto [mx, my] = placement.place(m->anchor, m->pos_x, m->pos_y);
-        const int mw = static_cast<int>(m->size_w);
+        const auto [raw_mx, my] = placement.place(m->anchor, m->pos_x, m->pos_y);
+        const int mx = raw_mx + dx_px;
+        const int mw = width_override > 0 ? width_override : static_cast<int>(m->size_w);
         const int mh = static_cast<int>(m->size_h);
         const int base_y = my + (mh - kDigitGlyphH) / 2;
         const bool show_cost = dual_cost && cost > 0;
@@ -1724,10 +1764,10 @@ std::string draw_live_screen_rgba_into(
         const bool short_res = show_cost && *have < cost;
         const assets::Rgba have_img_raw =
             render_info_text(*digit_font, have_txt, short_res ? kCostShort : kCostOkMat);
-        // Keep gold and material stocks cleanly padded inside their recessed columns so 5+ digit
-        // treasuries never clip under the neighboring Tools icon (x=132) or jump on dual_cost.
-        const int pad_l = is_gold ? 2 : 3;
-        const int pad_r = is_gold ? 6 : 4;
+        // Keep gold and material stocks cleanly padded inside their columns so 3-4 digit stocks
+        // (100..9999 t) render at 100% full crisp font size with zero overlap onto adjacent icons.
+        const int pad_l = is_gold ? 2 : (width_override > 0 ? 1 : 2);
+        const int pad_r = is_gold ? 6 : (width_override > 0 ? 2 : 2);
         const int max_have_w = std::max(1, mw - pad_l - pad_r);
         const assets::Rgba have_img =
             (static_cast<int>(have_img_raw.width) > max_have_w)
@@ -1738,17 +1778,14 @@ std::string draw_live_screen_rgba_into(
             (have_img.height != have_img_raw.height)
                 ? (my + (mh - static_cast<int>(have_img.height)) / 2)
                 : base_y;
-        const int have_x =
-            (!is_gold && dual_cost)
-                ? std::max(mx + pad_l, mx + mw - pad_r - static_cast<int>(have_img.width))
-                : (mx + pad_l);
+        const int have_x = mx + pad_l;
         blit_rgba_over(canvas, have_img, have_x, have_y);
         if (show_cost) {
             const std::string cost_txt =
                 is_gold ? ("-" + std::to_string(cost)) : ("-" + fmt_mat(cost));
             const auto col = short_res ? kCostShort : (is_gold ? kCostOkGold : kCostOkMat);
             const assets::Rgba cost_img_raw = render_info_text(*digit_font, cost_txt, col);
-            const int max_pill_w = is_gold ? 110 : 58;
+            const int max_pill_w = is_gold ? 110 : 62;
             const int pill_h = 24;
             const assets::Rgba cost_img =
                 (static_cast<int>(cost_img_raw.width) > max_pill_w - 8)
@@ -1780,8 +1817,9 @@ std::string draw_live_screen_rgba_into(
             const int ink_h = has_ink ? (ink_y1 - ink_y0) : static_cast<int>(cost_img.height);
             const int pill_w = std::max(is_gold ? 48 : 34, ink_w + 12);
             const int draw_w = std::min(pill_w, max_pill_w);
-            const int raw_pill_x =
-                is_gold ? (mx + std::max(0, (mw - draw_w) / 2)) : (mx + mw + 4 - draw_w);
+            // Center every cost pill directly above the rendered stock digits it deducts from.
+            const int target_cx = have_x + static_cast<int>(have_img.width) / 2;
+            const int raw_pill_x = target_cx - draw_w / 2;
             const int max_x = is_gold ? std::min(130 - draw_w, static_cast<int>(canvas.width) - draw_w - 2)
                                       : (static_cast<int>(canvas.width) - draw_w - 2);
             const int pill_x = std::clamp(raw_pill_x, 2, std::max(2, max_x));
@@ -1796,18 +1834,26 @@ std::string draw_live_screen_rgba_into(
     };
     draw_res_counter("gold_digits", counters.gold, dual_cost ? counters.armed_cost->gold : 0, true);
     if (materials_shown) {
-        blit_el("baumat_tools");
-        blit_el("baumat_wood");
-        blit_el("baumat_bricks");
-        blit_el("baumat_marble");
+        const int mat_dx[4] = {0, wide_mat_slots ? 18 : 0, wide_mat_slots ? 36 : 0,
+                               wide_mat_slots ? 54 : 0};
+        const int mat_w = wide_mat_slots ? 44 : 0;
+        const int mat_tx_off = wide_mat_slots ? 2 : 0;
+        blit_el_dx("baumat_tools", mat_dx[0]);
+        blit_el_dx("baumat_wood", mat_dx[1]);
+        blit_el_dx("baumat_bricks", mat_dx[2]);
+        blit_el_dx("baumat_marble", mat_dx[3]);
         draw_res_counter("baumat_tools_d", counters.tools,
-                         dual_cost ? counters.armed_cost->tools : 0, false);
+                         dual_cost ? counters.armed_cost->tools : 0, false,
+                         mat_dx[0] + mat_tx_off, mat_w);
         draw_res_counter("baumat_wood_d", counters.wood,
-                         dual_cost ? counters.armed_cost->wood : 0, false);
+                         dual_cost ? counters.armed_cost->wood : 0, false,
+                         mat_dx[1] + mat_tx_off, mat_w);
         draw_res_counter("baumat_bricks_d", counters.bricks,
-                         dual_cost ? counters.armed_cost->bricks : 0, false);
+                         dual_cost ? counters.armed_cost->bricks : 0, false,
+                         mat_dx[2] + mat_tx_off, mat_w);
         draw_res_counter("baumat_marble_d", counters.marble,
-                         dual_cost ? counters.armed_cost->marble : 0, false);
+                         dual_cost ? counters.armed_cost->marble : 0, false,
+                         mat_dx[3] + mat_tx_off, mat_w);
     }
     blit_el("fragezeichen");
     // UI-STATUS-1 B: the fertility row + authentic STATUSBAR_BALKEN green availability bars
@@ -1853,11 +1899,24 @@ std::string draw_live_screen_rgba_into(
         }
     }
     if (residents_shown) {
-        blit_el("einwohner");
+        const int res_dx = (materials_shown && wide_mat_slots) ? 45 : 0;
+        blit_el_dx("einwohner", res_dx);
         if (counters.residents) {
             if (const auto pos = digit_origin("einwohner_digits")) {
-                draw_text_rgba(canvas, digit_font, std::to_string(*counters.residents), pos->first,
-                               pos->second);
+                const int rx = pos->first + res_dx + (res_dx != 0 ? 2 : 0);
+                const int max_rw = res_dx != 0 ? 59 : 104;
+                if (digit_font != nullptr) {
+                    const assets::Rgba raw =
+                        render_info_text(*digit_font, std::to_string(*counters.residents));
+                    const assets::Rgba img =
+                        (static_cast<int>(raw.width) > max_rw)
+                            ? preview_placeholder_fit(raw, static_cast<unsigned>(max_rw), 35u)
+                            : raw;
+                    const int ry = (img.height != raw.height)
+                                       ? (pos->second + (kDigitGlyphH - static_cast<int>(img.height)) / 2)
+                                       : pos->second;
+                    blit_rgba_over(canvas, img, rx, ry);
+                }
             }
         }
     }

@@ -36,14 +36,13 @@ constexpr std::uint32_t kVfxSplashFigId = 0xFFF8u;
 constexpr std::uint32_t kVfxFireFlameFigId = 0xFFF7u;
 constexpr std::uint32_t kVfxFireSmokeFigId = 0xFFF6u;
 constexpr std::uint32_t kBuildingFireFigId = 0xFFF5u;
-// The sheet of tools/fire_showcase/capture.py game: these numbers are the ones it is made with.
-constexpr int kFireFrames = 60;
+// The sheet of tools/fire_showcase/capture.py game: supports the current 60 FPS sheet (tiles 56,
+// 28, 14, 7 px wide drawn 1.5x with bilinear filtering) and the legacy 20 FPS sheet (84, 42, 20, 10).
 constexpr int kFireColumns = 10;
 constexpr int kFireCellW = 252, kFireCellH = 420; // for tiles kTile[0].w wide
 constexpr int kFireFootX = 84, kFireFootY = 392;  // the foot of the flames in a cell
-// Its sizes, by tile width: one per zoom step and one more for the small flames of the last.
-constexpr std::array<int, render::kGroups + 1> kFireTiles{84, 42, 20, 10};
-constexpr std::uint64_t kFireFrameMs = 50;
+constexpr std::array<int, render::kGroups + 1> kFireTilesLegacy{84, 42, 20, 10};
+constexpr std::array<int, render::kGroups + 1> kFireTiles60{56, 28, 14, 7};
 constexpr std::uint32_t kShipCannonballFigKind = 1539u; // EffekteKanonenkugel
 constexpr std::uint32_t kShipMuzzleFigKind = 1580u;     // EffektSchiffskanone01
 constexpr std::uint32_t kHunterArrowFigKind = 1586u;    // JAEGER (108) bow arrow projectile
@@ -1993,26 +1992,53 @@ void FigureLayer::ensure_combat_vfx_sprites() {
 }
 
 bool FigureLayer::set_building_fire(const assets::Rgba& sheet) {
-    constexpr int kRows = kFireFrames / kFireColumns;
-    const auto scaled = [](int px, int tile) { return px * tile / kFireTiles[0]; };
-    int height = 0;
-    for (const int tile : kFireTiles) {
-        height += kRows * scaled(kFireCellH, tile);
-    }
-    const std::size_t stride = std::size_t{sheet.width} * 4u;
-    if (sheet.width != kFireCellW * kFireColumns || sheet.height != height ||
-        sheet.pixels.size() != stride * sheet.height) {
+    const auto scaled = [](int px, int tile) { return px * tile / 84; };
+    const auto scaled_round = [](int px, int tile) {
+        return static_cast<int>(std::lround(static_cast<double>(px) * tile / 84.0));
+    };
+    const auto match_layout = [&](const std::array<int, render::kGroups + 1>& tiles, int& rows_out) {
+        const int expect_w = scaled(kFireCellW, tiles[0]) * kFireColumns;
+        int row_h = 0;
+        for (const int tile : tiles) {
+            row_h += scaled(kFireCellH, tile);
+        }
+        if (sheet.width != expect_w || row_h <= 0 || sheet.height <= 0 ||
+            sheet.height % row_h != 0) {
+            return false;
+        }
+        const std::size_t stride = std::size_t{sheet.width} * 4u;
+        if (sheet.pixels.size() != stride * sheet.height) {
+            return false;
+        }
+        rows_out = sheet.height / row_h;
+        return rows_out > 0;
+    };
+    int rows = 0;
+    bool is_60fps = false;
+    std::array<int, render::kGroups + 1> tiles = kFireTilesLegacy;
+    if (match_layout(kFireTiles60, rows)) {
+        tiles = kFireTiles60;
+        is_60fps = true;
+    } else if (!match_layout(kFireTilesLegacy, rows)) {
         return false;
     }
+    const int nframes = rows * kFireColumns;
+    fire_frames_ = static_cast<std::size_t>(nframes);
+    fire_fps_ = is_60fps ? 60.0 : 20.0;
+    fire_scale_ = is_60fps ? static_cast<float>(render::kTile[0].w) / static_cast<float>(tiles[0])
+                           : 1.0f;
+    const std::size_t stride = std::size_t{sheet.width} * 4u;
     for (auto& set : building_fire_) {
-        set.assign(kFireFrames, {});
+        set.assign(fire_frames_, {});
     }
-    std::array<double, kFireFrames> glare{};
+    std::vector<double> glare(fire_frames_, 0.0);
     int top = 0;
-    for (std::size_t size = 0; size < kFireTiles.size(); ++size) {
-        const int tile = kFireTiles[size];
+    for (std::size_t size = 0; size < tiles.size(); ++size) {
+        const int tile = tiles[size];
         const int w = scaled(kFireCellW, tile), h = scaled(kFireCellH, tile);
-        for (int i = 0; i < kFireFrames; ++i) {
+        const int foot_x = is_60fps ? scaled_round(kFireFootX, tile) : scaled(kFireFootX, tile);
+        const int foot_y = is_60fps ? scaled_round(kFireFootY, tile) : scaled(kFireFootY, tile);
+        for (int i = 0; i < nframes; ++i) {
             const std::size_t row0 = static_cast<std::size_t>(top + i / kFireColumns * h);
             const std::size_t col0 = static_cast<std::size_t>(i % kFireColumns * w);
             const std::uint8_t* cell = sheet.pixels.data() + row0 * stride + col0 * 4u;
@@ -2033,7 +2059,7 @@ bool FigureLayer::set_building_fire(const assets::Rgba& sheet) {
                     }
                 }
             }
-            formats::figuren::Frame frame;
+            std::array<formats::figuren::Frame, 2> frames{};
             std::array<std::shared_ptr<render::Rgba>, 2> images; // with and without smoke
             if (x0 < x1) {
                 auto img = std::make_shared<render::Rgba>();
@@ -2043,20 +2069,50 @@ bool FigureLayer::set_building_fire(const assets::Rgba& sheet) {
                     const std::uint8_t* row = cell + static_cast<std::size_t>(y) * stride;
                     img->pixels.insert(img->pixels.end(), row + x0 * 4, row + x1 * 4);
                 }
-                frame.width = img->width;
-                frame.height = img->height;
-                frame.anchor_x = static_cast<std::int16_t>(scaled(kFireFootX, tile) - x0);
-                frame.anchor_y = static_cast<std::int16_t>(scaled(kFireFootY, tile) - y0);
-                auto clear = std::make_shared<render::Rgba>(*img);
-                for (std::size_t p = 0; p < clear->pixels.size(); p += 4) {
-                    std::uint8_t* px = &clear->pixels[p];
-                    // Flames are orange, smoke is grey.
-                    const float orange = static_cast<float>(px[0] - px[2]) /
-                                         static_cast<float>(std::max<int>(px[0], 1));
-                    px[3] = static_cast<std::uint8_t>(
-                        static_cast<float>(px[3]) *
-                            std::clamp((orange - 0.12f) / 0.33f, 0.0f, 1.0f) +
-                        0.5f);
+                frames[0].width = img->width;
+                frames[0].height = img->height;
+                frames[0].anchor_x = static_cast<std::int16_t>(foot_x - x0);
+                frames[0].anchor_y = static_cast<std::int16_t>(foot_y - y0);
+                // Re-trim no-smoke flames after stripping grey smoke so empty smoke space never
+                // wastes hot-atlas layers.
+                const int iw = img->width, ih = img->height;
+                std::vector<std::uint8_t> cleared = img->pixels;
+                int cx0 = iw, cy0 = ih, cx1 = 0, cy1 = 0;
+                for (int y = 0; y < ih; ++y) {
+                    for (int x = 0; x < iw; ++x) {
+                        std::uint8_t* px = &cleared[static_cast<std::size_t>(y * iw + x) * 4u];
+                        // Flames are orange, smoke is grey.
+                        const float orange = static_cast<float>(px[0] - px[2]) /
+                                             static_cast<float>(std::max<int>(px[0], 1));
+                        const std::uint8_t a = static_cast<std::uint8_t>(
+                            static_cast<float>(px[3]) *
+                                std::clamp((orange - 0.12f) / 0.33f, 0.0f, 1.0f) +
+                            0.5f);
+                        px[3] = a;
+                        if (a != 0) {
+                            cx0 = std::min(cx0, x);
+                            cy0 = std::min(cy0, y);
+                            cx1 = std::max(cx1, x + 1);
+                            cy1 = std::max(cy1, y + 1);
+                        }
+                    }
+                }
+                std::shared_ptr<render::Rgba> clear;
+                if (cx0 < cx1) {
+                    clear = std::make_shared<render::Rgba>();
+                    clear->width = static_cast<std::uint16_t>(cx1 - cx0);
+                    clear->height = static_cast<std::uint16_t>(cy1 - cy0);
+                    clear->pixels.reserve(static_cast<std::size_t>(clear->width) * clear->height *
+                                          4u);
+                    for (int y = cy0; y < cy1; ++y) {
+                        const std::uint8_t* row =
+                            cleared.data() + static_cast<std::size_t>(y * iw) * 4u;
+                        clear->pixels.insert(clear->pixels.end(), row + cx0 * 4, row + cx1 * 4);
+                    }
+                    frames[1].width = clear->width;
+                    frames[1].height = clear->height;
+                    frames[1].anchor_x = static_cast<std::int16_t>(frames[0].anchor_x - cx0);
+                    frames[1].anchor_y = static_cast<std::int16_t>(frames[0].anchor_y - cy0);
                 }
                 images = {std::move(img), std::move(clear)};
             }
@@ -2068,23 +2124,39 @@ bool FigureLayer::set_building_fire(const assets::Rgba& sheet) {
                 auto& f = building_fire_[set][static_cast<std::size_t>(i)].frames.emplace_back();
                 if (images[set % 2]) {
                     f = render::UnitFrame{
-                        frame, images[set % 2],
+                        frames[set % 2], images[set % 2],
                         render::UnitFrameId{true, kBuildingFireFigId,
-                                            set * kFireFrames + static_cast<std::uint32_t>(i), 0u}};
+                                            set * static_cast<std::uint32_t>(nframes) +
+                                                static_cast<std::uint32_t>(i),
+                                            0u}};
                 }
             }
         }
-        top += kRows * h;
+        top += rows * h;
     }
-    // The house flickers with its flames, evenly spread between weak and strong light.
-    std::array<std::size_t, kFireFrames> by_glare{};
+    // The house flickers with its flames, evenly spread between weak and strong light, gently
+    // smoothed around the loop so wall glow never jumps sharply between adjacent frames.
+    std::vector<std::size_t> by_glare(fire_frames_);
     std::iota(by_glare.begin(), by_glare.end(), std::size_t{0});
     std::stable_sort(by_glare.begin(), by_glare.end(),
                      [&](std::size_t a, std::size_t b) { return glare[a] < glare[b]; });
-    fire_light_.resize(kFireFrames);
+    fire_light_.resize(fire_frames_);
+    const float denom = static_cast<float>(std::max<std::size_t>(fire_frames_ - 1u, 1u));
     for (std::size_t rank = 0; rank < by_glare.size(); ++rank) {
-        fire_light_[by_glare[rank]] =
-            static_cast<float>(rank) / static_cast<float>(by_glare.size() - 1);
+        fire_light_[by_glare[rank]] = static_cast<float>(rank) / denom;
+    }
+    if (fire_frames_ >= 3u) {
+        const int passes = is_60fps ? 2 : 1;
+        std::vector<float> smooth(fire_frames_);
+        for (int p = 0; p < passes; ++p) {
+            for (std::size_t i = 0; i < fire_frames_; ++i) {
+                const std::size_t prev = (i + fire_frames_ - 1u) % fire_frames_;
+                const std::size_t next = (i + 1u) % fire_frames_;
+                smooth[i] =
+                    0.2f * fire_light_[prev] + 0.6f * fire_light_[i] + 0.2f * fire_light_[next];
+            }
+            fire_light_.swap(smooth);
+        }
     }
     return true;
 }
@@ -2242,10 +2314,21 @@ void FigureLayer::append_burning_buildings(std::vector<render::UnitSprite>& out,
             continue; // its first picture from this side is still being painted
         }
 
-        // Each building starts elsewhere in the loop, so neighbours never burn in step.
-        const std::size_t frame = (ambient_ms / kFireFrameMs + seed) % kFireFrames;
+        // Each building starts at its own sub-frame phase in the loop, so neighbours never step
+        // in lockstep and wall glow interpolates continuously between adjacent frames.
+        const double frames_d = static_cast<double>(fire_frames_);
+        const double step_f = static_cast<double>(ambient_ms) * fire_fps_ / 1000.0;
+        const double offset_f =
+            fire_fps_ > 25.0
+                ? static_cast<double>(seed % 10007u) * frames_d / 10007.0
+                : static_cast<double>(seed % static_cast<std::uint32_t>(fire_frames_));
+        const double loop_f = std::fmod(step_f + offset_f, frames_d);
+        const std::size_t frame = static_cast<std::size_t>(loop_f) % fire_frames_;
+        const std::size_t next_frame = (frame + 1u) % fire_frames_;
+        const float frac = static_cast<float>(loop_f - std::floor(loop_f));
+        const float flicker = std::lerp(fire_light_[frame], fire_light_[next_frame], frac);
         ++fires_in_view_;
-        const float strong = (many ? 1.0f : fire_light_[frame]) * e.flames.now * e.glow.now;
+        const float strong = (many ? 1.0f : flicker) * e.flames.now * e.glow.now;
         const std::array<float, kFireLights> light{1.0f - e.glow.now, e.glow.now - strong, strong};
         const float part = e.burnt.now - static_cast<float>(from);
         const float fade = many ? std::max(4.0f * part - 3.0f, 0.0f) : part;
@@ -2267,13 +2350,19 @@ void FigureLayer::append_burning_buildings(std::vector<render::UnitSprite>& out,
             // Small flames are the pictures made at half the size; the smoke leaves through the
             // first hole.
             const bool half = size <= 0.5f;
-            render::UnitSprite flames = building_fire_[(half ? 2u : 0u) + (i == 0u ? 0u : 1u)]
-                                                      [(frame + i * 23u) % kFireFrames];
+            const std::size_t seat_frame =
+                (fire_fps_ > 25.0)
+                    ? static_cast<std::size_t>(
+                          std::fmod(loop_f + static_cast<double>(i) * 47.37, frames_d)) %
+                          fire_frames_
+                    : (frame + i * 23u) % fire_frames_;
+            render::UnitSprite flames =
+                building_fire_[(half ? 2u : 0u) + (i == 0u ? 0u : 1u)][seat_frame];
             flames.x = seat.x;
             flames.y = seat.y;
             flames.z = seat.z;
             flames.depth_test = true;
-            flames.scale = half ? 2.0f * size : size;
+            flames.scale = fire_scale_ * (half ? 2.0f * size : size);
             flames.opacity = std::min(size / 0.1f, 1.0f);
             for (std::size_t g = 0; g < render::kGroups; ++g) {
                 if (flames.frames[g]) {

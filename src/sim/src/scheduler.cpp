@@ -1689,7 +1689,8 @@ std::uint64_t Scheduler::advance(World& w, std::uint32_t game_ms) {
                           &w.extensions_.whaling,
                           &w.extensions_.siege_arsenal,
                           &w.extensions_.wildlife,
-                          &w.extensions_.fires};
+                          &w.extensions_.fires,
+                          w.any_side_road_access()};
     // 1. The islands, in table order (nulls skipped); each island's
     // Effects are merged right after its tick (C1), so figure ids, registry slots
     // and event sequence numbers follow the island order.

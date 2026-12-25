@@ -91,7 +91,9 @@ enum EnhancedWireType : std::uint16_t {
     /// Authentic HE Free Trader (CHandelCompPlayer) & Pirate (CPirateCompPlayer) AI-only actions.
     kWireTraderAction = 0xF116,
     kWirePirateAction = 0xF117,
-    kWireEnhancedLast = 0xF117,
+    /// Toggle optional any-side building road connection rule (header tag 5 road_access_rules).
+    kWireSetRoadAccess = 0xF118,
+    kWireEnhancedLast = 0xF118,
 };
 
 /// Enhanced gameplay land-figure job codes (shared by sim, figure layer, minimap & app controls).
@@ -402,8 +404,9 @@ struct PirateActionPayload {
 [[nodiscard]] Body make_rename_ship_cmd(const RenameShipPayload& p);
 [[nodiscard]] Body make_trader_action_cmd(const TraderActionPayload& p);
 [[nodiscard]] Body make_pirate_action_cmd(const PirateActionPayload& p);
+[[nodiscard]] Body make_set_road_access_cmd(bool any_side);
 
-/// Parses and executes an enhanced command (0xF100..0xF117) inside World::apply.
+/// Parses and executes an enhanced command (0xF100..0xF118) inside World::apply.
 [[nodiscard]] ApplyResult apply_enhanced_command(World& world, const Command& cmd,
                                                  const LegacyRawCmd& raw);
 

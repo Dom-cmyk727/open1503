@@ -299,6 +299,104 @@ TEST_CASE("figure_layer: a burning building shows the loop of the building fire 
     CHECK(fires_at(now).empty());
 }
 
+TEST_CASE("figure_layer: 60 FPS fire sheet plays at 60 Hz with 1.5x scale and desynced phases") {
+    namespace sim = anno::sim;
+    const auto t = sim::synthetic::make_synthetic_types();
+    REQUIRE(t.ok());
+    auto spec = sim::synthetic::basic_scenario();
+    sim::ScenarioSpec::BuildingSpec house;
+    house.type = t.value().weaver;
+    house.x = 110;
+    house.y = 110;
+    spec.islands[0].cities[0].buildings = {house, house};
+    spec.islands[0].cities[0].buildings[1].x = 118;
+    auto created = sim::World::create(spec, t.value().registry);
+    REQUIRE(created.ok());
+    sim::World world = std::move(created).value();
+    const sim::City* city = world.islands()[0]->city(sim::CityNo{0});
+    REQUIRE(city != nullptr);
+    std::vector<sim::BuildingId> ids;
+    for (const auto& list : city->index.lists) {
+        for (const auto& slot : list.slots) {
+            if (slot) {
+                ids.push_back(slot->id);
+            }
+        }
+    }
+    REQUIRE(ids.size() == 2u);
+    REQUIRE(sim::sandbox_ignite_building(world, ids[0], 100u));
+    REQUIRE(sim::sandbox_ignite_building(world, ids[1], 100u));
+    auto& state = const_cast<sim::FireState&>(world.extension_rules().fires);
+    for (auto& f : state.fires) {
+        f.started_tick = world.clock().tick() - 10'000u;
+    }
+    for (const auto id : ids) {
+        const_cast<sim::Building&>(*world.find_building(id)).byte0e = 20;
+    }
+
+    // 150-frame 60-FPS sheet (tiles 56, 28, 14, 7; width 1680, height 15 * 525 = 7875).
+    anno::assets::Rgba sheet;
+    sheet.width = 1680;
+    sheet.height = 15 * (280 + 140 + 70 + 35);
+    sheet.pixels.resize(std::size_t{sheet.width} * sheet.height * 4u);
+    int top = 0;
+    for (const int tile : {56, 28, 14, 7}) {
+        const int w = 252 * tile / 84, h = 420 * tile / 84;
+        const int fx = tile, fy = static_cast<int>(std::lround(392.0 * tile / 84.0));
+        for (int i = 0; i < 150; ++i) {
+            for (int y = 0; y < 2; ++y) {
+                for (int x = 0; x < 2; ++x) {
+                    const int px = (i % 10) * w + fx + x;
+                    const int py = top + (i / 10) * h + fy - 1 + y;
+                    std::uint8_t* p = &sheet.pixels[static_cast<std::size_t>(py * 1680 + px) * 4u];
+                    p[0] = static_cast<std::uint8_t>(i + 1);
+                    p[1] = p[2] = (y == 1) ? p[0] : 0;
+                    p[3] = 200;
+                }
+            }
+        }
+        top += 15 * h;
+    }
+
+    FigureLayer layer(std::filesystem::path{});
+    REQUIRE(layer.set_building_fire(sheet));
+    std::set<int> seen0;
+    bool saw_desync = false;
+    int prev0 = -1, prev1 = -1;
+    for (int step = 0; step < 150; ++step) {
+        const std::uint64_t ms = static_cast<std::uint64_t>(std::lround(step * 1000.0 / 60.0));
+        const auto fires =
+            only(layer.build_sprites({}, std::nullopt, sim::PlayerId{0}, nullptr, ms, &world),
+                 0xFFF5u);
+        REQUIRE(fires.size() == 2u);
+        CHECK(fires[0].scale == doctest::Approx(1.5f));
+        const int c0 = fires[0].frames[0]->image->pixels[0] - 1;
+        const int c1 = fires[1].frames[0]->image->pixels[0] - 1;
+        seen0.insert(c0);
+        if (prev0 >= 0 && ((c0 != prev0) != (c1 != prev1))) {
+            saw_desync = true;
+        }
+        prev0 = c0;
+        prev1 = c1;
+    }
+    CHECK(seen0.size() == 150u);
+    // Also verify sub-frame transitions between the two buildings do not happen at the exact same ms.
+    for (std::uint64_t ms = 0; ms < 40u && !saw_desync; ++ms) {
+        const auto fires =
+            only(layer.build_sprites({}, std::nullopt, sim::PlayerId{0}, nullptr, ms, &world),
+                 0xFFF5u);
+        REQUIRE(fires.size() == 2u);
+        const int c0 = fires[0].frames[0]->image->pixels[0] - 1;
+        const int c1 = fires[1].frames[0]->image->pixels[0] - 1;
+        if (ms > 0 && ((c0 != prev0) != (c1 != prev1))) {
+            saw_desync = true;
+        }
+        prev0 = c0;
+        prev1 = c1;
+    }
+    CHECK(saw_desync);
+}
+
 TEST_CASE(
     "figure_layer: a building burns out of its own picture and keeps the marks (game files)") {
     namespace sim = anno::sim;

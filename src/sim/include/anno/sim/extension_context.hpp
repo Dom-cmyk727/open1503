@@ -160,6 +160,26 @@ struct StorageRulesExtension {
         return payload.enabled <= 1 ? "" : "enabled must be 0 or 1";
     }
 };
+// Header tag 5 (ROADS-ANY-SIDE): optional setting allowing roads connected to ANY orthogonal
+// side/tile of a production or market building to enable goods pickup and delivery. Default
+// (any_side = 0) emits 0 bytes so all existing saves and golden hashes stay unchanged.
+struct RoadAccessRules {
+    std::uint8_t any_side = 0;
+    friend bool operator==(const RoadAccessRules&, const RoadAccessRules&) = default;
+};
+struct RoadAccessRulesExtension {
+    using Payload = RoadAccessRules;
+    static constexpr std::uint16_t tag = 5;
+    static constexpr const char* name = "road_access_rules";
+    static constexpr Payload default_value() { return {}; }
+    template <class Context> static auto& state(Context& context) {
+        return context.road_access_rules;
+    }
+    template <class A, class P> static void fields(A& a, P& payload) { a.u8(payload.any_side); }
+    static std::string validate(const Payload& payload) {
+        return payload.any_side <= 1 ? "" : "any_side must be 0 or 1";
+    }
+};
 // Players tag 1 (AI-STATE-1): the computer players' memory (ai_state.hpp). Empty by default and in
 // the "as in the original" AI mode, so it emits 0 bytes there.
 struct AiStateExtension {
@@ -413,6 +433,7 @@ struct ExtensionContext {
     AiProfileTable ai_profiles;
     CityTaxTable city_taxes;
     StorageRules storage_rules;
+    RoadAccessRules road_access_rules;
     FreightReceipts freight_receipts;
     HuntingState hunting;
     WhalingState whaling;
@@ -423,7 +444,7 @@ struct ExtensionContext {
     friend bool operator==(const ExtensionContext&, const ExtensionContext&) = default;
     using Lists =
         std::tuple<ExtensionList<FisherRulesExtension, RoadRulesExtension, AiRulesExtension,
-                                 StorageRulesExtension>,
+                                 StorageRulesExtension, RoadAccessRulesExtension>,
                    ExtensionList<>, ExtensionList<>, ExtensionList<>,
                    ExtensionList<AiStateExtension, AiProfilesExtension, FreightReceiptsExtension>,
                    ExtensionList<CityTaxesExtension, HuntingExtension, HuntOrdersExtension,

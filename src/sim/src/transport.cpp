@@ -72,6 +72,70 @@ std::vector<WalkPoint> entrance_points(const Building& b, const BuildingType& ty
     return out;
 }
 
+bool supports_any_side_road_access(const BuildingType& type) {
+    switch (type.cls) {
+    case RuntimeClass::Market:
+    case RuntimeClass::MarketCombi:
+    case RuntimeClass::Workshop:
+    case RuntimeClass::DualWorkshop:
+    case RuntimeClass::WeaponsWorkshop:
+    case RuntimeClass::Farm:
+    case RuntimeClass::SmallFarm:
+    case RuntimeClass::Mine:
+    case RuntimeClass::Hunter:
+    case RuntimeClass::FurTrapper:
+    case RuntimeClass::Whaler:
+    case RuntimeClass::Inn:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool is_any_side_road_or_market_tile(const Island& island, const TypeRegistry& types,
+                                     std::int32_t wx, std::int32_t wy) {
+    if (!island.tiles.contains(wx, wy)) {
+        return false;
+    }
+    const Slot idx = island.tile_index(wx, wy);
+    if (idx == kNoSlot) {
+        return false;
+    }
+    const std::uint32_t oid = island.tiles.object(idx);
+    if (oid == 0u) {
+        return false;
+    }
+    const BuildingType* obt = types.find(TypeId{oid});
+    if (obt == nullptr) {
+        return false;
+    }
+    return obt->walk_class == 1u || (obt->flags_word & kRoadFlag) != 0u || is_land_road(*obt) ||
+           is_road_ramp(*obt) || is_road_pier(*obt) || obt->prodtype == 194u ||
+           obt->prodtype == 195u || obt->prodtype == 198u || obt->prodtype == 199u ||
+           obt->prodtype == 200u || oid == 2235u || oid == 2236u || oid == 2550u ||
+           oid == 2551u || oid == 2552u || oid == 2564u || (oid >= 2566u && oid <= 2569u) ||
+           obt->cls == RuntimeClass::Market || obt->cls == RuntimeClass::MarketCombi;
+}
+
+std::vector<WalkPoint> building_access_points(const Island& island, const TypeRegistry& types,
+                                              const Building& b, const BuildingType& type,
+                                              bool any_side_road_access) {
+    std::vector<WalkPoint> out = entrance_points(b, type);
+    if (!any_side_road_access || !supports_any_side_road_access(type)) {
+        return out;
+    }
+    for (const TileXY& pt : collect_any_side_door_tiles(type, b.x, b.y, b.rotation)) {
+        if (!is_any_side_road_or_market_tile(island, types, pt.x, pt.y)) {
+            continue;
+        }
+        const WalkPoint wp{pt, 1u, 1u};
+        if (std::find(out.begin(), out.end(), wp) == out.end()) {
+            out.push_back(wp);
+        }
+    }
+    return out;
+}
+
 FixedPos centre(TileXY t) {
     return FixedPos{clamp32(std::int64_t{t.x} * 256 + 128), clamp32(std::int64_t{t.y} * 256 + 128)};
 }
@@ -425,7 +489,8 @@ std::optional<SourceChoice> choose_source(const SerialWorld& world, const TypeRe
                                           std::uint32_t job, const Building& home,
                                           const BuildingType& home_type, CityRef city,
                                           std::uint32_t capacity_88, std::uint32_t layer,
-                                          TransportStats* stats, const WildlifeState* wildlife) {
+                                          TransportStats* stats, const WildlifeState* wildlife,
+                                          bool any_side_road_access) {
     const Island* island = world.island(city.island);
     const City* c = world.city(city);
     if (island == nullptr || c == nullptr) {
@@ -519,7 +584,8 @@ std::optional<SourceChoice> choose_source(const SerialWorld& world, const TypeRe
         }
         return std::nullopt;
     }
-    const std::vector<WalkPoint> starts = entrance_points(home, home_type);
+    const std::vector<WalkPoint> starts =
+        building_access_points(*island, types, home, home_type, any_side_road_access);
     struct Goal {
         WalkPoint point;
         std::size_t candidate = 0;
@@ -527,7 +593,8 @@ std::optional<SourceChoice> choose_source(const SerialWorld& world, const TypeRe
     std::vector<Goal> mapped_goals;
     std::vector<WalkPoint> goals;
     for (std::size_t k = 0; k < candidates.size(); ++k) {
-        for (const WalkPoint& p : entrance_points(*candidates[k].b, *candidates[k].t)) {
+        for (const WalkPoint& p : building_access_points(*island, types, *candidates[k].b,
+                                                         *candidates[k].t, any_side_road_access)) {
             const auto duplicate = std::find_if(mapped_goals.begin(), mapped_goals.end(),
                                                 [&](const Goal& g) { return g.point == p; });
             if (duplicate == mapped_goals.end()) {
@@ -713,14 +780,17 @@ std::optional<std::vector<TileXY>> path_home(const Island& island, const TypeReg
                                              const Building& home, const BuildingType& home_type,
                                              FixedPos from, std::uint32_t layer, WalkPoint* end,
                                              bool fisher, bool resident_enhanced,
-                                             bool fisher_enhanced) {
+                                             bool fisher_enhanced, bool any_side_road_access) {
     const SearchArea area = search_area(home, home_type, resident_enhanced);
     const auto& tables = types.walk_tables();
     if (!tables) {
         return std::nullopt;
     }
     const std::array starts{walk_point(from)};
-    const std::vector<WalkPoint> goals = entrance_points(home, home_type);
+    const std::vector<WalkPoint> goals =
+        (!fisher && !resident_enhanced && any_side_road_access)
+            ? building_access_points(island, types, home, home_type, true)
+            : entrance_points(home, home_type);
     const auto [hfw, hfh] = footprint(home_type, home.rotation);
     const std::optional<TileRect> home_rect =
         (fisher && fisher_enhanced) ? std::optional<TileRect>{TileRect{home.x, home.y, hfw, hfh}}
@@ -854,6 +924,31 @@ std::vector<TileXY> collect_door_tiles(const BuildingType& bt, std::int32_t x, s
     return doors;
 }
 
+std::vector<TileXY> collect_any_side_door_tiles(const BuildingType& bt, std::int32_t x,
+                                                std::int32_t y, std::uint8_t rot) {
+    std::vector<TileXY> doors;
+    const auto [fw, fh] = footprint(bt, static_cast<std::uint8_t>(rot & 3u));
+    if (fw == 0u || fh == 0u) {
+        return doors;
+    }
+    const std::int32_t w = static_cast<std::int32_t>(fw);
+    const std::int32_t h = static_cast<std::int32_t>(fh);
+    doors.reserve(static_cast<std::size_t>(2 * (w + h)));
+    for (std::int32_t dx = 0; dx < w; ++dx) {
+        doors.push_back(TileXY{x + dx, y - 1});
+    }
+    for (std::int32_t dy = 0; dy < h; ++dy) {
+        doors.push_back(TileXY{x + w, y + dy});
+    }
+    for (std::int32_t dx = w - 1; dx >= 0; --dx) {
+        doors.push_back(TileXY{x + dx, y + h});
+    }
+    for (std::int32_t dy = h - 1; dy >= 0; --dy) {
+        doors.push_back(TileXY{x - 1, y + dy});
+    }
+    return doors;
+}
+
 FixedPos tile_centre(TileXY t) {
     return centre(t);
 }
@@ -957,9 +1052,11 @@ void start_home(Job& j) {
     }
     const Island* island = j.world.island(island_of(j.home->id));
     WalkPoint end;
-    const auto path = island != nullptr ? path_home(*island, j.ctx.types, *j.home, *j.home_type,
-                                                    j.fig.pos, j.layer, &end)
-                                        : std::nullopt;
+    const auto path =
+        island != nullptr
+            ? path_home(*island, j.ctx.types, *j.home, *j.home_type, j.fig.pos, j.layer, &end,
+                        false, false, false, j.ctx.any_side_road_access)
+            : std::nullopt;
     if (!path) {
         tr.step = TransportStep::Done; // figure slot +0xcc found no path
         return;
@@ -983,7 +1080,7 @@ void start_source(Job& j) {
     const std::uint32_t capacity = j.ft != nullptr ? j.ft->capacity_88 : 0;
     const auto choice = choose_source(j.world, j.ctx.types, j.fig.job, *j.home, *j.home_type,
                                       *j.home_city, capacity, j.layer, j.ctx.transport_stats,
-                                      j.ctx.wildlife);
+                                      j.ctx.wildlife, j.ctx.any_side_road_access);
     const Building* target = choice ? j.world.find_building(choice->building) : nullptr;
     const BuildingType* target_type = target != nullptr ? j.ctx.types.find(target->type) : nullptr;
     if (target == nullptr || target_type == nullptr) {

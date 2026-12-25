@@ -1295,7 +1295,8 @@ TEST_CASE("package 1C S-04: Small Farm 809 collects both Alcohol and Food lines 
     REQUIRE_MESSAGE(reg.types != nullptr, reg.error);
     const auto& types = *reg.types;
 
-    auto run_pickup = [&](int road_y) -> std::pair<std::uint32_t, std::uint32_t> {
+    auto run_pickup = [&](int road_y,
+                          bool any_side = false) -> std::pair<std::uint32_t, std::uint32_t> {
         sim::ScenarioSpec spec;
         spec.settings.world_width = 64;
         spec.settings.world_height = 64;
@@ -1329,7 +1330,10 @@ TEST_CASE("package 1C S-04: Small Farm 809 collects both Alcohol and Food lines 
 
         sim::Rules rules;
         rules.forestry_claim_hygiene = true;
-        auto wr = sim::World::create(spec, reg.types, sim::SimConfig{}, rules);
+        sim::ExtensionContext ext;
+        ext.road_access_rules.any_side = any_side ? 1u : 0u;
+        auto wr = sim::World::create(spec, reg.types, sim::SimConfig{}, rules, {},
+                                     sim::serial_executor(), ext);
         REQUIRE_MESSAGE(wr.ok(), (wr.ok() ? std::string{} : wr.error()));
         sim::World w = std::move(wr).value();
 
@@ -1371,8 +1375,13 @@ TEST_CASE("package 1C S-04: Small Farm 809 collects both Alcohol and Food lines 
     CHECK(alc_ok >= sim::kTon);
     CHECK(food_ok >= sim::kTon);
 
-    // Road at y=14 (rot 1, -x offset 0 = closed wall tile): NEITHER line collected!
-    const auto [alc_miss, food_miss] = run_pickup(14);
+    // Road at y=14 (rot 1, -x offset 0 = closed wall tile): NEITHER line collected under classic!
+    const auto [alc_miss, food_miss] = run_pickup(14, false);
     CHECK(alc_miss == 0u);
     CHECK(food_miss == 0u);
+
+    // Same closed wall road at y=14 WITH any_side_road_access ON: BOTH Alcohol & Food collected!
+    const auto [alc_any, food_any] = run_pickup(14, true);
+    CHECK(alc_any >= sim::kTon);
+    CHECK(food_any >= sim::kTon);
 }

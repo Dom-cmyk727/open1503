@@ -559,3 +559,103 @@ TEST_CASE("hud layout B19: plank_text parses fallback_text_section from hud.txt"
     CHECK(el->text_section == "TOOLTIP:BAUMENU_EX");
     CHECK(el->fallback_text_section == "TOOLTIP:BAUMENUTAB");
 }
+
+TEST_CASE("status bar: 3- and 4-digit material stocks stay full-size without overlapping icons") {
+    const auto game = anno::test::game_dir();
+    if (!game) {
+        MESSAGE("skipping: ANNO1503_GAME_DIR is not set");
+        return;
+    }
+    const Layouts l = load();
+    app::UiTexCache cache(*game);
+    const app::UiMockSpec hud_screen{app::UiMockScreen::Hud, "", "", 0};
+
+    // Baseline 2-digit stocks at 1024x768 must render cleanly too.
+    app::HudCounters c2;
+    c2.gold = 25000;
+    c2.tools = 40;
+    c2.wood = 55;
+    c2.bricks = 12;
+    c2.marble = 8;
+    c2.residents = 95;
+    c2.fertility = {6, 8, 11};
+    c2.fertility_pct = {100, 100, 50};
+    const auto img2 = app::draw_live_screen_rgba(1024, 768, l.hud, l.construction, l.masks,
+                                                 hud_screen, cache, nullptr, c2);
+    REQUIRE(img2.ok());
+
+    // 3-digit stocks at 1024x768 (exact scenario from co-dev video: 127 tools, 120 wood).
+    app::HudCounters c3 = c2;
+    c3.tools = 127;
+    c3.wood = 120;
+    c3.bricks = 345;
+    c3.marble = 999;
+    c3.residents = 1450;
+    const auto img3 = app::draw_live_screen_rgba(1024, 768, l.hud, l.construction, l.masks,
+                                                 hud_screen, cache, nullptr, c3);
+    REQUIRE(img3.ok());
+
+    // Measure pure-white (level-1 MainSmall.zei) glyph bounds inside each widened 44 px slot.
+    auto white_bounds = [](const anno::assets::Rgba& im, int x0, int x1, int y0, int y1) {
+        int cnt = 0, min_x = x1, max_x = x0 - 1, min_y = y1, max_y = y0 - 1;
+        for (int y = y0; y < y1; ++y) {
+            for (int x = x0; x < x1; ++x) {
+                const std::size_t off =
+                    (static_cast<std::size_t>(y) * im.width + static_cast<std::size_t>(x)) * 4u;
+                if (im.pixels[off] == 255 && im.pixels[off + 1] == 255 &&
+                    im.pixels[off + 2] == 255 && im.pixels[off + 3] == 255) {
+                    ++cnt;
+                    min_x = std::min(min_x, x);
+                    max_x = std::max(max_x, x);
+                    min_y = std::min(min_y, y);
+                    max_y = std::max(max_y, y);
+                }
+            }
+        }
+        return std::array<int, 5>{cnt, min_x, max_x, min_y, max_y};
+    };
+
+    // Measure pure-white (level-1 MainSmall.zei) glyph bounds inside each widened slot
+    // (skip the top 6 px stone bevel rim of statusbar.tex so only font ink is measured).
+    const int bar_y0 = 733 + 6;
+    const int bar_y1 = 768 - 4;
+    // Widened slots: tools [164..208), wood [242..286), bricks [320..364), marble [398..442),
+    // residents [486..541) (stopping before the decorative vertical divider in statusbar.tex).
+    // Every slot must have full-height unshrunk glyphs (>= 9 px tall), anchored cleanly beside
+    // its own icon and clear of the next icon.
+    for (const auto [sx0, sx1] :
+         std::array<std::pair<int, int>, 5>{{{164, 208}, {242, 286}, {320, 364}, {398, 442}, {486, 541}}}) {
+        const auto [cnt, bx0, bx1, by0, by1] = white_bounds(img3.value(), sx0, sx1, bar_y0, bar_y1);
+        INFO("slot [" << sx0 << ".." << sx1 << ") cnt=" << cnt << " x=[" << bx0 << ".." << bx1
+                      << "] y=[" << by0 << ".." << by1 << "]");
+        CHECK(cnt >= 30);
+        CHECK((by1 - by0 + 1) >= 9);
+        CHECK(bx0 <= sx0 + 4);
+        CHECK(bx1 < sx1 - 3);
+    }
+
+    // 4-digit stocks + armed build cost pills at 1600x900.
+    app::HudCounters c4 = c3;
+    c4.gold = 128450;
+    c4.tools = 1270;
+    c4.wood = 5000;
+    c4.bricks = 9999;
+    c4.marble = 1234;
+    c4.residents = 12500;
+    c4.armed_cost = app::ArmedCostPreview{500, 15, 40, 20, 0};
+    const auto img4 = app::draw_live_screen_rgba(1600, 900, l.hud, l.construction, l.masks,
+                                                 hud_screen, cache, nullptr, c4);
+    REQUIRE(img4.ok());
+    const int y4_0 = 900 - 35 + 6;
+    const int y4_1 = 900 - 4;
+    for (const auto [sx0, sx1] :
+         std::array<std::pair<int, int>, 5>{{{164, 208}, {242, 286}, {320, 364}, {398, 442}, {486, 541}}}) {
+        const auto [cnt, bx0, bx1, by0, by1] = white_bounds(img4.value(), sx0, sx1, y4_0, y4_1);
+        INFO("slot4 [" << sx0 << ".." << sx1 << ") cnt=" << cnt << " x=[" << bx0 << ".." << bx1
+                       << "] y=[" << by0 << ".." << by1 << "]");
+        CHECK(cnt >= 40);
+        CHECK((by1 - by0 + 1) >= 9);
+        CHECK(bx0 <= sx0 + 4);
+        CHECK(bx1 < sx1 - 3);
+    }
+}

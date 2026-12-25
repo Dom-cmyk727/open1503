@@ -1,5 +1,8 @@
-// Authentic HE Pirate AI (CPirateCompPlayer, CompLogic.dll).
-// Hard spawn gate: >= 3 qualifying cities (Citizens > 20 || TotalPop > 280) + TYP cooldown;
+// Tuned Pirate AI (CPirateCompPlayer, CompLogic.dll):
+// Hard spawn gate: strictly requires Citizens+ status (group >= 2) in a human player's city
+// (when human players exist) — Pioneer/Settler towns NEVER trigger pirate spawns regardless of
+// total population. Once unlocked, spawns are scarce and stochastically gated via deterministic
+// 5-minute random roll windows + longer cooldowns so pirates do not appear immediately.
 // Target acquisition: 41-tile scan radius, war-only (never Venetians), cargo gold value strictly
 // above TYP threshold (empty/starting ships are never targeted), 60s pursuit abort, white-flag
 // peaceful plunder within 11 tiles.
@@ -11,30 +14,32 @@ namespace {
 
 struct PirateTypConfig {
     std::uint32_t spawn_cooldown_min;
+    std::uint32_t min_match_min;
+    std::uint32_t window_chance_pct; // per 5-minute deterministic roll window
     std::int32_t ship_thresh;
 };
 
 constexpr std::array<PirateTypConfig, 8> kPirateTyp = {{
-    {25u, -1}, // TYP 0
-    {18u, -1}, // TYP 1
-    {15u, 16}, // TYP 2 (Mild)
-    {12u, 14}, // TYP 3
-    {10u, 12}, // TYP 4
-    {8u, 9},   // TYP 5 (Aggressive)
-    {6u, 7},   // TYP 6
-    {4u, 6},   // TYP 7
+    {45u, 30u, 10u, -1}, // TYP 0
+    {40u, 28u, 10u, -1}, // TYP 1
+    {35u, 25u, 12u, 18}, // TYP 2 (Mild — scarce & random post-Citizen spawns)
+    {30u, 22u, 15u, 16}, // TYP 3
+    {25u, 20u, 20u, 14}, // TYP 4
+    {20u, 18u, 25u, 10}, // TYP 5 (Aggressive — still post-Citizen, unpredictable & scarce)
+    {16u, 15u, 30u, 8},  // TYP 6
+    {12u, 12u, 35u, 6},  // TYP 7
 }};
 
 std::uint32_t pirate_max_ships(std::uint32_t typ, std::int32_t human_ships,
-                               std::int32_t qual_cities) {
+                               std::int32_t citizen_cities) {
     if (typ >= kPirateTyp.size()) {
         return 1u;
     }
     if (typ == 6u) {
-        return (human_ships > 7 || qual_cities > 5) ? 2u : 1u;
+        return (human_ships > 8 || citizen_cities > 5) ? 2u : 1u;
     }
     if (typ == 7u) {
-        return 1u + (human_ships > 6 ? 1u : 0u) + (qual_cities > 5 ? 1u : 0u);
+        return 1u + (human_ships > 6 ? 1u : 0u) + (citizen_cities > 5 ? 1u : 0u);
     }
     const auto& cfg = kPirateTyp[typ];
     return (cfg.ship_thresh >= 0 && human_ships > cfg.ship_thresh) ? 2u : 1u;
@@ -69,38 +74,61 @@ void run_pirate_ai(const TickContext& tc, const SerialWorld& sw, const WorldTile
     const std::int32_t min_cargo = pirate_min_cargo_gold(typ);
     const std::uint32_t now_sec = static_cast<std::uint32_t>(tc.tick / 500u);
 
-    // 1. World counters for HE spawn gate (slot[14]): qualifying cities & human ship count.
-    std::int32_t qual_cities = 0;
+    // 1. World counters for Citizen-gated pirate emergence:
+    //    Strictly require Citizens+ status (house_group >= 2: Citizens, Merchants, or Aristocrats).
+    //    Pioneer/Settler cities NEVER unlock pirates regardless of total population. When human
+    //    players are present, require at least one human city to have reached Citizens status so
+    //    an AI rushing Citizens never unleashes pirates early onto a Pioneer/Settler player.
+    bool has_human_player = false;
+    for (const auto& ps : sw.players().slots) {
+        if (ps.has_value() && ps->state == PlayerState::Alive &&
+            (ps->kind == 8u || ps->kind == 11u)) {
+            has_human_player = true;
+            break;
+        }
+    }
+    std::int32_t citizen_cities = 0;
+    bool human_has_citizens = false;
+    std::uint64_t world_entropy =
+        (static_cast<std::uint64_t>(ww) << 16) ^ static_cast<std::uint64_t>(wh) ^
+        (static_cast<std::uint64_t>(tc.islands.count()) << 32);
     for (const auto& isl : sw.islands()) {
         if (!isl.has_value()) {
             continue;
         }
+        world_entropy ^= (static_cast<std::uint64_t>(static_cast<std::uint32_t>(isl->tiles.x0()))
+                          << 8) ^
+                         static_cast<std::uint64_t>(static_cast<std::uint32_t>(isl->tiles.y0()));
         for (const auto& c : isl->cities) {
             if (!c.has_value()) {
                 continue;
             }
-            std::int64_t total_pop = 0;
-            std::int64_t citizens = 0;
+            std::int64_t citizens_plus = 0;
             for (const auto& list : c->index.lists) {
                 for (const auto& bs : list.slots) {
                     if (!bs.has_value()) {
                         continue;
                     }
                     if (const auto* h = std::get_if<House>(&bs->payload); h != nullptr) {
-                        total_pop += h->e;
                         if (const BuildingType* bt = tc.types.find(bs->type); bt != nullptr) {
-                            if (house_group(tc.cfg, bt->prodtype).value_or(0u) == 2u) {
-                                citizens += h->e;
+                            if (house_group(tc.cfg, bt->prodtype).value_or(0u) >= 2u) {
+                                citizens_plus += h->e;
                             }
                         }
                     }
                 }
             }
-            if (citizens > 20 || total_pop > 280) {
-                ++qual_cities;
+            if (citizens_plus > 0) {
+                ++citizen_cities;
+                if (const Player* op = sw.players().find(c->owner);
+                    op != nullptr && (op->kind == 8u || op->kind == 11u)) {
+                    human_has_citizens = true;
+                }
             }
         }
     }
+    const bool citizens_unlocked =
+        citizen_cities >= 1 && (!has_human_player || human_has_citizens);
 
     std::int32_t human_ships = 0;
     std::uint32_t pirate_ships = 0u;
@@ -117,20 +145,27 @@ void run_pirate_ai(const TickContext& tc, const SerialWorld& sw, const WorldTile
         }
     }
 
-    // 2. Authentic HE Pirate Spawn Gate (slot[14]):
-    //    qual_cities > 2, cooldown elapsed, pirate_ships < max_ships(typ, human_ships, qual_cities).
-    const std::uint32_t max_ships = pirate_max_ships(typ, human_ships, qual_cities);
+    // 2. Scarce, Random Post-Citizen Pirate Spawn Gate:
+    //    Requires citizens_unlocked, minimum match duration, elapsed spawn cooldown, and a
+    //    deterministic low-probability roll evaluated once per 5-minute window so pirates appear
+    //    sporadically and unpredictably rather than immediately upon unlocking Citizens.
+    const auto& tcfg = typ < kPirateTyp.size() ? kPirateTyp[typ] : kPirateTyp[2];
+    const std::uint32_t max_ships = pirate_max_ships(typ, human_ships, citizen_cities);
     const std::uint32_t last_spawn_sec = pl.flags_a0 & kPirateLastSpawnSecMask;
-    const std::uint32_t cd_sec =
-        (typ < kPirateTyp.size() ? kPirateTyp[typ].spawn_cooldown_min : 15u) * 60u;
-    if (qual_cities > 2 && pirate_ships < max_ships && now_sec >= last_spawn_sec + cd_sec) {
+    const std::uint32_t cd_sec = tcfg.spawn_cooldown_min * 60u;
+    const std::uint32_t min_sec = tcfg.min_match_min * 60u;
+    const std::uint32_t roll_bucket = now_sec / 300u; // 5-minute deterministic roll window
+    const std::uint64_t spawn_roll =
+        det_mix(pl.index.v, roll_bucket, world_entropy ^ 0x51A79E37ULL);
+    if (citizens_unlocked && pirate_ships < max_ships && now_sec >= min_sec &&
+        now_sec >= last_spawn_sec + cd_sec && (spawn_roll % 100u) < tcfg.window_chance_pct) {
         const std::uint32_t edge =
             static_cast<std::uint32_t>(det_mix(pl.index.v, tc.tick, 0x51A7u) & 7u);
         out.push_back(Command{
             pl.index, make_pirate_action_cmd(PirateActionPayload{
                           PirateActionPayload::Kind::SpawnShip, {}, {}, edge | (typ << 8)})});
         emit_trace(trace, tc.tick, pl.index, CityRef{}, "pirate_spawn", typ,
-                   static_cast<std::int32_t>(edge), qual_cities, "he_gate");
+                   static_cast<std::int32_t>(edge), citizen_cities, "citizen_random_gate");
     }
 
     // 3. Per-ship FSM: white-flag plunder, 60s pursuit timeout, 41-tile cargo-gated hunting, patrol.
@@ -285,7 +320,7 @@ void run_pirate_ai(const TickContext& tc, const SerialWorld& sw, const WorldTile
                 det_mix(pship.id.v, tc.tick / kPiratePatrolPeriodTicks, 0x51A7u);
             std::int32_t px = margin;
             std::int32_t py = margin;
-            if (qual_cities <= 2) {
+            if (!citizens_unlocked) {
                 const std::int32_t span = std::max<std::int32_t>(
                     1, std::min(kPirateHomePatrolBoxTiles, std::min(ww, wh) - 2 * margin));
                 const bool sw_corner = (px0 < ww / 2) && (py0 > wh / 2);
@@ -296,7 +331,7 @@ void run_pirate_ai(const TickContext& tc, const SerialWorld& sw, const WorldTile
             } else {
                 // Alternate between open-ocean sweeps and sea-lane patrols 28-36 tiles offshore
                 // from active major-player harbours so pirates intercept shipping without entering
-                // harbour cannon tower range (still strictly gated by qual_cities > 2 & cargo_gold).
+                // harbour cannon tower range (strictly gated by Citizens status & cargo_gold).
                 std::vector<TileXY> harbours;
                 if ((h & 1u) == 0u) {
                     for (std::uint32_t ii = 0u; ii < tc.islands.count(); ++ii) {

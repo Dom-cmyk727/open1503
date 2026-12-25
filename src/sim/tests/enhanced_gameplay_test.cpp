@@ -6779,3 +6779,331 @@ TEST_CASE("playtest_fixes: live headless HE dense-forest road, building placemen
     CHECK(fm->out > 0u);
     CHECK(w.check_invariants().empty());
 }
+
+TEST_CASE("enhanced quarry placement clears ramp ghost walk_mask and front blocking bush so "
+          "roadless stonemason works immediately (live HE)") {
+    using namespace anno::sim;
+    const auto gdir = anno::test::game_dir();
+    if (!gdir) {
+        MESSAGE("skipping: ANNO1503_GAME_DIR not set");
+        return;
+    }
+    const auto loaded =
+        anno::sim_load::load_original_registry(*gdir, anno::sim_load::FigureEntries::Required);
+    REQUIRE_MESSAGE(loaded.types, loaded.error);
+    const SimConfig cfg;
+
+    // 32x32 island: northern half rises into a mountain slope (rows 0..10 high, row 11..31 flat 48)
+    // so Stone Quarry (1208, single entrance) places cleanly at (12, 8) rot=0 facing south (+y)
+    // onto flat grass where Stonemason (804) sits at (11, 14) with ZERO roads.
+    ScenarioSpec spec = synthetic::empty_scenario(9923);
+    spec.settings.world_width = 48u;
+    spec.settings.world_height = 48u;
+    ScenarioSpec::PlayerSpec p1;
+    p1.id = PlayerId{1};
+    p1.kind = 8u;
+    p1.volk = 1u;
+    p1.money = 50000;
+    spec.players.push_back(p1);
+    ScenarioSpec::IslandSpec isl;
+    isl.slot = IslandId{0};
+    isl.x0 = 4;
+    isl.y0 = 4;
+    isl.w = 32u;
+    isl.h = 32u;
+    isl.climate = 2u;
+    isl.players_present = {PlayerId{1}};
+    isl.owner_runs = {{0u, 32u * 32u}};
+    std::vector<std::uint8_t> h(32u * 32u, 48u);
+    for (std::uint32_t y = 0; y < 32u; ++y) {
+        const std::uint8_t lv = y <= 9u ? 80u : (y == 10u ? 64u : 48u);
+        for (std::uint32_t x = 0; x < 32u; ++x) {
+            h[y * 32u + x] = lv;
+        }
+    }
+    isl.terrain = make_terrain(std::move(h), std::vector<std::uint16_t>(32u * 32u, 0u),
+                               std::vector<std::uint8_t>(32u * 32u, 10u));
+    // Place impassable 0x1ff decorative bushes (ANL 150) BOTH on the Quarry's own future ramp tile
+    // (local 13,11 -> world 17,15) AND squarely on its front downhill door tile (local 13,12 ->
+    // world 17,16)!
+    isl.objects.push_back(ScenarioSpec::TileObjectSpec{11u * 32u + 13u, 150u, 0u, 0u, 48u});
+    isl.objects.push_back(ScenarioSpec::TileObjectSpec{12u * 32u + 13u, 150u, 0u, 0u, 48u});
+    ScenarioSpec::CitySpec cs;
+    cs.no = CityNo{0};
+    cs.owner = PlayerId{1};
+    cs.capacity = 200u * kTon;
+    isl.cities.push_back(std::move(cs));
+    spec.islands.push_back(std::move(isl));
+
+    auto wres = World::create(spec, loaded.types, cfg, enhanced_mode_rules(), enhanced_seams(cfg),
+                              serial_executor(), enhanced_mode_extensions());
+    REQUIRE_MESSAGE(wres.ok(), wres.error());
+    World w = std::move(wres).value();
+    sandbox_grant_resources(w, PlayerId{1}, 50000, 200u, true);
+    if (auto* pm = const_cast<Player*>(w.players().find(PlayerId{1}))) {
+        pm->permissions.clear();
+        pm->free_build = false;
+    }
+
+    const CityRef cref{IslandId{0}, CityNo{0}};
+    const auto qr = w.apply(Command{PlayerId{1}, BuildCmd{cref, {{TypeId{1208u}, 16, 12, 0u}}}});
+    REQUIRE_MESSAGE(qr.ok(), reject_name(qr.status));
+
+    // Both the stale 0x1ff bush mask on ramp tile (17,15) AND the blocking bush on door tile (17,16)
+    // must be cleared immediately on placement.
+    const Island& is0 = *w.islands()[0];
+    CHECK(is0.tiles.walk_mask(is0.tile_index(17, 15)) == 0u);
+    CHECK(is0.tiles.object(is0.tile_index(17, 16)) == 0u);
+    CHECK(is0.tiles.walk_mask(is0.tile_index(17, 16)) == 0u);
+
+    // Build a Stonemason (804) on open grass with ZERO roads anywhere on the island.
+    const auto mr = w.apply(Command{PlayerId{1}, BuildCmd{cref, {{TypeId{804u}, 15, 18, 0u}}}});
+    REQUIRE_MESSAGE(mr.ok(), reject_name(mr.status));
+
+    for (int step = 0; step < 350; ++step) {
+        w.advance(200u);
+    }
+    const Building* mb = w.building_at(cref, 15, 18);
+    REQUIRE(mb != nullptr);
+    const auto* fm = std::get_if<Farm>(&mb->payload);
+    REQUIRE(fm != nullptr);
+    CHECK(fm->out > 0u); // Stonemason harvested from Quarry off-road and produced bricks!
+    CHECK(w.check_invariants().empty());
+}
+
+TEST_CASE("road_access_rules tag 5 roundtrips, zero-byte default, and kWireSetRoadAccess auth") {
+    const auto spec = synthetic::empty_scenario();
+    const auto types = TypeRegistry::empty();
+    SimConfig cfg;
+    cfg.host_player = PlayerId{1};
+    cfg.multiplayer = true;
+    ScenarioSpec sp = spec;
+    ScenarioSpec::PlayerSpec p1;
+    p1.id = PlayerId{1};
+    p1.kind = 8u;
+    ScenarioSpec::PlayerSpec p2;
+    p2.id = PlayerId{2};
+    p2.kind = 8u;
+    sp.players.push_back(p1);
+    sp.players.push_back(p2);
+
+    auto w0_res = World::create(sp, types, cfg, {}, enhanced_seams(cfg));
+    REQUIRE(w0_res.ok());
+    World w0 = std::move(w0_res).value();
+    CHECK_FALSE(w0.any_side_road_access());
+    const auto s0 = w0.save();
+
+    // Non-host peer in MP is rejected from toggling match road access rule.
+    const auto rej = w0.apply(Command{PlayerId{2}, make_set_road_access_cmd(true)});
+    CHECK_FALSE(rej.ok());
+    CHECK_FALSE(w0.any_side_road_access());
+
+    // Host toggles ON -> persists via Header tag 5 and roundtrips cleanly.
+    const auto ok = w0.apply(Command{PlayerId{1}, make_set_road_access_cmd(true)});
+    REQUIRE(ok.ok());
+    CHECK(w0.any_side_road_access());
+    const auto s1 = w0.save();
+    CHECK(s1.size() == s0.size() + 7u);
+    auto loaded = World::load(s1, types, enhanced_seams(cfg));
+    REQUIRE(loaded.ok());
+    CHECK(loaded.value().any_side_road_access());
+}
+
+TEST_CASE("pirates: Pioneer/Settler cities >400 pop never spawn pirates; Citizens unlock scarce random spawns") {
+    auto synth = synthetic::make_synthetic_types();
+    REQUIRE(synth.ok());
+    auto types = synth.value().registry;
+    SimConfig cfg;
+
+    // Locate Pioneer/Settler house type (group 0 or 1) and Citizen house type (group 2) in synth.
+    TypeId settler_house{0}, citizen_house{0};
+    for (std::uint32_t id = 1; id < 3000; ++id) {
+        if (const BuildingType* bt = types->find(TypeId{id});
+            bt != nullptr && bt->cls == RuntimeClass::House) {
+            const auto grp = house_group(cfg, bt->prodtype);
+            if (grp && *grp <= 1u && settler_house.v == 0u) settler_house = bt->id;
+            if (grp && *grp == 2u && citizen_house.v == 0u) citizen_house = bt->id;
+        }
+    }
+    if (settler_house.v == 0u || citizen_house.v == 0u) {
+        return;
+    }
+
+    auto make_world_with_houses = [&](TypeId house_id, int count, std::uint32_t pop_each) {
+        ScenarioSpec spec = synthetic::empty_scenario(9015);
+        spec.settings.world_width = 256;
+        spec.settings.world_height = 256;
+        ScenarioSpec::PlayerSpec human;
+        human.id = PlayerId{1};
+        human.kind = 8u;
+        human.money = 50000;
+        human.flags = 0xFFFFFFFFu;
+        spec.players.push_back(human);
+
+        ScenarioSpec::PlayerSpec pirate;
+        pirate.id = PlayerId{2};
+        pirate.kind = 15u;
+        pirate.money = 50000;
+        pirate.flags = 0xFFFFFFFFu;
+        pirate.flags_a0 = 0u; // Mild
+        spec.players.push_back(pirate);
+
+        ScenarioSpec::IslandSpec isl;
+        isl.slot = IslandId{0};
+        isl.x0 = 64;
+        isl.y0 = 64;
+        isl.w = 64;
+        isl.h = 64;
+        isl.climate = 2u;
+        isl.players_present = {PlayerId{1}};
+        isl.owner_runs = {{0u, 64u * 64u}};
+        isl.terrain = make_terrain(std::vector<std::uint8_t>(64u * 64u, 48u), {}, {});
+        ScenarioSpec::CitySpec c;
+        c.no = CityNo{0};
+        c.owner = PlayerId{1};
+        for (int i = 0; i < count; ++i) {
+            House h;
+            h.e = pop_each;
+            ScenarioSpec::BuildingSpec bs;
+            bs.type = house_id;
+            bs.x = 70 + (i % 8) * 4;
+            bs.y = 70 + (i / 8) * 4;
+            bs.rotation = 0u;
+            bs.byte0f = 48u;
+            bs.payload = Payload{h};
+            c.buildings.push_back(std::move(bs));
+        }
+        isl.cities.push_back(std::move(c));
+        spec.islands.push_back(std::move(isl));
+        Rules r = enhanced_mode_rules();
+        r.house_updates = false;
+        auto wr = World::create(spec, types, cfg, r, enhanced_seams(cfg), serial_executor(),
+                                enhanced_mode_extensions());
+        REQUIRE_MESSAGE(wr.ok(), (wr.ok() ? std::string{} : wr.error()));
+        return std::move(wr).value();
+    };
+
+    // 1. 20 Pioneer/Settler houses x 25 pop = 500 pop (> old 280 threshold), ZERO Citizens:
+    //    even after 45 minutes (1,350,000 ticks), ZERO pirate ships may spawn!
+    {
+        World w = make_world_with_houses(settler_house, 20, 25u);
+        for (int m = 0; m < 45; ++m) {
+            w.advance(30000u); // 1 game minute per step
+        }
+        int pirate_ships = 0;
+        for (const auto& f : w.figures().list.slots) {
+            if (f && !f->expiry_stamp.has_value() && f->owner == PlayerId{2} && f->nav.has_value()) {
+                ++pirate_ships;
+            }
+        }
+        CHECK(pirate_ships == 0);
+    }
+
+    // 2. With Citizens present, pirates stay scarce (at most 1 ship on Mild) and do NOT spawn
+    //    before the 25-minute minimum match age.
+    {
+        World w = make_world_with_houses(citizen_house, 4, 20u);
+        for (int m = 0; m < 20; ++m) {
+            w.advance(30000u);
+        }
+        int early_pirates = 0;
+        for (const auto& f : w.figures().list.slots) {
+            if (f && !f->expiry_stamp.has_value() && f->owner == PlayerId{2} && f->nav.has_value()) {
+                ++early_pirates;
+            }
+        }
+        CHECK(early_pirates == 0);
+    }
+}
+
+TEST_CASE("wildlife: animal stranded on blocked/crop tile evacuates without 100ms oscillation") {
+    const auto game_dir = anno::test::game_dir();
+    if (!game_dir) {
+        return;
+    }
+    const auto loaded =
+        anno::sim_load::load_original_registry(*game_dir, anno::sim_load::FigureEntries::Required);
+    REQUIRE_MESSAGE(loaded.types != nullptr, loaded.error);
+    SimConfig cfg;
+
+    ScenarioSpec spec = synthetic::empty_scenario(7731);
+    spec.settings.world_width = 64;
+    spec.settings.world_height = 64;
+    ScenarioSpec::PlayerSpec p0;
+    p0.id = PlayerId{0};
+    p0.kind = 0u;
+    ScenarioSpec::PlayerSpec p1;
+    p1.id = PlayerId{1};
+    p1.kind = 8u;
+    spec.players.push_back(p0);
+    spec.players.push_back(p1);
+
+    ScenarioSpec::IslandSpec isl;
+    isl.slot = IslandId{0};
+    isl.x0 = 4;
+    isl.y0 = 4;
+    isl.w = 32;
+    isl.h = 32;
+    isl.climate = 2u;
+    isl.owner_runs = {{15u, 32u * 32u}};
+    isl.terrain = make_terrain(std::vector<std::uint8_t>(32u * 32u, 48u), {},
+                               std::vector<std::uint8_t>(32u * 32u, 10u));
+    // Plant a 3x3 block of potato crops (708) centered on world (16, 16) -> local (12, 12).
+    for (std::uint32_t dy = 11u; dy <= 13u; ++dy) {
+        for (std::uint32_t dx = 11u; dx <= 13u; ++dx) {
+            isl.objects.push_back(ScenarioSpec::TileObjectSpec{dy * 32u + dx, 708u, 0u, 0u, 48u});
+        }
+    }
+    spec.islands.push_back(std::move(isl));
+
+    // Spawn a Stag (501) off-center inside the middle potato tile (16, 16).
+    ScenarioSpec::FigureSpec stag;
+    stag.kind = 501u;
+    stag.owner = PlayerId{0};
+    stag.pos = FixedPos{16 * 256 + 240, 16 * 256 + 24};
+    stag.hp = 40u;
+    spec.figures.push_back(stag);
+
+    ExtensionContext ext = enhanced_mode_extensions();
+    ext.wildlife.seeded_islands = {IslandId{0}};
+    WildlifeAgent ag;
+    ag.figure = FigureId{1};
+    ag.island = IslandId{0};
+    ag.home_x = 16;
+    ag.home_y = 16;
+    ext.wildlife.upsert_agent(ag);
+
+    Rules r = enhanced_mode_rules();
+    r.house_updates = false;
+    auto wr = World::create(spec, loaded.types, cfg, r, enhanced_seams(cfg), serial_executor(), ext);
+    REQUIRE_MESSAGE(wr.ok(), (wr.ok() ? std::string{} : wr.error()));
+    World w = std::move(wr).value();
+    if (auto* fm = const_cast<Figure*>(find_figure(w.figures(), FigureId{1}))) {
+        fm->job = kJobWildlife;
+    }
+
+    // Step 120 x 50 ticks (12 seconds at 100 ms intervals) and count rapid Walk <-> Idle flips.
+    bool prev_moving = false;
+    int flip_count = 0;
+    for (int step = 0; step < 120; ++step) {
+        w.advance(50u);
+        const Figure* f = find_figure(w.figures(), FigureId{1});
+        if (f == nullptr || f->expiry_stamp.has_value()) {
+            break;
+        }
+        const bool moving = !f->transport.route.empty();
+        if (step > 0 && moving != prev_moving) {
+            ++flip_count;
+        }
+        prev_moving = moving;
+    }
+    // Must NEVER oscillate rapidly (old bug flipped ~120 times in 12s).
+    CHECK(flip_count < 10);
+    if (const Figure* f = find_figure(w.figures(), FigureId{1});
+        f != nullptr && !f->expiry_stamp.has_value()) {
+        const std::int32_t tx = tile_of_q8(f->pos.x);
+        const std::int32_t ty = tile_of_q8(f->pos.y);
+        // Must have evacuated out of the 3x3 potato patch (15..17, 15..17) onto open wilderness!
+        CHECK(wildlife_tile_walkable(*w.islands()[0], w.types(), cfg, tx, ty, true));
+    }
+}

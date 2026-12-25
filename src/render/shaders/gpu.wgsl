@@ -1209,18 +1209,22 @@ fn fluid_shade(fl: vec4<f32>, depth: f32, run: f32, w: vec2<f32>, t: f32, detail
     let cap1 = noise3(w.x * 2.4 + t * 0.00048, w.y * 2.4 - t * 0.00031, t * 0.00028) - 0.5;
     let cap2 = noise3(w.x * 5.2 - t * 0.00066, w.y * 5.2 + t * 0.00044, t * 0.00045) - 0.5;
     let cap3 = noise3(w.x * 9.5 + t * 0.00095, w.y * 9.5 + t * 0.00052, t * 0.00072) - 0.5;
-    // Gentle layered ocean swell shading + crisp directional wave-slope relief
-    var light = SWELL * (0.60 * s1 + 0.40 * s2 - 0.5);
-    let k = mix(0.085, 0.21, sstep(14.0, 2.5, depth));
+    // Gentle layered ocean swell shading + crisp directional wave-slope relief.
+    // Smoothly attenuate grid-sampled fluid slope at far zoom (detail -> 0) to prevent diagonal
+    // moiré banding and match analytic wave_shade seamlessly during zoom/rotation fluid swaps.
+    var light = SWELL * (0.60 * s1 + 0.40 * s2 - 0.5) * (2.0 - detail);
+    let k = mix(0.085, 0.21, sstep(14.0, 2.5, depth)) * (0.12 + 0.88 * detail);
     light += k * clamp(fl.y * 0.55 - fl.z * 0.18, -0.85, 0.85);
     // Fine sparkling capillary wave glints (attenuated swell normal prevents broad ocean blobs)
-    let nx = -(fl.y * 0.055 + (cap1 * 0.34 + cap2 * 0.28 + cap3 * 0.18) * (0.40 + 0.60 * detail));
-    let ny = -(fl.z * 0.055 + (cap2 * 0.30 - cap1 * 0.22 + cap3 * 0.16) * (0.40 + 0.60 * detail));
+    let nx = -(fl.y * (0.055 * (0.20 + 0.80 * detail)) +
+               (cap1 * 0.34 + cap2 * 0.28 + cap3 * 0.18) * (0.40 + 0.60 * detail));
+    let ny = -(fl.z * (0.055 * (0.20 + 0.80 * detail)) +
+               (cap2 * 0.30 - cap1 * 0.22 + cap3 * 0.16) * (0.40 + 0.60 * detail));
     let nrm = normalize(vec3<f32>(nx, ny, 1.0));
     let half_vec = normalize(vec3<f32>(0.34, -0.22, 0.91));
     let ndh = max(dot(nrm, half_vec), 0.0);
-    let sparkle = pow(ndh, 128.0) * (0.14 + 0.22 * detail);
-    let sheen = pow(ndh, 24.0) * 0.035;
+    let sparkle = pow(ndh, 128.0) * (0.04 + 0.32 * detail);
+    let sheen = pow(ndh, 24.0) * (0.01 + 0.025 * detail);
     // Aerated coastal breaker foam & swash lace (strictly driven by fluid breaker foam fl.w + shore runup)
     let fine = 0.55 * noise3(w.x * 3.4, w.y * 3.4, t * 0.0025)
         + 0.45 * noise3(w.x * 8.2 + 3.3, w.y * 8.2, t * 0.0042);
@@ -1233,7 +1237,7 @@ fn fluid_shade(fl: vec4<f32>, depth: f32, run: f32, w: vec2<f32>, t: f32, detail
     // Attenuate specular where opaque coastal foam sits
     light += (sparkle + sheen) * (1.0 - clamp(foam * 0.90, 0.0, 1.0));
     // Luminous turquoise shallows hugging beaches + subtle deep-water contrast
-    let shallow_tint = (SHALLOW_TINT * 1.32) * sstep(TINT_DEPTH * 1.15, 0.0, depth);
+    let shallow_tint = mix(SHALLOW_TINT, SHALLOW_TINT * 1.32, detail) * sstep(TINT_DEPTH * 1.15, 0.0, depth);
     return vec3<f32>(light, clamp(foam, 0.0, 1.0), clamp(shallow_tint, 0.0, 0.56));
 }
 
@@ -2076,10 +2080,27 @@ fn sprite_reduced(in: SpriteOut, local: vec2<i32>) -> vec4<f32> {
     return vec4<f32>(rgb / alpha, alpha / count);
 }
 
-// A frame drawn smaller than it is: the mean, premultiplied by alpha, of the frame pixels that
-// output pixel `local` covers, from at most 8 x 8 samples.
+// A frame drawn scaled: premultiplied bilinear when upscaling (ratio < 1), or premultiplied box
+// average of up to 8 x 8 samples when downscaling (ratio >= 1).
 fn sprite_scaled(in: SpriteOut, local: vec2<i32>) -> vec4<f32> {
     let ratio = vec2<f32>(in.frame_size) / vec2<f32>(in.size);
+    if ratio.x < 1.0 || ratio.y < 1.0 {
+        let p = (vec2<f32>(local) + 0.5) * ratio - 0.5;
+        let f = fract(p);
+        let p0 = vec2<i32>(floor(p));
+        let hi = vec2<i32>(in.frame_size) - vec2<i32>(1);
+        let i0 = clamp(p0, vec2<i32>(0), hi);
+        let i1 = clamp(p0 + vec2<i32>(1), vec2<i32>(0), hi);
+        let c00 = textureLoad(atlas, in.src + vec2<i32>(i0.x, i0.y), in.layer_shadow.x, 0);
+        let c10 = textureLoad(atlas, in.src + vec2<i32>(i1.x, i0.y), in.layer_shadow.x, 0);
+        let c01 = textureLoad(atlas, in.src + vec2<i32>(i0.x, i1.y), in.layer_shadow.x, 0);
+        let c11 = textureLoad(atlas, in.src + vec2<i32>(i1.x, i1.y), in.layer_shadow.x, 0);
+        let m = mix(
+            mix(vec4<f32>(c00.rgb * c00.a, c00.a), vec4<f32>(c10.rgb * c10.a, c10.a), f.x),
+            mix(vec4<f32>(c01.rgb * c01.a, c01.a), vec4<f32>(c11.rgb * c11.a, c11.a), f.x),
+            f.y);
+        return vec4<f32>(m.rgb / max(m.a, 1e-6), m.a);
+    }
     let n = clamp(i32(ceil(max(ratio.x, ratio.y))), 2i, 8i);
     var rgb = vec3<f32>(0.0);
     var alpha = 0.0;
@@ -2713,10 +2734,10 @@ fn range_veil_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
                 }
             }
             if range_u.dim_mode == 2u {
-                if is_water_here {
-                    discard;
-                }
-                if !id {
+                // FocusDisc (building influence radius): dim everything outside the disc
+                // uniformly — including interior river tiles, beaches, surf, and ocean — so ONLY
+                // the selected building's working radius stays lit (parity with CPU frame.cpp).
+                if !range_in_disc(ti) {
                     // Keep upright tree canopies standing inside the focus disc un-bisected.
                     if stroke_occluded &&
                        (range_in_disc(ti + vec2<i32>(1, 1)) || range_in_disc(ti + vec2<i32>(2, 2))) {
@@ -2727,9 +2748,6 @@ fn range_veil_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
                 discard;
             }
         } else if range_u.dim_mode == 2u {
-            if is_water_here {
-                discard;
-            }
             return vec4<f32>(0.0, 0.0, 0.0, 102.0 / 255.0);
         }
     }

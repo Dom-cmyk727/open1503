@@ -233,6 +233,9 @@ struct TickContext {
     const SiegeArsenalState* siege_arsenal = nullptr;
     const WildlifeState* wildlife = nullptr;
     const FireState* fires = nullptr;
+    /// Header tag 5: when true, roads touching ANY orthogonal side of a production/market building
+    /// enable goods pickup & delivery.
+    bool any_side_road_access = false;
 };
 
 /// A figure a building asks for. The building's own counter was already raised in

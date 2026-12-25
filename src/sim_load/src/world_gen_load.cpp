@@ -62,6 +62,7 @@ create_endless_world(const fs::path& game_dir, const sim::EndlessGenParams& para
         // capacity and trade-slot growth (while keeping the paid +50t shortcut disabled).
         ext.storage_rules.enabled = true;
     }
+    ext.road_access_rules.any_side = params.any_side_road_access ? 1u : 0u;
     const sim::Seams seams =
         params.enhanced_rules ? sim::enhanced_seams(cfg) : sim::Seams::sized_for(cfg);
 

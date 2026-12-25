@@ -83,6 +83,7 @@ struct LobbyConfig {
     bool sandbox_mode = false;
     std::uint8_t ai_mode = 1; // 0=Classic, 1=Improved (default flipped after Phase A gate)
     bool ai_subsidy = false;  // AI gold bonus (handicap; off by default after Phase C gate)
+    bool any_side_road_access = false; // Connect roads to any side of production buildings
 };
 
 struct ChatMessage {

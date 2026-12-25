@@ -1216,10 +1216,10 @@ TEST_CASE("ui U9: German localization translates custom chrome with umlauts and 
     CHECK(count_non_transparent(target) > 50000u);
 
     // Language cycle button in 1280x720 Settings Water/Gfx tab:
-    // p=(260,80,760,560), body=(280,160,720,424), x=302, bw=676, y=178+38+38+42+42+42+38=418.
+    // p=(220,80,840,560), body=(240,160,800,424), x=262, bw=756, y=178+32+32+36+36+36+32+8+32+36=458.
     UiInput click_lang;
-    click_lang.mouse_x = 550;
-    click_lang.mouse_y = 432;
+    click_lang.mouse_x = 450;
+    click_lang.mouse_y = 472;
     click_lang.mouse_clicked = true;
     (void)render_and_handle_ui(target, st, game, mp, click_lang, 150);
     CHECK(st.language == UiLanguage::English);
@@ -1610,4 +1610,53 @@ TEST_CASE("ui: main menu backdrop re-renders on language change and intro skip t
     CHECK(std::memcmp(en_img.pixels.data() + footer_off, de_img.pixels.data() + footer_off,
                       en_img.pixels.size() - footer_off) != 0);
     set_active_language(UiLanguage::English);
+}
+
+TEST_CASE("ui: reworked Multiplayer Home/Lobby tabs and road settings render cleanly at 1024x768 and 1280x720") {
+    for (const auto [w, h] : {std::pair{1024, 768}, std::pair{1280, 720}}) {
+        anno::assets::Rgba target;
+        target.width = static_cast<std::uint16_t>(w);
+        target.height = static_cast<std::uint16_t>(h);
+        target.pixels.assign(static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 4u, 0u);
+        UiState st;
+        GameHudView game;
+        MpHudView mp;
+        mp.active = true;
+        mp.is_host = true;
+        mp.local_seat = 0;
+        mp.local_endpoint_text = "192.168.1.10:15030";
+        mp.config.any_side_road_access = true;
+        for (std::uint8_t i = 0; i < 5; ++i) {
+            anno::net::LobbySeat s;
+            s.seat_index = i;
+            s.kind = i == 0 ? anno::net::SeatKind::Human
+                            : (i < 3 ? anno::net::SeatKind::Ai : anno::net::SeatKind::Open);
+            s.name = i == 0 ? "HostGov" : ("AI Baron " + std::to_string(i));
+            s.colour = i;
+            s.ready = (i == 0);
+            mp.seats.push_back(s);
+        }
+
+        // MultiplayerHome
+        st.screen = AppScreen::MultiplayerHome;
+        CHECK(render_and_handle_ui(target, st, game, mp, UiInput{}, 100).any_drawn);
+
+        // MultiplayerLobby Tab 0 (World & Map) & Tab 1 (Rules & Gameplay) — Host & Client
+        st.screen = AppScreen::MultiplayerLobby;
+        for (bool is_host : {true, false}) {
+            mp.is_host = is_host;
+            for (const std::uint8_t tab : {std::uint8_t{0u}, std::uint8_t{1u}}) {
+                st.mp_lobby_settings_tab = tab;
+                CHECK(render_and_handle_ui(target, st, game, mp, UiInput{}, 200).any_drawn);
+            }
+        }
+
+        // Settings Water / Gfx tab with both new road checkboxes
+        st.screen = AppScreen::InGame;
+        st.overlay = InGameOverlay::InGameMenu;
+        st.menu_tab = InGameMenuTab::GraphicsWater;
+        st.graphics.show_road_markers = false;
+        st.graphics.any_side_road_access = true;
+        CHECK(render_and_handle_ui(target, st, game, mp, UiInput{}, 300).any_drawn);
+    }
 }

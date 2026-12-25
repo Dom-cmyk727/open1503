@@ -401,7 +401,7 @@ struct TransportStats {
 choose_source(const SerialWorld& world, const TypeRegistry& types, std::uint32_t job,
               const Building& home, const BuildingType& home_type, CityRef city,
               std::uint32_t capacity_88, std::uint32_t layer, TransportStats* stats = nullptr,
-              const WildlifeState* wildlife = nullptr);
+              const WildlifeState* wildlife = nullptr, bool any_side_road_access = false);
 
 /// The decoded tile path from the Q24.8 position `from` to the first reached entrance
 /// of `home` inside its area (step C's walk, / callback). `end`, when
@@ -410,7 +410,7 @@ choose_source(const SerialWorld& world, const TypeRegistry& types, std::uint32_t
 path_home(const Island& island, const TypeRegistry& types, const Building& home,
           const BuildingType& home_type, FixedPos from, std::uint32_t layer,
           WalkPoint* end = nullptr, bool fisher = false, bool resident_enhanced = false,
-          bool fisher_enhanced = false);
+          bool fisher_enhanced = false, bool any_side_road_access = false);
 
 /// Enhanced-mode open walkable-water perimeter tiles bordering a Fisher's Hut (excluding other
 /// coastal buildings like adjacent Warehouse piers) for clean launch and return docking.
@@ -433,6 +433,11 @@ fisher_seaward_dock_points(const Island& island, const TypeRegistry& types, cons
 /// diagnostics, and ground placement previews — S-04).
 [[nodiscard]] std::vector<TileXY>
 collect_door_tiles(const BuildingType& bt, std::int32_t x, std::int32_t y, std::uint8_t rot);
+/// All orthogonal perimeter tiles immediately bordering `bt`'s rotated footprint at `(x, y, rot)`,
+/// used when `any_side_road_access` is enabled.
+[[nodiscard]] std::vector<TileXY>
+collect_any_side_door_tiles(const BuildingType& bt, std::int32_t x, std::int32_t y,
+                            std::uint8_t rot);
 /// The centre of a tile in Q24.8.
 [[nodiscard]] FixedPos tile_centre(TileXY t);
 /// Whether the world tile (x, y) is inside the building's footprint at its rotation.
