@@ -43,18 +43,6 @@ double ms_since(Clock::time_point start) {
 /// What the window thread hands to the reaper: any shared object it gives up.
 using Dropped = std::vector<std::shared_ptr<const void>>;
 
-/// Every object of an island's lists, in one sorted list (below, above and other partition the
-/// island's objects; the enhanced and river lists are subsets of them).
-std::vector<render::Prepared> all_objects(const render::IslandLists& lists) {
-    std::vector<render::Prepared> out;
-    out.reserve(lists.below.size() + lists.above.size() + lists.other.size());
-    out.insert(out.end(), lists.below.begin(), lists.below.end());
-    out.insert(out.end(), lists.above.begin(), lists.above.end());
-    out.insert(out.end(), lists.other.begin(), lists.other.end());
-    std::sort(out.begin(), out.end());
-    return out;
-}
-
 /// The chunk keys (every zoom level) that the objects of `objects` touch in `scene`, at each built
 /// group.
 void add_keys(const render::Scene& scene, std::size_t index,
@@ -80,15 +68,71 @@ struct ChangeSet {
     std::vector<render::ChunkKey> keys;
 };
 
+/// O(N) two-pointer diff of two painter-sorted Prepared lists (bit-identical to sorting both
+/// lists by operator< and calling std::set_difference, without 90k-element copies or sorts!).
+void diff_painter_sorted(const std::vector<render::Prepared>& a,
+                         const std::vector<render::Prepared>& b,
+                         std::vector<render::Prepared>& removed,
+                         std::vector<render::Prepared>& added) {
+    auto pkey = [](const render::Prepared& p) {
+        return std::pair<std::uint32_t, std::uint16_t>{
+            std::uint32_t{p.first.x} + p.second.first + p.first.y + p.second.second, p.first.x};
+    };
+    std::size_t ia = 0, ib = 0;
+    const std::size_t na = a.size(), nb = b.size();
+    std::vector<render::Prepared> run_a, run_b;
+    while (ia < na && ib < nb) {
+        if (a[ia] == b[ib]) {
+            ++ia;
+            ++ib;
+            continue;
+        }
+        const auto ka = pkey(a[ia]);
+        const auto kb = pkey(b[ib]);
+        if (ka < kb) {
+            removed.push_back(a[ia++]);
+        } else if (kb < ka) {
+            added.push_back(b[ib++]);
+        } else {
+            run_a.clear();
+            run_b.clear();
+            while (ia < na && pkey(a[ia]) == ka) {
+                run_a.push_back(a[ia++]);
+            }
+            while (ib < nb && pkey(b[ib]) == ka) {
+                run_b.push_back(b[ib++]);
+            }
+            std::sort(run_a.begin(), run_a.end());
+            std::sort(run_b.begin(), run_b.end());
+            std::set_difference(run_a.begin(), run_a.end(), run_b.begin(), run_b.end(),
+                                std::back_inserter(removed));
+            std::set_difference(run_b.begin(), run_b.end(), run_a.begin(), run_a.end(),
+                                std::back_inserter(added));
+        }
+    }
+    while (ia < na) {
+        removed.push_back(a[ia++]);
+    }
+    while (ib < nb) {
+        added.push_back(b[ib++]);
+    }
+}
+
 ChangeSet change_set(const render::Scene& scene, std::size_t index,
                      const render::IslandLists& before, const render::IslandLists& after) {
     ChangeSet change;
-    const std::vector<render::Prepared> old_objects = all_objects(before);
-    const std::vector<render::Prepared> new_objects = all_objects(after);
-    std::set_difference(old_objects.begin(), old_objects.end(), new_objects.begin(),
-                        new_objects.end(), std::back_inserter(change.removed));
-    std::set_difference(new_objects.begin(), new_objects.end(), old_objects.begin(),
-                        old_objects.end(), std::back_inserter(change.added));
+    std::vector<render::Prepared> raw_removed, raw_added;
+    diff_painter_sorted(before.below, after.below, raw_removed, raw_added);
+    diff_painter_sorted(before.above, after.above, raw_removed, raw_added);
+    diff_painter_sorted(before.other, after.other, raw_removed, raw_added);
+    if (!raw_removed.empty() || !raw_added.empty()) {
+        std::sort(raw_removed.begin(), raw_removed.end());
+        std::sort(raw_added.begin(), raw_added.end());
+        std::set_difference(raw_removed.begin(), raw_removed.end(), raw_added.begin(),
+                            raw_added.end(), std::back_inserter(change.removed));
+        std::set_difference(raw_added.begin(), raw_added.end(), raw_removed.begin(),
+                            raw_removed.end(), std::back_inserter(change.added));
+    }
     std::set<render::ChunkKey> keys;
     add_keys(scene, index, change.removed, keys);
     add_keys(scene, index, change.added, keys);

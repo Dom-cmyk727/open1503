@@ -37,6 +37,18 @@ void append_rotated_object_records(const formats::insel::Island& src,
                                    int vw, int vh, std::uint8_t rot, formats::insel::Island& dst,
                                    render::Buffers& storage) {
     static constexpr std::array<std::string_view, 3> kObjRecs = {"GELAENDE", "PROD2", "FLUESSE"};
+    // Flat 12-bit footprint cache avoids 90k+ AnlagenFile::footprint() lookups per Huge island.
+    std::array<std::uint16_t, 4096> fp_cache{}; // packed (w << 8) | h; 0 = uncached
+    const int blk_side = static_cast<int>(formats::insel::kBlock);
+    const std::size_t bx_cnt = static_cast<std::size_t>((vw + blk_side - 1) / blk_side);
+    const std::size_t by_cnt = static_cast<std::size_t>((vh + blk_side - 1) / blk_side);
+    struct RotItem {
+        std::uint16_t id_word;
+        std::uint16_t state;
+        std::uint16_t x;
+        std::uint16_t y;
+    };
+    std::vector<std::vector<RotItem>> buckets(bx_cnt * by_cnt);
     for (const std::string_view rname : kObjRecs) {
         const auto objs = src.objects(rname);
         if (!objs || objs.value().empty()) {
@@ -46,17 +58,30 @@ void append_rotated_object_records(const formats::insel::Island& src,
         if (!nf) {
             continue;
         }
-        struct RotItem {
-            std::uint16_t id_word;
-            std::uint16_t state;
-            std::uint16_t x;
-            std::uint16_t y;
-        };
-        std::map<std::pair<std::uint16_t, std::uint16_t>, std::vector<RotItem>> by_block;
+        for (auto& b : buckets) {
+            b.clear();
+        }
         for (const formats::insel::PlacedObject& o : objs.value()) {
-            const auto fp = anlagen.footprint(o.anlage).value_or(
-                std::pair<std::uint8_t, std::uint8_t>{std::uint8_t{1}, std::uint8_t{1}});
-            const auto [ow, oh] = o.footprint(fp.first, fp.second);
+            std::uint8_t fpw = 1u, fph = 1u;
+            if (o.anlage < fp_cache.size()) {
+                std::uint16_t packed = fp_cache[o.anlage];
+                if (packed == 0u) {
+                    const auto fp = anlagen.footprint(o.anlage).value_or(
+                        std::pair<std::uint8_t, std::uint8_t>{std::uint8_t{1}, std::uint8_t{1}});
+                    fpw = std::max<std::uint8_t>(1u, fp.first);
+                    fph = std::max<std::uint8_t>(1u, fp.second);
+                    fp_cache[o.anlage] = static_cast<std::uint16_t>((std::uint16_t{fpw} << 8) | fph);
+                } else {
+                    fpw = static_cast<std::uint8_t>(packed >> 8);
+                    fph = static_cast<std::uint8_t>(packed & 0xFFu);
+                }
+            } else {
+                const auto fp = anlagen.footprint(o.anlage).value_or(
+                    std::pair<std::uint8_t, std::uint8_t>{std::uint8_t{1}, std::uint8_t{1}});
+                fpw = fp.first;
+                fph = fp.second;
+            }
+            const auto [ow, oh] = o.footprint(fpw, fph);
             const ViewRect vr = world_to_view_rect(o.x, o.y, ow, oh, iw, ih, rot);
             if (vr.x < 0 || vr.y < 0 || vr.x >= vw || vr.y >= vh) {
                 continue;
@@ -64,36 +89,42 @@ void append_rotated_object_records(const formats::insel::Island& src,
             const std::uint8_t nrot = world_to_view_rot4(o.rotation, rot);
             const std::uint16_t id_word = static_cast<std::uint16_t>(
                 (o.anlage & 0x0FFFu) | ((o.reserved & 3u) << 12) | (nrot << 14));
-            const auto blk_side = static_cast<int>(formats::insel::kBlock);
-            const auto bx = static_cast<std::uint16_t>((vr.x / blk_side) * blk_side);
-            const auto by = static_cast<std::uint16_t>((vr.y / blk_side) * blk_side);
-            by_block[{bx, by}].push_back(RotItem{id_word, o.state,
-                                                 static_cast<std::uint16_t>(vr.x),
-                                                 static_cast<std::uint16_t>(vr.y)});
+            const std::size_t bx = static_cast<std::size_t>(vr.x / blk_side);
+            const std::size_t by = static_cast<std::size_t>(vr.y / blk_side);
+            buckets[bx * by_cnt + by].push_back(RotItem{id_word, o.state,
+                                                        static_cast<std::uint16_t>(vr.x),
+                                                        static_cast<std::uint16_t>(vr.y)});
         }
-        for (const auto& [orig, list] : by_block) {
-            formats::insel::Block blk;
-            blk.x = orig.first;
-            blk.y = orig.second;
-            blk.width = static_cast<std::uint8_t>(
-                std::min<int>(static_cast<int>(formats::insel::kBlock), vw - orig.first));
-            blk.height = static_cast<std::uint8_t>(
-                std::min<int>(static_cast<int>(formats::insel::kBlock), vh - orig.second));
-            const auto hdr = blk.header_bytes();
-            std::vector<std::uint8_t> payload;
-            payload.reserve(hdr.size() + list.size() * formats::insel::kItemLen);
-            payload.insert(payload.end(), hdr.begin(), hdr.end());
-            for (const RotItem& it : list) {
-                push_u16_le(payload, it.id_word);
-                push_u16_le(payload, it.state);
-                payload.push_back(static_cast<std::uint8_t>(it.x - blk.x));
-                payload.push_back(static_cast<std::uint8_t>(it.y - blk.y));
+        // Emit in (bx, by) order matching the previous std::map<{bx, by}> ordering.
+        for (std::size_t bx = 0; bx < bx_cnt; ++bx) {
+            for (std::size_t by = 0; by < by_cnt; ++by) {
+                const auto& list = buckets[bx * by_cnt + by];
+                if (list.empty()) {
+                    continue;
+                }
+                formats::insel::Block blk;
+                blk.x = static_cast<std::uint16_t>(bx * static_cast<std::size_t>(blk_side));
+                blk.y = static_cast<std::uint16_t>(by * static_cast<std::size_t>(blk_side));
+                blk.width = static_cast<std::uint8_t>(
+                    std::min<int>(blk_side, vw - static_cast<int>(blk.x)));
+                blk.height = static_cast<std::uint8_t>(
+                    std::min<int>(blk_side, vh - static_cast<int>(blk.y)));
+                const auto hdr = blk.header_bytes();
+                std::vector<std::uint8_t> payload;
+                payload.reserve(hdr.size() + list.size() * formats::insel::kItemLen);
+                payload.insert(payload.end(), hdr.begin(), hdr.end());
+                for (const RotItem& it : list) {
+                    push_u16_le(payload, it.id_word);
+                    push_u16_le(payload, it.state);
+                    payload.push_back(static_cast<std::uint8_t>(it.x - blk.x));
+                    payload.push_back(static_cast<std::uint8_t>(it.y - blk.y));
+                }
+                storage.push_back(std::move(payload));
+                formats::chunk::Chunk ch;
+                ch.name_field = *nf;
+                ch.payload = formats::Bytes(storage.back());
+                dst.records.push_back(std::move(ch));
             }
-            storage.push_back(std::move(payload));
-            formats::chunk::Chunk ch;
-            ch.name_field = *nf;
-            ch.payload = formats::Bytes(storage.back());
-            dst.records.push_back(std::move(ch));
         }
     }
 }

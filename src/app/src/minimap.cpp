@@ -336,6 +336,188 @@ std::vector<MinimapOwnerLayer> minimap_owner_layers(const MinimapConfig& cfg,
     return out;
 }
 
+MinimapBase build_minimap_base(const MinimapConfig& cfg, const MinimapWorld& world) {
+    MinimapBase out;
+    if (world.w == 0 || world.h == 0 || cfg.image_w == 0 || cfg.image_h == 0) {
+        return out;
+    }
+    const std::size_t ww = world.w, wh = world.h;
+    std::vector<std::uint8_t> height(ww * wh, 0);
+    std::vector<std::uint32_t> owner(ww * wh, cfg.no_owner);
+    for (const MinimapIsland& is : world.islands) {
+        for (std::uint32_t ty = 0; ty < is.h; ++ty) {
+            const std::uint64_t wy = std::uint64_t{is.y} + ty;
+            if (wy >= wh) {
+                break;
+            }
+            for (std::uint32_t tx = 0; tx < is.w; ++tx) {
+                const std::uint64_t wx = std::uint64_t{is.x} + tx;
+                if (wx >= ww) {
+                    break;
+                }
+                const std::size_t src = std::size_t{ty} * is.w + tx;
+                const std::size_t dst = static_cast<std::size_t>(wy * ww + wx);
+                if (src < is.heights.size()) {
+                    height[dst] = is.heights[src];
+                }
+                if (src < is.owners.size()) {
+                    owner[dst] = is.owners[src];
+                }
+            }
+        }
+    }
+    std::vector<std::uint64_t> prefix(wh * (ww + 1), 0);
+    for (std::size_t y = 0; y < wh; ++y) {
+        std::uint64_t run = 0;
+        for (std::size_t x = 0; x < ww; ++x) {
+            run += height[y * ww + x];
+            prefix[y * (ww + 1) + x + 1] = run;
+        }
+    }
+    const float sxf = static_cast<float>(world.w) / static_cast<float>(cfg.image_w);
+    const float syf = static_cast<float>(world.h) / static_cast<float>(cfg.image_h);
+    const double sx = sxf, sy = syf;
+    const double nominal = sx * sy * static_cast<double>(cfg.shade_window * cfg.shade_window);
+    const auto clamp_tile = [](double v, std::size_t limit) {
+        const double t = std::trunc(v);
+        return t <= 0.0 ? std::size_t{0} : std::min(static_cast<std::size_t>(t), limit);
+    };
+    const std::size_t cells = std::size_t{cfg.image_w} * cfg.image_h;
+    out.world_w = world.w;
+    out.world_h = world.h;
+    out.image_w = cfg.image_w;
+    out.image_h = cfg.image_h;
+    out.shades.assign(cells, 0u);
+    out.base_owners.assign(cells, cfg.no_owner);
+    for (std::uint32_t y = 0; y < cfg.image_h; ++y) {
+        const std::size_t ty0 = clamp_tile(static_cast<double>(y) * sy, wh);
+        const std::size_t ty1 = clamp_tile(static_cast<double>(y + cfg.shade_window) * sy, wh);
+        const std::size_t oy =
+            std::min(clamp_tile((static_cast<double>(y) + 0.5) * sy, wh), wh - 1);
+        for (std::uint32_t x = 0; x < cfg.image_w; ++x) {
+            const std::size_t tx0 = clamp_tile(static_cast<double>(x) * sx, ww);
+            const std::size_t tx1 = clamp_tile(static_cast<double>(x + cfg.shade_window) * sx, ww);
+            std::uint64_t sum = 0;
+            if (tx1 > tx0) {
+                for (std::size_t ty = ty0; ty < ty1; ++ty) {
+                    sum += prefix[ty * (ww + 1) + tx1] - prefix[ty * (ww + 1) + tx0];
+                }
+            }
+            const auto v =
+                static_cast<std::uint64_t>(std::trunc(static_cast<double>(sum) / nominal));
+            const std::uint32_t shade =
+                (static_cast<std::uint32_t>((v & 0xffU) + cfg.shade_round) >> cfg.shade_shift) %
+                cfg.shades;
+            const std::size_t ox =
+                std::min(clamp_tile((static_cast<double>(x) + 0.5) * sx, ww), ww - 1);
+            const std::size_t idx = std::size_t{y} * cfg.image_w + x;
+            out.shades[idx] = static_cast<std::uint8_t>(shade);
+            out.base_owners[idx] = owner[oy * ww + ox];
+        }
+    }
+    return out;
+}
+
+std::vector<std::uint16_t> apply_minimap_owners(const MinimapConfig& cfg, const MinimapBase& base,
+                                                const TerritoryView& territory,
+                                                const MinimapOwnerRule& rule) {
+    if (base.world_w == 0 || base.world_h == 0 || base.image_w == 0 || base.image_h == 0 ||
+        base.shades.size() != std::size_t{base.image_w} * base.image_h ||
+        base.base_owners.size() != base.shades.size()) {
+        return {};
+    }
+    const std::size_t ww = base.world_w, wh = base.world_h;
+    const std::size_t iw = base.image_w, ih = base.image_h;
+    std::vector<std::uint32_t> cell_owners = base.base_owners;
+    const float sxf = static_cast<float>(base.world_w) / static_cast<float>(base.image_w);
+    const float syf = static_cast<float>(base.world_h) / static_cast<float>(base.image_h);
+    const double sx = sxf, sy = syf;
+    const auto clamp_tile = [](double v, std::size_t limit) {
+        const double t = std::trunc(v);
+        return t <= 0.0 ? std::size_t{0} : std::min(static_cast<std::size_t>(t), limit);
+    };
+    std::vector<std::size_t> ox_of(iw);
+    std::vector<std::size_t> oy_of(ih);
+    for (std::uint32_t x = 0; x < base.image_w; ++x) {
+        ox_of[x] = std::min(clamp_tile((static_cast<double>(x) + 0.5) * sx, ww), ww - 1);
+    }
+    for (std::uint32_t y = 0; y < base.image_h; ++y) {
+        oy_of[y] = std::min(clamp_tile((static_cast<double>(y) + 0.5) * sy, wh), wh - 1);
+    }
+    // Sample ONLY the minimap pixels overlapping each territory island (typically a few thousand
+    // lookups instead of allocating 42 MB and scanning 3.2M world tiles).
+    for (const TerritoryIsland& is : territory.islands) {
+        if (is.w == 0 || is.h == 0 || is.owner.empty()) {
+            continue;
+        }
+        const std::int64_t ix0 = is.x0;
+        const std::int64_t iy0 = is.y0;
+        const std::int64_t ix1 = is.x0 + static_cast<std::int64_t>(is.w);
+        const std::int64_t iy1 = is.y0 + static_cast<std::int64_t>(is.h);
+        if (ix1 <= 0 || iy1 <= 0 || ix0 >= static_cast<std::int64_t>(ww) ||
+            iy0 >= static_cast<std::int64_t>(wh)) {
+            continue;
+        }
+        std::vector<std::pair<std::uint32_t, std::uint32_t>> by_number;
+        by_number.reserve(is.cities.size());
+        for (const TerritoryCity& c : is.cities) {
+            by_number.emplace_back(c.number, minimap_city_owner(cfg, c, rule));
+        }
+        std::sort(by_number.begin(), by_number.end());
+
+        // Narrow [px0, px1) and [py0, py1) via lower/upper_bound on monotonic ox_of / oy_of.
+        const std::size_t cx0 = static_cast<std::size_t>(std::max<std::int64_t>(0, ix0));
+        const std::size_t cx1 = static_cast<std::size_t>(std::min<std::int64_t>(ww, ix1));
+        const std::size_t cy0 = static_cast<std::size_t>(std::max<std::int64_t>(0, iy0));
+        const std::size_t cy1 = static_cast<std::size_t>(std::min<std::int64_t>(wh, iy1));
+        const auto px0 =
+            static_cast<std::size_t>(std::lower_bound(ox_of.begin(), ox_of.end(), cx0) - ox_of.begin());
+        const auto px1 =
+            static_cast<std::size_t>(std::lower_bound(ox_of.begin(), ox_of.end(), cx1) - ox_of.begin());
+        const auto py0 =
+            static_cast<std::size_t>(std::lower_bound(oy_of.begin(), oy_of.end(), cy0) - oy_of.begin());
+        const auto py1 =
+            static_cast<std::size_t>(std::lower_bound(oy_of.begin(), oy_of.end(), cy1) - oy_of.begin());
+
+        for (std::size_t py = py0; py < py1; ++py) {
+            const std::size_t ty = static_cast<std::size_t>(static_cast<std::int64_t>(oy_of[py]) - iy0);
+            const std::size_t row = ty * is.w;
+            for (std::size_t px = px0; px < px1; ++px) {
+                const std::size_t tx =
+                    static_cast<std::size_t>(static_cast<std::int64_t>(ox_of[px]) - ix0);
+                const std::size_t src = row + tx;
+                if (src >= is.owner.size()) {
+                    continue;
+                }
+                std::uint32_t own = cfg.no_owner;
+                if (!(is.land && src < is.land->size() && (*is.land)[src] == 0u)) {
+                    const std::uint32_t v = is.owner[src];
+                    if (v != territory.neutral_owner && !by_number.empty()) {
+                        const auto it = std::lower_bound(
+                            by_number.begin(), by_number.end(), v,
+                            [](const std::pair<std::uint32_t, std::uint32_t>& e, std::uint32_t k) {
+                                return e.first < k;
+                            });
+                        if (it != by_number.end() && it->first == v) {
+                            own = it->second;
+                        }
+                    }
+                }
+                cell_owners[py * iw + px] = own;
+            }
+        }
+    }
+    std::vector<std::uint16_t> image(iw * ih, 0u);
+    for (std::size_t i = 0; i < image.size(); ++i) {
+        std::uint32_t own = cell_owners[i];
+        if (own >= cfg.colours.size()) {
+            own = cfg.no_owner;
+        }
+        image[i] = static_cast<std::uint16_t>(own * cfg.shades + base.shades[i]);
+    }
+    return image;
+}
+
 std::vector<std::uint16_t> build_minimap_image(const MinimapConfig& cfg, const MinimapWorld& world,
                                                const std::vector<MinimapOwnerLayer>* owners) {
     if (world.w == 0 || world.h == 0 || cfg.image_w == 0 || cfg.image_h == 0)

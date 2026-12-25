@@ -4,6 +4,7 @@
 #include <fstream>
 #include <iterator>
 #include <set>
+#include <tuple>
 
 #include <anno/formats/file.hpp>
 #include <anno/formats/insel.hpp>
@@ -139,6 +140,31 @@ create_endless_world(const fs::path& game_dir, const sim::EndlessGenParams& para
     std::vector<std::pair<std::uint32_t, fs::path>> template_paths;
     std::vector<std::pair<std::uint32_t, std::vector<std::uint8_t>>> inline_bytes;
     std::set<std::size_t> used_starter_tpls;
+    std::vector<std::size_t> used_super_anchors;
+    // World-wide shape deduplication for standard (<=256) islands in Enhanced Mode so Polar ice
+    // and Sub-Arctic Tundra islands NEVER copy-paste identical silhouettes in a row!
+    // Keyed by (climate, w, dry_tiles, mountain_tiles) so native + non-native twin pairs (e.g.
+    // T_256x256_0001_3B_Po & T_256x256_0009_4B_Po_Mongolen) are recognized as the same shape!
+    using ShapeKey = std::tuple<std::uint8_t, std::uint16_t, std::uint32_t, std::uint32_t>;
+    std::set<ShapeKey> used_std_shapes;
+    std::set<ShapeKey> used_std_shapes_rot180;
+    std::array<std::uint32_t, 6> native_per_climate{};
+    std::uint32_t total_natives_placed = 0u;
+    const std::uint32_t target_natives =
+        params.enhanced_rules
+            ? std::clamp<std::uint32_t>(
+                  static_cast<std::uint32_t>(res.value().links.size() / 5u), 3u, 6u)
+            : 0u;
+
+    auto find_non_native_pool = [&](std::uint8_t clim,
+                                    std::uint32_t w) -> const std::vector<LoadedScpTemplate>* {
+        if (!auth_pool || clim >= 6u) return nullptr;
+        if (w == 256u) return &auth_pool->non_native_256[clim];
+        if (w == 128u) return &auth_pool->non_native_128[clim];
+        if (w == 80u) return &auth_pool->non_native_80[clim];
+        return nullptr;
+    };
+
     for (std::size_t i = 0; i < res.value().links.size(); ++i) {
         const auto c = res.value().links[i].candidate;
         if (!c.has_value()) {
@@ -166,6 +192,8 @@ create_endless_world(const fs::path& game_dir, const sim::EndlessGenParams& para
             req.default_ore_type = iron_ore_default;
             req.prefer_river = (lk.climate != 0u);
             req.starter_island = (i < params.player_count);
+            req.avoid_templates = used_super_anchors;
+            req.used_templates_out = &used_super_anchors;
             if (auto composed = compose_super_island(req, *auth_pool, *reg.types)) {
                 buffers[i] = std::move(*composed);
                 inline_bytes.emplace_back(lk.number, buffers[i]);
@@ -175,20 +203,22 @@ create_endless_world(const fs::path& game_dir, const sim::EndlessGenParams& para
             }
         }
 
-        // Standard size (64/80/128/256): use 100% authentic unmodified shipped .scp template!
-        // For player starter islands on 128/256 in Enhanced Mode, ensure we never hand a player a
-        // native-occupied village or tiny-flatland steep rock when a spacious non-native .scp
-        // exists in the exact same (climate, size).
+        // Standard size (64/80/128/256): use 100% authentic shipped .scp templates, with Enhanced
+        // Mode starter-quality checks, climate-diverse native villages (including Polar Inuit!),
+        // and world-wide shape deduplication + 180-deg rotation / Polar pure-snow composition so
+        // no two northern Arctic or Sub-Arctic islands look copy-pasted!
         if (params.enhanced_rules && auth_pool && i < params.player_count && lk.climate < 6u &&
             (lk.w == 128u || lk.w == 256u)) {
             const auto& pool_vec = (lk.w == 256u) ? auth_pool->non_native_256[lk.climate]
                                                   : auth_pool->non_native_128[lk.climate];
             if (!pool_vec.empty()) {
                 bool cur_good = false;
+                const LoadedScpTemplate* picked_tpl = nullptr;
                 for (const auto& t : pool_vec) {
                     if (t.template_index == *c) {
                         cur_good = (t.dry_tiles > 0u && t.flat48_tiles * 100u >= t.dry_tiles * 58u &&
                                     used_starter_tpls.find(*c) == used_starter_tpls.end());
+                        if (cur_good) picked_tpl = &t;
                         break;
                     }
                 }
@@ -215,9 +245,180 @@ create_endless_world(const fs::path& game_dir, const sim::EndlessGenParams& para
                     const std::size_t top_k = std::min<std::size_t>(ranked.size(), 5u);
                     const std::size_t pick =
                         static_cast<std::size_t>((params.seed + i * 2654435761u) % top_k);
-                    const std::size_t chosen_idx = ranked[pick]->template_index;
-                    used_starter_tpls.insert(chosen_idx);
-                    chosen_path = templates.files[chosen_idx];
+                    picked_tpl = ranked[pick];
+                    used_starter_tpls.insert(picked_tpl->template_index);
+                    chosen_path = templates.files[picked_tpl->template_index];
+                }
+                if (picked_tpl != nullptr) {
+                    used_std_shapes.insert(ShapeKey{static_cast<std::uint8_t>(lk.climate),
+                                                    static_cast<std::uint16_t>(lk.w),
+                                                    picked_tpl->dry_tiles,
+                                                    picked_tpl->mountain_tiles});
+                }
+            }
+        } else if (params.enhanced_rules && auth_pool && i >= params.player_count &&
+                   lk.climate < 6u && (lk.w == 80u || lk.w == 128u || lk.w == 256u)) {
+            const std::uint8_t clim = static_cast<std::uint8_t>(lk.climate);
+            const std::uint16_t iw = static_cast<std::uint16_t>(lk.w);
+            const auto& nat_vec = auth_pool->native_std[clim];
+            const auto* nn_vec = find_non_native_pool(clim, lk.w);
+
+            // Check if the resolver's pick is already a native settlement or non-native template.
+            const NativeTemplateInfo* cur_nat = nullptr;
+            for (const auto& nt : nat_vec) {
+                if (nt.template_index == *c) {
+                    cur_nat = &nt;
+                    break;
+                }
+            }
+            const LoadedScpTemplate* cur_nn = nullptr;
+            if (nn_vec != nullptr) {
+                for (const auto& t : *nn_vec) {
+                    if (t.template_index == *c) {
+                        cur_nn = &t;
+                        break;
+                    }
+                }
+            }
+
+            // 1. Native settlement diversity: promote up to `target_natives` non-starter islands
+            //    across distinct climates (1 per climate first, including Polar Inuit!) because
+            //    composed 384/448 super-continents consume resolver `special_count` slots.
+            const bool want_native =
+                (cur_nat != nullptr) ||
+                (total_natives_placed < target_natives && native_per_climate[clim] == 0u &&
+                 !nat_vec.empty());
+            bool handled = false;
+            if (want_native) {
+                std::vector<const NativeTemplateInfo*> nat_cands;
+                for (const auto& nt : nat_vec) {
+                    if (nt.width != iw) continue;
+                    // On Polar, prefer pure snow Inuit templates (avoid tex >= 104 green grass patch).
+                    if (clim == 0u && nt.non_snow_tiles > 20u) continue;
+                    const ShapeKey sk{clim, iw, nt.dry_tiles, nt.mountain_tiles};
+                    if (used_std_shapes.find(sk) == used_std_shapes.end()) {
+                        nat_cands.push_back(&nt);
+                    }
+                }
+                if (nat_cands.empty()) {
+                    for (const auto& nt : nat_vec) {
+                        if (nt.width != iw) continue;
+                        const ShapeKey sk{clim, iw, nt.dry_tiles, nt.mountain_tiles};
+                        if (used_std_shapes.find(sk) == used_std_shapes.end()) {
+                            nat_cands.push_back(&nt);
+                        }
+                    }
+                }
+                const NativeTemplateInfo* chosen_nat = nullptr;
+                if (cur_nat != nullptr && !(clim == 0u && cur_nat->non_snow_tiles > 20u)) {
+                    const ShapeKey csk{clim, iw, cur_nat->dry_tiles, cur_nat->mountain_tiles};
+                    if (used_std_shapes.find(csk) == used_std_shapes.end()) {
+                        chosen_nat = cur_nat;
+                    }
+                }
+                if (chosen_nat == nullptr && !nat_cands.empty()) {
+                    const std::size_t pick =
+                        static_cast<std::size_t>((params.seed + i * 2654435761u) % nat_cands.size());
+                    chosen_nat = nat_cands[pick];
+                }
+                if (chosen_nat != nullptr) {
+                    chosen_path = templates.files[chosen_nat->template_index];
+                    used_std_shapes.insert(
+                        ShapeKey{clim, iw, chosen_nat->dry_tiles, chosen_nat->mountain_tiles});
+                    ++native_per_climate[clim];
+                    ++total_natives_placed;
+                    handled = true;
+                }
+            }
+
+            // 2. Non-native standard islands: deduplicate shapes across the whole map, avoid
+            //    Polar's green-grass-hole template (Po_128x128_0001), compose unique pure-snow
+            //    Polar 128x128 ice islands from Po_080x080 when Polar 128 shapes run out, and
+            //    rotate 180 deg when a small climate pool (e.g. Tundra) wraps around!
+            if (!handled && nn_vec != nullptr && !nn_vec->empty()) {
+                auto is_polar_green_hole = [&](const LoadedScpTemplate& t) {
+                    return clim == 0u && (iw == 128u || iw == 80u) && t.non_snow_tiles > 20u;
+                };
+                const LoadedScpTemplate* pick_tpl = nullptr;
+                bool rotate180 = false;
+                if (cur_nn != nullptr && !is_polar_green_hole(*cur_nn)) {
+                    const ShapeKey csk{clim, iw, cur_nn->dry_tiles, cur_nn->mountain_tiles};
+                    if (used_std_shapes.find(csk) == used_std_shapes.end()) {
+                        pick_tpl = cur_nn;
+                    }
+                }
+                if (pick_tpl == nullptr) {
+                    std::vector<const LoadedScpTemplate*> fresh_cands;
+                    for (const auto& t : *nn_vec) {
+                        if (is_polar_green_hole(t)) continue;
+                        const ShapeKey sk{clim, iw, t.dry_tiles, t.mountain_tiles};
+                        if (used_std_shapes.find(sk) == used_std_shapes.end()) {
+                            fresh_cands.push_back(&t);
+                        }
+                    }
+                    if (!fresh_cands.empty()) {
+                        const std::size_t pick = static_cast<std::size_t>(
+                            (params.seed + i * 2654435761u) % fresh_cands.size());
+                        pick_tpl = fresh_cands[pick];
+                    }
+                }
+                // For Polar 128x128 once pure-snow Po_128x128_0002 is used, compose unique
+                // pure-snow Arctic silhouettes from Po_080x080 templates (zero clones, zero grass!).
+                if (pick_tpl == nullptr && clim == 0u && iw == 128u &&
+                    !auth_pool->non_native_80[0].empty()) {
+                    SuperIslandRequest req;
+                    req.seed = params.seed;
+                    req.link_number = lk.number;
+                    req.width = 128u;
+                    req.height = 128u;
+                    req.climate = 0u;
+                    req.min_ore_slots = 2u;
+                    req.default_ore_type = iron_ore_default;
+                    req.prefer_river = false;
+                    req.starter_island = false;
+                    req.avoid_templates = used_super_anchors;
+                    req.used_templates_out = &used_super_anchors;
+                    if (auto composed = compose_super_island(req, *auth_pool, *reg.types)) {
+                        buffers[i] = std::move(*composed);
+                        inline_bytes.emplace_back(lk.number, buffers[i]);
+                        views[i] = formats::Bytes(buffers[i]);
+                        template_paths.emplace_back(lk.number, chosen_path);
+                        continue;
+                    }
+                }
+                // If all unrotated distinct shapes in this (climate, size) are taken, pick one
+                // whose 180-deg rotated silhouette hasn't been used yet!
+                if (pick_tpl == nullptr) {
+                    std::vector<const LoadedScpTemplate*> rot_cands;
+                    for (const auto& t : *nn_vec) {
+                        if (is_polar_green_hole(t)) continue;
+                        const ShapeKey sk{clim, iw, t.dry_tiles, t.mountain_tiles};
+                        if (used_std_shapes_rot180.find(sk) == used_std_shapes_rot180.end()) {
+                            rot_cands.push_back(&t);
+                        }
+                    }
+                    if (!rot_cands.empty()) {
+                        const std::size_t pick = static_cast<std::size_t>(
+                            (params.seed + i * 2654435761u) % rot_cands.size());
+                        pick_tpl = rot_cands[pick];
+                        rotate180 = true;
+                    }
+                }
+                if (pick_tpl != nullptr) {
+                    const ShapeKey sk{clim, iw, pick_tpl->dry_tiles, pick_tpl->mountain_tiles};
+                    if (rotate180) {
+                        if (auto rot_buf = rotate_scp_180(*pick_tpl, *reg.types)) {
+                            used_std_shapes_rot180.insert(sk);
+                            buffers[i] = std::move(*rot_buf);
+                            inline_bytes.emplace_back(lk.number, buffers[i]);
+                            views[i] = formats::Bytes(buffers[i]);
+                            template_paths.emplace_back(lk.number,
+                                                        templates.files[pick_tpl->template_index]);
+                            continue;
+                        }
+                    }
+                    used_std_shapes.insert(sk);
+                    chosen_path = templates.files[pick_tpl->template_index];
                 }
             }
         }

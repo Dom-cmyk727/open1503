@@ -156,6 +156,7 @@ struct WildlifeState {
 struct WildlifeOp {
     enum class Kind : std::uint8_t {
         MarkSeeded,
+        SeedIsland,
         SyncChunk,
         UpsertAgent,
         DamageWildlife,

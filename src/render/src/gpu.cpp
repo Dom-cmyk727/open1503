@@ -626,9 +626,9 @@ struct GpuFrame::Impl {
         if (limits.parked_chunk_cap > 0U) {
             return limits.parked_chunk_cap;
         }
-        const std::size_t base = adapter_type == WGPUAdapterType_DiscreteGPU ? 360U
+        const std::size_t base = adapter_type == WGPUAdapterType_DiscreteGPU ? 512U
                                  : adapter_type == WGPUAdapterType_CPU       ? 40U
-                                                                             : 128U;
+                                                                             : 160U;
         // Budget for zoomed-out source views (e.g. 4K at 11/20 scale touches ~112 chunks/view):
         // reserve room for current + prepared neighbors without evicting the active turn target.
         const std::size_t zoomed_view = (view_chunks * 5U + 2U) / 3U;
@@ -5174,9 +5174,9 @@ GpuFrame::create(const Context& c, WGPUTextureFormat format, GpuLimits limits) {
     m.limits = limits;
     m.adapter_type = c.adapter_type;
     if (m.limits.active_chunk_limit == 0) {
-        m.limits.active_chunk_limit = c.adapter_type == WGPUAdapterType_DiscreteGPU ? 512U
+        m.limits.active_chunk_limit = c.adapter_type == WGPUAdapterType_DiscreteGPU ? 1536U
                                       : c.adapter_type == WGPUAdapterType_CPU       ? 128U
-                                                                                     : 144U;
+                                                                                     : 256U;
         m.empty_history_allowance = m.limits.active_chunk_limit / 4;
     }
     // The wave window's bound (GpuLimits::fluid_max_cells_per_px), the same on every

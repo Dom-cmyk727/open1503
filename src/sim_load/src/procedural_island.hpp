@@ -35,6 +35,15 @@ struct LoadedScpTemplate {
     /// Bitmask of river mouth exit directions relative to template center:
     /// bit 0 = North, bit 1 = East, bit 2 = South, bit 3 = West.
     std::uint8_t river_exit_mask = 0;
+    /// Maximum terrain vertex height (Anno 1503 HEIGHT units; iconic massifs reach >= 112..160).
+    std::uint8_t max_height = 0;
+    /// Edition-neutral terrain & mountain beauty score (higher = soaring monolithic Anno 1503
+    /// massifs & clean meadows; penalizes sawblade steep32 walls, bloated flat h=64 scree
+    /// plateaus, scattered rock pimples, and wall-to-wall confetti foliage).
+    std::int32_t quality_score = 0;
+    /// Count of dry tiles carrying non-snow ground textures (used on Polar climate == 0 to
+    /// distinguish pure snow/ice templates from templates with a green grass center patch).
+    std::uint32_t non_snow_tiles = 0;
 
     std::vector<std::uint8_t> heights;
     std::vector<std::uint16_t> gfx;
@@ -52,16 +61,32 @@ struct LoadedScpTemplate {
     std::vector<OreRec> ores;
 };
 
-struct AuthenticTemplatePool {
-    /// Non-native loaded templates per climate (0..5), split by size (128 vs 256).
-    std::array<std::vector<LoadedScpTemplate>, 6> non_native_256{};
-    std::array<std::vector<LoadedScpTemplate>, 6> non_native_128{};
+struct NativeTemplateInfo {
+    std::size_t template_index = 0;
+    std::uint16_t width = 0;
+    std::uint32_t dry_tiles = 0;
+    std::uint32_t mountain_tiles = 0;
+    std::uint32_t non_snow_tiles = 0;
 };
 
-/// Loads and indexes non-native 128x128 & 256x256 real .scp templates per climate from the user's
-/// Anno 1503 installation. Used for both authentic starter selection and super-island fusion.
+struct AuthenticTemplatePool {
+    /// Non-native loaded templates per climate (0..5), split by size (80, 128, 256).
+    std::array<std::vector<LoadedScpTemplate>, 6> non_native_256{};
+    std::array<std::vector<LoadedScpTemplate>, 6> non_native_128{};
+    std::array<std::vector<LoadedScpTemplate>, 6> non_native_80{};
+    /// Metadata for native-settlement templates (80/128/256) per climate (0..5).
+    std::array<std::vector<NativeTemplateInfo>, 6> native_std{};
+};
+
+/// Loads and indexes non-native 80/128/256 and native real .scp templates per climate from the
+/// user's Anno 1503 installation. Used for starter selection, deduplication, and super-island fusion.
 [[nodiscard]] AuthenticTemplatePool build_authentic_template_pool(const IslandTemplates& templates,
                                                                   const sim::TypeRegistry& types);
+
+/// Produces an exact 180-degree rotated INSEL5 chunk buffer from a non-native `LoadedScpTemplate`,
+/// preserving 100% original Anno 1503 terrain diagonal split, lighting, objects, rivers, and ores.
+[[nodiscard]] std::optional<std::vector<std::uint8_t>>
+rotate_scp_180(const LoadedScpTemplate& tpl, const sim::TypeRegistry& types);
 
 struct SuperIslandRequest {
     std::uint32_t seed = 1503;
@@ -73,6 +98,12 @@ struct SuperIslandRequest {
     std::uint32_t default_ore_type = 1560; // EISENERZ
     bool prefer_river = true;
     bool starter_island = false;
+    /// Template indices already used as anchor lobes on earlier super-islands in the same world
+    /// (deprioritized so no two Huge continents look like clones).
+    std::vector<std::size_t> avoid_templates;
+    /// Optional output: receives the chosen anchor template index (template_index) for world-wide
+    /// deduplication across super-islands.
+    std::vector<std::size_t>* used_templates_out = nullptr;
 };
 
 /// Composes a complete, deterministic INSEL5 chunk buffer (ANNO -> INSEL5) by fusing real shipped

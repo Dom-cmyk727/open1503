@@ -269,6 +269,101 @@ void Scheduler::merge(World& w, Effects& fx, std::uint64_t tick, std::uint32_t t
         case WildlifeOp::Kind::MarkSeeded:
             ws.mark_seeded(op.island);
             break;
+        case WildlifeOp::Kind::SeedIsland: {
+            ws.mark_seeded(op.island);
+            Island* isl = island_of_id(w, op.island);
+            if (isl == nullptr || op.chunk_slots.empty()) {
+                break;
+            }
+            auto skey = [](const WildlifeSpawn& s) { return std::tuple{s.island, s.y, s.x}; };
+            std::vector<WildlifeSpawn> batch;
+            batch.reserve(op.chunk_slots.size());
+            for (const TileXY tile : op.chunk_slots) {
+                batch.push_back(WildlifeSpawn{op.island, tile.x, tile.y, 0u, FigureId{}});
+            }
+            std::sort(batch.begin(), batch.end(),
+                      [&](const WildlifeSpawn& a, const WildlifeSpawn& b) {
+                          return skey(a) < skey(b);
+                      });
+            batch.erase(std::unique(batch.begin(), batch.end(),
+                                    [&](const WildlifeSpawn& a, const WildlifeSpawn& b) {
+                                        return skey(a) == skey(b);
+                                    }),
+                        batch.end());
+            // Merge batch into ws.spawns in O(N) once instead of O(N^2) single-item inserts.
+            const std::size_t old_sz = ws.spawns.size();
+            ws.spawns.insert(ws.spawns.end(), batch.begin(), batch.end());
+            std::inplace_merge(ws.spawns.begin(),
+                               ws.spawns.begin() + static_cast<std::ptrdiff_t>(old_sz),
+                               ws.spawns.end(),
+                               [&](const WildlifeSpawn& a, const WildlifeSpawn& b) {
+                                   return skey(a) < skey(b);
+                               });
+            ws.spawns.erase(std::unique(ws.spawns.begin(), ws.spawns.end(),
+                                        [&](const WildlifeSpawn& a, const WildlifeSpawn& b) {
+                                            return skey(a) == skey(b);
+                                        }),
+                            ws.spawns.end());
+            auto slots = std::ranges::equal_range(ws.spawns, op.island, {}, &WildlifeSpawn::island);
+            for (WildlifeSpawn& sp : slots) {
+                if (sp.figure.valid() || sp.ready_tick > tick) {
+                    continue;
+                }
+                if (!wildlife_tile_walkable(*isl, *w.types_, w.config_, sp.x, sp.y, true)) {
+                    continue;
+                }
+                std::uint64_t h_slot =
+                    (static_cast<std::uint64_t>(op.island.v) * 0x9E3779B97F4A7C15ULL) ^
+                    (static_cast<std::uint64_t>(static_cast<std::uint32_t>(sp.x)) *
+                     0xBF58476D1CE4E5B9ULL) ^
+                    (static_cast<std::uint64_t>(static_cast<std::uint32_t>(sp.y)) *
+                     0x94D049BB133111EBULL);
+                h_slot ^= h_slot >> 30;
+                h_slot *= 0xBF58476D1CE4E5B9ULL;
+                h_slot ^= h_slot >> 27;
+                std::uint64_t h = h_slot ^ ((tick / 1000u) * 0x517CC1B727220A95ULL);
+                h ^= h >> 30;
+                h *= 0xBF58476D1CE4E5B9ULL;
+                h ^= h >> 27;
+                const std::uint32_t kind = wildlife_climate_species(
+                    isl->climate, static_cast<std::uint32_t>((h_slot >> 16) & 31u));
+                if (w.types_->find_figure_type(kind) == nullptr) {
+                    continue;
+                }
+                const WildlifeSpeciesInfo* info = wildlife_species_info(kind);
+                Figure f;
+                f.id = FigureId{w.ids_.next_figure};
+                f.kind = kind;
+                f.owner = PlayerId{};
+                f.job = 0x3Eu;
+                f.pos = FixedPos{sp.x * 256 + 128, sp.y * 256 + 128};
+                f.hp = info != nullptr ? info->max_hp : 40u;
+                f.dir16 = static_cast<std::uint8_t>((h >> 8) & 15u);
+                f.born = t;
+                f.stamp = static_cast<std::uint16_t>(t);
+                f.transport.step = TransportStep::Load;
+                f.transport.wait = static_cast<std::uint32_t>(250u + ((h >> 24) % 1500u));
+                if (add_figure(w.figures_, f, w.config_, w.rules_) == kNoSlot) {
+                    continue;
+                }
+                ++w.ids_.next_figure;
+                sp.figure = f.id;
+                WildlifeAgent ag;
+                ag.figure = f.id;
+                ag.island = op.island;
+                ag.home_x = sp.x;
+                ag.home_y = sp.y;
+                if (info != nullptr && info->is_predator) {
+                    ag.next_hunt_tick = tick + 15000u + (h % 15000u);
+                }
+                ws.agents.push_back(ag);
+            }
+            std::sort(ws.agents.begin(), ws.agents.end(),
+                      [](const WildlifeAgent& a, const WildlifeAgent& b) {
+                          return a.figure < b.figure;
+                      });
+            break;
+        }
         case WildlifeOp::Kind::SyncChunk: {
             Island* isl = island_of_id(w, op.island);
             if (isl == nullptr) {

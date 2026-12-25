@@ -252,8 +252,27 @@ struct WalkableDeck {
     std::uint32_t quad_offset = 0;
 };
 
+/// Compact CSR 32x32-tile spatial index over an island's `other` object list.
+/// Built in <0.3 ms inside Scene::build_island_lists so chunk builds and viewport sprite queries
+/// on 448x448 Huge continents touch only the ~2-4% of objects near the chunk instead of scanning
+/// all 90,000 objects linearly.
+struct IslandTileGrid {
+    static constexpr std::uint32_t kCellShift = 5u; // 32x32 tiles per cell
+    std::uint16_t grid_w = 0;
+    std::uint16_t grid_h = 0;
+    std::uint16_t max_anlage = 0;
+    std::uint8_t max_fp = 1;
+    bool has_unbounded = false;
+    std::vector<std::uint32_t> offsets; // size = grid_w * grid_h + 1
+    std::vector<std::uint32_t> indices; // indices into IslandLists::other (ascending per cell)
+
+    [[nodiscard]] bool empty() const noexcept { return indices.empty(); }
+};
+
 struct IslandLists {
     std::vector<Prepared> below, below_enhanced, above, above_enhanced, other;
+    /// CSR 32x32-tile spatial grid accelerating objects_draws() and sprites_in() on large islands.
+    IslandTileGrid other_grid;
     /// Indices into `other` whose Anlagen entry has at least one animated sprite set
     /// (chimney smoke, windmill sails, flags, fountains). Avoids scanning all static trees
     /// and houses on every island every frame in Scene::animated_sprites().

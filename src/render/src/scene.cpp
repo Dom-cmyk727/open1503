@@ -281,8 +281,48 @@ struct Scene::SceneCaches {
     PayloadToken reach_bytes;
     std::array<std::vector<std::array<std::optional<Rect>, 4>>, kGroups> reaches;
     std::array<std::array<int, 256>, kGroups> raises{};
+    std::array<int, kGroups> max_reach_x0{}, max_reach_x1{}, max_reach_y0{}, max_reach_y1{};
     Lift reach_lift;
     void build_reaches(const formats::anlagen::AnlagenFile& anlagen, Lift lift);
+
+    [[nodiscard]] bool grid_usable(const IslandTileGrid& grid, std::size_t group,
+                                   Lift lift) const noexcept {
+        return !grid.empty() && !grid.has_unbounded && lift == reach_lift && group < kGroups &&
+               static_cast<std::size_t>(grid.max_anlage) < reaches[group].size();
+    }
+
+    /// Exact conservative grid cell range [gx0, gx1] x [gy0, gy1] of `grid` whose objects can
+    /// overlap `local` at `group` with `lift` and vertical drape margin `pad`.
+    [[nodiscard]] std::array<int, 4> grid_cell_range(const IslandTileGrid& grid, Rect local,
+                                                     std::size_t group, int pad) const noexcept {
+        const int tw = kTile[group].w;
+        const int th = kTile[group].h;
+        const int min_raise = std::min(0, raises[group][255]);
+        const int max_raise = std::max(0, raises[group][255]);
+        const double ax_lo = static_cast<double>(local.x - max_reach_x1[group] - 2);
+        const double ax_hi = static_cast<double>(local.x + local.w - max_reach_x0[group] + 2);
+        const double ay_lo =
+            static_cast<double>(local.y - pad - max_reach_y1[group] + min_raise - 2);
+        const double ay_hi =
+            static_cast<double>(local.y + local.h + pad - max_reach_y0[group] + max_raise + 2);
+        const double dtw = static_cast<double>(tw);
+        const double dth = static_cast<double>(th);
+        const int fp_pad = static_cast<int>(grid.max_fp) + 1;
+        const int tx_lo = static_cast<int>(std::floor(ay_lo / dth - ax_hi / dtw)) - fp_pad;
+        const int tx_hi = static_cast<int>(std::ceil(ay_hi / dth - ax_lo / dtw)) + 1;
+        const int ty_lo = static_cast<int>(std::floor(ay_lo / dth + ax_lo / dtw)) - fp_pad;
+        const int ty_hi = static_cast<int>(std::ceil(ay_hi / dth + ax_hi / dtw)) + 1;
+        constexpr int shift = static_cast<int>(IslandTileGrid::kCellShift);
+        const int gx0 = std::clamp(tx_lo >> shift, 0, static_cast<int>(grid.grid_w) - 1);
+        const int gx1 = std::clamp(tx_hi >> shift, 0, static_cast<int>(grid.grid_w) - 1);
+        const int gy0 = std::clamp(ty_lo >> shift, 0, static_cast<int>(grid.grid_h) - 1);
+        const int gy1 = std::clamp(ty_hi >> shift, 0, static_cast<int>(grid.grid_h) - 1);
+        if (tx_hi < 0 || ty_hi < 0 || (tx_lo >> shift) >= static_cast<int>(grid.grid_w) ||
+            (ty_lo >> shift) >= static_cast<int>(grid.grid_h)) {
+            return {1, 0, 1, 0}; // empty range
+        }
+        return {gx0, gx1, gy0, gy1};
+    }
 
     [[nodiscard]] bool may_touch(const Prepared& pr, Rect local, std::size_t group,
                                  Lift lift, int pad) const {
@@ -403,7 +443,9 @@ std::size_t lists_bytes(const IslandLists& lists) {
     return n + lists.rivers.capacity() * sizeof(sea::RiverPiece) +
            lists.animated_other_indices.capacity() * sizeof(std::size_t) +
            lists.walkable_decks.capacity() * sizeof(WalkableDeck) +
-           lists.wplane_quads.capacity() * sizeof(formats::objectpos::WPlaneQuad);
+           lists.wplane_quads.capacity() * sizeof(formats::objectpos::WPlaneQuad) +
+           lists.other_grid.offsets.capacity() * sizeof(std::uint32_t) +
+           lists.other_grid.indices.capacity() * sizeof(std::uint32_t);
 }
 
 std::size_t buffers_bytes(const Buffers& buffers) {
@@ -426,15 +468,105 @@ Scene::build_island_lists(const insel::Island& i, const formats::anlagen::Anlage
                           PayloadKind kind) {
     auto held = std::make_shared<Held<IslandLists>>();
     IslandLists& d = held->value;
-    auto list = [&](Objects which) { return prepare_objects(i, anlagen, kObjectRecords, which); };
     auto in = [](const auto& ids, const insel::PlacedObject& o) {
         return std::find(ids.begin(), ids.end(), o.anlage) != ids.end();
     };
+    // Single-pass parse + dedup + 12-bit flat Anlagen cache: replaces 3x prepare_objects (3x
+    // std::set builds) and 90k+ hash/entry lookups per Huge island with one contiguous pass.
+    std::vector<insel::PlacedObject> objs;
+    for (const auto r : kObjectRecords) {
+        if (auto list = i.objects(r)) {
+            objs.insert(objs.end(), list.value().begin(), list.value().end());
+        }
+    }
+    std::sort(objs.begin(), objs.end());
+    objs.erase(std::unique(objs.begin(), objs.end()), objs.end());
+
+    struct AnlageMeta {
+        std::uint8_t resolved = 0; // 0 = unseen, 1 = cached
+        std::uint8_t is_water = 0;
+        std::uint8_t fp_w = 1;
+        std::uint8_t fp_h = 1;
+        std::uint8_t is_animated = 0;
+        std::uint8_t wplane_seen = 0;
+        std::uint16_t wplane_count = 0;
+        std::uint32_t wplane_offset = 0;
+    };
+    std::vector<AnlageMeta> meta_lut(4096);
+    constexpr std::size_t kMaxSetSlots = 4;
+    auto resolve_meta = [&](std::uint32_t aid) -> AnlageMeta& {
+        AnlageMeta& m = meta_lut[aid];
+        if (m.resolved != 0u) {
+            return m;
+        }
+        m.resolved = 1u;
+        const formats::figuren::Entry* e = anlagen.entry(aid);
+        if (e != nullptr) {
+            if (!e->gfx.empty()) {
+                const auto& prefix = e->gfx.front().prefix;
+                m.is_water = (prefix.size() > 2 && prefix[2] == kKindWater) ? 1u : 0u;
+                const bool is_water_piece = (aid >= 2701u && aid <= 2709u);
+                const std::size_t set_count =
+                    is_water_piece ? 1u : std::min<std::size_t>(e->gfx.size(), kMaxSetSlots);
+                for (std::size_t si = 0; si < set_count; ++si) {
+                    if (sprite_set_animated(e->gfx[si])) {
+                        m.is_animated = 1u;
+                        break;
+                    }
+                }
+            }
+            if (const auto head = e->record("HEAD"); head && head->size() >= 2) {
+                m.fp_w = (*head)[0];
+                m.fp_h = (*head)[1];
+            }
+        }
+        return m;
+    };
+
+    d.other.reserve(objs.size());
+    for (const auto& o : objs) {
+        bool water = false;
+        std::uint8_t fpw = 1u, fph = 1u;
+        if (o.anlage < meta_lut.size()) {
+            const AnlageMeta& m = resolve_meta(o.anlage);
+            water = (m.is_water != 0u);
+            fpw = m.fp_w;
+            fph = m.fp_h;
+        } else {
+            if (const formats::figuren::Entry* e = anlagen.entry(o.anlage);
+                e != nullptr && !e->gfx.empty()) {
+                const auto& prefix = e->gfx.front().prefix;
+                water = prefix.size() > 2 && prefix[2] == kKindWater;
+            }
+            const auto fp =
+                anlagen.footprint(o.anlage).value_or(std::pair{std::uint8_t{1}, std::uint8_t{1}});
+            fpw = fp.first;
+            fph = fp.second;
+        }
+        const Prepared pr{o, o.footprint(fpw, fph)};
+        if (!water) {
+            d.other.push_back(pr);
+        } else if (std::int64_t{o.height()} < kWaterline) {
+            d.below.push_back(pr);
+        } else {
+            d.above.push_back(pr);
+        }
+    }
+    auto painter_less = [](const Prepared& a, const Prepared& b) {
+        const std::uint32_t ka =
+            std::uint32_t{a.first.x} + a.second.first + a.first.y + a.second.second;
+        const std::uint32_t kb =
+            std::uint32_t{b.first.x} + b.second.first + b.first.y + b.second.second;
+        return ka != kb ? ka < kb : a.first.x < b.first.x;
+    };
+    std::stable_sort(d.below.begin(), d.below.end(), painter_less);
+    std::stable_sort(d.above.begin(), d.above.end(), painter_less);
+    std::stable_sort(d.other.begin(), d.other.end(), painter_less);
+
     // Enhanced water: river pieces become the river surface
     // (sea::IslandWater); waterfalls and mouths give it their shape
     // (falls_below/falls_above, Scene::water_field_from); surf is drawn
     // by the sea itself.
-    d.below = list(Objects::WaterBelowSea);
     for (const auto& p : d.below) {
         if (in(kRiverFallAnlagen, p.first)) {
             d.falls_below.push_back(p);
@@ -442,7 +574,6 @@ Scene::build_island_lists(const insel::Island& i, const formats::anlagen::Anlage
             d.below_enhanced.push_back(p);
         }
     }
-    d.above = list(Objects::WaterAboveSea);
     for (const auto& p : d.above) {
         if (in(kRiverAnlagen, p.first)) {
             d.river_sprites.push_back(p);
@@ -454,7 +585,6 @@ Scene::build_island_lists(const insel::Island& i, const formats::anlagen::Anlage
             d.above_enhanced.push_back(p);
         }
     }
-    d.other = list(Objects::NotWater);
     if (!d.rivers.empty()) {
         // The format stores 12-bit type IDs. Resolve PRODTYPE once per distinct ID.
         std::array<std::uint8_t, 4096> contact{};
@@ -473,33 +603,39 @@ Scene::build_island_lists(const insel::Island& i, const formats::anlagen::Anlage
             }
         }
     }
-    std::unordered_map<std::uint32_t, std::pair<std::uint32_t, std::uint16_t>> wplane_cache;
     auto record_deck = [&](const Prepared& p) {
         const std::uint32_t aid = p.first.anlage;
         const std::uint8_t rot = p.first.rotation & 3U;
         const std::uint8_t w0 = (rot & 1U) != 0U ? p.second.second : p.second.first;
         const std::uint8_t h0 = (rot & 1U) != 0U ? p.second.first : p.second.second;
-        auto it = wplane_cache.find(aid);
-        if (it == wplane_cache.end()) {
-            std::pair<std::uint32_t, std::uint16_t> entry_span{0u, static_cast<std::uint16_t>(0u)};
-            if (const formats::figuren::Entry* entry = anlagen.entry(aid); entry != nullptr) {
-                if (const auto rec = entry->record("OBJECTPOS"); rec.has_value()) {
-                    if (const auto parsed = formats::objectpos::ObjectPos::parse(*rec); parsed.ok()) {
-                        const auto quads = parsed.value().wplanes();
-                        if (!quads.empty()) {
-                            entry_span.first = static_cast<std::uint32_t>(d.wplane_quads.size());
-                            entry_span.second = static_cast<std::uint16_t>(quads.size());
-                            d.wplane_quads.insert(d.wplane_quads.end(), quads.begin(), quads.end());
+        std::uint32_t wp_off = 0u;
+        std::uint16_t wp_cnt = 0u;
+        if (aid < meta_lut.size()) {
+            AnlageMeta& m = meta_lut[aid];
+            if (m.wplane_seen == 0u) {
+                m.wplane_seen = 1u;
+                if (const formats::figuren::Entry* entry = anlagen.entry(aid); entry != nullptr) {
+                    if (const auto rec = entry->record("OBJECTPOS"); rec.has_value()) {
+                        if (const auto parsed = formats::objectpos::ObjectPos::parse(*rec);
+                            parsed.ok()) {
+                            const auto quads = parsed.value().wplanes();
+                            if (!quads.empty()) {
+                                m.wplane_offset = static_cast<std::uint32_t>(d.wplane_quads.size());
+                                m.wplane_count = static_cast<std::uint16_t>(quads.size());
+                                d.wplane_quads.insert(d.wplane_quads.end(), quads.begin(),
+                                                      quads.end());
+                            }
                         }
                     }
                 }
             }
-            it = wplane_cache.emplace(aid, entry_span).first;
+            wp_off = m.wplane_offset;
+            wp_cnt = m.wplane_count;
         }
-        if (it->second.second > 0u) {
+        if (wp_cnt > 0u) {
             d.walkable_decks.push_back(WalkableDeck{
                 p.first.x, p.first.y, p.second.first, p.second.second, w0, h0, p.first.height(),
-                rot, 3U, it->second.second, it->second.first});
+                rot, 3U, wp_cnt, wp_off});
             return;
         }
         if (!is_walkable_deck_anlage(aid)) {
@@ -512,22 +648,66 @@ Scene::build_island_lists(const insel::Island& i, const formats::anlagen::Anlage
     for (const auto& p : d.above) {
         record_deck(p);
     }
-    constexpr std::size_t kMaxSetSlots = 4;
     for (std::size_t idx = 0; idx < d.other.size(); ++idx) {
         record_deck(d.other[idx]);
         const std::uint32_t id = d.other[idx].first.anlage;
-        const formats::figuren::Entry* entry = anlagen.entry(id);
-        if (entry == nullptr || entry->gfx.empty()) {
-            continue;
-        }
-        const bool is_water_piece = (id >= 2701u && id <= 2709u);
-        const std::size_t set_count =
-            is_water_piece ? 1u : std::min<std::size_t>(entry->gfx.size(), kMaxSetSlots);
-        for (std::size_t si = 0; si < set_count; ++si) {
-            if (sprite_set_animated(entry->gfx[si])) {
+        if (id < meta_lut.size()) {
+            if (meta_lut[id].is_animated != 0u) {
                 d.animated_other_indices.push_back(idx);
-                break;
             }
+        } else if (const formats::figuren::Entry* entry = anlagen.entry(id);
+                   entry != nullptr && !entry->gfx.empty()) {
+            const std::size_t set_count = std::min<std::size_t>(entry->gfx.size(), kMaxSetSlots);
+            for (std::size_t si = 0; si < set_count; ++si) {
+                if (sprite_set_animated(entry->gfx[si])) {
+                    d.animated_other_indices.push_back(idx);
+                    break;
+                }
+            }
+        }
+    }
+    // Build compact CSR 32x32-tile spatial index over `d.other` (exact capacity == size).
+    if (!d.other.empty() && i.width > 0u && i.height > 0u) {
+        constexpr std::uint32_t kShift = IslandTileGrid::kCellShift;
+        constexpr std::uint32_t kCell = 1u << kShift;
+        const std::uint16_t gw = static_cast<std::uint16_t>((i.width + kCell - 1u) >> kShift);
+        const std::uint16_t gh = static_cast<std::uint16_t>((i.height + kCell - 1u) >> kShift);
+        const std::size_t ncells = std::size_t{gw} * gh;
+        d.other_grid.grid_w = gw;
+        d.other_grid.grid_h = gh;
+        d.other_grid.offsets.assign(ncells + 1u, 0u);
+        d.other_grid.indices.resize(d.other.size());
+        std::uint16_t max_aid = 0u;
+        std::uint8_t max_fp = 1u;
+        bool unbounded = false;
+        for (const Prepared& p : d.other) {
+            if (p.first.anlage >= 4096u) {
+                unbounded = true;
+            } else if (p.first.anlage > max_aid) {
+                max_aid = p.first.anlage;
+            }
+            max_fp = std::max<std::uint8_t>(max_fp, std::max(p.second.first, p.second.second));
+            const std::uint32_t gx =
+                std::min<std::uint32_t>(p.first.x >> kShift, static_cast<std::uint32_t>(gw - 1u));
+            const std::uint32_t gy =
+                std::min<std::uint32_t>(p.first.y >> kShift, static_cast<std::uint32_t>(gh - 1u));
+            ++d.other_grid.offsets[std::size_t{gy} * gw + gx + 1u];
+        }
+        d.other_grid.max_anlage = max_aid;
+        d.other_grid.max_fp = max_fp;
+        d.other_grid.has_unbounded = unbounded;
+        for (std::size_t c = 0; c < ncells; ++c) {
+            d.other_grid.offsets[c + 1u] += d.other_grid.offsets[c];
+        }
+        std::vector<std::uint32_t> write_pos = d.other_grid.offsets;
+        for (std::size_t idx = 0; idx < d.other.size(); ++idx) {
+            const Prepared& p = d.other[idx];
+            const std::uint32_t gx =
+                std::min<std::uint32_t>(p.first.x >> kShift, static_cast<std::uint32_t>(gw - 1u));
+            const std::uint32_t gy =
+                std::min<std::uint32_t>(p.first.y >> kShift, static_cast<std::uint32_t>(gh - 1u));
+            const std::size_t cell = std::size_t{gy} * gw + gx;
+            d.other_grid.indices[write_pos[cell]++] = static_cast<std::uint32_t>(idx);
         }
     }
     held->token.reset(kind, lists_bytes(d));
@@ -939,6 +1119,7 @@ void Scene::SceneCaches::build_reaches(const formats::anlagen::AnlagenFile& anla
         for (std::size_t h = 0; h < raises[g].size(); ++h) {
             raises[g][h] = lift.pixels(static_cast<std::uint8_t>(h), g);
         }
+        int min_x = 0, max_x2 = 0, min_y = 0, max_y2 = 0;
         for (const auto& entry : anlagen.entries) {
             if (entry.id >= count || anlagen.entry(entry.id) != &entry) {
                 continue;
@@ -946,8 +1127,18 @@ void Scene::SceneCaches::build_reaches(const formats::anlagen::AnlagenFile& anla
             auto& boxes = reaches[g][entry.id];
             for (std::uint8_t r = 0; r < 4; ++r) {
                 boxes[r] = object_reach(entry, r, g, lift, 0);
+                if (boxes[r]) {
+                    min_x = std::min(min_x, boxes[r]->x);
+                    max_x2 = std::max(max_x2, boxes[r]->x + boxes[r]->w);
+                    min_y = std::min(min_y, boxes[r]->y);
+                    max_y2 = std::max(max_y2, boxes[r]->y + boxes[r]->h);
+                }
             }
         }
+        max_reach_x0[g] = min_x;
+        max_reach_x1[g] = max_x2;
+        max_reach_y0[g] = min_y;
+        max_reach_y1[g] = max_y2;
     }
     reach_bytes.reset(PayloadKind::Baseline, bytes);
 }
@@ -1185,8 +1376,37 @@ std::vector<SpriteDraw> Scene::sprites_in(Rect rect, std::size_t group, std::uin
             : layer == SpriteLayer::WaterAbove ? o.lists->above_list(style)
                                                : o.lists->other;
         const std::size_t start = out.size();
+        std::vector<Prepared> grid_filtered;
+        std::span<const Prepared> active = list;
+        if (layer == SpriteLayer::Objects && list.size() >= 64 &&
+            caches_->grid_usable(o.lists->other_grid, group, lift)) {
+            const Rect local{rect.x - p.offset.first, rect.y - p.offset.second, rect.w, rect.h};
+            const auto& grid = o.lists->other_grid;
+            const auto [gx0, gx1, gy0, gy1] = caches_->grid_cell_range(grid, local, group, 0);
+            std::vector<std::uint32_t> hits;
+            for (int gy = gy0; gy <= gy1; ++gy) {
+                const std::size_t row = static_cast<std::size_t>(gy) * grid.grid_w;
+                for (int gx = gx0; gx <= gx1; ++gx) {
+                    const std::size_t c = row + static_cast<std::size_t>(gx);
+                    const std::uint32_t b = grid.offsets[c];
+                    const std::uint32_t e = grid.offsets[c + 1u];
+                    for (std::uint32_t i = b; i < e; ++i) {
+                        const std::uint32_t idx = grid.indices[i];
+                        if (caches_->may_touch(list[idx], local, group, lift, 0)) {
+                            hits.push_back(idx);
+                        }
+                    }
+                }
+            }
+            std::sort(hits.begin(), hits.end());
+            grid_filtered.reserve(hits.size());
+            for (const std::uint32_t idx : hits) {
+                grid_filtered.push_back(list[idx]);
+            }
+            active = grid_filtered;
+        }
         place_prepared(
-            list, anlagen, group, lift, time_ms,
+            active, anlagen, group, lift, time_ms,
             [&](int x, int y, int w, int h) {
                 return Rect{x + p.offset.first, y + p.offset.second, w, h}
                     .intersect(rect)
@@ -2561,7 +2781,8 @@ ChunkDraws Scene::objects_draws(Rect rect, std::size_t group, bool ships, bool b
         // draw_island_objects: the island's soldiers are merged into its
         // objects by the key of their 1 x 1 footprint.
         const auto& island = islands[p.index];
-        const std::span<const Prepared> list = objects_[p.index].lists->other;
+        const auto& ilists = *objects_[p.index].lists;
+        const std::span<const Prepared> list = ilists.other;
         const float ix = static_cast<float>(island.x), iy = static_cast<float>(island.y);
         const float w = static_cast<float>(island.width), h = static_cast<float>(island.height);
         using Key = std::pair<std::uint32_t, std::uint32_t>;
@@ -2582,6 +2803,82 @@ ChunkDraws Scene::objects_draws(Rect rect, std::size_t group, bool ships, bool b
         };
         const bool filter_island =
             exclude != nullptr && exclude->island == p.index && !exclude->indices.empty();
+        // Fast CSR 32x32-tile spatial grid path: collects only the ~2-4% of island objects near
+        // this chunk, sorted in exact painter order (identical bit-for-bit to linear scan).
+        if (list.size() >= 64 && caches_->grid_usable(ilists.other_grid, group, lift)) {
+            const auto& grid = ilists.other_grid;
+            const auto [gx0, gx1, gy0, gy1] =
+                caches_->grid_cell_range(grid, local, group, drape_pad);
+            std::vector<std::uint32_t> hits;
+            for (int gy = gy0; gy <= gy1; ++gy) {
+                const std::size_t row = static_cast<std::size_t>(gy) * grid.grid_w;
+                for (int gx = gx0; gx <= gx1; ++gx) {
+                    const std::size_t c = row + static_cast<std::size_t>(gx);
+                    const std::uint32_t b = grid.offsets[c];
+                    const std::uint32_t e = grid.offsets[c + 1u];
+                    for (std::uint32_t i = b; i < e; ++i) {
+                        const std::uint32_t idx = grid.indices[i];
+                        if (caches_->may_touch(list[idx], local, group, lift, drape_pad) &&
+                            (!filter_island ||
+                             !std::binary_search(exclude->indices.begin(), exclude->indices.end(),
+                                                 static_cast<std::size_t>(idx)))) {
+                            hits.push_back(idx);
+                        }
+                    }
+                }
+            }
+            std::sort(hits.begin(), hits.end());
+            auto emit_hits = [&](std::span<const std::uint32_t> hslice) {
+                if (hslice.empty()) {
+                    return;
+                }
+                filtered.clear();
+                filtered.reserve(hslice.size());
+                for (const std::uint32_t idx : hslice) {
+                    filtered.push_back(list[idx]);
+                }
+                std::vector<SpriteDraw> draws;
+                place_prepared(
+                    filtered, anlagen, group, lift, 0,
+                    [&](int x, int y, int w_px, int h_px) {
+                        return overlaps(local, x, y - drape_pad, w_px, h_px + 2 * drape_pad);
+                    },
+                    draws, anim_filter);
+                for (const SpriteDraw& d : draws) {
+                    if (const auto rec = object_record(d, p.offset, track, depth_test, dparams)) {
+                        out.add(*rec);
+                    }
+                }
+                if (skip_animated && depth_test) {
+                    std::vector<SpriteDraw> body_draws;
+                    place_prepared(
+                        filtered, anlagen, group, lift, 0,
+                        [&](int x, int y, int w_px, int h_px) {
+                            return overlaps(local, x, y - drape_pad, w_px, h_px + 2 * drape_pad);
+                        },
+                        body_draws, AnimFilter::AnimatedBodiesOnly);
+                    for (const SpriteDraw& d : body_draws) {
+                        if (auto rec = object_record(d, p.offset, 0U, depth_test, dparams)) {
+                            rec->flags =
+                                (rec->flags | object_flags::kDepthOnly) & ~object_flags::kTrackBase;
+                            out.add(*rec);
+                        }
+                    }
+                }
+            };
+            std::size_t hstart = 0;
+            for (const auto& [k, u] : on) {
+                const auto it = std::partition_point(
+                    hits.begin() + static_cast<std::ptrdiff_t>(hstart), hits.end(),
+                    [&](std::uint32_t idx) { return key(list[idx]) <= k; });
+                const auto hend = static_cast<std::size_t>(it - hits.begin());
+                emit_hits(std::span<const std::uint32_t>(hits).subspan(hstart, hend - hstart));
+                hstart = hend;
+                emit_unit(*u, *r);
+            }
+            emit_hits(std::span<const std::uint32_t>(hits).subspan(hstart));
+            continue;
+        }
         std::size_t start = 0;
         for (const auto& [k, u] : on) {
             const auto it =

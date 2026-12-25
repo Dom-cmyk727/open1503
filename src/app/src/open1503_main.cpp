@@ -212,6 +212,8 @@ struct LaunchOptions {
     bool skip_intro = false;
     std::uint32_t seed = 1503;
     std::uint32_t players = 5;
+    anno::sim::GenMapSize map_size = anno::sim::GenMapSize::Medium;
+    anno::sim::GenIslandSize island_size = anno::sim::GenIslandSize::Medium;
     bool host_mp = false;
     std::uint16_t port = 15030;
     std::string join_addr;
@@ -450,6 +452,18 @@ LaunchOptions parse_launch_options(const std::vector<std::string>& args) {
             o.seed = static_cast<std::uint32_t>(std::strtoul(next().c_str(), nullptr, 10));
         } else if (a == "--players") {
             o.players = static_cast<std::uint32_t>(std::strtoul(next().c_str(), nullptr, 10));
+        } else if (a == "--map-size") {
+            const std::string v = next();
+            if (v == "small") o.map_size = anno::sim::GenMapSize::Small;
+            else if (v == "large") o.map_size = anno::sim::GenMapSize::Large;
+            else if (v == "huge") o.map_size = anno::sim::GenMapSize::Huge;
+            else o.map_size = anno::sim::GenMapSize::Medium;
+        } else if (a == "--island-size") {
+            const std::string v = next();
+            if (v == "small") o.island_size = anno::sim::GenIslandSize::Small;
+            else if (v == "large") o.island_size = anno::sim::GenIslandSize::Large;
+            else if (v == "huge") o.island_size = anno::sim::GenIslandSize::Huge;
+            else o.island_size = anno::sim::GenIslandSize::Medium;
         } else if (a == "--host") {
             o.host_mp = true;
         } else if (a == "--port") {
@@ -1370,14 +1384,14 @@ struct HeHudShell {
     // Cached minimap artifacts (rebuilt only when world/territory/window change)
     std::uint64_t world_gen = 0;
     anno::app::MinimapWorld minimap_world;
+    anno::app::MinimapBase minimap_base;
     anno::app::MinimapOwnerRule owner_rule;
     std::vector<std::array<std::uint8_t, 4>> palette;
     std::vector<std::uint16_t> image;
     std::uint64_t territory_version = 0;
-    anno::assets::Rgba raster;
-    int raster_ui_w = -1;
-    std::uint8_t raster_turn = 0;
-    anno::app::MinimapWindow raster_window{};
+    std::array<anno::assets::Rgba, 4> rasters;
+    std::array<int, 4> raster_ui_w{{-1, -1, -1, -1}};
+    std::array<anno::app::MinimapWindow, 4> raster_window{};
     anno::app::MinimapOverlay minimap_overlay;
 
     // Cached composed HUD layer + scaled frame-sized layer (avoids 170 Hz full-screen CPU redraws)
@@ -1466,9 +1480,10 @@ struct HeHudShell {
     void reset_for_new_world() {
         world_gen = 0;
         territory_version = 0;
+        minimap_base = {};
         image.clear();
-        raster = anno::assets::Rgba{};
-        raster_ui_w = -1;
+        rasters.fill(anno::assets::Rgba{});
+        raster_ui_w.fill(-1);
         minimap_zoom = minimap_cfg.zoom_start;
         construction_open = false;
         open_category = "public";
@@ -1672,6 +1687,7 @@ struct HeHudShell {
         const auto& tv = driver.territory_view();
         if (world_gen != driver.scene_generation() || minimap_world.w == 0) {
             minimap_world = driver.build_minimap_world();
+            minimap_base = anno::app::build_minimap_base(minimap_cfg, minimap_world);
             owner_rule = driver.build_minimap_owner_rule();
             if (owner_rule.viewer < owner_rule.colour_of_player.size() &&
                 owner_rule.colour_of_player[owner_rule.viewer].has_value()) {
@@ -1684,33 +1700,32 @@ struct HeHudShell {
             world_gen = driver.scene_generation();
             territory_version = 0;
             image.clear();
-            raster_ui_w = -1;
+            raster_ui_w.fill(-1);
         }
         const anno::app::MinimapOverlay* mm_ptr = nullptr;
         if (minimap_world.w > 0 && minimap_world.h > 0) {
             if (image.empty() || tv.version != territory_version) {
-                const auto layers = anno::app::minimap_owner_layers(minimap_cfg, tv, owner_rule);
-                image = anno::app::build_minimap_image(minimap_cfg, minimap_world, &layers);
+                image = anno::app::apply_minimap_owners(minimap_cfg, minimap_base, tv, owner_rule);
                 territory_version = tv.version;
-                raster_ui_w = -1;
+                raster_ui_w.fill(-1);
             }
             const auto rect = anno::app::minimap_rect(minimap_cfg, t.ui_w);
             const auto win = minimap_window_for(cam_tx, cam_ty, cam_turn);
+            const std::size_t rslot = static_cast<std::size_t>(cam_turn & 3u);
             const bool same_win =
-                (win.u0 == raster_window.u0 && win.v0 == raster_window.v0 &&
-                 win.u1 == raster_window.u1 && win.v1 == raster_window.v1);
-            if (raster_ui_w != t.ui_w || raster_turn != cam_turn || !same_win) {
+                (win.u0 == raster_window[rslot].u0 && win.v0 == raster_window[rslot].v0 &&
+                 win.u1 == raster_window[rslot].u1 && win.v1 == raster_window[rslot].v1);
+            if (raster_ui_w[rslot] != t.ui_w || !same_win) {
                 const anno::assets::Rgba* parch =
                     tex_cache->decode(minimap_cfg.parchment_file,
                                       minimap_cfg.parchment_id + static_cast<int>(cam_turn));
                 if (parch == nullptr) {
                     parch = tex_cache->decode(minimap_cfg.parchment_file, minimap_cfg.parchment_id);
                 }
-                raster = anno::app::compose_minimap(minimap_cfg, rect, win, image, palette, parch,
-                                                    cam_turn);
-                raster_ui_w = t.ui_w;
-                raster_turn = cam_turn;
-                raster_window = win;
+                rasters[rslot] = anno::app::compose_minimap(minimap_cfg, rect, win, image, palette,
+                                                            parch, cam_turn);
+                raster_ui_w[rslot] = t.ui_w;
+                raster_window[rslot] = win;
             }
             const std::vector<double> level_w = {
                 static_cast<double>(anno::render::kTile[0].w),
@@ -1728,7 +1743,7 @@ struct HeHudShell {
                 static_cast<double>(std::max(minimap_world.w, minimap_world.h)) *
                 std::max(0.15, minimap_zoom) / 260.0;
             const double box_factor = std::max(level_factor, min_box_factor);
-            minimap_overlay.raster = &raster;
+            minimap_overlay.raster = &rasters[rslot];
             minimap_overlay.x = rect.x;
             minimap_overlay.y = rect.y;
             auto raw_box = anno::app::minimap_line_pixels(anno::app::minimap_view_box(
@@ -3459,10 +3474,13 @@ int run_screenshot_suite(const fs::path& game_dir, const fs::path& out_dir) {
                 const anno::sim::Island* prairie448 = nullptr;
                 const anno::sim::Island* steppe_big = nullptr;
                 const anno::sim::Island* jungle_big = nullptr;
+                const anno::sim::Island* polar1 = nullptr;
+                const anno::sim::Island* polar2 = nullptr;
+                const anno::sim::Island* tundra_big = nullptr;
                 for (const auto& io : wh->islands()) {
                     if (!io || !io->terrain) continue;
                     const std::uint32_t iw = io->tiles.width();
-                    std::size_t dry = 0, mtn = 0, riv = 0;
+                    std::size_t dry = 0, mtn = 0, riv = 0, nat = 0;
                     for (std::uint8_t hv : io->terrain->height) {
                         if (hv >= 32u) ++dry;
                         if (hv >= 64u) ++mtn;
@@ -3470,12 +3488,13 @@ int run_screenshot_suite(const fs::path& game_dir, const fs::path& out_dir) {
                     for (std::size_t ti = 0; ti < std::size_t{iw} * io->tiles.height(); ++ti) {
                         const std::uint32_t oid = io->tiles.object(ti);
                         if (oid >= 2701u && oid <= 2707u) ++riv;
+                        else if (oid >= 3000u && oid < 4000u) ++nat;
                     }
                     std::fprintf(stderr,
                                  "huge_world island#%u clim=%u %ux%u at (%d,%d) dry=%zu mtn=%zu "
-                                 "riv=%zu ores=%zu\n",
+                                 "riv=%zu nat=%zu ores=%zu\n",
                                  io->index.v, io->climate, iw, io->tiles.height(), io->tiles.x0(),
-                                 io->tiles.y0(), dry, mtn, riv, io->ore_objects.size());
+                                 io->tiles.y0(), dry, mtn, riv, nat, io->ore_objects.size());
                     if (io->climate == 2u && iw >= 384u && (!nord448 || riv > 0u)) {
                         nord448 = &*io;
                     }
@@ -3488,12 +3507,20 @@ int run_screenshot_suite(const fs::path& game_dir, const fs::path& out_dir) {
                     if (io->climate == 4u && (!jungle_big || iw > jungle_big->tiles.width())) {
                         jungle_big = &*io;
                     }
+                    if (io->climate == 0u && iw >= 128u) {
+                        if (!polar1) polar1 = &*io;
+                        else if (!polar2) polar2 = &*io;
+                    }
+                    if (io->climate == 1u && (!tundra_big || iw > tundra_big->tiles.width())) {
+                        tundra_big = &*io;
+                    }
                 }
                 if (nord448 != nullptr) {
                     const double cx = nord448->tiles.x0() + nord448->tiles.width() * 0.5;
                     const double cy = nord448->tiles.y0() + nord448->tiles.height() * 0.5;
                     render_world_shot("25_huge_448_nord_overview.png", cx, cy, 2, false);
                     render_world_shot("26_huge_448_nord_seam_closeup.png", cx, cy, 1, false);
+                    render_world_shot("26b_huge_448_nord_seam_z0.png", cx, cy, 0, false);
                     // Find a river tile (or coastline) on nord448 for close-up inspection
                     double rtx = nord448->tiles.x0() + 80.0;
                     double rty = nord448->tiles.y0() + 80.0;
@@ -3525,6 +3552,22 @@ int run_screenshot_suite(const fs::path& game_dir, const fs::path& out_dir) {
                     render_world_shot("30_huge_384_jungle_closeup.png",
                                       jungle_big->tiles.x0() + jungle_big->tiles.width() * 0.5,
                                       jungle_big->tiles.y0() + jungle_big->tiles.height() * 0.5, 2,
+                                      false);
+                }
+                if (polar1 != nullptr) {
+                    render_world_shot("32_huge_polar_ice_1.png",
+                                      polar1->tiles.x0() + polar1->tiles.width() * 0.5,
+                                      polar1->tiles.y0() + polar1->tiles.height() * 0.5, 1, false);
+                }
+                if (polar2 != nullptr) {
+                    render_world_shot("33_huge_polar_ice_2.png",
+                                      polar2->tiles.x0() + polar2->tiles.width() * 0.5,
+                                      polar2->tiles.y0() + polar2->tiles.height() * 0.5, 1, false);
+                }
+                if (tundra_big != nullptr) {
+                    render_world_shot("34_huge_tundra.png",
+                                      tundra_big->tiles.x0() + tundra_big->tiles.width() * 0.5,
+                                      tundra_big->tiles.y0() + tundra_big->tiles.height() * 0.5, 2,
                                       false);
                 }
             }
@@ -4577,6 +4620,14 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
             (cam_rot & 3u) != 0u ? anno::app::world_to_view_pt(tx, ty, ww, wh, cam_rot)
                                  : std::pair<double, double>{tx, ty};
         const auto [sx, sy] = tile_to_scene_px(vx, vy, zoom_group);
+#ifdef ANNO_VIEWER_GPU
+        // On long-distance jumps (minimap click / city jump), allow a capped 12 ms chunk upload
+        // burst so newly visible chunks appear complete on Frame 0 instead of flashing L-shaped
+        // sea placeholders across half an island.
+        if (gpu && gpu->frame && std::hypot(sx - cam_cx, sy - cam_cy) > 256.0) {
+            gpu->frame->request_initial_burst(12.0);
+        }
+#endif
         cam_cx = sx;
         cam_cy = sy;
         zoom_anchor_x = zoom_anchor_y = 0.0;
@@ -5144,6 +5195,8 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
         ep.seed = opt.seed;
         ep.player_count = opt.players;
         ep.human_count = 1;
+        ep.map_size = opt.map_size;
+        ep.island_size = opt.island_size;
         ep.sandbox_mode = opt.sandbox;
         ep.ai_mode = opt.ai_mode;
         ep.ai_subsidy = opt.ai_subsidy;
@@ -6184,9 +6237,11 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                     if (hit.ref) {
                         // Use the window latched at LMB-down so dragging on a zoomed-in minimap
                         // does not feed back into itself and runaway-teleport the camera.
+                        const std::size_t mslot = static_cast<std::size_t>(cam_rot & 3u);
                         const auto win = minimap_drag_window.value_or(
-                            he_hud.raster_ui_w > 0 ? he_hud.raster_window
-                                                   : he_hud.minimap_window_for(0.0, 0.0, cam_rot));
+                            he_hud.raster_ui_w[mslot] > 0
+                                ? he_hud.raster_window[mslot]
+                                : he_hud.minimap_window_for(0.0, 0.0, cam_rot));
                         if (auto mt = he_hud.minimap_tile_at_window(hit.ref->first, hit.ref->second,
                                                                     win, cam_rot)) {
                             center_camera_on_tile(static_cast<double>(mt->first),
@@ -8107,8 +8162,9 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                 !hover_hit.ref || left_down || right_dragging) {
                 minimap_hover.move(std::nullopt, now_ms);
             } else if (minimap_motion || minimap_hover.target(now_ms)) {
-                const auto win = he_hud.raster_ui_w > 0
-                                     ? he_hud.raster_window
+                const std::size_t mslot = static_cast<std::size_t>(cam_rot & 3u);
+                const auto win = he_hud.raster_ui_w[mslot] > 0
+                                     ? he_hud.raster_window[mslot]
                                      : he_hud.minimap_window_for(cam_tx_d, cam_ty_d, cam_rot);
                 std::optional<anno::app::MinimapHover::Tile> tile;
                 if (auto mt = he_hud.minimap_tile_at_window(
@@ -8206,9 +8262,11 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                     audio.play_ui_click();
                     return true;
                 }
+                const std::size_t mslot = static_cast<std::size_t>(cam_rot & 3u);
                 const auto active_mm_win =
-                    he_hud.raster_ui_w > 0 ? he_hud.raster_window
-                                           : he_hud.minimap_window_for(cam_tx_d, cam_ty_d, cam_rot);
+                    he_hud.raster_ui_w[mslot] > 0
+                        ? he_hud.raster_window[mslot]
+                        : he_hud.minimap_window_for(cam_tx_d, cam_ty_d, cam_rot);
                 if (auto mt = he_hud.minimap_tile_at_window(rx, ry, active_mm_win, cam_rot)) {
                     center_camera_on_tile(static_cast<double>(mt->first),
                                           static_cast<double>(mt->second));
@@ -10933,12 +10991,31 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                     }
                 }
                 figures.view_box = box;
+                // Far-overview LOD: past Anno 1503's built zoom group 2 (effective tile width <
+                // 14.5 px, where deer are <3 px), hide ambient wildlife while keeping all ships,
+                // soldiers, scouts, carts, and villagers 100% visible. Also skip rendering land
+                // wildlife over unbuilt placeholder ocean chunks during instant jumps.
+                const double eff_tw = tw * std::max(0.05, zoom_scale);
+                const bool cull_far_wildlife = (zoom_group >= 2u && eff_tw < 14.5);
+                const bool check_wildlife_chunk =
+                    (frames != nullptr && zoom_group < anno::render::kGroups);
                 for (const auto& f : figs) {
+                    if (f.job == 0x3Eu && cull_far_wildlife) {
+                        continue;
+                    }
                     // `figs` is in view space already (rotate_snapshots_for_view).
                     const auto [px, py] =
                         anno::render::tile_screen(f.pos.x / 256.0, f.pos.y / 256.0, tw, th);
                     if (std::abs(px - cam_cx) <= half_w + m && py >= cam_cy - half_h - m &&
                         py <= cam_cy + half_h + 2.0 * m) {
+                        if (f.job == 0x3Eu && check_wildlife_chunk) {
+                            const int fcx = static_cast<int>(std::floor(px / anno::render::kChunk));
+                            const int fcy = static_cast<int>(std::floor(py / anno::render::kChunk));
+                            if (frames->chunk(anno::render::ChunkKey{zoom_group, fcx, fcy}) ==
+                                nullptr) {
+                                continue;
+                            }
+                        }
                         near_figs_scratch.push_back(f);
                     }
                 }

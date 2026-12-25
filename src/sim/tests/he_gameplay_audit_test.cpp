@@ -904,36 +904,46 @@ TEST_CASE("he_audit: authentic Huge 384/448 super-continents have massive flatla
     std::size_t giant_384_plus = 0u;
     std::size_t islands_with_rivers = 0u;
     std::size_t starter_ores = 0u;
+    std::size_t native_islands = 0u;
+    std::set<std::pair<std::size_t, std::size_t>> polar_128_shapes;
+    std::size_t polar_128_count = 0u;
     for (const auto& io : r1.value().world.islands()) {
         if (!io || !io->terrain) continue;
+        std::size_t dry = 0u, flat48 = 0u, mountains = 0u;
+        for (const std::uint8_t hv : io->terrain->height) {
+            if (hv >= 32u) {
+                ++dry;
+                if (hv == 48u) ++flat48;
+                if (hv >= 64u) ++mountains;
+            }
+        }
+        if (io->climate == 0u && io->tiles.width() == 128u) {
+            ++polar_128_count;
+            polar_128_shapes.emplace(dry, mountains);
+        }
         if (io->tiles.width() >= 448u && io->tiles.height() >= 448u) {
             ++giant_448;
         }
         if (io->tiles.width() >= 384u && io->tiles.height() >= 384u) {
             ++giant_384_plus;
-            std::size_t dry = 0u, flat48 = 0u, mountains = 0u;
-            for (const std::uint8_t hv : io->terrain->height) {
-                if (hv >= 32u) {
-                    ++dry;
-                    if (hv == 48u) ++flat48;
-                    if (hv >= 64u) ++mountains;
-                }
-            }
             CHECK(dry >= 50000u);
             CHECK(flat48 * 100u >= dry * 60u); // >=60% of dry landmass is wide flat h=48 lowland
             CHECK(mountains >= 500u);          // real 3D terraced cliffs & mountains preserved!
         }
         bool has_river = false;
+        bool has_native = false;
         const std::size_t nt =
             std::size_t{io->tiles.width()} * static_cast<std::size_t>(io->tiles.height());
         for (std::size_t ti = 0; ti < nt; ++ti) {
             const std::uint32_t oid = io->tiles.object(ti);
             if (oid >= 2701u && oid <= 2707u) {
                 has_river = true;
-                break;
+            } else if (oid >= 3000u && oid < 4000u) {
+                has_native = true;
             }
         }
         if (has_river) ++islands_with_rivers;
+        if (has_native) ++native_islands;
         if (io->index.v <= 4u) {
             starter_ores += io->ore_objects.size();
         }
@@ -942,6 +952,10 @@ TEST_CASE("he_audit: authentic Huge 384/448 super-continents have massive flatla
     CHECK(giant_384_plus >= 5u);
     CHECK(islands_with_rivers >= 2u);
     CHECK(starter_ores >= 8u);
+    CHECK(native_islands >= 3u);
+    if (polar_128_count >= 2u) {
+        CHECK(polar_128_shapes.size() >= 2u); // Polar ice islands never all copy-paste one shape!
+    }
     CHECK(r1.value().world.check_invariants().empty());
 }
 

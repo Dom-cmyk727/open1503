@@ -1113,3 +1113,61 @@ TEST_CASE("minimap territory: masks sea tiles to no_owner and shows all players 
     CHECK(layers[0].owners[2] == 2u);           // P2 land -> Red (always visible)
     CHECK(layers[0].owners[3] == cfg.no_owner); // unclaimed land -> neutral
 }
+
+TEST_CASE("minimap base cache: apply_minimap_owners matches build_minimap_image bit-for-bit") {
+    app::MinimapConfig cfg;
+    cfg.all_visible = true;
+    app::MinimapWorld world;
+    world.w = 512;
+    world.h = 512;
+    app::MinimapIsland isl;
+    isl.x = 64;
+    isl.y = 80;
+    isl.w = 128;
+    isl.h = 128;
+    isl.heights.resize(std::size_t{isl.w} * isl.h, 0u);
+    for (std::uint32_t y = 8; y < 120; ++y) {
+        for (std::uint32_t x = 8; x < 120; ++x) {
+            isl.heights[y * isl.w + x] = (x > 48 && x < 80 && y > 48 && y < 80) ? 112u : 48u;
+        }
+    }
+    world.islands.push_back(isl);
+
+    app::TerritoryView tv;
+    tv.neutral_owner = 15u;
+    app::TerritoryIsland tis;
+    tis.index = 0;
+    tis.x0 = isl.x;
+    tis.y0 = isl.y;
+    tis.w = isl.w;
+    tis.h = isl.h;
+    tis.owner.assign(std::size_t{isl.w} * isl.h, 15u);
+    auto land = std::make_shared<std::vector<std::uint8_t>>(std::size_t{isl.w} * isl.h, 0u);
+    for (std::uint32_t y = 0; y < isl.h; ++y) {
+        for (std::uint32_t x = 0; x < isl.w; ++x) {
+            const std::size_t i = y * isl.w + x;
+            (*land)[i] = isl.heights[i] >= 32u ? 1u : 0u;
+            if (x < 64 && y < 64) {
+                tis.owner[i] = 0u;
+            } else if (x >= 70 && y >= 70) {
+                tis.owner[i] = 1u;
+            }
+        }
+    }
+    tis.land = land;
+    tis.cities = {
+        app::TerritoryCity{0u, 1u, {1u}},
+        app::TerritoryCity{1u, 2u, {2u}},
+    };
+    tv.islands.push_back(tis);
+
+    app::MinimapOwnerRule rule;
+    rule.viewer = 1u;
+    rule.colour_of_player = {std::nullopt, 1u, 2u};
+
+    const auto layers = app::minimap_owner_layers(cfg, tv, rule);
+    const auto expected = app::build_minimap_image(cfg, world, &layers);
+    const auto base = app::build_minimap_base(cfg, world);
+    const auto actual = app::apply_minimap_owners(cfg, base, tv, rule);
+    CHECK(actual == expected);
+}

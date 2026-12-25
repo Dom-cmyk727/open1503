@@ -398,13 +398,18 @@ std::size_t frame_index(std::size_t total, std::pair<std::size_t, std::uint64_t>
 std::vector<Prepared> prepare_objects(const insel::Island& island,
                                       const formats::anlagen::AnlagenFile& anlagen,
                                       std::span<const std::string_view> records, Objects which) {
-    std::set<insel::PlacedObject> objs;
+    // Contiguous vector + sort + unique replaces std::set (eliminates 90k+ RB-tree heap
+    // allocations per Huge island while preserving identical deduplication & tie-break order).
+    std::vector<insel::PlacedObject> objs;
     for (const auto r : records) {
         if (auto list = island.objects(r)) {
-            objs.insert(list.value().begin(), list.value().end());
+            objs.insert(objs.end(), list.value().begin(), list.value().end());
         }
     }
+    std::sort(objs.begin(), objs.end());
+    objs.erase(std::unique(objs.begin(), objs.end()), objs.end());
     std::vector<Prepared> list;
+    list.reserve(objs.size());
     for (const auto& o : objs) {
         const fig::Entry* e = anlagen.entry(o.anlage);
         bool keep = false;

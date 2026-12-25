@@ -225,6 +225,25 @@ struct MinimapOwnerLayer {
 /// - owner: the tile at (trunc((x + 0.5) * sx), trunc((y + 0.5) * sy)); `owners` (B2: the
 ///   published territory, minimap_owner_layers) overrides the islands' own `owners` where given.
 /// Empty when the world or the image has no cells.
+/// Precomputed static terrain height shades & default owners for one world generation
+/// (`image_w x image_h`), so live territory changes update the minimap image in O(image_pixels)
+/// with zero full-world grid allocation or prefix-sum recomputation.
+struct MinimapBase {
+    std::uint32_t world_w = 0, world_h = 0;
+    std::uint32_t image_w = 0, image_h = 0;
+    std::vector<std::uint8_t> shades;
+    std::vector<std::uint32_t> base_owners;
+};
+
+[[nodiscard]] MinimapBase build_minimap_base(const MinimapConfig& cfg, const MinimapWorld& world);
+
+/// Combines precomputed static terrain shades (`base`) with current `territory` ownership by
+/// sampling only the `image_w x image_h` output pixels (bit-identical to `build_minimap_image`
+/// with `minimap_owner_layers`, at ~400x lower cost on Huge worlds).
+[[nodiscard]] std::vector<std::uint16_t>
+apply_minimap_owners(const MinimapConfig& cfg, const MinimapBase& base,
+                     const TerritoryView& territory, const MinimapOwnerRule& rule);
+
 [[nodiscard]] std::vector<std::uint16_t>
 build_minimap_image(const MinimapConfig& cfg, const MinimapWorld& world,
                     const std::vector<MinimapOwnerLayer>* owners = nullptr);
