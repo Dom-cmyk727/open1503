@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <future>
 #include <map>
 #include <memory>
@@ -71,6 +72,11 @@ class GameSessionDriver {
     // --- Session Lifecycle ---
     [[nodiscard]] formats::Result<bool, std::string>
     start_endless(const sim::EndlessGenParams& params, bool with_scene = true);
+
+    /// Called again and again while start_endless() creates a world, which takes some seconds for a
+    /// large one: it keeps the window alive and returns the time in the clock of pump(), with which
+    /// the driver keeps the multiplayer session alive. Without it the driver only waits.
+    void set_wait_hook(std::function<std::uint64_t()> hook) { wait_hook_ = std::move(hook); }
 
     [[nodiscard]] formats::Result<bool, std::string>
     start_scenario(const std::filesystem::path& scenario_file, bool enhanced_rules,
@@ -423,6 +429,7 @@ class GameSessionDriver {
     bool enhanced_rules_ = true;
     bool sandbox_mode_ = false;
     bool with_scene_ = true;
+    std::function<std::uint64_t()> wait_hook_;
 
     // Scene backing metadata for initial builds, incremental ScenePicture diffs & saves
     MapOrigin map_origin_ = MapOrigin::Endless;
@@ -525,6 +532,7 @@ class GameSessionDriver {
     std::optional<net::LobbyConfig> pending_lobby_start_cfg_;
     std::vector<net::LobbySeat> pending_lobby_start_seats_;
     std::uint8_t pending_lobby_start_seat_ = 0;
+    int pending_lobby_start_frames_ = 0; ///< until the notice about it is on the screen
 
     // Smooth MP substep pacing (executes 20ms substeps evenly across the 100ms turn window,
     // keeping snapshot capture strictly at turn boundaries).

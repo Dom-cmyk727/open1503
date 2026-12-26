@@ -45,7 +45,7 @@ if(ANNO_BUILD_TESTS)
                  tests/route_world_test.cpp
                  tests/route_stamps_test.cpp
                  tests/road_drag_test.cpp tests/road_shape_test.cpp tests/road_shape_apply_test.cpp
-                 tests/enhanced_gameplay_test.cpp tests/he_gameplay_audit_test.cpp
+                 tests/enhanced_gameplay_test.cpp tests/he_gameplay_audit_test.cpp tests/island_builder_test.cpp
                  tests/kill_event_test.cpp)
   # Independent spec oracle generated into the build, never the current fixtures.
   set(extension_oracle "${CMAKE_CURRENT_BINARY_DIR}/synthetic-extension.txt")
@@ -61,6 +61,7 @@ if(ANNO_BUILD_TESTS)
   # directory for the link resolver (S14 stage 2).
   target_link_libraries(anno_sim_tests PRIVATE anno_sim anno_sim_load anno_test_support
                                                doctest::doctest)
+  target_include_directories(anno_sim_tests PRIVATE "${PROJECT_SOURCE_DIR}/src/sim_load/src")
   # The goldens (fixtures/synthetic/sim/pins.txt).
   target_compile_definitions(anno_sim_tests PRIVATE
     ANNO_FIXTURES_DIR="${PROJECT_SOURCE_DIR}/fixtures/synthetic"

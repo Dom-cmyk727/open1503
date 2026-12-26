@@ -14,7 +14,7 @@ An open-source, clean-room **C++20** engine reimplementation for **Anno 1503**, 
   - Compares parsed content digests instead of raw edition files, enabling cross-edition and cross-language multiplayer.
 - **Deterministic Simulation Engine** (`src/sim/`):
   - Integer/fixed-point deterministic simulation covering city building, production chains, farming/forestry/mining, resident needs & housing progression, Knowledge & 38-tech research tree, shipping/trade routes, land & naval combat, diplomacy, pirates (paced from Citizen tier onward), Free Trader (staples including hides/leather, wool, and tools), and Classic/Improved AI opponents.
-  - Authentic `.scp` super-continent Endless World Generator (`Small`–`Huge` maps, `Small`–`Huge` islands up to `384×384` / `448×448` across all 6 climates) with multi-quadrant ore deposits, smoothed fertility, and active wildlife populations.
+  - Endless World Generator (`Small`–`Huge` maps, `Small`–`Huge` islands up to `384×384` / `448×448` across all 6 climates) with multi-quadrant ore deposits, smoothed fertility, and active wildlife populations. It uses your original islands as they are; where none fits (the large sizes, or once all shapes are taken) it creates a new one: tectonics, erosion, rivers and rainfall draw the map, and pieces of your original islands paint it, joined where the seam shows least (`src/sim_load/src/island_builder.hpp`).
   - Settler+ city fires (spontaneous house ignition and fire spread) extinguished by 40-tile Fire Brigades, plus optional **Any-Side Road Access** for production buildings.
 - **Hardware WebGPU Renderer & Visual Effects** (`src/render/`, `data/effects/`):
   - WebGPU (`wgpu-native`) 2D/isometric renderer with smooth continuous cursor-anchored zoom and 90° camera rotation.

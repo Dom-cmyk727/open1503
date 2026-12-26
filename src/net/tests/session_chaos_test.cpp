@@ -95,9 +95,9 @@ TEST_CASE("MpSession gameplay revision rejects old builds in lobby, JIP and endp
     MpSession client(net.create_endpoint());
     ContentIdentity current;
     current.rules_digest = kGameplayRevision;
-    CHECK(kGameplayRevision == 0x1503E00Bu);
+    CHECK(kGameplayRevision == 0x1503E00Du);
     ContentIdentity old = current;
-    old.rules_digest = 0x1503E00Au; // Previous builds cannot simulate La Golondrina.
+    old.rules_digest = 0x1503E00Bu; // La Golondrina without the painted islands
     host.set_content_identity(current);
     LobbyConfig cfg;
     cfg.max_players = 3;

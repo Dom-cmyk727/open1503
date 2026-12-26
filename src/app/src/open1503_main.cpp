@@ -5266,6 +5266,14 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
         }
     };
 
+    driver.set_wait_hook([&] {
+        SDL_PumpEvents();
+        return now_ms_fn();
+    });
+    // The world asked for in the menu, and the frames until the message about it is on the screen.
+    std::optional<anno::sim::EndlessGenParams> new_world;
+    int new_world_frames = 0;
+
     if (opt.start_endless) {
         anno::sim::EndlessGenParams ep;
         ep.seed = opt.seed;
@@ -7890,6 +7898,27 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
             }
         };
 
+        if (new_world && --new_world_frames < 0) {
+            auto r = driver.start_endless(*new_world, true);
+            new_world.reset();
+            if (r) {
+                ui_state.screen = anno::ui::AppScreen::InGame;
+                ui_state.overlay = anno::ui::InGameOverlay::None;
+                audio.set_music_mood(anno::audio::MusicMood::Normal);
+                on_world_replaced(true);
+                ui_state.push_toast(
+                    anno::ui::is_german()
+                        ? "Inselwelt generiert! W\xC3\xA4hlt Euer Flaggschiff zum Siedeln."
+                        : "Archipelago generated! Select your flagship to settle.",
+                    now_ms_fn());
+            } else {
+                ui_state.push_toast(std::string(anno::ui::is_german() ? "Generierung fehlgeschlagen: "
+                                                                      : "Generation failed: ") +
+                                        r.error(),
+                                    now_ms_fn(), true);
+            }
+        }
+
         // 4. Execute OPEN1503 UI Actions (Main Menu, Modals, Ship Panel, Kontor, Settings)
         for (const auto& act : ui_res.actions) {
             // Sliders emit an action for each changed frame of the same gesture.
@@ -7898,24 +7927,12 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                 audio.play_ui_click();
             }
             if (const auto* act_endless = std::get_if<anno::ui::ActStartEndless>(&act)) {
-                auto r = driver.start_endless(act_endless->params, true);
-                if (r) {
-                    ui_state.screen = anno::ui::AppScreen::InGame;
-                    ui_state.overlay = anno::ui::InGameOverlay::None;
-                    audio.set_music_mood(anno::audio::MusicMood::Normal);
-                    on_world_replaced(true);
-                    ui_state.push_toast(
-                        anno::ui::is_german()
-                            ? "Inselwelt generiert! W\xC3\xA4hlt Euer Flaggschiff zum Siedeln."
-                            : "Archipelago generated! Select your flagship to settle.",
-                        now_ms);
-                } else {
-                    ui_state.push_toast(
-                        std::string(anno::ui::is_german() ? "Generierung fehlgeschlagen: "
-                                                          : "Generation failed: ") +
-                            r.error(),
-                        now_ms, true);
-                }
+                new_world = act_endless->params;
+                new_world_frames = 2;
+                ui_state.push_toast(anno::ui::is_german()
+                                        ? "Die Inselwelt entsteht. Einen Augenblick bitte..."
+                                        : "Creating the archipelago. One moment please...",
+                                    now_ms);
             } else if (const auto* act_scen = std::get_if<anno::ui::ActStartScenario>(&act)) {
                 auto r = driver.start_scenario(act_scen->file, act_scen->enhanced_rules, true,
                                                false, 0u, act_scen->ai_mode, act_scen->ai_subsidy,

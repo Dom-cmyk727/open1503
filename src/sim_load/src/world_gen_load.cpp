@@ -13,6 +13,7 @@
 #include <anno/sim_load/original_registry.hpp>
 #include <anno/sim_load/world_gen_load.hpp>
 
+#include "island_builder.hpp"
 #include "procedural_island.hpp"
 
 namespace anno::sim_load {
@@ -142,7 +143,6 @@ create_endless_world(const fs::path& game_dir, const sim::EndlessGenParams& para
     std::vector<std::pair<std::uint32_t, fs::path>> template_paths;
     std::vector<std::pair<std::uint32_t, std::vector<std::uint8_t>>> inline_bytes;
     std::set<std::size_t> used_starter_tpls;
-    std::vector<std::size_t> used_super_anchors;
     // World-wide shape deduplication for standard (<=256) islands in Enhanced Mode so Polar ice
     // and Sub-Arctic Tundra islands NEVER copy-paste identical silhouettes in a row!
     // Keyed by (climate, w, dry_tiles, mountain_tiles) so native + non-native twin pairs (e.g.
@@ -167,6 +167,25 @@ create_endless_world(const fs::path& game_dir, const sim::EndlessGenParams& para
         return nullptr;
     };
 
+    // Islands that no original fits: built together after the loop, because they do not depend on it.
+    std::vector<IslandRequest> new_islands;
+    std::vector<std::size_t> new_island_links;
+    auto compose = [&](std::size_t i, const fs::path& stand_in) {
+        const auto& lk = gen.value().loaded.links[i];
+        const auto& marks = res.value().links[i].ore_marks;
+        const auto kinds = static_cast<std::uint32_t>(
+            std::count_if(marks.begin(), marks.end(), [](std::uint8_t m) { return m != 0u; }));
+        IslandRequest req;
+        req.seed = (std::uint64_t{params.seed} << 32) | lk.number;
+        req.size = static_cast<std::uint16_t>(lk.w);
+        req.climate = static_cast<std::uint8_t>(lk.climate);
+        req.min_ores = std::max<std::uint32_t>(kinds, i < params.player_count ? 3u : 2u);
+        req.default_ore_type = iron_ore_default;
+        new_islands.push_back(req);
+        new_island_links.push_back(i);
+        template_paths.emplace_back(lk.number, stand_in);
+    };
+
     for (std::size_t i = 0; i < res.value().links.size(); ++i) {
         const auto c = res.value().links[i].candidate;
         if (!c.has_value()) {
@@ -179,30 +198,8 @@ create_endless_world(const fs::path& game_dir, const sim::EndlessGenParams& para
             (lk.w > 256u || (lk.climate == 3u && lk.w >= 256u));
 
         if (needs_compose) {
-            std::uint32_t ore_marks = 0u;
-            for (const std::uint8_t om : res.value().links[i].ore_marks) {
-                ore_marks += (om != 0u) ? 1u : 0u;
-            }
-            SuperIslandRequest req;
-            req.seed = params.seed;
-            req.link_number = lk.number;
-            req.width = static_cast<std::uint16_t>(lk.w);
-            req.height = static_cast<std::uint16_t>(lk.h);
-            req.climate = static_cast<std::uint8_t>(lk.climate);
-            req.min_ore_slots =
-                std::max<std::uint32_t>(ore_marks, (i < params.player_count) ? 3u : 2u);
-            req.default_ore_type = iron_ore_default;
-            req.prefer_river = (lk.climate != 0u);
-            req.starter_island = (i < params.player_count);
-            req.avoid_templates = used_super_anchors;
-            req.used_templates_out = &used_super_anchors;
-            if (auto composed = compose_super_island(req, *auth_pool, *reg.types)) {
-                buffers[i] = std::move(*composed);
-                inline_bytes.emplace_back(lk.number, buffers[i]);
-                views[i] = formats::Bytes(buffers[i]);
-                template_paths.emplace_back(lk.number, chosen_path);
-                continue;
-            }
+            compose(i, chosen_path);
+            continue;
         }
 
         // Standard size (64/80/128/256): use 100% authentic shipped .scp templates, with Enhanced
@@ -364,29 +361,10 @@ create_endless_world(const fs::path& game_dir, const sim::EndlessGenParams& para
                         pick_tpl = fresh_cands[pick];
                     }
                 }
-                // For Polar 128x128 once pure-snow Po_128x128_0002 is used, compose unique
-                // pure-snow Arctic silhouettes from Po_080x080 templates (zero clones, zero grass!).
-                if (pick_tpl == nullptr && clim == 0u && iw == 128u &&
-                    !auth_pool->non_native_80[0].empty()) {
-                    SuperIslandRequest req;
-                    req.seed = params.seed;
-                    req.link_number = lk.number;
-                    req.width = 128u;
-                    req.height = 128u;
-                    req.climate = 0u;
-                    req.min_ore_slots = 2u;
-                    req.default_ore_type = iron_ore_default;
-                    req.prefer_river = false;
-                    req.starter_island = false;
-                    req.avoid_templates = used_super_anchors;
-                    req.used_templates_out = &used_super_anchors;
-                    if (auto composed = compose_super_island(req, *auth_pool, *reg.types)) {
-                        buffers[i] = std::move(*composed);
-                        inline_bytes.emplace_back(lk.number, buffers[i]);
-                        views[i] = formats::Bytes(buffers[i]);
-                        template_paths.emplace_back(lk.number, chosen_path);
-                        continue;
-                    }
+                // No original of this kind is left: a new island instead of a repeated shape.
+                if (pick_tpl == nullptr && iw >= 128u) {
+                    compose(i, chosen_path);
+                    continue;
                 }
                 // If all unrotated distinct shapes in this (climate, size) are taken, pick one
                 // whose 180-deg rotated silhouette hasn't been used yet!
@@ -432,6 +410,17 @@ create_endless_world(const fs::path& game_dir, const sim::EndlessGenParams& para
         buffers[i] = std::move(*b);
         views[i] = formats::Bytes(buffers[i]);
         template_paths.emplace_back(lk.number, chosen_path);
+    }
+
+    auto built = build_islands(game_dir, templates, *reg.types, new_islands);
+    if (!built) {
+        return built.error();
+    }
+    for (std::size_t k = 0; k < new_islands.size(); ++k) {
+        const std::size_t i = new_island_links[k];
+        buffers[i] = std::move(built.value()[k]);
+        inline_bytes.emplace_back(gen.value().loaded.links[i].number, buffers[i]);
+        views[i] = formats::Bytes(buffers[i]);
     }
 
     if (auto err = sim::place_island_links(gen.value().loaded, res.value(), views, *reg.types, cfg)) {

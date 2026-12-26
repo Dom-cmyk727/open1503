@@ -1162,7 +1162,15 @@ GameSessionDriver::start_endless(const sim::EndlessGenParams& params, bool with_
     with_scene_ = with_scene;
     enhanced_rules_ = params.enhanced_rules;
     sandbox_mode_ = params.sandbox_mode;
-    auto res = sim_load::create_endless_world(game_dir_, params);
+    auto job = std::async(std::launch::async,
+                          [&] { return sim_load::create_endless_world(game_dir_, params); });
+    while (wait_hook_ && job.wait_for(std::chrono::milliseconds(15)) != std::future_status::ready) {
+        const std::uint64_t now_ms = wait_hook_();
+        if (mp_) {
+            mp_->tick(now_ms);
+        }
+    }
+    auto res = job.get();
     if (!res) {
         return res.error();
     }
@@ -1868,8 +1876,18 @@ void GameSessionDriver::wire_mp_callbacks(bool with_scene) {
         pending_lobby_start_cfg_ = cfg;
         pending_lobby_start_seats_ = seats;
         pending_lobby_start_seat_ = local_seat;
+        pending_lobby_start_frames_ = wait_hook_ ? 2 : 0;
     };
     mp_->set_callbacks(std::move(cb));
+}
+
+static net::SessionTuning game_tuning() {
+    net::SessionTuning tuning;
+    tuning.require_start_barrier = true;
+    // A slow computer needs its time to create a large world. One that is gone is noticed much
+    // sooner, because every player answers while creating (set_wait_hook).
+    tuning.start_barrier_timeout_ms = 120'000;
+    return tuning;
 }
 
 formats::Result<bool, std::string>
@@ -1883,9 +1901,7 @@ GameSessionDriver::host_multiplayer(std::uint16_t port, std::string player_name,
     if (!cid) {
         return cid.error();
     }
-    net::SessionTuning tuning;
-    tuning.require_start_barrier = true;
-    mp_ = std::make_unique<net::MpSession>(std::make_unique<net::UdpTransport>(), tuning);
+    mp_ = std::make_unique<net::MpSession>(std::make_unique<net::UdpTransport>(), game_tuning());
     mp_->set_content_identity(cid.value());
     wire_mp_callbacks(with_scene);
     auto r = mp_->host(port, cfg, std::move(player_name), advertise_lan);
@@ -1914,9 +1930,7 @@ GameSessionDriver::join_multiplayer(const std::string& host_ip, std::uint16_t po
     if (!ep) {
         return "invalid host IP address: " + host_ip;
     }
-    net::SessionTuning tuning;
-    tuning.require_start_barrier = true;
-    mp_ = std::make_unique<net::MpSession>(std::make_unique<net::UdpTransport>(), tuning);
+    mp_ = std::make_unique<net::MpSession>(std::make_unique<net::UdpTransport>(), game_tuning());
     mp_->set_content_identity(cid.value());
     wire_mp_callbacks(with_scene);
     auto r = mp_->join(*ep, std::move(player_name));
@@ -1969,7 +1983,11 @@ bool GameSessionDriver::pump(std::uint64_t now_ms, std::string& out_notice) {
         mp_->tick(now_ms);
 
         // Deferred world creation triggered by Lobby -> Playing transition (N8 start barrier)
-        if (pending_lobby_start_cfg_) {
+        if (pending_lobby_start_cfg_ && pending_lobby_start_frames_ > 0) {
+            if (pending_lobby_start_frames_-- == 2) {
+                out_notice = "Creating the archipelago. One moment please...";
+            }
+        } else if (pending_lobby_start_cfg_) {
             const auto cfg = *pending_lobby_start_cfg_;
             const auto seats = pending_lobby_start_seats_;
             const std::uint8_t seat = pending_lobby_start_seat_;
