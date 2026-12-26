@@ -818,6 +818,9 @@ void draw_ore_badge_under(anno::assets::Rgba& dst, std::pair<int, int> position,
     }
 }
 
+/// Android: the picture's pixels as a share of the screen's, per axis (GraphicsSettings::render_percent).
+[[maybe_unused]] float g_render_share = 1.0f;
+
 /// How many times larger the hints over the map are written (1; by touch, a readable size).
 int g_hint_scale = 1;
 
@@ -1589,6 +1592,7 @@ struct HeHudShell {
         auto rule = scale_rule;
 #ifdef __ANDROID__
         rule.force_one_max_h = 0; // phones are dense: scale below 1200 lines too, as far as it fits
+        setting *= g_render_share; // the same size on the screen, whatever the picture's resolution
 #endif
         return anno::app::he_ui_transform(win_w, win_h, setting, rule);
     }
@@ -3868,12 +3872,14 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
             };
             int fps_default = 0, percent_default = 100;
             bool waves_default = ui_state.graphics.wave_simulation;
+            bool water_default = ui_state.graphics.water_style == anno::render::WaterStyle::Enhanced;
 #ifdef __ANDROID__
             // Battery and heat: 60 frames, no more pixels than the interface can use, and on
             // phones no wave simulation. All of it can be changed in the options.
             const bool tablet = SDL_IsTablet();
             fps_default = 60;
             waves_default = tablet;
+            water_default = false; // three times the frame rate on a tablet's Maleoon 920C
             percent_default = std::min(win_w, win_h) > (tablet ? 1600 : 1080) ? 75 : 100;
 #endif
             const int fps = number("fps_limit", fps_default);
@@ -3881,6 +3887,9 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
             ui_state.graphics.render_percent =
                 std::clamp(number("render_percent", percent_default), 50, 100);
             ui_state.graphics.wave_simulation = saved("wave_simulation", waves_default);
+            ui_state.graphics.water_style = saved("enhanced_water", water_default)
+                                                ? anno::render::WaterStyle::Enhanced
+                                                : anno::render::WaterStyle::Original;
             ui_state.graphics.ragdolls = saved("ragdolls", ui_state.graphics.ragdolls);
             ui_state.graphics.blood = saved("blood", ui_state.graphics.blood);
         }
@@ -6640,10 +6649,11 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
         // Without a mouse, holding a finger on the interface shows what a mouse would by hovering.
         touch.explains_at = [&](float x, float y) { return !touch_on_map(x, y); };
         touch.tap_hovers = [&](float x, float y) { return touch_placing && touch_on_map(x, y); };
+        g_render_share = static_cast<float>(ui_state.graphics.render_percent) / 100.0f;
         // Window units per dp; a picture with fewer pixels than the screen has fewer of them.
         float per_dp = std::max(1.0f, SDL_GetWindowDisplayScale(window)) / dpi
 #ifdef __ANDROID__
-                             * static_cast<float>(ui_state.graphics.render_percent) / 100.0f
+                             * g_render_share
 #endif
             ;
         if (const char* dense = std::getenv("OPEN1503_TOUCH_SMOKE"); dense != nullptr && smoke.active) {
@@ -8682,6 +8692,9 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                     std::to_string(act_gfx->settings.render_percent));
                 (void)anno::app::save_profile_value(driver.saves_dir(), "wave_simulation",
                                                     act_gfx->settings.wave_simulation ? "1" : "0");
+                (void)anno::app::save_profile_value(
+                    driver.saves_dir(), "enhanced_water",
+                    act_gfx->settings.water_style == anno::render::WaterStyle::Enhanced ? "1" : "0");
                 (void)anno::app::save_profile_value(driver.saves_dir(), "ui_scale",
                                                     std::to_string(act_gfx->settings.ui_scale));
                 (void)anno::app::save_profile_value(

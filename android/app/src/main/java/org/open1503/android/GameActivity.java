@@ -87,6 +87,10 @@ public class GameActivity extends SDLActivity {
             if (percent >= 100) getHolder().setSizeFromLayout();
             else if (w > 0 && h > 0) getHolder().setFixedSize(w * percent / 100, h * percent / 100);
         }
+        /** Always the whole screen: a SurfaceView would shrink to the size set with setFixedSize. */
+        @Override protected void onMeasure(int widthSpec, int heightSpec) {
+            setMeasuredDimension(MeasureSpec.getSize(widthSpec), MeasureSpec.getSize(heightSpec));
+        }
         @Override protected void onSizeChanged(int w, int h, int oldW, int oldH) {
             super.onSizeChanged(w, h, oldW, oldH);
             if (percent < 100) resize(w, h);
