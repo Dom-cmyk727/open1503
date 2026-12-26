@@ -637,8 +637,9 @@ TEST_CASE("the wave simulation fades in over wave_fade_ms: the sea is the mix of
     for (std::uint64_t t = 1000; t <= kEnd; t += 33) {
         s.value()->render(fs, *scene, view, 1, t, render::WaterStyle::Enhanced, ts.second.get());
         f.value()->render(ff, *scene, view, 1, t, render::WaterStyle::Enhanced, tf.second.get());
+        // A runs them too: the rivers remember the frames before, whatever the sea does.
+        a.value()->render(fa, *scene, view, 1, t, render::WaterStyle::Enhanced, ta.second.get());
     }
-    a.value()->render(fa, *scene, view, 1, kEnd, render::WaterStyle::Enhanced, ta.second.get());
     const auto ps = s.value()->read_back(ts.first.get(), kW, kH);
     const auto pa = a.value()->read_back(ta.first.get(), kW, kH);
     REQUIRE(ps.size() == pa.size());

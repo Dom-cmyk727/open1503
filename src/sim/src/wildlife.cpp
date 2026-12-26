@@ -1074,6 +1074,37 @@ std::optional<FigureId> find_nearest_huntable_prey(const Island& isl, const Type
     return std::nullopt;
 }
 
+std::vector<TileXY> lodge_doorsteps(const Island& isl, const TypeRegistry& types,
+                                    const SimConfig& cfg, std::int32_t x0, std::int32_t y0,
+                                    std::int32_t x1, std::int32_t y1) {
+    const FootprintBox box{x0, y0, x1, y1};
+    std::vector<TileXY> open; // walkable tiles around the building that no stretch has taken yet
+    for (std::int32_t y = y0 - 1; y <= y1 + 1; ++y) {
+        for (std::int32_t x = x0 - 1; x <= x1 + 1; ++x) {
+            if (box.on_perimeter(x, y) && wildlife_tile_walkable(isl, types, cfg, x, y, false)) {
+                open.push_back(TileXY{x, y});
+            }
+        }
+    }
+    std::vector<TileXY> doors;
+    while (!open.empty()) {
+        doors.push_back(open.front());
+        std::vector<TileXY> stretch{open.front()};
+        open.erase(open.begin());
+        for (std::size_t i = 0; i < stretch.size(); ++i) {
+            const TileXY at = stretch[i];
+            std::erase_if(open, [&](const TileXY& q) {
+                const bool beside = std::abs(q.x - at.x) + std::abs(q.y - at.y) == 1;
+                if (beside) {
+                    stretch.push_back(q);
+                }
+                return beside;
+            });
+        }
+    }
+    return doors;
+}
+
 void enhanced_wildlife_sweep(void* /*ctx*/, const TickContext& tc, Island& island, std::uint32_t cx,
                              std::uint32_t cy, Effects& fx) {
     if (!tc.rules.forestry_claim_hygiene || tc.wildlife == nullptr) {

@@ -147,28 +147,27 @@ void Scheduler::merge(World& w, Effects& fx, std::uint64_t tick, std::uint32_t t
             const std::int32_t y0 = hb->y;
             const std::int32_t x1 = hb->x + std::max<std::int32_t>(1, static_cast<std::int32_t>(fw)) - 1;
             const std::int32_t y1 = hb->y + std::max<std::int32_t>(1, static_cast<std::int32_t>(fh)) - 1;
-            std::optional<TileXY> door;
-            for (std::int32_t dy = y0 - 1; dy <= y1 + 1 && !door; ++dy) {
-                for (std::int32_t dx = x0 - 1; dx <= x1 + 1; ++dx) {
-                    if ((dx < x0 || dx > x1 || dy < y0 || dy > y1) &&
-                        wildlife_tile_walkable(*hi, *w.types_, w.config_, dx, dy, false)) {
-                        door = TileXY{dx, dy};
-                        break;
-                    }
-                }
-            }
-            const TileXY start_tile = door.value_or(TileXY{tile_of_q8(s.pos.x), tile_of_q8(s.pos.y)});
+            const auto doors = lodge_doorsteps(*hi, *w.types_, w.config_, x0, y0, x1, y1);
             const FixedPos center{(x0 + x1 + 1) * 128, (y0 + y1 + 1) * 128};
             const std::int32_t rad = bt->action_radius > 0u ? static_cast<std::int32_t>(bt->action_radius) : 12;
-            trapper_prey = find_nearest_huntable_prey(*hi, *w.types_, w.config_, w.figures_,
-                                                      w.extensions_.wildlife, center, start_tile, rad,
-                                                      kGoodsPelztier);
+            const auto prey_from = [&](TileXY start) {
+                return find_nearest_huntable_prey(*hi, *w.types_, w.config_, w.figures_,
+                                                  w.extensions_.wildlife, center, start, rad,
+                                                  kGoodsPelztier);
+            };
+            if (doors.empty()) {
+                trapper_prey = prey_from(TileXY{tile_of_q8(s.pos.x), tile_of_q8(s.pos.y)});
+            }
+            for (const TileXY door : doors) {
+                trapper_prey = prey_from(door);
+                if (trapper_prey) {
+                    spawn_pos = FixedPos{door.x * 256 + 128, door.y * 256 + 128};
+                    break;
+                }
+            }
             if (!trapper_prey) {
                 release_counter(w, s.home, s.home_counter);
                 continue;
-            }
-            if (door) {
-                spawn_pos = FixedPos{door->x * 256 + 128, door->y * 256 + 128};
             }
         }
         // An id space that is used up (next_figure at the invalid id, a state the
@@ -561,10 +560,22 @@ void Scheduler::merge(World& w, Effects& fx, std::uint64_t tick, std::uint32_t t
             const auto [fw, fh] = footprint(*bt, b->rotation);
             const FixedPos center{(b->x * 2 + static_cast<std::int32_t>(std::max<std::uint32_t>(1u, fw))) * 128,
                                   (b->y * 2 + static_cast<std::int32_t>(std::max<std::uint32_t>(1u, fh))) * 128};
-            const TileXY start_tile{tile_of_q8(op.pos.x), tile_of_q8(op.pos.y)};
-            const auto prey = find_nearest_huntable_prey(
-                *isl, *w.types_, w.config_, w.figures_, ws, center, start_tile, op.radius,
-                kGoodsFleischtier);
+            FixedPos start = op.pos;
+            const auto prey_from = [&](TileXY at) {
+                return find_nearest_huntable_prey(*isl, *w.types_, w.config_, w.figures_, ws, center,
+                                                  at, op.radius, kGoodsFleischtier);
+            };
+            auto prey = prey_from(TileXY{tile_of_q8(start.x), tile_of_q8(start.y)});
+            if (!prey) {
+                const auto doors = lodge_doorsteps(
+                    *isl, *w.types_, w.config_, b->x, b->y,
+                    b->x + static_cast<std::int32_t>(std::max<std::uint32_t>(1u, fw)) - 1,
+                    b->y + static_cast<std::int32_t>(std::max<std::uint32_t>(1u, fh)) - 1);
+                for (std::size_t i = 1; i < doors.size() && !prey; ++i) { // op.pos is the first
+                    prey = prey_from(doors[i]);
+                    start = FixedPos{doors[i].x * 256 + 128, doors[i].y * 256 + 128};
+                }
+            }
             if (!prey) {
                 break;
             }
@@ -574,7 +585,7 @@ void Scheduler::merge(World& w, Effects& fx, std::uint64_t tick, std::uint32_t t
             f.owner = op.owner;
             f.job = kJobHunterBow;
             f.transport.target = op.lodge;
-            f.pos = op.pos;
+            f.pos = start;
             f.born = t;
             f.stamp = static_cast<std::uint16_t>(t);
             if (add_figure(w.figures_, f, w.config_, w.rules_) == kNoSlot) {
@@ -590,8 +601,8 @@ void Scheduler::merge(World& w, Effects& fx, std::uint64_t tick, std::uint32_t t
             ev.building = op.lodge;
             ev.figure = f.id;
             ev.code = op.figure_kind;
-            ev.x = op.pos.x / 256;
-            ev.y = op.pos.y / 256;
+            ev.x = start.x / 256;
+            ev.y = start.y / 256;
             fx.ui.push_back(ev);
             break;
         }

@@ -120,10 +120,23 @@ std::size_t World::repair_legacy_native_coastal_posts() {
                             max_v = std::max(max_v, *v);
                         }
                     }
-                    if (!grid_ok || max_v > 64u || min_v > 16u || max_v < 32u) {
+                    if (!grid_ok || max_v > 64u || max_v < 32u) {
                         continue;
                     }
                     const site::Origin origin{b.x, b.y};
+                    if (min_v > 16u) {
+                        // No corner in the water: a coast only if the site rule accepts it, as it
+                        // does when the shore drops to 24 at the post and to the sea just outside.
+                        bool fits_coast = false;
+                        for (std::uint8_t cand = 0u; cand < 4u && !fits_coast; ++cand) {
+                            fits_coast = footprint(*bt, cand) == footprint(*bt, b.rotation) &&
+                                         site::coast_height_check(grid, *bt, cand, origin).result ==
+                                             site::TerrainResult::Accepted;
+                        }
+                        if (!fits_coast) {
+                            continue;
+                        }
+                    }
                     auto water_edge_open = [&](std::uint8_t rot) -> int {
                         int water_cnt = 0;
                         const auto [fw, fh] = footprint(*bt, rot);

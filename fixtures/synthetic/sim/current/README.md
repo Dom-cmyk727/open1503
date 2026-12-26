@@ -54,3 +54,17 @@ Recording/check commands and oracle ownership are in
 The current pin table is `../pins.txt`. The checksum table and provenance below
 retain the historical state-138 snapshot values; they do not assert the current
 file's checksum and were not re-recorded by this documentation correction.
+
+## Re-recorded after publication
+
+The first public release (344d199) failed its own `create_hash` column, the seven checkpoints of the
+economy loop and 24 pins (`leather_*`, `k3_*`, `supply_*`): they had been recorded before the
+published code. `ANNO_UPDATE_GOLDEN=1` recorded them again. A build of 344d199 passes with the new
+files as well, so they hold what every public version computes. In `scenario_corpus.txt` nothing but
+the hashes changed.
+
+| File | Old value | New value |
+|---|---|---|
+| `scenario_corpus.txt` | `23ddf2a9eee7365c0aba2cdadc6d2f97ec79a3802d8c523525c35d4323479bed` | `6c37b84585721b19def4be4f47b924fb0b185783ab620131e6ff9afdb6a44e00` |
+| `loop_checkpoints.txt` | `5c33593f13ce072dbffe7935eb64f31354dd3c9985810996a195b26dc7cf2544` | `54fd7e952ef522b644a8051455792d46880760d7a761ed53a5ad46a0d26e8318` |
+| shared `sim/pins.txt` | `28e2283dcaab9dd39ef5f07f0b961d94a8ba446b883eba07c6ec01afd6f54da5` | `1f0056947deae79e403b732f5481f71b5a439f15e2b31713d53bb24ddcb03cb8` |

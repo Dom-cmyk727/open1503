@@ -4190,7 +4190,21 @@ void Viewer::script_tick() {
     if (act.resize) {
         const auto [win_w, win_h] = window_points_for_drawable(
             act.resize->first, act.resize->second, SDL_GetWindowPixelDensity(window_));
-        SDL_SetWindowSize(window_, win_w, win_h);
+        // The next lines click at places that follow the size, so it has to hold: a window manager
+        // may still send the size from before (KWin does while a new window gets its focus).
+        bool held = false;
+        for (int attempt = 0; attempt < 10 && !held; ++attempt) {
+            SDL_SetWindowSize(window_, win_w, win_h);
+            SDL_SyncWindow(window_);
+            SDL_Delay(50);
+            SDL_PumpEvents();
+            held = view_size() == *act.resize;
+        }
+        if (!held) {
+            const auto [got_w, got_h] = view_size();
+            std::fprintf(stderr, "dev script: resize %dx%d: the window is %dx%d\n",
+                         act.resize->first, act.resize->second, got_w, got_h);
+        }
         dirty_ = true;
     }
     if (hold_ != nullptr && act.hold != DevScriptAction::Hold::None) {

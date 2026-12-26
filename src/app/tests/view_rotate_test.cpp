@@ -1704,7 +1704,9 @@ TEST_CASE("endless world: no multi-tile scenery duplication, native villages pre
                 if (fp && (fp->first > 1u || fp->second > 1u)) {
                     CHECK(prod_multi.emplace(o.x, o.y).second);
                     for (const auto& other : prod.value()) {
-                        if (other.anlage == o.anlage &&
+                        // A stamped copy keeps the rotation. Two huts turned differently are two
+                        // huts: Po_128x128_0003_Eskimo has such a pair at (89,33) and (90,33).
+                        if (other.anlage == o.anlage && other.rotation == o.rotation &&
                             ((other.x == o.x + 1u && other.y == o.y) ||
                              (other.x == o.x && other.y == o.y + 1u))) {
                             FAIL_CHECK("Multi-tile PROD2 object "
@@ -4482,7 +4484,7 @@ TEST_CASE("production audit HUD/F2: auto-plant idempotence, climate trees, pastu
                         const auto ti = isl0->tile_index(x + dx, y + dy);
                         if (ti != anno::sim::kNoSlot) {
                             const auto o = isl0->tiles.object(ti);
-                            if (o == 1u || o == 2u) ++grass_cnt;
+                            if (w->types().crop_info(anno::sim::TypeId{o}).is_grass) ++grass_cnt;
                         }
                     }
                 }
@@ -5148,18 +5150,19 @@ TEST_CASE("package 1A: N_256x256_0015_5B forester at (125,173) plants 82 sapling
         CHECK(icons_miss[0].icon == StatusIcon::MissingInput);
     }
 
-    // Sheaf button hit-test at edges (x=970..1016, y=444..522) and hover tooltip.
+    // Sheaf button hit-test at edges (kAutoPlantBtnX/Y/W/H) and hover tooltip.
     {
         auto hud = driver.build_game_hud_view(std::nullopt, 0, 60.0, true, true, fb->id);
         REQUIRE(hud.selected_building.has_value());
         HeSelectionState st;
-        CHECK(click_he_selection_panel(hud, st, false, false, 970.0, 444.0).kind ==
+        CHECK(click_he_selection_panel(hud, st, false, false, kAutoPlantBtnX, kAutoPlantBtnY).kind ==
               HePanelActionKind::AutoPlantFields);
-        CHECK(click_he_selection_panel(hud, st, false, false, 1016.0, 522.0).kind ==
+        CHECK(click_he_selection_panel(hud, st, false, false, kAutoPlantBtnX + kAutoPlantBtnW - 1,
+                                       kAutoPlantBtnY + kAutoPlantBtnH - 1).kind ==
               HePanelActionKind::AutoPlantFields);
-        CHECK(click_he_selection_panel(hud, st, false, false, 969.0, 480.0).kind ==
+        CHECK(click_he_selection_panel(hud, st, false, false, kAutoPlantBtnX - 1, 480.0).kind ==
               HePanelActionKind::None);
-        CHECK(click_he_selection_panel(hud, st, false, false, 1017.0, 480.0).kind ==
+        CHECK(click_he_selection_panel(hud, st, false, false, kAutoPlantBtnX + kAutoPlantBtnW, 480.0).kind ==
               HePanelActionKind::None);
         const auto tip = hover_he_selection_panel(hud, st, false, false, 995.0, 480.0);
         REQUIRE(tip.has_value());

@@ -8,10 +8,11 @@ expect fact game.speed == 100
 expect fact game.paused == 0
 key p
 expect fact game.paused == 1
-# A turn already in flight may still publish: let it land, then nothing more may.
-wait frames 30
+# A turn already in flight may still publish: let it land, then nothing more may. Times, not frames:
+# a paused window draws only when something changes.
+wait ms 500
 note fact game.ms
-wait frames 120
+wait ms 2000
 expect fact game.ms same
 key p
 expect fact game.paused == 0

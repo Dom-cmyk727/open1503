@@ -108,6 +108,14 @@ FORBIDDEN_PATTERNS = [
 # refused. Adding a name here without a matching file is a self-test failure (keeps the list from
 # rotting the way an unscoped allow-list would).
 NAMED_EXCEPTIONS = {
+    ("src/sim/tests/island_builder_test.cpp", "island_builder.hpp"): (
+        "the private header of sim_load whose islands this test checks; src/sim/CMakeLists.txt adds "
+        "src/sim_load/src to the include path for it"
+    ),
+    ("src/sim_load/src/island_painter.hpp", "emmintrin.h"): (
+        "SSE2 for the seam search, guarded by #if defined(_M_X64) || defined(__SSE2__), with a "
+        "portable branch beside it"
+    ),
     ("src/sim/tests/founding_assets_test.cpp", "sys/resource.h"): (
         "POSIX getrusage() for the test's own peak-RSS report; no Windows equivalent header, "
         "guarded in the source by #ifndef _WIN32"
@@ -116,6 +124,11 @@ NAMED_EXCEPTIONS = {
         "a generated fixture (original-data component projection), not a header; included once, "
         "textually, the same as a fixture array literal would be written inline"
     ),
+}
+
+# Link targets outside the stack, by library: the C++ threads need them, no window or GPU code does.
+LINK_EXCEPTIONS = {
+    "anno_sim_load": {"Threads::Threads"},  # builds the islands of a world in parallel
 }
 
 SUFFIXES = (".hpp", ".cpp", ".h", ".inl", ".ipp")
@@ -232,7 +245,7 @@ def check_links(links):
         if lib not in LIBS:
             continue
         index = STACK.index(lib)
-        allowed = set(STACK[:index])  # strictly below, not itself
+        allowed = set(STACK[:index]) | LINK_EXCEPTIONS.get(lib, set())  # strictly below, not itself
         for target in linked:
             if target not in allowed:
                 violations.append((lib, target))

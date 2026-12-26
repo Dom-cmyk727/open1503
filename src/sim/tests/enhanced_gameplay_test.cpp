@@ -1563,11 +1563,11 @@ TEST_CASE("enhanced: resident walkers actively shop stalls/Chapel/Tavern/School 
     // Advance until AI P2 founds its capital, or let's build on P1 after sailing+founding, OR
     // even faster: let's check P2's AI city OR place directly on Island 0 with a Kontor!
     // Wait: P2 AI founds its capital within 15s and places houses & stalls in Enhanced Mode!
-    // Let's advance 90s (180 steps of 500 ticks) and verify resident walkers actively walk on
+    // Let's advance up to 240 s (the first resident leaves its house after about 130 s) and verify resident walkers actively walk on
     // roads (ToStall/ToHome), buy from stalls, and NEVER suffer walk_cells FisherSea blindness!
     std::uint32_t saw_resident_walking = 0;
     std::uint32_t saw_house_supplied = 0;
-    for (int step = 0; step < 240; ++step) {
+    for (int step = 0; step < 480; ++step) {
         w.advance(500);
         REQUIRE(w.fault().empty());
         for (const auto& fslot : w.figures().list.slots) {
@@ -5672,6 +5672,50 @@ TEST_CASE("package 4 S-05/U-06/U-10: free trader quote parity, dock range valida
     }
 }
 
+TEST_CASE("hunters leave their lodge on every open side, not only through the first gap") {
+    const auto dir = anno::test::game_dir();
+    if (!dir) {
+        return;
+    }
+    const auto reg = anno::sim_load::load_original_registry(*dir, anno::sim_load::FigureEntries::Required);
+    REQUIRE_MESSAGE(reg.types != nullptr, reg.error);
+    const SimConfig cfg;
+    ScenarioSpec spec = synthetic::empty_scenario(9402);
+    spec.settings.world_width = 64u;
+    spec.settings.world_height = 64u;
+    ScenarioSpec::IslandSpec isl;
+    isl.slot = IslandId{0};
+    isl.x0 = 8;
+    isl.y0 = 8;
+    isl.w = 24u;
+    isl.h = 24u;
+    isl.climate = 2u;
+    isl.terrain = make_terrain(std::vector<std::uint8_t>(24u * 24u, 48u),
+                               std::vector<std::uint16_t>(24u * 24u, 0u),
+                               std::vector<std::uint8_t>(24u * 24u, 10u));
+    spec.islands.push_back(std::move(isl));
+    auto wres = World::create(spec, reg.types, cfg, enhanced_mode_rules(), enhanced_seams(cfg),
+                              serial_executor(), enhanced_mode_extensions());
+    REQUIRE_MESSAGE(wres.ok(), (wres.ok() ? std::string{} : wres.error()));
+    World w = std::move(wres).value();
+    auto& is = *WorldTestAccess::islands(w)[0];
+    // A lodge on (18,18)..(20,20). Open ground all around is one stretch.
+    const auto doors = [&] { return lodge_doorsteps(is, *reg.types, cfg, 18, 18, 20, 20); };
+    REQUIRE(doors().size() == 1u);
+    CHECK(doors()[0].x == 17);
+    CHECK(doors()[0].y == 17);
+    // Blocked along the top and the left except the corner, which is now a dead end.
+    for (int i = 18; i <= 21; ++i) {
+        is.tiles.set_object(is.tile_index(i, 17), 2701u);
+        is.tiles.set_object(is.tile_index(17, i), 2701u);
+    }
+    REQUIRE(doors().size() == 2u);
+    CHECK(doors()[0].x == 17);
+    CHECK(doors()[0].y == 17);
+    CHECK(doors()[1].x == 21);
+    CHECK(doors()[1].y == 18);
+}
+
 TEST_CASE("review #1/#3/#7/#8/#9/#10: wildlife corners, idempotent planting, berth reservation, fortress binding, strict storage") {
     const auto dir = anno::test::game_dir();
     if (!dir) {
@@ -6509,7 +6553,7 @@ TEST_CASE("enhanced: University<->School 1346<->1347 morph, multi-Library cap li
     }
 }
 
-TEST_CASE("playtest_fixes: wildlife avoids City 0, scree > 80 & quarry mask 0x1ff; Large vs Huge, Polar/Steppe, Endless discovery reset, Scout discovery & Pier slope") {
+TEST_CASE("playtest_fixes: wildlife avoids City 0, scree > 80 & quarry mask 0x1ff, Large vs Huge, Polar/Steppe, Endless discovery reset, Scout discovery & Pier slope") {
     const auto dir = anno::test::game_dir();
     if (!dir) {
         return;
@@ -7129,7 +7173,7 @@ TEST_CASE("road_access_rules tag 5 roundtrips, zero-byte default, and kWireSetRo
     CHECK(loaded.value().any_side_road_access());
 }
 
-TEST_CASE("pirates: Pioneer/Settler cities >400 pop never spawn pirates; Citizens unlock scarce random spawns") {
+TEST_CASE("pirates: Pioneer/Settler cities >400 pop never spawn pirates, Citizens unlock scarce random spawns") {
     auto synth = synthetic::make_synthetic_types();
     REQUIRE(synth.ok());
     auto types = synth.value().registry;

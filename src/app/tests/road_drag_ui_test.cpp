@@ -320,6 +320,39 @@ TEST_CASE("FigureLayer: round-robin 100ms ship steps glide smoothly across 20ms 
     CHECK(s3.back().x == doctest::Approx(100.0f + 102.0f / 256.0f));
 }
 
+TEST_CASE("FigureLayer: a figure glides when a frame covers several sim steps, and snaps only when it was hidden") {
+    const auto dir = anno::test::game_dir();
+    if (!dir) {
+        return;
+    }
+    app::FigureLayer layer(*dir);
+    app::LiveFigureSnapshot ship;
+    ship.id = sim::FigureId{42};
+    ship.kind = 1505u;
+    ship.owner = sim::PlayerId{1};
+    ship.is_ship = true;
+    ship.on_water = true;
+    ship.action = app::FigureAction::Walk;
+    ship.pos = sim::FixedPos{100 * 256, 100 * 256};
+    const auto x_at = [&](std::uint64_t ms, std::uint64_t gen) {
+        const auto s =
+            layer.build_sprites({ship}, std::nullopt, sim::PlayerId{1}, nullptr, ms, nullptr, 0.0f, gen);
+        REQUIRE(!s.empty());
+        return s.back().x;
+    };
+    CHECK(x_at(1000, 1) == doctest::Approx(100.0f));
+    // A slow frame: three steps at once. The figure starts from where it was drawn.
+    ship.pos = sim::FixedPos{101 * 256, 100 * 256};
+    CHECK(x_at(1060, 4) == doctest::Approx(100.0f));
+    const float mid = x_at(1090, 6);
+    CHECK(mid > 100.1f);
+    CHECK(mid < 100.9f);
+    // Not drawn at step 8 (inside a building), somewhere else at step 10: no glide.
+    (void)layer.build_sprites({}, std::nullopt, sim::PlayerId{1}, nullptr, 1130, nullptr, 0.0f, 8);
+    ship.pos = sim::FixedPos{105 * 256, 100 * 256};
+    CHECK(x_at(1170, 10) == doctest::Approx(105.0f));
+}
+
 TEST_CASE("FigureLayer: viewport-culled ambient wildlife herds, flocked birds, clearance, and snapshot culling") {
     const auto dir = anno::test::game_dir();
     if (!dir) {
@@ -371,8 +404,8 @@ TEST_CASE("FigureLayer: viewport-culled ambient wildlife herds, flocked birds, c
     (void)driver.world_mut()->advance(100);
 
     // Island view_box emits real sim wildlife + ambient bird flocks (without duplicate client-side
-    // land herds), and every grounded land animal sits on verified dry lowland (32 <= h < 64,
-    // slope <= 16) clear of water, cliffs, roads, and rivers.
+    // land herds), and every grounded land animal sits where wildlife_tile_walkable() lets it roam:
+    // dry land below the bare rock (32 <= h <= 80, slope <= 16) clear of water, cliffs, roads, and rivers.
     layer.view_box = std::array<double, 4>{
         static_cast<double>(r.x0) - 2.0, static_cast<double>(r.y0) - 2.0,
         static_cast<double>(r.x0 + r.w) + 2.0, static_cast<double>(r.y0 + r.h) + 2.0};
@@ -405,7 +438,7 @@ TEST_CASE("FigureLayer: viewport-culled ambient wildlife herds, flocked birds, c
                 } else {
                     const int lo = std::min({*h00, *h10, *h01, *h11});
                     const int hi = std::max({*h00, *h10, *h01, *h11});
-                    if (lo < 32 || hi >= 64 || (hi - lo) > 16) {
+                    if (lo < 32 || hi > 80 || (hi - lo) > 16) {
                         ++terrain_violations;
                     }
                 }

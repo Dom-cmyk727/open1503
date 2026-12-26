@@ -3941,8 +3941,10 @@ FigureLayer::build_sprites(const std::vector<LiveFigureSnapshot>& figs,
                     // If this figure was hidden on the previous sim step (e.g. a resident inside a
                     // Tavern/House/Chapel re-emerging at its doorway), SNAP directly to `cur` so it
                     // never pops outside and gets pulled backward into the building!
+                    // Measured against the step drawn last, not against sim_gen - 1: below 50 frames
+                    // a second several steps pass between two frames, and nobody was hidden then.
                     const bool reappeared =
-                        (old.last_sim_gen > 0u && old.last_sim_gen + 1u < sim_gen);
+                        (old.last_sim_gen > 0u && old.last_sim_gen < last_sim_gen_);
                     old.last_seen_ms = now_ms;
                     old.last_sim_gen = sim_gen;
                     if (reappeared) {

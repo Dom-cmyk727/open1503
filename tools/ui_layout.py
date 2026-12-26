@@ -735,8 +735,15 @@ def blit_rgba(dst, dw: int, dh: int, sprite, x: int, y: int) -> None:
 
 
 def _game_tex(game_dir: str, rel: str) -> str:
-    rel = rel.replace("/", os.sep)
-    return os.path.join(game_dir, rel)
+    # Whatever the case of the names: the layout says toolgfx/fenster.tex, the installation has
+    # ToolGfx/Fenster.tex, which only Windows takes for the same file.
+    path = game_dir
+    for part in rel.split("/"):
+        exact = os.path.join(path, part)
+        if not os.path.exists(exact) and os.path.isdir(path):
+            part = next((n for n in sorted(os.listdir(path)) if n.lower() == part.lower()), part)
+        path = os.path.join(path, part)
+    return path
 
 
 def compose_screen(layout_dir: str, screen: str, game_dir: str) -> "object":

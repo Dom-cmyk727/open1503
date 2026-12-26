@@ -208,3 +208,9 @@ src/sim/src/wildlife.cpp:k(?:StepTicksHunter|RepeatHunterStatus|RoadFlagBit)  # 
 src/sim/src/enhanced_gameplay.cpp:k(?:NearEnough|Anywhere)\b  # how near a firefighter goes to the walls and how far his water reaches, a tuning of the enhanced rules
 src/sim/include/anno/sim/wildlife_index.hpp:(?:kCell|herd_agents_)\b  # derived lookup, never saved or hashed: its grid and what it was built from
 src/sim/src/wildlife.cpp:kRim\b  # how far around a tile its walkability is read, not a limit
+src/sim/include/anno/sim/enhanced_gameplay.hpp:k(?:PirateLastSpawnSecMask|PirateTyp(?:Shift|Mask)|Ven(?:ToolsPool|IronPool|NonHumanVisits)Shift)\b  # where the packed fields lie in Player::flags_a0, not limits
+src/sim/include/anno/sim/enhanced_gameplay.hpp:kFireBrigadeServiceRadius\b  # a radius of the enhanced rules: the original data has 0 for the fire brigade
+src/sim/include/anno/sim/extension_context.hpp:constexpr std::uint16_t tag = 7;  # tag of the fires extension in the saved stream, a discriminant not a count
+src/sim/src/ai_pirate.cpp:kPirate(?:Scan|Plunder)Radius\b  # how far a pirate ship looks and plunders, a tuning of its behaviour
+src/sim/src/ai_pirate.cpp:kPursuit(?:ActiveBit|SecMask)\b  # packed fields of a pursuit, not limits
+src/sim/src/enhanced_gameplay.cpp:kMaxWarehouseCap\b  # upper end of the warehouse upgrades of the enhanced rules, not an original count
