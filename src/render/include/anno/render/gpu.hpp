@@ -373,6 +373,10 @@ struct GpuLimits {
     /// clock (OQ-076): the new window starts at rest and the waves would otherwise pop in.
     /// The sea is shaded twice meanwhile (README: cost). 0 = no fade, as before.
     std::uint64_t wave_fade_ms = 0;
+    /// The original water without its 50 % checkerboard and with its steps blended, as the enhanced
+    /// water does: on a dense screen the checkerboard flickers as soon as the picture moves.
+    /// false = the original's look.
+    bool smooth_original_sea = false;
     /// How long an offscreen target (`under`, terrain, the resample's `scene` grid) may sit above
     /// three times the needed area before it is made again at that size (+25 %). The `scene` grid
     /// is never freed below the window (+25 %), only shrunk toward it, so the first zoom-out after

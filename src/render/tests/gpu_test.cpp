@@ -1,6 +1,7 @@
 // GPU device, shaders and compositor (wgpu-native). Skips when the machine
 // has no GPU adapter (e.g. CI runners without one) and, for the frame
 // comparison, without the game files (ANNO1503_GAME_DIR).
+#include <fstream>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -450,6 +451,9 @@ TEST_CASE("enhanced water without the wave simulation stays close to the CPU pat
     gpu::GpuLimits limits;
     limits.uploads_per_frame = SIZE_MAX;
     limits.wave_simulation = false;
+    // The CPU path's tier: otherwise an integrated GPU picks one by a timing that varies from run
+    // to run.
+    limits.river_quality = render::RiverQuality::High;
     constexpr int kW = 1280, kH = 720;
     for (const char* name : {"Single_01.sze", "Single_24.sze"}) {
         const Loaded loaded = load_scene(*dir, name);
@@ -595,6 +599,88 @@ TEST_CASE("set_prewarm_chunks starts and changes the pre-creation of planes") {
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
     CHECK(g.warm_planes_ready() == 20);
     CHECK(g.errors() == 0);
+}
+
+TEST_CASE("smooth_original_sea: the original water loses its checkerboard and its jumps between "
+          "steps, and the land stays (game files)") {
+    const auto dir = anno::test::game_dir();
+    if (!dir) {
+        MESSAGE("skipping: ANNO1503_GAME_DIR not set");
+        return;
+    }
+    auto ctx = device_or_skip();
+    if (!ctx) {
+        return;
+    }
+    constexpr int kW = 1280, kH = 720;
+    const char* name = "Single_24.sze";
+    const Loaded loaded = load_scene(*dir, name);
+    const render::Rect view = digest_view(*loaded.scene, name, 1, kW, kH);
+    struct Shot {
+        std::vector<std::uint8_t> px;                 // the last picture
+        std::vector<std::vector<std::uint8_t>> before; // the ones before it, 33 ms apart
+    };
+    const auto shoot = [&](bool smooth) {
+        gpu::GpuLimits limits;
+        limits.uploads_per_frame = SIZE_MAX;
+        limits.smooth_original_sea = smooth;
+        auto g = gpu::GpuFrame::create(*ctx, WGPUTextureFormat_RGBA8Unorm, limits);
+        REQUIRE(g);
+        const auto target = g.value()->offscreen_target(kW, kH);
+        render::FrameRenderer frames(4, false);
+        Shot shot;
+        for (std::uint64_t t = 1000; t < 1000 + 33 * 12; t += 33) {
+            g.value()->render(frames, *loaded.scene, view, 1, t, render::WaterStyle::Original,
+                              target.second.get());
+            if (!shot.px.empty()) {
+                shot.before.push_back(std::move(shot.px));
+            }
+            shot.px = g.value()->read_back(target.first.get(), kW, kH);
+        }
+        return shot;
+    };
+    const Shot plain = shoot(false), smooth = shoot(true);
+    REQUIRE(plain.px.size() == smooth.px.size());
+    // Over the water: how much neighbours in a row alternate, and the change from one picture to
+    // the next.
+    double rough_plain = 0, rough_smooth = 0;
+    std::vector<double> change_plain(plain.before.size()), change_smooth(plain.before.size());
+    std::size_t water = 0;
+    for (std::size_t i = 4; i + 4 < plain.px.size(); i += 4) {
+        if (std::equal(&plain.px[i], &plain.px[i] + 3, &smooth.px[i])) {
+            continue; // land, objects
+        }
+        ++water;
+        const auto rough = [i](const std::vector<std::uint8_t>& p) {
+            return std::abs(2 * p[i] - p[i - 4] - p[i + 4]);
+        };
+        rough_plain += rough(plain.px);
+        rough_smooth += rough(smooth.px);
+        const auto add = [i](const Shot& shot, std::vector<double>& change) {
+            for (std::size_t k = 0; k < change.size(); ++k) {
+                const auto& next = k + 1 < change.size() ? shot.before[k + 1] : shot.px;
+                change[k] += std::abs(next[i] - shot.before[k][i]);
+            }
+        };
+        add(plain, change_plain);
+        add(smooth, change_smooth);
+    }
+    const double jump_plain = *std::max_element(change_plain.begin(), change_plain.end());
+    const double jump_smooth = *std::max_element(change_smooth.begin(), change_smooth.end());
+    MESSAGE("water pixels " << water << ", roughness " << rough_plain << " -> " << rough_smooth
+                            << ", largest change between frames " << jump_plain << " -> "
+                            << jump_smooth);
+    CHECK(water > 10000);
+    CHECK(water < plain.px.size() / 4);
+    CHECK(rough_smooth < 0.5 * rough_plain);
+    CHECK(jump_smooth < 0.75 * jump_plain);
+    if (const char* out = std::getenv("ANNO_SHOT_DIR")) {
+        for (const auto& [file, shot] : {std::pair{"plain.rgba", &plain}, {"smooth.rgba", &smooth}}) {
+            std::ofstream(std::filesystem::path(out) / file, std::ios::binary)
+                .write(reinterpret_cast<const char*>(shot->px.data()),
+                       static_cast<std::streamsize>(shot->px.size()));
+        }
+    }
 }
 
 TEST_CASE("the wave simulation fades in over wave_fade_ms: the sea is the mix of the analytic and "

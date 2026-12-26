@@ -818,6 +818,18 @@ void draw_ore_badge_under(anno::assets::Rgba& dst, std::pair<int, int> position,
     }
 }
 
+/// How many times larger the hints over the map are written (1; by touch, a readable size).
+int g_hint_scale = 1;
+
+/// g_hint_scale, or less when `text` with its margins would be wider than the window.
+int hint_scale_for(std::string_view text, int win_w) {
+    int s = g_hint_scale;
+    while (s > 1 && anno::ui::UiCanvas::measure_text(text, s) + 18 * s > win_w) {
+        --s;
+    }
+    return s;
+}
+
 // 1:1 Anno 1503 History Edition 54x12 px segmented productivity bar directly above farm/plantation
 // placement preview (chiseled metallic steel-blue frame, dark navy #00001f well, 10x4px segments
 // with fixed red->orange->yellow->green gradient, or 2px dark-crimson sliver at 0% fertility).
@@ -938,14 +950,15 @@ void draw_farm_productivity_bar_under(anno::assets::Rgba& dst, const anno::app::
     }
     if (!detail.empty()) {
         anno::ui::UiCanvas tc(dst);
-        const int dw = anno::ui::UiCanvas::measure_text(detail, 1) + 12;
-        const int dh = 18;
+        const int hs = hint_scale_for(detail, static_cast<int>(dst.width));
+        const int dw = anno::ui::UiCanvas::measure_text(detail, hs) + 12 * hs;
+        const int dh = 18 * hs;
         const int dx0 = std::clamp(center_x - dw / 2, 4, std::max(4, static_cast<int>(dst.width) - dw - 4));
         const int dy0 = std::clamp(by - dh - 3, 4, std::max(4, static_cast<int>(dst.height) - dh - 4));
         const anno::ui::Rect r{dx0, dy0, dw, dh};
         tc.fill_rect(r, anno::ui::Color{24, 18, 12, 224});
         tc.stroke_rect(r, anno::ui::theme::kGoldBorder, 1);
-        tc.draw_text(dx0 + 6, dy0 + 3, detail, anno::ui::theme::kGoldBright, 1, true);
+        tc.draw_text(dx0 + 6 * hs, dy0 + 3 * hs, detail, anno::ui::theme::kGoldBright, hs, true);
     }
 }
 
@@ -2278,6 +2291,11 @@ struct WindowGpu {
         lim.wave_simulation = gfx.wave_simulation;
         lim.ship_waterline = true;
         lim.object_waterline = true;
+#ifdef __ANDROID__
+        lim.smooth_original_sea = true;
+#else
+        lim.smooth_original_sea = std::getenv("OPEN1503_SMOOTH_SEA") != nullptr;
+#endif
         lim.uploads_per_frame = 32; // count caps bursts; upload_budget_ms + gpu_chunks_per_frame bound heavy uploads
         lim.upload_budget_ms = 4.0;
         lim.gpu_chunks_per_frame = 8;
@@ -2348,12 +2366,17 @@ std::unique_ptr<WindowGpu> create_window_gpu(SDL_Window* win, int w, int h,
         caps.formatCount == 0) {
         return nullptr;
     }
-    for (std::size_t i = 0; i < caps.formatCount; ++i) {
-        const WGPUTextureFormat lf = linear_format(caps.formats[i]);
-        if (lf == WGPUTextureFormat_BGRA8Unorm || lf == WGPUTextureFormat_RGBA8Unorm) {
-            g->format = caps.formats[i];
-            g->view_format = lf;
-            break;
+    // A linear format first: drawing to an sRGB surface through a linear view needs
+    // SURFACE_VIEW_FORMATS, which some drivers lack (Huawei's Maleoon 920C); wgpu aborts there.
+    for (const bool linear_only : {true, false}) {
+        for (std::size_t i = 0;
+             i < caps.formatCount && g->view_format == WGPUTextureFormat_Undefined; ++i) {
+            const WGPUTextureFormat lf = linear_format(caps.formats[i]);
+            if ((lf == WGPUTextureFormat_BGRA8Unorm || lf == WGPUTextureFormat_RGBA8Unorm) &&
+                (!linear_only || lf == caps.formats[i])) {
+                g->format = caps.formats[i];
+                g->view_format = lf;
+            }
         }
     }
     if (const char* pm = std::getenv("OPEN1503_PRESENT"); pm != nullptr) {
@@ -3816,7 +3839,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
     } else {
 #ifdef __ANDROID__
         // Finger-sized by default, as far as the screen keeps room for the original layout.
-        const float wanted = SDL_GetWindowDisplayScale(window) / 1.5f;
+        const float wanted = SDL_GetWindowDisplayScale(window);
         const float room = static_cast<float>(std::min(win_w, win_h)) / 768.0f;
         ui_state.graphics.ui_scale = std::clamp(std::min(wanted, room), 1.0f, 2.0f);
 #endif
@@ -6590,6 +6613,9 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
         ui_state.max_zoom = smoke.active ? per_dp : 1.0f;
 #endif
         touch.lift = 56.0f * per_dp; // clear of the fingertip
+        // The letters are 8 pixels high: about 12 dp of them read well at arm's length.
+        g_hint_scale =
+            touch_used ? std::clamp(static_cast<int>(std::lround(1.5f * per_dp)), 1, 4) : 1;
         touch.begin_frame(now_ms);
         // Translated touch events come first, then SDL's own; fingers only feed the translator.
         auto next_event = [&](SDL_Event& e) {
@@ -10664,13 +10690,14 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                         }
                         ensure_overlay_copied();
                         anno::ui::UiCanvas preview(ui_overlay);
-                        const int width = preview.measure_text(label) + 18;
+                        const int hs = hint_scale_for(label, win_w);
+                        const int width = preview.measure_text(label, hs) + 18 * hs;
                         const anno::ui::Rect area{
                             std::clamp(mouse_x + 16, 0, std::max(0, win_w - width)),
-                            std::max(0, mouse_y - 40), width, 24};
+                            std::max(0, mouse_y - 16 - 24 * hs), width, 24 * hs};
                         preview.fill_rect(area, lost ? anno::ui::Color{123, 36, 24, 244}
                                                      : anno::ui::Color{44, 34, 24, 230});
-                        preview.draw_text_centered(area, label, {255, 236, 196, 255}, 1, true);
+                        preview.draw_text_centered(area, label, {255, 236, 196, 255}, hs, true);
                     };
                     if (founding_armed_ship) {
                         const auto& fp =
@@ -10708,12 +10735,13 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                 fp_edges, proj, ui_overlay, anno::app::kGhostOutlineRgb);
                             anno::ui::UiCanvas preview(ui_overlay);
                             const std::string rlabel = reject_reason_text(fp.reject);
-                            const int rw = preview.measure_text(rlabel) + 18;
+                            const int hs = hint_scale_for(rlabel, win_w);
+                            const int rw = preview.measure_text(rlabel, hs) + 18 * hs;
                             const anno::ui::Rect rarea{
                                 std::clamp(mouse_x + 16, 0, std::max(0, win_w - rw)),
-                                std::max(0, mouse_y - 40), rw, 24};
+                                std::max(0, mouse_y - 16 - 24 * hs), rw, 24 * hs};
                             preview.fill_rect(rarea, anno::ui::Color{123, 36, 24, 244});
-                            preview.draw_text_centered(rarea, rlabel, {255, 236, 196, 255}, 1,
+                            preview.draw_text_centered(rarea, rlabel, {255, 236, 196, 255}, hs,
                                                        true);
                         }
                     } else if (armed_build_type) {
@@ -10805,14 +10833,15 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                     }
                                 }
                                 anno::ui::UiCanvas dc(ui_overlay);
-                                const int dw = dc.measure_text(dlbl) + 16;
+                                const int hs = hint_scale_for(dlbl, win_w);
+                                const int dw = dc.measure_text(dlbl, hs) + 16 * hs;
                                 const anno::ui::Rect drect{
                                     std::clamp(mouse_x + 18, 0, std::max(0, win_w - dw)),
-                                    std::max(0, mouse_y - 34), dw, 22};
+                                    std::max(0, mouse_y - 12 - 22 * hs), dw, 22 * hs};
                                 dc.fill_rect(drect, !fr.valid_records.empty()
                                                         ? anno::ui::Color{32, 46, 30, 228}
                                                         : anno::ui::Color{96, 32, 24, 232});
-                                dc.draw_text_centered(drect, dlbl, {255, 244, 214, 255}, 1, true);
+                                dc.draw_text_centered(drect, dlbl, {255, 244, 214, 255}, hs, true);
                             }
                         } else if (house_dragging && left_down) {
                             // 1:1 Anno 1503 HE multi-house click-and-drag preview (reuses pre-HUD result)
@@ -11706,8 +11735,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                     if (tip && !tip->empty()) {
                         hud_tip = *tip;
                         // By touch the text keeps a readable size on a dense screen.
-                        const int ts =
-                            touch_used ? std::clamp(static_cast<int>(std::lround(per_dp)), 1, 3) : 1;
+                        const int ts = g_hint_scale;
                         ensure_overlay_copied();
                         anno::ui::UiCanvas tc(ui_overlay);
                         // Anchor right-sidebar tooltips cleanly to the left of the entire right

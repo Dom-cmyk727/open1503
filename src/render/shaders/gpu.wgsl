@@ -41,7 +41,8 @@ struct Frame {
     // (width <= 0 when inactive).
     patch_origin: vec2<i32>,
     patch_size: vec2<i32>,
-    // First array layer of the pre-smoothed sea steps (0 = none: smooth here).
+    // First array layer of the pre-smoothed sea steps (0 = none: smooth here);
+    // bit 31: SEA_SMOOTH_ORIGINAL.
     sea_smooth_layer: u32,
     river_time_ms: f32,
     // View-space world tile dimensions (0, 0 = unbounded); sea outside [0, world_size) is black.
@@ -1296,6 +1297,24 @@ fn unpremultiply(p: vec4<f32>) -> vec4<f32> {
     return vec4<f32>(p.rgb / p.a, p.a);
 }
 
+// Bit 31 of sea_smooth_layer: the original water is smoothed too (GpuLimits::smooth_original_sea).
+const SEA_SMOOTH_ORIGINAL: u32 = 0x80000000u;
+
+// The original water's sea sprite at a scene pixel: as it is, or smoothed and blended.
+fn original_sprite(px: vec2<i32>) -> vec4<f32> {
+    let pi = pattern_px(px);
+    if (frame.sea_smooth_layer & SEA_SMOOTH_ORIGINAL) == 0u {
+        return textureLoad(sea_sprite, pi, frame.steps.x, 0);
+    }
+    let n = frame.sea_smooth_layer & ~SEA_SMOOTH_ORIGINAL;
+    if n != 0u {
+        return unpremultiply(mix(textureLoad(sea_sprite, pi, frame.steps.x + n, 0),
+                                 textureLoad(sea_sprite, pi, frame.steps.y + n, 0), frame.frac));
+    }
+    return unpremultiply(mix(smoothed_sprite(px, frame.steps.x),
+                             smoothed_sprite(px, frame.steps.y), frame.frac));
+}
+
 // The sea over the pass-1 result: sea::shade_sea. After a wave window switch the sea is
 // shaded twice for GpuLimits::wave_fade_ms, with the analytic waves and with the simulated
 // ones, and the two colours are mixed by the weight of the simulation: the waves never
@@ -1531,13 +1550,13 @@ fn sea_shade(pos: vec4<f32>, allow_fluid: bool) -> vec4<f32> {
     let pi = vec2<i32>(wrap(px.x, frame.pattern_size.x), wrap(px.y, frame.pattern_size.y));
     var sprite = textureLoad(sea_sprite, pi, frame.steps.x, 0);
     var filled = textureLoad(sea_filled, pi, frame.steps.x, 0);
-    if enhanced {
+    if enhanced || (frame.sea_smooth_layer & SEA_SMOOTH_ORIGINAL) != 0u {
         // sea::SeaPattern::smoothed: 2 x 2 premultiplied average (removes the
         // checkerboard), blended into the next step. Made at upload when the arrays
         // have room (sea_smooth_layer): one load per step instead of four.
         var s: vec4<f32>;
         var f: vec4<f32>;
-        let n = frame.sea_smooth_layer;
+        let n = frame.sea_smooth_layer & ~SEA_SMOOTH_ORIGINAL;
         if n != 0u {
             s = mix(textureLoad(sea_sprite, pi, frame.steps.x + n, 0),
                     textureLoad(sea_sprite, pi, frame.steps.y + n, 0), frame.frac);
@@ -1770,8 +1789,7 @@ fn sea_submerged_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32>
         let shaded = sea_shade(pos, true);
         return vec4<f32>(shaded.rgb, 0.7 * (1.0 - piece.transparent));
     }
-    let pi = vec2<i32>(wrap(px.x, frame.pattern_size.x), wrap(px.y, frame.pattern_size.y));
-    let sprite = textureLoad(sea_sprite, pi, frame.steps.x, 0);
+    let sprite = original_sprite(px);
     if sprite.a == 0.0 {
         discard;
     }
@@ -1858,8 +1876,7 @@ fn patch_submerged_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f3
     if f.r == 0u || (f.a & 1u) == 0u {
         discard;
     }
-    let pi = vec2<i32>(wrap(px.x, frame.pattern_size.x), wrap(px.y, frame.pattern_size.y));
-    let sprite = textureLoad(sea_sprite, pi, frame.steps.x, 0);
+    let sprite = original_sprite(px);
     if sprite.a == 0.0 {
         discard;
     }

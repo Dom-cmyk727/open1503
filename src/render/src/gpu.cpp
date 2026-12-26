@@ -4713,6 +4713,9 @@ struct GpuFrame::Impl {
             f.step1 = static_cast<std::uint32_t>(k1);
             f.pattern_size = s->size;
             f.sea_smooth_layer = s->smoothed ? static_cast<std::uint32_t>(s->steps) : 0U;
+            if (limits.smooth_original_sea) {
+                f.sea_smooth_layer |= 0x80000000U; // SEA_SMOOTH_ORIGINAL in gpu.wgsl
+            }
         }
         f.tile_w = static_cast<float>(levels->tile_w(group));
         f.tile_h = static_cast<float>(levels->tile_h(group));
