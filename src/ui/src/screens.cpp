@@ -6001,6 +6001,11 @@ UiRenderResult render_and_handle_ui(assets::Rgba& target, UiState& state, const 
             canvas.fill_rect(fp, Color{34, 26, 18, 235});
             canvas.stroke_rect(fp, theme::kGoldBorder, 1);
             canvas.draw_text_centered(fp, fbuf, theme::kGoldBright, 1, true);
+            if (input.mouse_clicked && state.overlay == InGameOverlay::None &&
+                !state.startup_name_prompt && fp.contains(input.mouse_x, input.mouse_y)) {
+                state.overlay = InGameOverlay::InGameMenu;
+                state.menu_tab = InGameMenuTab::GraphicsWater;
+            }
         }
     } else {
         res.any_drawn = true;

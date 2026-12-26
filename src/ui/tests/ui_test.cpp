@@ -1256,6 +1256,29 @@ TEST_CASE("ui U9: German localization translates custom chrome with umlauts and 
     CHECK(active_language() == UiLanguage::English);
 }
 
+TEST_CASE("ui: a click on the frame rate in the main menu opens the graphics options") {
+    anno::assets::Rgba target;
+    target.width = 1280;
+    target.height = 720;
+    target.pixels.assign(static_cast<std::size_t>(target.width) * target.height * 4, 0);
+    UiState st;
+    GameHudView game;
+    MpHudView mp;
+    st.screen = AppScreen::MainMenu;
+    game.fps = 60.0;
+    UiInput click;
+    click.mouse_x = 1280 - 96 + 41;
+    click.mouse_y = 26;
+    click.mouse_clicked = true;
+    st.graphics.show_fps = false;
+    (void)render_and_handle_ui(target, st, game, mp, click, 100);
+    CHECK(st.overlay == InGameOverlay::None);
+    st.graphics.show_fps = true;
+    (void)render_and_handle_ui(target, st, game, mp, click, 150);
+    CHECK(st.overlay == InGameOverlay::InGameMenu);
+    CHECK(st.menu_tab == InGameMenuTab::GraphicsWater);
+}
+
 TEST_CASE("ui: the options menu switches ragdolls on and off, and blood only along with them") {
     anno::assets::Rgba target;
     target.width = 1280;

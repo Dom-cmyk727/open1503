@@ -1469,6 +1469,8 @@ struct HeHudShell {
     // cached by revision for frames that draw floating UI / build outlines onto a copy.
     bool gpu_stretch = false;
     anno::app::UiTransform last_t{};
+    /// Where the frame rate is shown in the HUD layer; a click there opens the graphics options.
+    std::optional<anno::ui::Rect> fps_pill;
     std::uint64_t full_cached_rev = 0;
     const anno::assets::Rgba* full_cached_ptr = nullptr;
     double last_minimap_ms = 0.0, last_draw_ms = 0.0, last_scale_ms = 0.0;
@@ -2152,11 +2154,13 @@ struct HeHudShell {
                           anno::ui::Color{38, 30, 20, 215});
                 pill_x += 98;
             }
+            fps_pill.reset();
             if (show_fps && game_hud != nullptr && game_hud->fps > 0.0) {
                 char fbuf[32];
                 std::snprintf(fbuf, sizeof(fbuf), "%.0f FPS, low %.0f", game_hud->fps,
                               game_hud->fps_low);
-                draw_pill(anno::ui::Rect{pill_x, 8, 136, 26}, fbuf,
+                fps_pill = anno::ui::Rect{pill_x, 8, 136, 26};
+                draw_pill(*fps_pill, fbuf,
                           anno::ui::Color{38, 30, 20, 215});
             }
         }
@@ -9014,6 +9018,16 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                             audio.play_ui_click();
                             return true;
                         }
+                        if (const auto& fb = he_hud.fps_pill;
+                            fb && anno::ui::Rect{fb->x, 0, fb->w + 6, fb->bottom() + 6}.contains(
+                                      hu->first, hu->second)) {
+                            he_ui_press = left_down;
+                            left_release_map = false;
+                            ui_state.overlay = anno::ui::InGameOverlay::InGameMenu;
+                            ui_state.menu_tab = anno::ui::InGameMenuTab::GraphicsWater;
+                            audio.play_ui_click();
+                            return true;
+                        }
                         if (pb.contains(hu->first, hu->second)) {
                             he_ui_press = left_down;
                             left_release_map = false;
@@ -13457,7 +13471,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                     std::to_string(smoke.saved_bldg_count) + " -> " +
                                     std::to_string(now_n) + " road tiles)");
                     if (std::getenv("OPEN1503_TOUCH_SMOKE") != nullptr) {
-                        smoke.phase = 9000; // the finger test instead of the rest
+                        smoke.phase = 8998; // the finger test instead of the rest
                         break;
                     }
                     // Hover Pioneer House (501) over dense forest right next to our road to verify
@@ -13469,6 +13483,30 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                     }
                     smoke.wait_frames = 5;
                     smoke.phase = 2005;
+                    break;
+                }
+                case 8998: { // Touch: the frame rate opens the graphics options
+                    disarm_tools();
+                    const auto& pill = he_hud.fps_pill;
+                    smoke.check(pill.has_value(), "Touch: the frame rate is shown");
+                    if (pill) {
+                        const auto ht = he_hud.transform(win_w, win_h, ui_state.graphics.ui_scale);
+                        const double x = ht.off_x + ht.k * (pill->x + pill->w / 2);
+                        const double y = ht.off_y + ht.k * (pill->y + pill->h / 2);
+                        push_finger(SDL_EVENT_FINGER_DOWN, 1, x, y);
+                        push_finger(SDL_EVENT_FINGER_UP, 1, x, y);
+                    }
+                    smoke.wait_frames = 10;
+                    smoke.phase = 8999;
+                    break;
+                }
+                case 8999: {
+                    smoke.check(ui_state.overlay == anno::ui::InGameOverlay::InGameMenu &&
+                                    ui_state.menu_tab == anno::ui::InGameMenuTab::GraphicsWater,
+                                "Touch: tapping the frame rate opens the graphics options");
+                    ui_state.overlay = anno::ui::InGameOverlay::None;
+                    smoke.wait_frames = 5;
+                    smoke.phase = 9000;
                     break;
                 }
                 case 9000: { // Touch: mark the road for demolition with one finger
