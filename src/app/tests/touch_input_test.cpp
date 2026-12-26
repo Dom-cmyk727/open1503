@@ -159,3 +159,29 @@ TEST_CASE("two quick taps are a double click, and a cancelled drag releases") {
     }
     CHECK(up == 1);
 }
+
+TEST_CASE("a dragged preview stays above the finger, a tapped one is where the tap was") {
+    TouchInput t;
+    t.drag_at = [](float, float) { return TouchInput::Drag::Hover; };
+    t.tap_hovers = [](float, float) { return true; };
+    t.lift = 80.0f;
+    send(t, SDL_EVENT_FINGER_DOWN, 1, 300, 400, 1000);
+    send(t, SDL_EVENT_FINGER_UP, 1, 300, 400, 1050);
+    (void)frame(t, 1060);
+    REQUIRE(t.hovered());
+    CHECK(t.hovered()->second == doctest::Approx(400));
+    send(t, SDL_EVENT_FINGER_DOWN, 1, 300, 400, 2000);
+    send(t, SDL_EVENT_FINGER_MOTION, 1, 350, 500, 2010);
+    send(t, SDL_EVENT_FINGER_UP, 1, 350, 500, 2020);
+    CHECK(count(frame(t, 2030), SDL_EVENT_MOUSE_BUTTON_DOWN) == 0);
+    CHECK(t.hovered()->first == doctest::Approx(350));
+    CHECK(t.hovered()->second == doctest::Approx(420));
+    t.confirm();
+    const auto click = frame(t, 2050);
+    REQUIRE(count(click, SDL_EVENT_MOUSE_BUTTON_DOWN, SDL_BUTTON_LEFT) == 1);
+    CHECK(click.back().button.y == doctest::Approx(420));
+    (void)frame(t, 2060);
+    send(t, SDL_EVENT_FINGER_DOWN, 1, 300, 100, 3000);
+    send(t, SDL_EVENT_FINGER_MOTION, 1, 300, 30, 3010);
+    CHECK(t.hovered()->second == doctest::Approx(0)); // not off the screen
+}

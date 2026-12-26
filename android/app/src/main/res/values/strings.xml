@@ -16,4 +16,7 @@
     <string name="cancel">Cancel</string>
     <string name="rotate">Rotate building</string>
     <string name="place">Place here</string>
+    <string name="pause">Pause</string>
+    <string name="resume">Continue</string>
+    <string name="speed">Game speed</string>
 </resources>

@@ -5,7 +5,7 @@
 //   long press              right click (order, cancel)
 //   two fingers             pinch zooms; moving both pans
 // While a building is being placed, a tap or one-finger drag only moves its preview (hover);
-// confirm() then clicks there.
+// confirm() then clicks there. A dragged preview keeps `lift` above the finger, to stay visible.
 // Coordinates are window coordinates. No SDL window is needed, so this is unit-tested.
 #include <SDL3/SDL.h>
 
@@ -34,6 +34,8 @@ public:
     std::function<bool(float, float)> tap_hovers = [](float, float) { return false; };
     /// Movement, in window units, below which a touch is still a tap.
     float slop = 16.0f;
+    /// How far above the finger a dragged building preview is held.
+    float lift = 0.0f;
 
     /// Takes a finger event; returns false for every other event.
     bool handle(const SDL_Event& ev, float win_w, float win_h, std::uint64_t now_ms) {
@@ -136,7 +138,7 @@ private:
             }
         }
         if (mode_ == Mode::Hover) {
-            hover(x, y);
+            hover(x, std::max(0.0f, y - lift));
         }
         if (mode_ == Mode::Left || mode_ == Mode::Pan) {
             motion(x, y);

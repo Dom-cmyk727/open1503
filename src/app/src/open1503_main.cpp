@@ -5532,16 +5532,34 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
     // Android may end an app in the background without another word, and SDL stops the event loop
     // as soon as this event is queued: the game is saved from inside the event watch. It runs on
     // this thread, from the event poll, where no simulation step is under way.
-    std::function<void()> save_on_leave = [&] {
-        if (ui_state.screen != anno::ui::AppScreen::InGame || driver.world() == nullptr ||
-            driver.is_multiplayer()) {
-            return;
-        }
-        if (auto sr = driver.save_game_file("Autosave"); !sr.ok()) {
+    // Returns the reason when it failed.
+    const auto autosave = [&]() -> std::optional<std::string> {
+        const auto t0 = Clock::now();
+        const auto sr = driver.save_game_file("Autosave");
+        if (!sr.ok()) {
             std::fprintf(stderr, "open1503: autosave failed: %s\n", sr.error().c_str());
-        } else {
-            std::fprintf(stderr, "open1503: autosaved\n");
+            return sr.error();
         }
+        refresh_saves();
+        std::fprintf(stderr, "open1503: autosaved in %.0f ms\n",
+                     std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+        return std::nullopt;
+    };
+    std::function<void()> save_on_leave = [&] {
+        if (ui_state.screen == anno::ui::AppScreen::InGame && driver.world() != nullptr &&
+            !driver.is_multiplayer() && !driver.has_sim_fault()) {
+            (void)autosave();
+        }
+    };
+    // While playing, a save every five minutes. The two before it are kept as well; leaving the app
+    // replaces only the newest, so that switching apps does not push them out.
+    constexpr double kAutosaveEveryMs = 5.0 * 60.0 * 1000.0;
+    double autosave_play_ms = 0.0;
+    const auto rotate_autosaves = [&] {
+        const auto slot = [&](const char* name) { return driver.saves_dir() / name; };
+        std::error_code ec; // a slot that does not exist yet is no error
+        fs::rename(slot("Autosave 2.o153save"), slot("Autosave 3.o153save"), ec);
+        fs::rename(slot("Autosave.o153save"), slot("Autosave 2.o153save"), ec);
     };
     const SDL_EventFilter leave_watch = [](void* user, SDL_Event* e) {
         if (e->type == SDL_EVENT_WILL_ENTER_BACKGROUND) {
@@ -6549,7 +6567,14 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
             return armed_build_type ? Drag::Left : Drag::Pan;
         };
         touch.tap_hovers = [&](float x, float y) { return touch_placing && touch_on_map(x, y); };
-        touch.slop = 10.0f * std::max(1.0f, SDL_GetWindowDisplayScale(window)) / dpi;
+        // Window units per dp; a picture with fewer pixels than the screen has fewer of them.
+        const float per_dp = std::max(1.0f, SDL_GetWindowDisplayScale(window)) / dpi
+#ifdef __ANDROID__
+                             * static_cast<float>(ui_state.graphics.render_percent) / 100.0f
+#endif
+            ;
+        touch.slop = 10.0f * per_dp;
+        touch.lift = 56.0f * per_dp; // clear of the fingertip
         touch.begin_frame(now_ms);
         // Translated touch events come first, then SDL's own; fingers only feed the translator.
         auto next_event = [&](SDL_Event& e) {
@@ -6608,6 +6633,28 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                 static_cast<float>(win_w) * 0.45f / dpi, static_cast<float>(win_h) * 0.5f / dpi});
             if (!touch.hovered() || mouse_x != to_px(at.first) || mouse_y != to_px(at.second)) {
                 touch.hover(at.first, at.second);
+            }
+        }
+
+        if (ui_state.screen != anno::ui::AppScreen::InGame || driver.world() == nullptr ||
+            driver.is_multiplayer()) {
+            autosave_play_ms = 0.0;
+        } else if (!driver.is_paused() && !is_modal_overlay(ui_state.overlay) &&
+                   !driver.has_sim_fault() && !opt.perf_bench_out && !opt.screenshot_suite_dir &&
+                   (!opt.headless || smoke.active)) {
+            autosave_play_ms += dt_ms_d;
+            // Not in the middle of a drag: saving takes a moment.
+            if (autosave_play_ms >= kAutosaveEveryMs && touch.idle() && !left_down &&
+                !right_dragging) {
+                autosave_play_ms = 0.0;
+                rotate_autosaves();
+                if (const auto why = autosave()) {
+                    ui_state.push_toast((anno::ui::is_german()
+                                             ? "Automatisches Speichern fehlgeschlagen: "
+                                             : "Autosave failed: ") +
+                                            *why,
+                                        now_ms, true);
+                }
             }
         }
 
@@ -8224,12 +8271,26 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
             const bool playing = ui_state.screen == anno::ui::AppScreen::InGame &&
                                  !is_modal_overlay(ui_state.overlay) && !driver.is_paused() && !typing;
             const bool tool = armed_build_type || demolish_armed || founding_armed_ship;
-            const int buttons = !playing ? 0
+            // Pause and speed also while paused; in multiplayer they are the host's, up to 2x.
+            const bool timing = ui_state.screen == anno::ui::AppScreen::InGame &&
+                                !is_modal_overlay(ui_state.overlay) && !typing &&
+                                (!driver.is_multiplayer() || driver.mp_session()->is_host());
+            const auto percent_now = driver.speed_percent();
+            const int speed = percent_now >= 800u   ? 3
+                              : percent_now >= 400u ? 2
+                              : percent_now >= 200u ? 1
+                                                    : 0;
+            const int faster = speed >= (driver.is_multiplayer() ? 1 : 3) ? 0 : speed + 1;
+            const int time_buttons =
+                !timing ? 0
+                        : 128 | (driver.is_paused() ? 256 : 0) | (speed << 9) | (faster << 11);
+            const int buttons = time_buttons |
+                                (!playing ? 0
                                          : 1 | (touch_placing ? 2 : 0) | (tool ? 4 : 0) |
                                                (touch_box_select ? 8 : 0) |
                                                (selected_ship || !selected_units.empty() ? 16 : 0) |
                                                (!selected_units.empty() ? 32 : 0) |
-                                               (touch_demolish ? 64 : 0);
+                                               (touch_demolish ? 64 : 0));
             if (buttons != touch_buttons_sent && SDL_SendAndroidMessage(0x8001, buttons)) {
                 touch_buttons_sent = buttons;
             }
@@ -13364,6 +13425,26 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                 "Touch: the preview is where the finger was");
                     smoke.pending_shot = "touch_02_preview.png";
                     smoke.wait_frames = 3;
+                    smoke.phase = 9012;
+                    break;
+                }
+                case 9012: { // Drag it away and back: it stays above the finger
+                    if (const auto p = tile_to_win(smoke.forester_tile)) {
+                        const int up = static_cast<int>(std::lround(touch.lift * dpi));
+                        push_finger(SDL_EVENT_FINGER_DOWN, 1, p->first - 90, p->second + 40);
+                        push_finger(SDL_EVENT_FINGER_MOTION, 1, p->first - 40, p->second + 40);
+                        push_finger(SDL_EVENT_FINGER_MOTION, 1, p->first, p->second + up);
+                        push_finger(SDL_EVENT_FINGER_UP, 1, p->first, p->second + up);
+                    }
+                    smoke.wait_frames = 20;
+                    smoke.phase = 9013;
+                    break;
+                }
+                case 9013: {
+                    const auto p = tile_to_win(smoke.forester_tile);
+                    smoke.check(p && std::abs(mouse_x - p->first) <= 2 &&
+                                    std::abs(mouse_y - p->second) <= 2,
+                                "Touch: a dragged preview stays above the finger");
                     smoke.phase = 9006;
                     break;
                 }
@@ -13426,6 +13507,49 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                     smoke.check(lr.ok() && count_own_tile_objects(1u, 9999u) == before,
                                 "The autosave loads with the same buildings");
                     sync_scene_renderer(true);
+                    smoke.check(std::any_of(ui_state.saves.begin(), ui_state.saves.end(),
+                                            [](const auto& s) { return s.name == "Autosave"; }),
+                                "The autosave is in the list of saves");
+                    for (const char* old : {"Autosave 2.o153save", "Autosave 3.o153save"}) {
+                        fs::remove(driver.saves_dir() / old, ec);
+                    }
+                    autosave_play_ms = kAutosaveEveryMs; // due now
+                    smoke.wait_frames = 10;
+                    smoke.phase = 9014;
+                    break;
+                }
+                case 9014: {
+                    smoke.check(fs::exists(driver.saves_dir() / "Autosave.o153save") &&
+                                    fs::exists(driver.saves_dir() / "Autosave 2.o153save") &&
+                                    autosave_play_ms < kAutosaveEveryMs / 2,
+                                "Playing autosaves and keeps the one before");
+                    autosave_play_ms = kAutosaveEveryMs;
+                    push_key(SDLK_F8);
+                    smoke.wait_frames = 10;
+                    smoke.phase = 9015;
+                    break;
+                }
+                case 9015: {
+                    smoke.check(fs::exists(driver.saves_dir() / "Autosave 3.o153save"),
+                                "Three autosaves are kept");
+                    smoke.check(driver.speed_percent() == 800u, "The speed key sets 8x");
+                    push_key(SDLK_P);
+                    smoke.wait_frames = 5;
+                    smoke.phase = 9017;
+                    break;
+                }
+                case 9017: { // Paused by now: a save that falls due has to wait
+                    autosave_play_ms = kAutosaveEveryMs;
+                    smoke.wait_frames = 10;
+                    smoke.phase = 9016;
+                    break;
+                }
+                case 9016: {
+                    smoke.check(driver.is_paused() && autosave_play_ms == kAutosaveEveryMs,
+                                "Paused: no autosave");
+                    autosave_play_ms = 0.0;
+                    push_key(SDLK_P);
+                    push_key(SDLK_F5);
                     ui_state.graphics.fps_limit = 30;
                     smoke.wait_frames = 90;
                     smoke.phase = 9010;

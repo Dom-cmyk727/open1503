@@ -27,12 +27,16 @@ The APK is written to `android/app/build/outputs/apk/debug/app-debug.apk`. It ne
 | Back | Esc |
 
 Buttons on the left: turn the map, select units with a box, next ship, land/board, market house.
+Top left: pause, and the speed (1x, 2x, 4x, 8x in turn). While a building is dragged, its preview
+stays above the finger.
+
 While a tool is active: cancel, rotate, place. Demolition is only marked by a tap or a drag; the
 place button carries it out, cancel removes the mark.
 
 ## Saving and battery
 
-Leaving the app writes the save `Autosave` (single player only); it is in the list of saved games.
+Single-player games are saved as `Autosave` when leaving the app and after every five minutes of
+play; `Autosave 2` and `Autosave 3` are the two five-minute saves before.
 
 Options, page Water / Gfx: frame limit (off, 60, 30) and resolution (100, 75, 50 %). At first start
 the limit is 60, the resolution 75 % on screens with more pixels than the interface can use, and

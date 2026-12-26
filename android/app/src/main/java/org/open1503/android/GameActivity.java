@@ -94,8 +94,12 @@ public class GameActivity extends SDLActivity {
 
     // On-screen buttons. The game says which to show; each one sends a key it already handles.
     private static final int MESSAGE_BUTTONS = 0x8001, MESSAGE_RESOLUTION = 0x8002;
-    private static final int SHOW_MAP = 1, SHOW_PLACE = 2, SHOW_TOOL = 4, SELECTING = 8, SHOW_BOARD = 16, SHOW_MARKET = 32, SHOW_CONFIRM = 64;
-    private LinearLayout side, tools;
+    private static final int SHOW_MAP = 1, SHOW_PLACE = 2, SHOW_TOOL = 4, SELECTING = 8, SHOW_BOARD = 16, SHOW_MARKET = 32, SHOW_CONFIRM = 64, SHOW_TIME = 128, PAUSED = 256;
+    private static final int SPEED_SHIFT = 9, FASTER_SHIFT = 11; // two bits each: 1x, 2x, 4x, 8x
+    private static final int[] SPEED_KEYS = {KeyEvent.KEYCODE_F5, KeyEvent.KEYCODE_F6, KeyEvent.KEYCODE_F7, KeyEvent.KEYCODE_F8};
+    private LinearLayout side, tools, time;
+    private TextView pause, speed;
+    private int faster;
     private View place, rotate, select, board, market;
 
     private void addButtons() {
@@ -111,10 +115,18 @@ public class GameActivity extends SDLActivity {
         button(tools, "✕", R.string.cancel, KeyEvent.KEYCODE_ESCAPE);
         rotate = button(tools, "↻", R.string.rotate, KeyEvent.KEYCODE_R);
         place = button(tools, "✓", R.string.place, KeyEvent.KEYCODE_BREAK);
+        time = new LinearLayout(this);
+        pause = button(time, "⏸", R.string.pause, KeyEvent.KEYCODE_P);
+        speed = button(time, "1×", R.string.speed, KeyEvent.KEYCODE_F5);
+        speed.setOnClickListener(v -> press(SPEED_KEYS[faster]));
         FrameLayout frame = new FrameLayout(this);
         int wrap = ViewGroup.LayoutParams.WRAP_CONTENT;
         frame.addView(side, new FrameLayout.LayoutParams(wrap, wrap, Gravity.START | Gravity.CENTER_VERTICAL));
         frame.addView(tools, new FrameLayout.LayoutParams(wrap, wrap, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL));
+        // Below the engine's status row and beside the map buttons; its messages appear top centre.
+        FrameLayout.LayoutParams top = new FrameLayout.LayoutParams(wrap, wrap, Gravity.TOP | Gravity.START);
+        top.setMargins(dp(56), dp(36), 0, 0);
+        frame.addView(time, top);
         frame.setOnApplyWindowInsetsListener((v, insets) -> { // keep clear of a camera cutout
             if (insets.getDisplayCutout() != null) {
                 v.setPadding(insets.getDisplayCutout().getSafeInsetLeft(), 0, insets.getDisplayCutout().getSafeInsetRight(), dp(12));
@@ -129,7 +141,7 @@ public class GameActivity extends SDLActivity {
 
     private int dp(int v) { return Math.round(v * getResources().getDisplayMetrics().density); }
 
-    private View button(LinearLayout row, String symbol, int name, int key) {
+    private TextView button(LinearLayout row, String symbol, int name, int key) {
         TextView b = new TextView(this);
         b.setText(symbol);
         b.setContentDescription(getString(name));
@@ -139,12 +151,14 @@ public class GameActivity extends SDLActivity {
         b.setGravity(Gravity.CENTER);
         b.setFocusable(false); // keyboard focus stays with the game
         paint(b, 0xB0123F4B);
-        b.setOnClickListener(v -> { onNativeKeyDown(key); onNativeKeyUp(key); });
+        b.setOnClickListener(v -> press(key));
         LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(dp(48), dp(48));
         p.setMargins(dp(4), dp(4), dp(4), dp(4));
         row.addView(b, p);
         return b;
     }
+
+    private static void press(int key) { onNativeKeyDown(key); onNativeKeyUp(key); }
 
     private void paint(View b, int colour) {
         GradientDrawable d = new GradientDrawable();
@@ -161,6 +175,13 @@ public class GameActivity extends SDLActivity {
         show(tools, (bits & SHOW_TOOL) != 0);
         show(place, (bits & (SHOW_PLACE | SHOW_CONFIRM)) != 0);
         show(rotate, (bits & SHOW_PLACE) != 0);
+        show(time, (bits & SHOW_TIME) != 0);
+        boolean paused = (bits & PAUSED) != 0;
+        pause.setText(paused ? "▶" : "⏸");
+        pause.setContentDescription(getString(paused ? R.string.resume : R.string.pause));
+        paint(pause, paused ? 0xE0B36A1E : 0xB0123F4B);
+        speed.setText((1 << ((bits >> SPEED_SHIFT) & 3)) + "×");
+        faster = (bits >> FASTER_SHIFT) & 3;
         show(board, (bits & SHOW_BOARD) != 0);
         show(market, (bits & SHOW_MARKET) != 0);
         paint(select, (bits & SELECTING) != 0 ? 0xE0B36A1E : 0xB0123F4B);
