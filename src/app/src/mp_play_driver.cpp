@@ -1389,7 +1389,11 @@ GameSessionDriver::save_game_file(const std::string& slot_name) const {
     w.u32(static_cast<std::uint32_t>(sim_bytes.size()));
     w.raw(sim_bytes);
 
-    std::ofstream ofs(out_path, std::ios::binary | std::ios::trunc);
+    // Written beside the old save and then moved over it: a process killed halfway leaves the old
+    // one whole.
+    std::filesystem::path part_path = out_path;
+    part_path += ".part";
+    std::ofstream ofs(part_path, std::ios::binary | std::ios::trunc);
     if (!ofs) {
         std::error_code abs_ec;
         const auto full = std::filesystem::absolute(out_path, abs_ec);
@@ -1398,8 +1402,16 @@ GameSessionDriver::save_game_file(const std::string& slot_name) const {
     }
     ofs.write(reinterpret_cast<const char*>(w.data().data()),
               static_cast<std::streamsize>(w.data().size()));
+    ofs.close();
     if (!ofs) {
+        std::filesystem::remove(part_path, ec);
         return "failed writing save file: " + out_path.string();
+    }
+    std::filesystem::rename(part_path, out_path, ec);
+    if (ec) {
+        const std::string why = ec.message();
+        std::filesystem::remove(part_path, ec);
+        return "failed writing save file: " + out_path.string() + ": " + why;
     }
     return out_path;
 }

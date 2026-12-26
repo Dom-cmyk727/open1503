@@ -1962,6 +1962,22 @@ void render_ingame_menu(UiCanvas& c, UiState& st, const GameHudView& game, const
             c.checkbox(Rect{x + bw / 2, y, bw / 2, 28}, "Blood & Gore", g.blood, in)) {
             changed = true;
         }
+        y += 34;
+        const std::string limit = g.fps_limit > 0 ? std::to_string(g.fps_limit) + " FPS"
+                                                  : std::string(is_german() ? "Aus" : "Off");
+        if (c.cycle_button(Rect{x, y, bw / 2 - 12, 28},
+                           is_german() ? "Bildrate:" : "Frame Limit:", limit, in)) {
+            g.fps_limit = g.fps_limit == 0 ? 60 : (g.fps_limit > 30 ? 30 : 0);
+            changed = true;
+        }
+#ifdef __ANDROID__
+        if (c.cycle_button(Rect{x + bw / 2, y, bw / 2, 28},
+                           is_german() ? "Aufl\xC3\xB6sung:" : "Resolution:",
+                           std::to_string(g.render_percent) + "%", in)) {
+            g.render_percent = g.render_percent > 75 ? 75 : (g.render_percent > 50 ? 50 : 100);
+            changed = true;
+        }
+#endif
 
         if (changed) {
             out.actions.push_back(ActApplyGraphics{g});

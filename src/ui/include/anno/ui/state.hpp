@@ -66,6 +66,8 @@ struct GraphicsSettings {
     bool any_side_road_access = false;
     bool ragdolls = true; ///< the hit throws a killed soldier down, and smashes ships
     bool blood = false;   ///< and the soldier bleeds and loses limbs; needs `ragdolls`
+    int fps_limit = 0;    ///< frames per second at most; 0 = as fast as the display
+    int render_percent = 100; ///< Android: the picture's size as a share of the screen's pixels
 };
 
 struct AudioSettings {

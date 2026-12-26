@@ -19,6 +19,7 @@
 #include <fstream>
 #include <map>
 #include <memory>
+#include <functional>
 #include <future>
 #include <optional>
 #include <set>
@@ -3838,6 +3839,25 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                 const auto value = anno::app::load_profile_value(driver.saves_dir(), key);
                 return value ? *value != "0" : otherwise;
             };
+            const auto number = [&](std::string_view key, int otherwise) {
+                const auto value = anno::app::load_profile_value(driver.saves_dir(), key);
+                return value ? std::atoi(value->c_str()) : otherwise;
+            };
+            int fps_default = 0, percent_default = 100;
+            bool waves_default = ui_state.graphics.wave_simulation;
+#ifdef __ANDROID__
+            // Battery and heat: 60 frames, no more pixels than the interface can use, and on
+            // phones no wave simulation. All of it can be changed in the options.
+            const bool tablet = SDL_IsTablet();
+            fps_default = 60;
+            waves_default = tablet;
+            percent_default = std::min(win_w, win_h) > (tablet ? 1600 : 1080) ? 75 : 100;
+#endif
+            const int fps = number("fps_limit", fps_default);
+            ui_state.graphics.fps_limit = fps <= 0 ? 0 : std::clamp(fps, 20, 240);
+            ui_state.graphics.render_percent =
+                std::clamp(number("render_percent", percent_default), 50, 100);
+            ui_state.graphics.wave_simulation = saved("wave_simulation", waves_default);
             ui_state.graphics.ragdolls = saved("ragdolls", ui_state.graphics.ragdolls);
             ui_state.graphics.blood = saved("blood", ui_state.graphics.blood);
         }
@@ -5226,9 +5246,12 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
         he_hud.mark_dirty();
     };
 
+    /// Marked for demolition by touch; the confirm button carries it out.
+    std::optional<std::pair<anno::sim::TileXY, anno::sim::TileXY>> touch_demolish;
     auto disarm_tools = [&]() {
         armed_build_type.reset();
         demolish_armed = false;
+        touch_demolish.reset();
         if (founding_armed_ship) {
             founding_armed_ship.reset();
             dismiss_founding_prompt_toasts();
@@ -5486,10 +5509,12 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
     bool prev_ui_captures_mouse = false;
     anno::app::TouchInput touch;
     bool touch_used = false;       // a finger has been seen: mouse play is left alone until then
+    bool touch_demolish_go = false;
     bool touch_box_select = false; // the next one-finger drag on the map selects units
     std::optional<std::uint32_t> touch_tool; // the tool whose preview `touch` holds
 #ifdef __ANDROID__
     int touch_buttons_sent = -1;
+    int render_percent_sent = 100;
 #endif
     auto is_modal_overlay = [](anno::ui::InGameOverlay ov) {
         return ov != anno::ui::InGameOverlay::None &&
@@ -5503,6 +5528,28 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
     anno::render::RiverClock river_clock;
     anno::render::RiverClock world_anim_clock;
     anno::render::RiverClock fluid_clock;
+
+    // Android may end an app in the background without another word, and SDL stops the event loop
+    // as soon as this event is queued: the game is saved from inside the event watch. It runs on
+    // this thread, from the event poll, where no simulation step is under way.
+    std::function<void()> save_on_leave = [&] {
+        if (ui_state.screen != anno::ui::AppScreen::InGame || driver.world() == nullptr ||
+            driver.is_multiplayer()) {
+            return;
+        }
+        if (auto sr = driver.save_game_file("Autosave"); !sr.ok()) {
+            std::fprintf(stderr, "open1503: autosave failed: %s\n", sr.error().c_str());
+        } else {
+            std::fprintf(stderr, "open1503: autosaved\n");
+        }
+    };
+    const SDL_EventFilter leave_watch = [](void* user, SDL_Event* e) {
+        if (e->type == SDL_EVENT_WILL_ENTER_BACKGROUND) {
+            (*static_cast<std::function<void()>*>(user))();
+        }
+        return true;
+    };
+    SDL_AddEventWatch(leave_watch, &save_on_leave);
 
     // Optional live SDL3 + WebGPU interactive mouse/keyboard smoke runner (--interactive-smoke)
     struct LiveSmokeState {
@@ -6528,7 +6575,9 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                 touch_used = touch_used || e.type == SDL_EVENT_FINGER_DOWN;
                 // Keys of the on-screen buttons (GameActivity) that no keyboard shortcut covers.
                 if (e.type == SDL_EVENT_KEY_DOWN && e.key.key == SDLK_PAUSE) {
-                    if (touch_placing) {
+                    if (touch_demolish) {
+                        touch_demolish_go = true;
+                    } else if (touch_placing) {
                         touch.confirm();
                     }
                     continue;
@@ -6915,6 +6964,8 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                         ui_state.overlay = anno::ui::InGameOverlay::None;
                         ui_state.save_name_focused = false;
                         ui_state.save_overwrite_pending.clear();
+                    } else if (touch_demolish) {
+                        touch_demolish.reset(); // the mark only; the tool stays
                     } else if (armed_build_type || demolish_armed) {
                         disarm_tools();
                     } else if (he_hud.ok && he_hud.construction_open) {
@@ -8177,9 +8228,14 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                          : 1 | (touch_placing ? 2 : 0) | (tool ? 4 : 0) |
                                                (touch_box_select ? 8 : 0) |
                                                (selected_ship || !selected_units.empty() ? 16 : 0) |
-                                               (!selected_units.empty() ? 32 : 0);
+                                               (!selected_units.empty() ? 32 : 0) |
+                                               (touch_demolish ? 64 : 0);
             if (buttons != touch_buttons_sent && SDL_SendAndroidMessage(0x8001, buttons)) {
                 touch_buttons_sent = buttons;
+            }
+            const int percent = ui_state.graphics.render_percent;
+            if (percent != render_percent_sent && SDL_SendAndroidMessage(0x8002, percent)) {
+                render_percent_sent = percent; // the window then changes size
             }
         }
 #endif
@@ -8422,6 +8478,13 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                     (void)anno::app::save_profile_value(driver.saves_dir(), "fullscreen",
                                                         act_gfx->settings.fullscreen ? "1" : "0");
                 }
+                (void)anno::app::save_profile_value(driver.saves_dir(), "fps_limit",
+                                                    std::to_string(act_gfx->settings.fps_limit));
+                (void)anno::app::save_profile_value(
+                    driver.saves_dir(), "render_percent",
+                    std::to_string(act_gfx->settings.render_percent));
+                (void)anno::app::save_profile_value(driver.saves_dir(), "wave_simulation",
+                                                    act_gfx->settings.wave_simulation ? "1" : "0");
                 (void)anno::app::save_profile_value(driver.saves_dir(), "ui_scale",
                                                     std::to_string(act_gfx->settings.ui_scale));
                 (void)anno::app::save_profile_value(
@@ -9447,6 +9510,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                             }
                         } else if (demolish_armed) {
                             if (click_pick) {
+                                touch_demolish.reset();
                                 demolish_dragging = true;
                                 demolish_drag_start = click_pick->tile;
                             }
@@ -9788,11 +9852,30 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                     }
                 }
 
+                std::optional<anno::sim::TileXY> demolish_end;
                 if (left_release_map && demolish_dragging && demolish_armed && !driver.is_paused()) {
                     demolish_dragging = false;
                     if (auto end_pick = pick_world_point(pf, lr_x, lr_y)) {
+                        if (touch_used) {
+                            touch_demolish = std::pair{demolish_drag_start, end_pick->tile};
+                        } else {
+                            demolish_end = end_pick->tile;
+                        }
+                    }
+                }
+                if (!demolish_armed) {
+                    touch_demolish.reset();
+                }
+                if (touch_demolish_go && touch_demolish && !driver.is_paused()) {
+                    demolish_drag_start = touch_demolish->first;
+                    demolish_end = touch_demolish->second;
+                    touch_demolish.reset();
+                }
+                touch_demolish_go = false;
+                if (demolish_end) {
+                    {
                         const auto dr = anno::app::field_drag_rect(demolish_drag_start,
-                                                                   end_pick->tile, 24u);
+                                                                   *demolish_end, 24u);
                         const bool single_click = (dr.w == 1u && dr.h == 1u);
                         std::map<anno::sim::CityRef, std::vector<anno::sim::TileXY>> by_city;
                         std::size_t unowned_count = 0;
@@ -11147,8 +11230,13 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                         // Always use per-corner terrain elevation with sea fallback so a drag
                         // starting or ending on water never projects underground beneath land.
                         const auto proj = make_outline_projection(pf, vht, false);
-                        if (demolish_dragging && left_down) {
-                            const auto dr = anno::app::field_drag_rect(demolish_drag_start, ht, 24u);
+                        if (demolish_dragging && !left_down) {
+                            // Released off the map: nothing to show.
+                        } else if (demolish_dragging || touch_demolish) {
+                            const auto mark = touch_demolish.value_or(
+                                std::pair{demolish_drag_start, ht});
+                            const auto dr =
+                                anno::app::field_drag_rect(mark.first, mark.second, 24u);
                             const bool single_click = (dr.w == 1u && dr.h == 1u);
                             bool any_in_range = false;
                             std::vector<anno::sim::TileXY> preview_vtiles;
@@ -11163,7 +11251,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                 }
                             }
                             if (single_click) {
-                                if (const auto bfp = driver.demolishable_building_footprint(ht)) {
+                                if (const auto bfp = driver.demolishable_building_footprint(mark.second)) {
                                     any_in_range = true;
                                     const auto bvr = to_view_fp(bfp->x0, bfp->y0, bfp->w, bfp->h);
                                     const auto bedges = anno::app::footprint_outline(
@@ -12497,6 +12585,14 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
             SDL_RenderPresent(sdl_ren);
         }
 
+        if (ui_state.graphics.fps_limit > 0 && (!opt.headless || smoke.active) &&
+            !opt.perf_bench_out) {
+            const auto period = std::chrono::duration_cast<Clock::duration>(
+                std::chrono::duration<double>(1.0 / ui_state.graphics.fps_limit));
+            // One millisecond early: the display's own wait then lands on the wanted refresh.
+            std::this_thread::sleep_until(frame_tp + period - std::chrono::milliseconds(1));
+        }
+
         // 7. Live Interactive Smoke Driver (real SDL_PushEvent mouse/keyboard through SDL_PollEvent)
         if (smoke.active) {
             driver.join_steps();
@@ -12530,6 +12626,15 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                 push_move(px, py);
                 push_btn(btn, true, px, py);
                 push_btn(btn, false, px, py);
+            };
+            constexpr std::uint32_t kTouchSmokeType = 801u; // forester
+            auto push_finger = [&](Uint32 type, SDL_FingerID id, int px, int py) {
+                SDL_Event e{};
+                e.type = type;
+                e.tfinger.fingerID = id;
+                e.tfinger.x = static_cast<float>(px) / static_cast<float>(win_w);
+                e.tfinger.y = static_cast<float>(py) / static_cast<float>(win_h);
+                SDL_PushEvent(&e);
             };
             auto push_wheel = [&](float wy) {
                 SDL_Event e{};
@@ -13154,6 +13259,10 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                 "Live road drag committed in cam_rot=1 (" +
                                     std::to_string(smoke.saved_bldg_count) + " -> " +
                                     std::to_string(now_n) + " road tiles)");
+                    if (std::getenv("OPEN1503_TOUCH_SMOKE") != nullptr) {
+                        smoke.phase = 9000; // the finger test instead of the rest
+                        break;
+                    }
                     // Hover Pioneer House (501) over dense forest right next to our road to verify
                     // 2-tile building tree-hiding in live_02c_building_forest_hide.png!
                     armed_build_type = anno::sim::TypeId{501u};
@@ -13165,6 +13274,175 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                     smoke.phase = 2005;
                     break;
                 }
+                case 9000: { // Touch: mark the road for demolition with one finger
+                    disarm_tools();
+                    demolish_armed = true;
+                    he_hud.mark_dirty();
+                    smoke.saved_bldg_count = count_own_tile_objects(2500u, 2535u);
+                    const auto a = tile_to_win(smoke.road_start), b = tile_to_win(smoke.road_end);
+                    smoke.check(a && b, "Touch: road is in view");
+                    if (a && b) {
+                        push_finger(SDL_EVENT_FINGER_DOWN, 1, a->first, a->second);
+                        push_finger(SDL_EVENT_FINGER_MOTION, 1, b->first, b->second);
+                        push_finger(SDL_EVENT_FINGER_UP, 1, b->first, b->second);
+                    }
+                    smoke.wait_frames = 20;
+                    smoke.phase = 9001;
+                    break;
+                }
+                case 9001: { // Marked, not demolished; confirm
+                    smoke.check(touch_demolish.has_value(), "Touch: demolition is marked");
+                    smoke.check(count_own_tile_objects(2500u, 2535u) == smoke.saved_bldg_count,
+                                "Touch: nothing is demolished before confirming");
+                    smoke.pending_shot = "touch_01_demolish_mark.png";
+                    smoke.wait_frames = 3;
+                    smoke.phase = 9002;
+                    break;
+                }
+                case 9002: {
+                    push_key(SDLK_PAUSE);
+                    smoke.wait_frames = 25;
+                    smoke.phase = 9003;
+                    break;
+                }
+                case 9003: { // Demolished; then place a forester with preview and confirm
+                    smoke.check(count_own_tile_objects(2500u, 2535u) < smoke.saved_bldg_count,
+                                "Touch: confirming demolishes");
+                    disarm_tools();
+                    const anno::sim::TypeId type{kTouchSmokeType};
+                    bool found = false;
+                    for (int r = 1; r < 14 && !found; ++r) {
+                        for (int dy = -r; dy <= r && !found; ++dy) {
+                            for (int dx = -r; dx <= r && !found; ++dx) {
+                                if (std::max(std::abs(dx), std::abs(dy)) != r) {
+                                    continue;
+                                }
+                                const anno::sim::TileXY t{smoke.road_start.x + dx,
+                                                          smoke.road_start.y + dy};
+                                const auto px = tile_to_win(t);
+                                if (!px) {
+                                    continue;
+                                }
+                                const auto pick = pick_world_point(*frame_pf, px->first, px->second);
+                                if (!pick) {
+                                    continue;
+                                }
+                                const auto bp = driver.evaluate_build_preview(
+                                    type, pick->tile, pick->tile, build_rot, &road_deck);
+                                if (bp.city && bp.valid_count > 0 &&
+                                    bp.verdict == anno::sim::Reject::None) {
+                                    smoke.forester_tile = t;
+                                    found = true;
+                                }
+                            }
+                        }
+                    }
+                    smoke.check(found, "Touch: a building site is in view");
+                    armed_build_type = type;
+                    he_hud.mark_dirty();
+                    smoke.saved_bldg_count = count_own_tile_objects(kTouchSmokeType, kTouchSmokeType);
+                    smoke.wait_frames = 5;
+                    smoke.phase = 9004;
+                    break;
+                }
+                case 9004: {
+                    if (const auto p = tile_to_win(smoke.forester_tile)) {
+                        push_finger(SDL_EVENT_FINGER_DOWN, 1, p->first, p->second);
+                        push_finger(SDL_EVENT_FINGER_UP, 1, p->first, p->second);
+                    }
+                    smoke.wait_frames = 20;
+                    smoke.phase = 9005;
+                    break;
+                }
+                case 9005: {
+                    smoke.check(count_own_tile_objects(kTouchSmokeType, kTouchSmokeType) ==
+                                    smoke.saved_bldg_count,
+                                "Touch: a tap only shows the preview");
+                    const auto p = tile_to_win(smoke.forester_tile);
+                    smoke.check(p && std::abs(mouse_x - p->first) <= 2 &&
+                                    std::abs(mouse_y - p->second) <= 2,
+                                "Touch: the preview is where the finger was");
+                    smoke.pending_shot = "touch_02_preview.png";
+                    smoke.wait_frames = 3;
+                    smoke.phase = 9006;
+                    break;
+                }
+                case 9006: {
+                    push_key(SDLK_PAUSE);
+                    smoke.wait_frames = 25;
+                    smoke.phase = 9007;
+                    break;
+                }
+                case 9007: { // Built; then a centred pinch with a ship selected
+                    smoke.check(count_own_tile_objects(kTouchSmokeType, kTouchSmokeType) >
+                                    smoke.saved_bldg_count,
+                                "Touch: confirming builds");
+                    disarm_tools();
+                    he_hud.construction_open = false;
+                    smoke.saved_zoom = zoom_target;
+                    smoke.saved_cam_cx = cam_cx;
+                    const int cx = win_w * 2 / 5, cy = win_h / 2;
+                    push_finger(SDL_EVENT_FINGER_DOWN, 1, cx - 60, cy);
+                    push_finger(SDL_EVENT_FINGER_DOWN, 2, cx + 60, cy);
+                    for (int i = 1; i <= 8; ++i) {
+                        push_finger(SDL_EVENT_FINGER_MOTION, 1, cx - 60 + 5 * i, cy);
+                        push_finger(SDL_EVENT_FINGER_MOTION, 2, cx + 60 - 5 * i, cy);
+                    }
+                    push_finger(SDL_EVENT_FINGER_UP, 1, cx - 20, cy);
+                    push_finger(SDL_EVENT_FINGER_UP, 2, cx + 20, cy);
+                    smoke.wait_frames = 30;
+                    smoke.phase = 9008;
+                    break;
+                }
+                case 9008: { // Zoomed; then drag the map with one finger
+                    smoke.check(zoom_target < smoke.saved_zoom * 0.8, "Touch: pinching zooms out");
+                    smoke.saved_cam_cx = cam_cx;
+                    push_finger(SDL_EVENT_FINGER_DOWN, 1, win_w / 2, win_h / 2);
+                    push_finger(SDL_EVENT_FINGER_MOTION, 1, win_w / 2 - 150, win_h / 2);
+                    push_finger(SDL_EVENT_FINGER_UP, 1, win_w / 2 - 150, win_h / 2);
+                    smoke.wait_frames = 20;
+                    smoke.phase = 9009;
+                    break;
+                }
+                case 9009: { // Panned; then leave the app
+                    smoke.check(std::abs(cam_cx - smoke.saved_cam_cx) > 50.0,
+                                "Touch: one finger pans the map");
+                    std::error_code ec;
+                    fs::remove(driver.saves_dir() / "Autosave.o153save", ec);
+                    SDL_Event e{};
+                    e.type = SDL_EVENT_WILL_ENTER_BACKGROUND;
+                    const auto t0 = Clock::now();
+                    SDL_PushEvent(&e);
+                    smoke.log("autosave took " +
+                              std::to_string(std::chrono::duration<double, std::milli>(
+                                                 Clock::now() - t0)
+                                                 .count()) +
+                              " ms");
+                    smoke.check(fs::file_size(driver.saves_dir() / "Autosave.o153save", ec) > 1000 &&
+                                    !ec && !fs::exists(driver.saves_dir() / "Autosave.o153save.part"),
+                                "Leaving the app writes a complete autosave");
+                    const std::size_t before = count_own_tile_objects(1u, 9999u);
+                    const auto lr = driver.load_save_file(driver.saves_dir() / "Autosave.o153save");
+                    smoke.check(lr.ok() && count_own_tile_objects(1u, 9999u) == before,
+                                "The autosave loads with the same buildings");
+                    sync_scene_renderer(true);
+                    ui_state.graphics.fps_limit = 30;
+                    smoke.wait_frames = 90;
+                    smoke.phase = 9010;
+                    break;
+                }
+                case 9010: {
+                    smoke.log("frame rate with the 30 limit: " + std::to_string(fps_smooth));
+                    smoke.check(fps_smooth > 26.0 && fps_smooth < 33.0, "The frame limit holds");
+                    smoke.pending_shot = "touch_03_after_load.png";
+                    smoke.wait_frames = 3;
+                    smoke.phase = 9011;
+                    break;
+                }
+                case 9011:
+                    smoke.exit_code = smoke.failures.empty() ? 0 : 1;
+                    running = false;
+                    break;
                 case 2005: { // Capture armed-building dense-forest tree-hiding shot, then center on Kontor for pier!
                     smoke.pending_shot = "live_02c_building_forest_hide.png";
                     smoke.wait_frames = 2;
@@ -14505,6 +14783,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
     // Teardown order: stop async scene/chunk workers and sim first, then audio, then WebGPU
     // surface/device WHILE the SDL window & X11/Wayland display are still alive (prevents Linux
     // SIGSEGV inside wgpuSurfaceUnconfigure/wgpuSurfaceRelease), and finally SDL window + SDL_Quit.
+    SDL_RemoveEventWatch(leave_watch, &save_on_leave);
     driver.join_steps();
     clear_rot_cache();
     frames.reset();

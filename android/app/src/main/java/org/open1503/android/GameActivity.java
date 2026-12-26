@@ -1,13 +1,17 @@
 package org.open1503.android;
 
+import android.content.Context;
 import android.graphics.Color;
+import android.graphics.Matrix;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Bundle;
 import android.system.ErrnoException;
 import android.system.Os;
 
 import android.view.Gravity;
+import android.view.InputDevice;
 import android.view.KeyEvent;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.FrameLayout;
@@ -15,6 +19,7 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 
 import org.libsdl.app.SDLActivity;
+import org.libsdl.app.SDLSurface;
 
 import java.io.File;
 import java.io.FileOutputStream;
@@ -45,9 +50,51 @@ public class GameActivity extends SDLActivity {
         if (mLayout != null) addButtons();
     }
 
+    /** The game's surface, which can hold fewer pixels than it covers; the display scales it up. */
+    private static class ScaledSurface extends SDLSurface {
+        private int percent = 100;
+
+        ScaledSurface(Context context) { super(context); }
+
+        void setPercent(int p) {
+            percent = p;
+            resize(getWidth(), getHeight());
+        }
+        private void resize(int w, int h) {
+            if (percent >= 100) getHolder().setSizeFromLayout();
+            else if (w > 0 && h > 0) getHolder().setFixedSize(w * percent / 100, h * percent / 100);
+        }
+        @Override protected void onSizeChanged(int w, int h, int oldW, int oldH) {
+            super.onSizeChanged(w, h, oldW, oldH);
+            if (percent < 100) resize(w, h);
+        }
+
+        /** Screen positions as positions in the surface's own pixels, which SDL expects. */
+        private MotionEvent toSurface(MotionEvent e) {
+            MotionEvent copy = MotionEvent.obtain(e);
+            if (getWidth() > 0 && getHeight() > 0 && mWidth > 1 && mHeight > 1) {
+                Matrix m = new Matrix();
+                m.setScale(mWidth / getWidth(), mHeight / getHeight());
+                copy.transform(m);
+            }
+            return copy;
+        }
+        @Override public boolean dispatchTouchEvent(MotionEvent e) {
+            MotionEvent copy = toSurface(e);
+            try { return super.dispatchTouchEvent(copy); } finally { copy.recycle(); }
+        }
+        @Override public boolean dispatchGenericMotionEvent(MotionEvent e) {
+            if (!e.isFromSource(InputDevice.SOURCE_CLASS_POINTER)) return super.dispatchGenericMotionEvent(e);
+            MotionEvent copy = toSurface(e);
+            try { return super.dispatchGenericMotionEvent(copy); } finally { copy.recycle(); }
+        }
+    }
+
+    @Override protected SDLSurface createSDLSurface(Context context) { return new ScaledSurface(context); }
+
     // On-screen buttons. The game says which to show; each one sends a key it already handles.
-    private static final int MESSAGE_BUTTONS = 0x8001;
-    private static final int SHOW_MAP = 1, SHOW_PLACE = 2, SHOW_TOOL = 4, SELECTING = 8, SHOW_BOARD = 16, SHOW_MARKET = 32;
+    private static final int MESSAGE_BUTTONS = 0x8001, MESSAGE_RESOLUTION = 0x8002;
+    private static final int SHOW_MAP = 1, SHOW_PLACE = 2, SHOW_TOOL = 4, SELECTING = 8, SHOW_BOARD = 16, SHOW_MARKET = 32, SHOW_CONFIRM = 64;
     private LinearLayout side, tools;
     private View place, rotate, select, board, market;
 
@@ -112,7 +159,7 @@ public class GameActivity extends SDLActivity {
     private void showButtons(int bits) {
         show(side, (bits & SHOW_MAP) != 0);
         show(tools, (bits & SHOW_TOOL) != 0);
-        show(place, (bits & SHOW_PLACE) != 0);
+        show(place, (bits & (SHOW_PLACE | SHOW_CONFIRM)) != 0);
         show(rotate, (bits & SHOW_PLACE) != 0);
         show(board, (bits & SHOW_BOARD) != 0);
         show(market, (bits & SHOW_MARKET) != 0);
@@ -120,6 +167,10 @@ public class GameActivity extends SDLActivity {
     }
 
     @Override protected boolean onUnhandledMessage(int command, Object param) {
+        if (command == MESSAGE_RESOLUTION && mSurface instanceof ScaledSurface) {
+            ((ScaledSurface) mSurface).setPercent((Integer) param);
+            return true;
+        }
         if (command != MESSAGE_BUTTONS || side == null) return super.onUnhandledMessage(command, param);
         showButtons((Integer) param);
         return true;

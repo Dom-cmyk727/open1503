@@ -27,7 +27,16 @@ The APK is written to `android/app/build/outputs/apk/debug/app-debug.apk`. It ne
 | Back | Esc |
 
 Buttons on the left: turn the map, select units with a box, next ship, land/board, market house.
-While a tool is active: cancel, rotate, place.
+While a tool is active: cancel, rotate, place. Demolition is only marked by a tap or a drag; the
+place button carries it out, cancel removes the mark.
+
+## Saving and battery
+
+Leaving the app writes the save `Autosave` (single player only); it is in the list of saved games.
+
+Options, page Water / Gfx: frame limit (off, 60, 30) and resolution (100, 75, 50 %). At first start
+the limit is 60, the resolution 75 % on screens with more pixels than the interface can use, and
+the coastal wave simulation is off on phones.
 
 ## How it fits together
 
@@ -36,6 +45,8 @@ While a tool is active: cancel, rotate, place.
   (`SDL_SendAndroidMessage`); each button sends a key the engine handles.
 - `src/app/src/touch_input.hpp` turns fingers into mouse events; tests in
   `src/app/tests/touch_input_test.cpp`.
+- Finger test with real game files, on a PC: `OPEN1503_TOUCH_SMOKE=1 OPEN1503_GAME_DIR=<game>
+  XDG_DATA_HOME=<empty folder> open1503 --headless --interactive-smoke <output folder>`.
 - Logs: `adb logcat -s open1503`.
 
 `app/src/main/java/org/libsdl/app/` is copied unchanged from SDL 3.4.18 and must match the SDL
