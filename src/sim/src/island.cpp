@@ -321,11 +321,16 @@ std::uint64_t TileLayer::chunk_digest(std::uint64_t chunk) {
 }
 
 void TileLayer::refresh(const Executor& ex) {
-    parallel_for(ex, chunk_count(), [this](std::uint64_t chunk) {
-        const auto k = static_cast<std::size_t>(chunk);
-        if (dirty_[k] != 0) {
-            digest_[k] = chunk_digest_uncached(chunk);
-            dirty_[k] = 0;
+    // Most chunks are clean: a job is a block of them, or handing out the jobs is the main cost.
+    constexpr std::uint64_t kBlock = 32;
+    parallel_for(ex, (chunk_count() + kBlock - 1) / kBlock, [this](std::uint64_t job) {
+        const std::uint64_t end = std::min<std::uint64_t>(chunk_count(), (job + 1) * kBlock);
+        for (std::uint64_t chunk = job * kBlock; chunk < end; ++chunk) {
+            const auto k = static_cast<std::size_t>(chunk);
+            if (dirty_[k] != 0) {
+                digest_[k] = chunk_digest_uncached(chunk);
+                dirty_[k] = 0;
+            }
         }
     });
 }

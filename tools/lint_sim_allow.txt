@@ -208,3 +208,5 @@ src/sim/src/wildlife.cpp:k(?:StepTicksHunter|RepeatHunterStatus|RoadFlagBit)  # 
 src/sim/src/enhanced_gameplay.cpp:k(?:NearEnough|Anywhere)\b  # how near a firefighter goes to the walls and how far his water reaches, a tuning of the enhanced rules
 src/sim/include/anno/sim/wildlife_index.hpp:(?:kCell|herd_agents_)\b  # derived lookup, never saved or hashed: its grid and what it was built from
 src/sim/src/wildlife.cpp:kRim\b  # how far around a tile its walkability is read, not a limit
+src/sim/src/island.cpp:constexpr std::uint64_t kBlock = 32;  # digest chunks per job of an Executor, not a game count
+src/sim/include/anno/sim/wildlife_index.hpp:std::size_t last_agent_ = 0;  # where the last lookup ended, never saved or hashed

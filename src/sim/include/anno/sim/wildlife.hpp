@@ -209,6 +209,10 @@ void enhanced_wildlife_sweep(void* ctx, const TickContext& tc, Island& island, s
 /// Live wildlife & predator tick (called for fig.job == kJobWildlife).
 void tick_wildlife_agent(const TickContext& tc, SerialWorld& sw, Figure& fig);
 
+/// The tick of an animal that only goes on resting: true when nothing else was to do. It has no
+/// effects, so most of a large world's animals cost next to nothing (predators look for prey).
+[[nodiscard]] bool rest_wildlife(std::uint32_t t, Figure& fig) noexcept;
+
 /// Authentic tProdJagdhaus (805) 500-tick building step (called from driver.cpp in enhanced mode).
 void tick_hunter_lodge(const TickContext& tc, Island& island, City& city, Building& b,
                        const BuildingType& type, Effects& fx);

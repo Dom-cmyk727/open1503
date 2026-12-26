@@ -538,6 +538,8 @@ class World {
     /// keeps ticking its own). Without a prepare_hash since the last write, a
     /// hash computes the dirty chunks again.
     void prepare_hash(const Executor& ex);
+    /// prepare_hash and state_hash() in one, with the figures' part calculated on `ex` as well.
+    [[nodiscard]] std::uint64_t state_hash(const Executor& ex);
 
   private:
     friend struct StateIO;

@@ -1417,10 +1417,9 @@ template <class A, Same<SlotList<Figure>> S> void fields(A& a, S& s) {
                     [&] { ar::opt(a, s.slots.back(), [&](auto& f) { fields(a, f); }); });
         }
     } else {
-        for (std::size_t i = 0; i < s.slots.size(); ++i) {
-            a.scope("figure", static_cast<std::uint32_t>(i),
-                    [&] { ar::opt(a, s.slots[i], [&](auto& f) { fields(a, f); }); });
-        }
+        scope_table(a, "figure", s.slots.size(), 1024, [&](auto& b, std::size_t i) {
+            ar::opt(b, s.slots[i], [&](auto& f) { fields(b, f); });
+        });
     }
 }
 

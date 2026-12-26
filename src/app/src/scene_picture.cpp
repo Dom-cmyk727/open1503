@@ -22,6 +22,7 @@
 #include <memory>
 #include <mutex>
 #include <set>
+#include <span>
 #include <string>
 #include <thread>
 #include <utility>
@@ -929,6 +930,41 @@ const std::vector<SceneTileObject>& ScenePicture::tile_objects() const {
     return tile_objects_;
 }
 
+namespace {
+
+/// Applies ascending changes of one kind to a sorted list; false if none of them had an effect.
+bool apply_run(std::vector<SceneTileObject>& list, std::span<const TileObjectDelta> run) {
+    if (run.front().kind == TileObjectDelta::Kind::Added) {
+        auto old_end = static_cast<std::ptrdiff_t>(list.size());
+        list.resize(list.size() + run.size());
+        auto out = list.end();
+        for (auto d = run.rbegin(); d != run.rend(); ++d) {
+            const auto at = std::lower_bound(list.begin(), list.begin() + old_end, d->object,
+                                             tile_object_before);
+            out = std::move_backward(at, list.begin() + old_end, out);
+            old_end = at - list.begin();
+            *--out = d->object;
+        }
+        return true;
+    }
+    auto out = list.begin(), from = list.begin();
+    for (const TileObjectDelta& d : run) {
+        const auto at = std::lower_bound(from, list.end(), d.object, tile_object_before);
+        if (at == list.end() || !(*at == d.object)) {
+            continue; // unmatched removal
+        }
+        out = out == from ? at : std::move(from, at, out);
+        from = at + 1;
+    }
+    if (out == from) {
+        return false;
+    }
+    list.erase(std::move(from, list.end(), out), list.end());
+    return true;
+}
+
+} // namespace
+
 std::size_t ScenePicture::apply(const std::vector<std::shared_ptr<const BuildingBatch>>& batches) {
     const auto start = Clock::now();
     std::set<std::uint32_t> touched_buildings;
@@ -961,31 +997,24 @@ std::size_t ScenePicture::apply(const std::vector<std::shared_ptr<const Building
         for (const BuildingDelta& d : applied.deltas) {
             touched_buildings.insert(d.building.island);
         }
-        // Match apply_tile_object_batches' ordered multiset semantics, but only
-        // shift the suffix of this island's list on insert/erase.
-        for (const TileObjectDelta& d : batch->tile_deltas) {
-            const auto& obj = d.object;
-            auto entry = by_island_tiles_.find(obj.island);
-            if (entry == by_island_tiles_.end()) {
-                if (d.kind == TileObjectDelta::Kind::Removed) {
-                    continue;
-                }
-                entry = by_island_tiles_.try_emplace(obj.island).first;
+        // apply_tile_object_batches' ordered multiset semantics, one pass over an island's list
+        // for each ascending run of changes of one kind.
+        const auto& deltas = batch->tile_deltas;
+        for (std::size_t first = 0, last = 0; first < deltas.size(); first = last) {
+            const std::uint32_t island = deltas[first].object.island;
+            for (last = first + 1; last < deltas.size() && deltas[last].object.island == island &&
+                                   deltas[last].kind == deltas[first].kind &&
+                                   tile_object_before(deltas[last - 1].object, deltas[last].object);
+                 ++last) {
             }
-            auto& local = entry->second;
-            const auto it = std::lower_bound(local.begin(), local.end(), obj, tile_object_before);
-            if (d.kind == TileObjectDelta::Kind::Added) {
-                local.insert(it, obj);
-            } else if (it != local.end() && *it == obj) {
-                local.erase(it);
-                if (local.empty()) {
-                    by_island_tiles_.erase(entry);
-                }
-            } else {
-                continue; // unmatched removal
+            auto& local = by_island_tiles_[island];
+            if (apply_run(local, std::span(deltas).subspan(first, last - first))) {
+                tiles_flattened_ = false;
+                touched_tiles.insert(island);
             }
-            tiles_flattened_ = false;
-            touched_tiles.insert(obj.island);
+            if (local.empty()) {
+                by_island_tiles_.erase(island);
+            }
         }
     }
     const auto listed = Clock::now();

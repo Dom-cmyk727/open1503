@@ -647,9 +647,9 @@ TEST_CASE("island hash parallel equals serial") {
         REQUIRE(w.islands()[0]->tiles.dirty_chunks() == 475);
         ThreadExecutor ex(threads);
         w.prepare_hash(ex);
-        // One job per chunk, on the executor that was given, and the caches are
+        // One job per 32 chunks, on the executor that was given, and the caches are
         // filled by it (a refresh that ignored the executor would leave this at 0).
-        CHECK(ex.jobs() == 475);
+        CHECK(ex.jobs() == 15);
         CHECK(w.islands()[0]->tiles.dirty_chunks() == 0);
         CHECK(w.islands()[0]->tiles.cache_consistent());
         CHECK(w.state_hash() == want);

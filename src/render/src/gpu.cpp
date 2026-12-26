@@ -6187,7 +6187,7 @@ GpuStats GpuFrame::render(FrameRenderer& frames, const Scene& scene, Rect view, 
         ru.u32(std::min<std::uint32_t>(ro.radius, 64u));
         ru.u32(ro.territory_w);
         ru.u32(ro.territory_h);
-        ru.u32(ro.land_only_veil ? 1u : 0u);
+        ru.u32(0u); // padding
         ru.i32(ro.fp_x0);
         ru.i32(ro.fp_y0);
         ru.i32(ro.fp_x1);

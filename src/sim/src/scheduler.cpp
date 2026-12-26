@@ -1397,6 +1397,7 @@ void Scheduler::run_figures(World& w, const TickContext& ctx, CountingDraw& draw
         const Seam<Seams::FigureTick>& seam = w.seams_.figure_tick;
         const std::uint32_t interim = w.rules_.interim_figure_return_ticks;
         std::uint32_t plans_started = 0; // the planning quota of this Advance (12.2)
+        Effects animal_fx;
         for (std::uint64_t i = 0; i < count; ++i) {
             // The slot is looked up in every iteration (the original re-reads the vector
             // start): a merge may have grown the list.
@@ -1441,6 +1442,21 @@ void Scheduler::run_figures(World& w, const TickContext& ctx, CountingDraw& draw
                         }
                         sync_figure_lists(reg, live_ship, had_stamp, sfx);
                         merge(w, sfx, ctx.tick, t);
+                    }
+                } else if (seam.fn != nullptr && ctx.wildlife != nullptr &&
+                           fig.job == kJobWildlife && rest_wildlife(t, fig)) {
+                    // A resting animal: no effects to merge.
+                } else if (seam.fn != nullptr && ctx.wildlife != nullptr &&
+                           fig.job == kJobWildlife) {
+                    // An animal's strolls rarely have effects: one buffer serves them all.
+                    const bool had_stamp = fig.expiry_stamp.has_value();
+                    SerialWorld serial(w.islands_, w.config_.layout, reg, w.players_, animal_fx);
+                    tick_wildlife_agent(ctx, serial, fig);
+                    if (!animal_fx.wildlife_ops.empty() ||
+                        fig.expiry_stamp.has_value() != had_stamp) {
+                        Effects fx = std::exchange(animal_fx, Effects{});
+                        sync_figure_lists(reg, fig, had_stamp, fx);
+                        merge(w, fx, ctx.tick, t); // may grow the list: `fig` is not used below
                     }
                 } else if (seam.fn != nullptr) {
                     // The unit's slot +0x74 is the behaviour seam (O-8):

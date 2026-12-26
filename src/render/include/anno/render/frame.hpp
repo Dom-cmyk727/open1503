@@ -444,10 +444,6 @@ struct RangeOverlaySpec {
     const std::uint8_t* territory_tiles = nullptr;
     std::uint32_t territory_w = 0, territory_h = 0;
     std::uint64_t territory_rev = 0;
-    /// When true with `dim_mode == Territory`, dim water pixels (`th <= 2048`) along the actual
-    /// rendered shoreline so land tools avoid jagged submerged-shallows staircases while preserving
-    /// tile-exact simulation ownership.
-    bool land_only_veil = false;
 
     /// Active range disc in VIEW tile coordinates (for FocusDisc dimming AND/OR analytic cyan
     /// range border even when `dim_mode == Territory`, e.g., selected Market/Kontor or build hover).

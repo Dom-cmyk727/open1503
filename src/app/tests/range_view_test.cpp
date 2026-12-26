@@ -196,12 +196,4 @@ TEST_CASE("range: building_affected_by_range filters public buildings to houses 
     CHECK_FALSE(anno::app::building_affected_by_range(house, hunter));
     CHECK_FALSE(anno::app::building_affected_by_range(house, farm));
     CHECK_FALSE(anno::app::building_affected_by_range(house, house));
-
-    // Land-only territory map (include_water = false) preserves owned land tiles.
-    std::uint32_t lw = 0, lh = 0;
-    const TerritoryView tv = two_islands();
-    const auto land_only =
-        anno::app::build_territory_tile_map(tv, nullptr, 1u, 64, 64, 0u, lw, lh, false);
-    CHECK(land_only[10u * 64u + 10u] == 1u);
-    CHECK(land_only[10u * 64u + 12u] == 0u);
 }

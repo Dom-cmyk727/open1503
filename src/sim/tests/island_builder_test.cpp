@@ -2,6 +2,7 @@
 // the same ones, and they stay playable whatever their size.
 #include <algorithm>
 #include <cstdint>
+#include <span>
 #include <vector>
 
 #include <doctest/doctest.h>
@@ -40,6 +41,33 @@ std::size_t largest_barren_patch(std::vector<std::uint8_t> barren, std::size_t w
         largest = std::max(largest, patch.size());
     }
     return largest;
+}
+
+/// Cells of hills lower than a mountain: connected ground above 48 that nowhere passes `top`.
+std::size_t small_hills(std::span<const std::uint8_t> heights, std::size_t w, std::uint8_t top) {
+    std::vector<std::uint8_t> seen(heights.size(), 0u);
+    std::size_t cells = 0;
+    for (std::size_t start = 0; start < heights.size(); ++start) {
+        std::vector<std::size_t> hill;
+        const auto enter = [&](std::size_t i) {
+            if (i < heights.size() && seen[i] == 0u && heights[i] > 48u) {
+                seen[i] = 1u;
+                hill.push_back(i);
+            }
+        };
+        enter(start);
+        bool mountain = false;
+        for (std::size_t k = 0; k < hill.size(); ++k) {
+            mountain |= heights[hill[k]] > top;
+            for (const std::size_t row : {hill[k] - w, hill[k], hill[k] + w}) {
+                enter(row - 1);
+                enter(row);
+                enter(row + 1);
+            }
+        }
+        cells += mountain ? 0u : hill.size();
+    }
+    return cells;
 }
 
 } // namespace
@@ -96,6 +124,9 @@ TEST_CASE("painted islands: the same alone and among others, fertile, wooded, wi
             barren[t] = heights.value()[t] == 48u && ((*fertility)[t] & 15u) < 5u;
         }
         CHECK(land * 100 > w * w * 25);
+        // Even ground up to the mountains; a hill may stay for its ore.
+        const bool temperate = wanted[i].climate == 1u || wanted[i].climate == 2u;
+        CHECK(small_hills(heights.value(), w, temperate ? 112u : 80u) * 200 <= land);
         const auto summary = sim::template_summary(built.value()[i], "PAINTED.SCP");
         REQUIRE(summary.has_value());
         CHECK(summary->info[0] == wanted[i].climate);

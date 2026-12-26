@@ -597,6 +597,7 @@ struct GameHudView {
     std::uint32_t local_player = 1;
     std::uint8_t camera_rotation = 0; // 0..3 (90 deg steps)
     double fps = 0.0;
+    double fps_low = 0.0; // of the longest frame in the last half second
     bool gpu_active = false;
     bool enhanced_water_active = true;
     bool enhanced_rules = true;

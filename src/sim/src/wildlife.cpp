@@ -247,10 +247,9 @@ std::vector<TileXY> compute_chunk_spawn_tiles(const Island& isl, const TypeRegis
         }
     }
     std::uint8_t k = kChunkDensityTable[n];
-    // Keep high wildlife density across all island sizes (including Huge 384/448 continents),
-    // only trimming the extreme upper tail (> 6 per 8x8 chunk on Huge) to stay CPU-friendly.
-    if (std::uint64_t{r.w} * std::uint64_t{r.h} > 65536u && k > 6u) {
-        k = 6u;
+    // A little less game on islands larger than 256x256: at most 5 per 8x8 chunk instead of 8.
+    if (std::uint64_t{r.w} * std::uint64_t{r.h} > 65536u && k > 5u) {
+        k = 5u;
     }
     std::vector<TileXY> out;
     out.reserve(k);
@@ -1116,13 +1115,31 @@ void enhanced_wildlife_sweep(void* /*ctx*/, const TickContext& tc, Island& islan
     fx.wildlife_ops.push_back(std::move(op));
 }
 
+bool rest_wildlife(std::uint32_t t, Figure& fig) noexcept {
+    TransportState& tr = fig.transport;
+    const auto ticks = static_cast<std::uint16_t>(t - fig.stamp);
+    if (tr.wait <= ticks || tr.next < tr.route.size() || fig.hp == 0u ||
+        (fig.state_word & kWildlifeDeadStateBit) != 0u || fig.expiry_stamp.has_value()) {
+        return false;
+    }
+    const WildlifeSpeciesInfo* sp = wildlife_species_info(fig.kind);
+    if (sp == nullptr || sp->is_predator) {
+        return false;
+    }
+    tr.wait -= ticks;
+    fig.stamp = static_cast<std::uint16_t>(t);
+    return true;
+}
+
 void tick_wildlife_agent(const TickContext& tc, SerialWorld& sw, Figure& fig) {
     const auto ticks = static_cast<std::uint16_t>(tc.t - fig.stamp);
     fig.stamp = static_cast<std::uint16_t>(tc.t);
     if (fig.expiry_stamp.has_value() || tc.wildlife == nullptr) {
         return;
     }
-    const WildlifeAgent* cur_ag = tc.wildlife->find_agent(fig.id);
+    const WildlifeAgent* cur_ag = tc.wildlife_index != nullptr
+                                      ? tc.wildlife_index->agent_of(*tc.wildlife, fig.id)
+                                      : tc.wildlife->find_agent(fig.id);
     if (cur_ag == nullptr) {
         // Legacy kJobWildlife figure without WildlifeAgent metadata -> retire cleanly.
         (void)sw.end_figure(fig, tc.t);
@@ -1173,6 +1190,11 @@ void tick_wildlife_agent(const TickContext& tc, SerialWorld& sw, Figure& fig) {
             return a.island == ag.island && std::abs(a.home_x - x) <= reach &&
                    std::abs(a.home_y - y) <= reach && fn(a);
         });
+    };
+
+    auto figure_of = [&](FigureId id) {
+        return tc.wildlife_index != nullptr ? tc.wildlife_index->figure_of(sw.figures(), id)
+                                            : sw.find_figure(id);
     };
 
     const WildlifeSpeciesInfo* sp = wildlife_species_info(fig.kind);
@@ -1297,7 +1319,7 @@ void tick_wildlife_agent(const TickContext& tc, SerialWorld& sw, Figure& fig) {
                 if (other.figure == fig.id || other.corpse_until != 0u) {
                     return false;
                 }
-                const Figure* pf = sw.find_figure(other.figure);
+                const Figure* pf = figure_of(other.figure);
                 if (pf == nullptr || pf->expiry_stamp.has_value() || pf->hp == 0u ||
                     (pf->state_word & kWildlifeDeadStateBit) != 0u) {
                     return false;
@@ -1440,7 +1462,7 @@ void tick_wildlife_agent(const TickContext& tc, SerialWorld& sw, Figure& fig) {
             if (peer.figure == fig.id || peer.corpse_until != 0u) {
                 return false;
             }
-            const Figure* pf = sw.find_figure(peer.figure);
+            const Figure* pf = figure_of(peer.figure);
             if (pf == nullptr || pf->expiry_stamp.has_value()) {
                 return false;
             }

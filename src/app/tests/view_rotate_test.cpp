@@ -2529,6 +2529,8 @@ TEST_CASE("mp_play_driver: incremental tile-object scan and territory cache equa
         REQUIRE(driver.verify_tile_scan());
         if (step % 20 == 0) {
             REQUIRE(driver.verify_territory_cache()); // also after the AI's foundings
+            REQUIRE(driver.fast_forward(0)); // every island's growth at once
+            REQUIRE(driver.verify_tile_scan());
         }
     }
     CHECK(commits > 0);

@@ -231,6 +231,9 @@ TEST_CASE("archive primitives round trip") {
     const Bytes bytes = write_sample(s);
     // Hand-derived bytes: widths, byte order, counts and tags.
     CHECK(bytes == sample_bytes());
+    sim::CountArchive counted;
+    fields(counted, s);
+    CHECK(counted.size() == bytes.size());
     Sample back;
     CHECK(read_sample(back, bytes) == "");
     CHECK(back == s);

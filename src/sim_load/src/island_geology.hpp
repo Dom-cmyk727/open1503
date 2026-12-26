@@ -320,7 +320,15 @@ class Geology {
                 p.land[k] = m[k] >= 50;
         }
         keep_large(p.land, 1, 250);
-        keep_large(p.land, 0, 700);
+        // No inlets narrower than 11 cells: painted shores would close them and leave puddles of sea.
+        auto open = chamfer(p.land, W_);
+        std::vector<u8> wide(N);
+        for (std::size_t k = 0; k < N; ++k)
+            wide[k] = open[k] >= 6 * 5;
+        keep_large(wide, 1, 500);
+        open = chamfer(wide, W_);
+        for (std::size_t k = 0; k < N; ++k)
+            p.land[k] |= open[k] > 7 * 5;
         p.coast = coast_distance(p.land, W_);
         p.relief.assign(N, 0);
         double top = 1e-9;

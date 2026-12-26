@@ -2644,7 +2644,7 @@ struct RangeU {
     radius: u32,
     terr_w: u32,
     terr_h: u32,
-    land_only: u32,
+    pad0: u32,
     fp_x0: i32,
     fp_y0: i32,
     fp_x1: i32,
@@ -2844,10 +2844,20 @@ fn range_veil_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         }
     }
     if range_u.dim_mode != 0u {
-        // Never darken ocean water/coastal surf; protect overhanging tree canopies standing
-        // inside lit territory while still dimming wilderness forests outside territory.
-        if is_water_here {
-            discard;
+        // Everything outside the territory is dimmed, beaches and sea as well. Overhanging tree
+        // canopies standing inside lit territory are protected.
+        if is_water_here && !stroke_occluded {
+            // Nothing is built tile by tile on open sea: a soft rim instead of a zigzag.
+            let q = vec2<f32>(ti) + tf - 0.5;
+            let c = vec2<i32>(floor(q));
+            let f = fract(q);
+            let l = vec4<f32>(
+                select(0.0, 1.0, range_is_lit(c)),
+                select(0.0, 1.0, range_is_lit(c + vec2<i32>(1, 0))),
+                select(0.0, 1.0, range_is_lit(c + vec2<i32>(0, 1))),
+                select(0.0, 1.0, range_is_lit(c + vec2<i32>(1, 1))));
+            let lit = mix(mix(l.x, l.y, f.x), mix(l.z, l.w, f.x), f.y);
+            return vec4<f32>(0.0, 0.0, 0.0, (1.0 - lit) * 102.0 / 255.0);
         }
         if !range_is_lit(ti) {
             if stroke_occluded &&

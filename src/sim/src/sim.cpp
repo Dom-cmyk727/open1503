@@ -195,6 +195,13 @@ std::uint64_t World::state_hash() const {
     return hash_state(*this, nullptr, 0);
 }
 
+std::uint64_t World::state_hash(const Executor& ex) {
+    prepare_hash(ex);
+    HashArchive a(HashOptions{.executor = &ex});
+    fields(a, *this);
+    return a.finish();
+}
+
 std::uint64_t World::state_hash(HashTree& tree, std::uint32_t depth) const {
     return hash_state(*this, &tree, depth);
 }

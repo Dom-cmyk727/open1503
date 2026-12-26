@@ -47,7 +47,7 @@ constexpr std::array<Wish, 6> kWish{{
     {0.43, 0.12, 0.03, 5, 13000, 60},   // Nord
     {0.43, 0.075, 0.12, 1, 20000, 120}, // Prairie
     {0.43, 0.13, 0.08, 4, 16000, 100},  // Jungle
-    {0.43, 0.14, 0.18, 2, 25000, 200},  // Steppe
+    {0.43, 0.11, 0.18, 2, 25000, 200},  // Steppe
 }};
 
 std::vector<double> box_mean(const std::vector<double>& v, i32 w, i32 r) {
@@ -97,6 +97,7 @@ void place_massifs(Canvas& cv, const Plan& p, double budget, i32 barren_cap) {
         used; // {original, area}: the same mountain (or its turned twin) again
     const std::uint64_t taste = cv.rng.next(); // every island favours other mountains
     double left = budget;
+    const double small = std::min(250.0, budget / 5);
     i32 ores = std::max(4, i32(budget / 250)); // mines the island must have at least
     for (i32 round = 0; round < 80 && (left > 40 || ores > 0); ++round) {
         double best = 0;
@@ -107,6 +108,8 @@ void place_massifs(Canvas& cv, const Plan& p, double budget, i32 barren_cap) {
             if (m.area > std::max(left * 1.15, ores > 0 ? 150.0 : 0.0) ||
                 (left <= 40 && m.ores == 0))
                 continue;
+            if (m.area < small && (ores <= 0 || m.ores == 0))
+                continue; // rock clumps on the plain only where a mine is still missing
             const auto it = used.find({m.src / 2, m.area});
             const i32 before = it == used.end() ? 0 : it->second;
             if (before * m.area >= 150)
@@ -412,6 +415,68 @@ std::vector<LoadedScpTemplate::OreRec> choose_ores(std::vector<LoadedScpTemplate
     return out;
 }
 
+/// Even ground up to the mountains: small hills, dry hollows and puddles go to building height.
+/// The planned mountains, everything higher than `top`, places with an ore and waters stay.
+void level_ground(const Canvas& cv, const std::vector<LoadedScpTemplate::OreRec>& ores,
+                  const std::vector<u8>& wet, u8 top, std::vector<u8>& H, std::vector<u16>& G,
+                  std::vector<PlacedItem>& gel) {
+    constexpr u8 kEven = 48;
+    const i32 W = cv.W;
+    std::vector<u8> seen(H.size(), 0), ore(seen), levelled(seen);
+    for (const auto& o : ores)
+        ore[z(i32(o.y) * W + i32(o.x))] = 1;
+    std::vector<std::size_t> part;
+    for (std::size_t k0 = 0; k0 < H.size(); ++k0) {
+        if (seen[k0] || H[k0] == kEven)
+            continue;
+        const bool hill = H[k0] > kEven;
+        bool stays = false, water = false;
+        seen[k0] = 1;
+        part.assign(1, k0);
+        for (std::size_t i = 0; i < part.size(); ++i) {
+            const std::size_t k = part[i];
+            stays |= hill ? H[k] > top || cv.guide[k].mtn < 3 || ore[k] : wet[k] != 0;
+            water |= H[k] <= 36;
+            const i32 x = i32(k) % W, y = i32(k) / W;
+            for (i32 v = std::max(0, y - 1); v <= std::min(W - 1, y + 1); ++v)
+                for (i32 u = std::max(0, x - 1); u <= std::min(W - 1, x + 1); ++u) {
+                    const std::size_t n = z(v * W + u);
+                    if (!seen[n] && H[n] != kEven && (H[n] > kEven) == hill) {
+                        seen[n] = 1;
+                        part.push_back(n);
+                    }
+                }
+        }
+        if (stays || (water && part.size() >= 40))
+            continue;
+        for (const std::size_t k : part) {
+            H[k] = kEven;
+            levelled[k] = 1;
+        }
+    }
+    // Ground pictures that look like a hump (69) or like a mountain top become plain dry ground.
+    for (i32 y = 0; y + 1 < W; ++y)
+        for (i32 x = 0; x + 1 < W; ++x) {
+            const std::size_t k = z(y * W + x), corners[] = {k, k + 1, k + z(W), k + z(W) + 1};
+            if (cv.guide[k].mtn < 3 ||
+                std::any_of(corners, corners + 4, [&](std::size_t n) { return H[n] != kEven; }))
+                continue;
+            const i32 picture = G[k] >> 8;
+            const bool peak = picture == 19 || picture == 20 || (picture >= 77 && picture <= 81) ||
+                             picture == 104 || picture == 105;
+            if (picture == 69 || (peak && std::any_of(corners, corners + 4,
+                                                     [&](std::size_t n) { return levelled[n]; })))
+                G[k] = u16(64 << 8 | (G[k] & 255));
+        }
+    std::erase_if(gel, [&](PlacedItem& it) {
+        if (!levelled[z(it.y * W + it.x)])
+            return false;
+        it.state = u16(kEven << 8 | (it.state & 255));
+        const i32 a = it.anlage & 4095;
+        return (a >= 1505 && a <= 1534) || (a >= 1580 && a <= 1602); // crags stand on mountains only
+    });
+}
+
 /// The painted canvas as an island file.
 std::optional<std::vector<u8>> finish(const Canvas& cv, const IslandRequest& req,
                                       const sim::TypeRegistry& types) {
@@ -490,6 +555,7 @@ std::optional<std::vector<u8>> finish(const Canvas& cv, const IslandRequest& req
             ores.push_back(ore);
         }
     }
+    level_ground(cv, ores, wet, hill_top(req.climate), H, G, gel);
     ores = choose_ores(std::move(ores), H, req);
     smooth_and_boost_island_fertility(req.size, req.size, req.climate, H, F);
     return serialize_insel5(req.size, req.size, req.climate, H, G, F, gel, wat, ores);
