@@ -1800,6 +1800,85 @@ TEST_CASE("enhanced: dismiss land unit, multi-ore prospect notices, and enhanced
     CHECK(world.check_invariants().empty());
 }
 
+TEST_CASE("endless: the Kontor of a native village stands at the open sea, not at a lake") {
+    const auto dir = anno::test::game_dir();
+    if (!dir) {
+        return;
+    }
+    EndlessGenParams ep;
+    ep.player_count = 4;
+    ep.human_count = 1;
+    ep.map_size = GenMapSize::Medium;
+    ep.island_size = GenIslandSize::Large;
+    int kontors = 0;
+    for (const std::uint32_t seed : {1u, 34u}) { // 34: its village lies at a lake
+        ep.seed = seed;
+        CAPTURE(seed);
+        auto made = anno::sim_load::create_endless_world(*dir, ep);
+        REQUIRE(made.ok());
+        const World& w = made.value().world;
+        for (const auto& isl : w.islands()) {
+            if (!isl || !isl->terrain) {
+                continue;
+            }
+            // Water joined to the island's edge is the open sea.
+            const auto r = isl->rect();
+            const auto& height = isl->terrain->height;
+            std::vector<TileXY> open;
+            std::set<TileXY> sea;
+            const auto visit = [&](std::int32_t x, std::int32_t y) {
+                if (x >= 0 && y >= 0 && x < std::int32_t(r.w) && y < std::int32_t(r.h) &&
+                    height[std::size_t(y) * r.w + std::size_t(x)] <= 16u &&
+                    sea.insert({x, y}).second) {
+                    open.push_back({x, y});
+                }
+            };
+            for (std::int32_t k = 0; k < std::int32_t(std::max(r.w, r.h)); ++k) {
+                visit(k, 0);
+                visit(k, std::int32_t(r.h) - 1);
+                visit(0, k);
+                visit(std::int32_t(r.w) - 1, k);
+            }
+            while (!open.empty()) {
+                const TileXY t = open.back();
+                open.pop_back();
+                visit(t.x + 1, t.y);
+                visit(t.x - 1, t.y);
+                visit(t.x, t.y + 1);
+                visit(t.x, t.y - 1);
+            }
+            for (const auto& city : isl->cities) {
+                const auto* owner = city ? w.players().find(city->owner) : nullptr;
+                if (owner == nullptr || owner->kind != 14u) {
+                    continue;
+                }
+                for (const auto& list : city->index.lists) {
+                    for (const auto& b : list.slots) {
+                        const BuildingType* bt = b ? w.types().find(b->type) : nullptr;
+                        if (bt == nullptr || bt->prodtype != 35u) {
+                            continue;
+                        }
+                        ++kontors;
+                        const auto [fw, fh] = footprint(*bt, b->rotation);
+                        const std::int32_t x0 = b->x - r.x0, y0 = b->y - r.y0;
+                        bool at_sea = false;
+                        for (std::int32_t y = y0 - 3; y < y0 + std::int32_t(fh) + 3; ++y) {
+                            for (std::int32_t x = x0 - 3; x < x0 + std::int32_t(fw) + 3; ++x) {
+                                at_sea = at_sea || sea.contains({x, y});
+                            }
+                        }
+                        CAPTURE(isl->index.v);
+                        CAPTURE(x0);
+                        CAPTURE(y0);
+                        CHECK(at_sea);
+                    }
+                }
+            }
+        }
+    }
+    CHECK(kontors > 0);
+}
+
 TEST_CASE("enhanced: ROADS-5+ ramp reshaping, boulder clearing, and mountain-only mine slope") {
     const auto dir = anno::test::game_dir();
     if (!dir) {

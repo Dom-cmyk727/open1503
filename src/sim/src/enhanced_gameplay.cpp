@@ -884,7 +884,11 @@ void enhanced_city_pass(void* /*ctx*/, const TickContext& tc, Island& island, Ci
             // If a firefighter is actively dousing this building (intensity < 100), it is
             // contained: suppress fire spread and reduce burn damage while being extinguished.
             const bool being_fought = (f->intensity < 100u);
-            fx.fire_actions.push_back(FireAction{FireAction::Kind::Update, b->id, f->intensity});
+            // A fire that is no longer fought grows back, and then burns and spreads again.
+            fx.fire_actions.push_back(FireAction{
+                FireAction::Kind::Update, b->id,
+                being_fought ? static_cast<std::uint16_t>(std::min(100, f->intensity + 10))
+                             : f->intensity});
             if (bt != nullptr && bt->max_hp > 0u && !being_fought) {
                 // Slow, HP-respecting burn (~66s for Pioneer houses, ~80-95s for sturdy stone/
                 // public buildings) so the player has real time to respond or cut a firebreak.
@@ -2076,12 +2080,19 @@ void enhanced_figure_tick(void* /*ctx*/, const TickContext& tc, SerialWorld& sw,
                 return std::max(dx, dy);
             };
 
-            auto find_next_fire = [&]() -> const Building* {
-                if (tc.fires == nullptr || tc.fires->fires.empty()) {
-                    return nullptr;
+            // Every fire in service range, the nearest to the firefighter first.
+            struct FireInRange {
+                const Building* bldg = nullptr;
+                std::int32_t dist = 0; // tiles from the firefighter to its walls
+                std::int64_t d2 = 0;
+            };
+            auto fires_in_range = [&]() -> std::vector<FireInRange> {
+                std::vector<FireInRange> found;
+                if (tc.fires == nullptr) {
+                    return found;
                 }
-                const Building* best = nullptr;
-                std::int64_t best_d2 = std::numeric_limits<std::int64_t>::max();
+                const std::int32_t px = tile_of_q8(fig.pos.x);
+                const std::int32_t py = tile_of_q8(fig.pos.y);
                 for (const BuildingFire& bf : tc.fires->fires) {
                     const Building* cb = sw.find_building(bf.building);
                     if (cb == nullptr) {
@@ -2091,25 +2102,28 @@ void enhanced_figure_tick(void* /*ctx*/, const TickContext& tc, SerialWorld& sw,
                     const auto [cfw, cfh] = cbt != nullptr
                                                 ? footprint(*cbt, cb->rotation)
                                                 : std::pair<std::uint32_t, std::uint32_t>{2u, 2u};
-                    const std::int32_t ccx = cb->x + static_cast<std::int32_t>(cfw / 2u);
-                    const std::int32_t ccy = cb->y + static_cast<std::int32_t>(cfh / 2u);
-                    const std::int64_t hdx = static_cast<std::int64_t>(ccx) - hcx;
-                    const std::int64_t hdy = static_cast<std::int64_t>(ccy) - hcy;
+                    const TileXY c{cb->x + static_cast<std::int32_t>(cfw / 2u),
+                                   cb->y + static_cast<std::int32_t>(cfh / 2u)};
+                    const std::int64_t hdx = static_cast<std::int64_t>(c.x) - hcx;
+                    const std::int64_t hdy = static_cast<std::int64_t>(c.y) - hcy;
                     if (hdx * hdx + hdy * hdy > static_cast<std::int64_t>(hrad) * hrad) {
                         continue;
                     }
-                    const std::int64_t fdx = static_cast<std::int64_t>(ccx) - tile_of_q8(fig.pos.x);
-                    const std::int64_t fdy = static_cast<std::int64_t>(ccy) - tile_of_q8(fig.pos.y);
-                    const std::int64_t d2 = fdx * fdx + fdy * fdy;
-                    if (d2 < best_d2) {
-                        best_d2 = d2;
-                        best = cb;
-                    }
+                    const std::int64_t fdx = static_cast<std::int64_t>(c.x) - px;
+                    const std::int64_t fdy = static_cast<std::int64_t>(c.y) - py;
+                    found.push_back({cb, dist_to_footprint(*cb, px, py), fdx * fdx + fdy * fdy});
                 }
-                return best;
+                std::stable_sort(found.begin(), found.end(),
+                                 [](const FireInRange& a, const FireInRange& b) {
+                                     return a.dist != b.dist ? a.dist < b.dist : a.d2 < b.d2;
+                                 });
+                return found;
             };
 
-            auto route_to_building = [&](const Building& dst, TransportStep next_step) -> bool {
+            // Walks to `dst`, or as near as the ground allows. Fails unless that brings him nearer
+            // and to within `max_end` tiles of its walls: a way that ends where he stands is none.
+            auto route_to_building = [&](const Building& dst, TransportStep next_step,
+                                         std::int32_t max_end) -> bool {
                 const BuildingType* dbt = tc.types.find(dst.type);
                 const auto [dfw, dfh] = dbt != nullptr
                                             ? footprint(*dbt, dst.rotation)
@@ -2156,8 +2170,21 @@ void enhanced_figure_tick(void* /*ctx*/, const TickContext& tc, SerialWorld& sw,
                     return a.tile.x < b.tile.x;
                 });
                 std::vector<FixedPos> best_path;
-                const std::size_t tries = std::min<std::size_t>(stands.size(), 6u);
-                for (std::size_t i = 0u; i < tries; ++i) {
+                std::int32_t best_end = dist_to_footprint(dst, fx, fy);
+                auto consider = [&](std::int32_t tx, std::int32_t ty) {
+                    auto cand = find_land_unit_path(*isl, tc.types, tc.cfg, fig.pos, tx, ty);
+                    if (cand.size() < 2u) {
+                        return;
+                    }
+                    const std::int32_t end = dist_to_footprint(dst, tile_of_q8(cand.back().x),
+                                                               tile_of_q8(cand.back().y));
+                    if (end < best_end) {
+                        best_end = end;
+                        best_path = std::move(cand);
+                    }
+                };
+                const std::size_t tries = std::min<std::size_t>(stands.size(), 3u);
+                for (std::size_t i = 0u; i < tries && best_end > 1; ++i) {
                     if (stands[i].tile.x == fx && stands[i].tile.y == fy) {
                         fig.transport.route.clear();
                         fig.transport.next = 0u;
@@ -2166,22 +2193,13 @@ void enhanced_figure_tick(void* /*ctx*/, const TickContext& tc, SerialWorld& sw,
                         fig.transport.wait = 0u;
                         return true;
                     }
-                    auto cand = find_land_unit_path(*isl, tc.types, tc.cfg, fig.pos,
-                                                    stands[i].tile.x, stands[i].tile.y);
-                    if (cand.size() >= 2u &&
-                        (best_path.empty() || cand.size() < best_path.size())) {
-                        best_path = std::move(cand);
-                        if (stands[i].is_road && best_path.size() <= 8u) {
-                            break;
-                        }
-                    }
+                    consider(stands[i].tile.x, stands[i].tile.y);
                 }
-                if (best_path.size() < 2u) {
-                    const std::int32_t dcx = dst.x + static_cast<std::int32_t>(dfw / 2u);
-                    const std::int32_t dcy = dst.y + static_cast<std::int32_t>(dfh / 2u);
-                    best_path = find_land_unit_path(*isl, tc.types, tc.cfg, fig.pos, dcx, dcy);
+                if (best_path.empty()) {
+                    consider(dst.x + static_cast<std::int32_t>(dfw / 2u),
+                             dst.y + static_cast<std::int32_t>(dfh / 2u));
                 }
-                if (best_path.size() < 2u) {
+                if (best_path.empty() || best_end > max_end) {
                     return false;
                 }
                 fig.transport.route = std::move(best_path);
@@ -2192,36 +2210,76 @@ void enhanced_figure_tick(void* /*ctx*/, const TickContext& tc, SerialWorld& sw,
                 return true;
             };
 
+            // Tiles from the firefighter to the walls: where he stops, and how far the water goes.
+            constexpr std::int32_t kNearEnough = 3, kHoseReach = 6;
+            constexpr std::int32_t kAnywhere = 1 << 20;
             TransportState& tr = fig.transport;
-            if (tr.step == TransportStep::Start) {
-                const Building* tb = tr.target.valid() ? sw.find_building(tr.target) : nullptr;
-                if (tb == nullptr || tc.fires == nullptr || tc.fires->find(tb->id) == nullptr) {
-                    tb = find_next_fire();
+            auto face_and_douse = [&](const Building& b) {
+                const BuildingType* bbt = tc.types.find(b.type);
+                const auto [bfw, bfh] = bbt != nullptr
+                                            ? footprint(*bbt, b.rotation)
+                                            : std::pair<std::uint32_t, std::uint32_t>{2u, 2u};
+                fig.dir16 = dir16_from_delta(static_cast<std::int64_t>(b.x) * 256 +
+                                                 static_cast<std::int64_t>(bfw) * 128 - fig.pos.x,
+                                             static_cast<std::int64_t>(b.y) * 256 +
+                                                 static_cast<std::int64_t>(bfh) * 128 - fig.pos.y);
+                tr.target = b.id;
+                tr.route.clear();
+                tr.next = 0u;
+                tr.along = 0u;
+                tr.step = TransportStep::Load;
+                tr.wait = 0u;
+            };
+            // Takes on one fire: from here when it is near enough or cannot be approached any further
+            // (houses inside a closed block), otherwise by walking up to it.
+            auto engage = [&](const Building& b) -> bool {
+                const std::int32_t d =
+                    dist_to_footprint(b, tile_of_q8(fig.pos.x), tile_of_q8(fig.pos.y));
+                if (d > kNearEnough && route_to_building(b, TransportStep::ToSource, kHoseReach)) {
+                    tr.target = b.id;
+                    return true;
                 }
-                if (tb != nullptr) {
-                    tr.target = tb->id;
-                    if (!route_to_building(*tb, TransportStep::ToSource)) {
-                        tr.step = TransportStep::Load;
-                        tr.wait = 0u;
+                if (d > kHoseReach) {
+                    return false;
+                }
+                face_and_douse(b);
+                return true;
+            };
+            auto engage_nearest = [&]() -> bool {
+                const auto found = fires_in_range();
+                for (std::size_t i = 0; i < std::min<std::size_t>(found.size(), 4u); ++i) {
+                    if (engage(*found[i].bldg)) {
+                        return true;
                     }
-                } else {
+                }
+                return false;
+            };
+            auto go_home = [&]() {
+                tr.target = BuildingId{};
+                if (!route_to_building(*home_b, TransportStep::ToHome, kAnywhere)) {
                     (void)sw.end_figure(fig, tc.t);
                 }
+            };
+            const Building* tb = tr.target.valid() ? sw.find_building(tr.target) : nullptr;
+            const BuildingFire* bf =
+                (tb != nullptr && tc.fires != nullptr) ? tc.fires->find(tb->id) : nullptr;
+
+            if (tr.step == TransportStep::Start) {
+                // Looks for a way out every two seconds while no fire in range can be reached.
+                if (tr.wait == 0u && ((bf != nullptr && engage(*tb)) || engage_nearest())) {
+                    return;
+                }
+                if (fires_in_range().empty()) {
+                    (void)sw.end_figure(fig, tc.t);
+                    return;
+                }
+                tr.wait = tr.wait + dt >= 1000u ? 0u : tr.wait + dt;
                 return;
             }
             if (tr.step == TransportStep::ToSource) {
-                const Building* tb = tr.target.valid() ? sw.find_building(tr.target) : nullptr;
-                if (tb == nullptr || tc.fires == nullptr || tc.fires->find(tb->id) == nullptr) {
-                    const Building* nxt = find_next_fire();
-                    if (nxt != nullptr) {
-                        tr.target = nxt->id;
-                        if (route_to_building(*nxt, TransportStep::ToSource)) {
-                            return;
-                        }
-                    }
-                    tr.target = BuildingId{};
-                    if (!route_to_building(*home_b, TransportStep::ToHome)) {
-                        (void)sw.end_figure(fig, tc.t);
+                if (bf == nullptr) {
+                    if (!engage_nearest()) {
+                        go_home();
                     }
                     return;
                 }
@@ -2232,76 +2290,30 @@ void enhanced_figure_tick(void* /*ctx*/, const TickContext& tc, SerialWorld& sw,
                     if (fig.pos != prev) {
                         fig.dir16 = dir16_from_delta(static_cast<std::int64_t>(fig.pos.x) - prev.x,
                                                      static_cast<std::int64_t>(fig.pos.y) - prev.y);
-                        // Never walk right past an adjacent blazing building! If another burning
-                        // building in service range is right beside us (Chebyshev == 1), engage it.
-                        const std::int32_t cur_tx = tile_of_q8(fig.pos.x);
-                        const std::int32_t cur_ty = tile_of_q8(fig.pos.y);
-                        if (dist_to_footprint(*tb, cur_tx, cur_ty) > 2) {
-                            if (const Building* nearer = find_next_fire();
-                                nearer != nullptr && nearer->id != tb->id &&
-                                dist_to_footprint(*nearer, cur_tx, cur_ty) <= 1) {
-                                tb = nearer;
-                                tr.target = nearer->id;
-                                tr.route.clear();
-                                tr.next = 0u;
-                                tr.along = 0u;
-                            }
-                        }
-                    }
-                    if (!tr.route.empty() && !rest.has_value()) {
-                        return;
-                    }
-                }
-                // Arrived adjacent to burning building: face fire & begin dousing!
-                const BuildingType* tbt = tc.types.find(tb->type);
-                const auto [tfw, tfh] = tbt != nullptr
-                                            ? footprint(*tbt, tb->rotation)
-                                            : std::pair<std::uint32_t, std::uint32_t>{2u, 2u};
-                const std::int64_t tcx =
-                    static_cast<std::int64_t>(tb->x) * 256 + static_cast<std::int64_t>(tfw) * 128;
-                const std::int64_t tcy =
-                    static_cast<std::int64_t>(tb->y) * 256 + static_cast<std::int64_t>(tfh) * 128;
-                fig.dir16 = dir16_from_delta(tcx - fig.pos.x, tcy - fig.pos.y);
-                tr.route.clear();
-                tr.next = 0u;
-                tr.along = 0u;
-                tr.step = TransportStep::Load;
-                tr.wait = 0u;
-                return;
-            }
-            if (tr.step == TransportStep::Load) {
-                const Building* tb = tr.target.valid() ? sw.find_building(tr.target) : nullptr;
-                const BuildingFire* bf =
-                    (tb != nullptr && tc.fires != nullptr) ? tc.fires->find(tb->id) : nullptr;
-                if (tb == nullptr || bf == nullptr) {
-                    const Building* nxt = find_next_fire();
-                    if (nxt != nullptr) {
-                        tr.target = nxt->id;
-                        if (route_to_building(*nxt, TransportStep::ToSource)) {
+                        // Stops at the first burning building near enough, whichever it was
+                        // that he had set out for.
+                        const auto found = fires_in_range();
+                        if (!found.empty() && found[0].dist < kNearEnough) {
+                            face_and_douse(*found[0].bldg);
                             return;
                         }
                     }
-                    tr.target = BuildingId{};
-                    if (!route_to_building(*home_b, TransportStep::ToHome)) {
-                        (void)sw.end_figure(fig, tc.t);
+                    if (!rest.has_value()) {
+                        return;
+                    }
+                }
+                face_and_douse(*tb);
+                return;
+            }
+            if (tr.step == TransportStep::Load) {
+                if (bf == nullptr ||
+                    dist_to_footprint(*tb, tile_of_q8(fig.pos.x), tile_of_q8(fig.pos.y)) >
+                        kHoseReach) {
+                    if (!engage_nearest()) {
+                        go_home();
                     }
                     return;
                 }
-                // If somehow farther than 3 tiles from target footprint (e.g. obstacle cleared or
-                // loaded from older save), walk up adjacent before spraying through buildings!
-                if (dist_to_footprint(*tb, tile_of_q8(fig.pos.x), tile_of_q8(fig.pos.y)) > 3 &&
-                    tr.wait == 0u && route_to_building(*tb, TransportStep::ToSource)) {
-                    return;
-                }
-                const BuildingType* tbt = tc.types.find(tb->type);
-                const auto [tfw, tfh] = tbt != nullptr
-                                            ? footprint(*tbt, tb->rotation)
-                                            : std::pair<std::uint32_t, std::uint32_t>{2u, 2u};
-                const std::int64_t tcx =
-                    static_cast<std::int64_t>(tb->x) * 256 + static_cast<std::int64_t>(tfw) * 128;
-                const std::int64_t tcy =
-                    static_cast<std::int64_t>(tb->y) * 256 + static_cast<std::int64_t>(tfh) * 128;
-                fig.dir16 = dir16_from_delta(tcx - fig.pos.x, tcy - fig.pos.y);
                 tr.wait += dt;
                 if (tr.wait >= 500u) {
                     tr.wait -= 500u;
@@ -2346,10 +2358,11 @@ void enhanced_figure_tick(void* /*ctx*/, const TickContext& tc, SerialWorld& sw,
                 return;
             }
             if (tr.step == TransportStep::ToHome) {
-                // If another fire erupts while walking back, divert immediately!
-                if (const Building* nxt = find_next_fire(); nxt != nullptr) {
-                    tr.target = nxt->id;
-                    if (route_to_building(*nxt, TransportStep::ToSource)) {
+                // If another fire erupts while walking back, divert within a second.
+                tr.wait += dt;
+                if (tr.wait >= 500u) {
+                    tr.wait = 0u;
+                    if (engage_nearest()) {
                         return;
                     }
                 }
@@ -3833,11 +3846,9 @@ void enhanced_wildlife_player_pass(void* /*ctx*/, const TickContext& tc, SerialW
                             in != nullptr && !in->financial_active.value_or(true)) {
                             continue;
                         }
-                        const std::size_t max_ff =
-                            (bt->has_prod && !bt->prod.max_figures.empty() &&
-                             bt->prod.max_figures[0] > 0u)
-                                ? std::clamp<std::size_t>(bt->prod.max_figures[0], 1u, 2u)
-                                : 1u;
+                        // One alone (the original's number) puts houses out more slowly than a
+                        // fire in a dense town sets new ones alight.
+                        const std::size_t max_ff = 2u;
                         const std::size_t cur_ff = static_cast<std::size_t>(
                             std::count(active_ff_homes.begin(), active_ff_homes.end(), b.id));
                         if (cur_ff >= max_ff) {

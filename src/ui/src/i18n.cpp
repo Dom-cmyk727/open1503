@@ -395,6 +395,7 @@ const std::unordered_map<std::string_view, std::string_view>& german_table() {
         {"Active", "Aktiv"},
         {"Inactive", "Inaktiv"},
         {"Missing Input", "Rohstoff fehlt"},
+        {"On fire!", "Brennt!"},
         {"Needs grass pasture", "Weideland (Gras) fehlt"},
         {"Needs pasture", "Braucht Weide"},
         {"Needs potatoes", "Braucht Kartoffeln"},

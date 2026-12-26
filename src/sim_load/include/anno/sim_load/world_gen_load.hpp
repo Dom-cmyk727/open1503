@@ -1,6 +1,7 @@
 // Loads a generated endless world (1..8 players) against a real History Edition / GOG game directory.
 #pragma once
 
+#include <atomic>
 #include <filesystem>
 #include <memory>
 #include <string>
@@ -29,5 +30,10 @@ struct ResolvedEndlessWorld {
 /// (with OPEN1503 Enhanced Mode rules, extensions, and seams enabled when `params.enhanced_rules`).
 [[nodiscard]] formats::Result<ResolvedEndlessWorld, std::string>
 create_endless_world(const std::filesystem::path& game_dir, const sim::EndlessGenParams& params);
+
+/// Builds the new islands of such a world ahead, by far the longest part of its creation: the next
+/// create_endless_world() with the same islands finds them ready. Gives up when `stop` is set.
+void prepare_endless_islands(const std::filesystem::path& game_dir,
+                             const sim::EndlessGenParams& params, const std::atomic<bool>& stop);
 
 } // namespace anno::sim_load

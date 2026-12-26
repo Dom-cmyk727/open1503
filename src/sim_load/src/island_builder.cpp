@@ -5,8 +5,10 @@
 #include <cmath>
 #include <future>
 #include <map>
+#include <mutex>
 #include <set>
 #include <thread>
+#include <utility>
 
 #include <anno/formats/game_source.hpp>
 
@@ -19,13 +21,12 @@ namespace {
 
 using namespace paint;
 
-/// `f(i)` for every i below n, on all processor cores.
-template <class F> void on_all_cores(std::size_t n, const F& f) {
+/// `f(i)` for every i below n, on all processor cores but `spare`.
+template <class F> void on_all_cores(std::size_t n, const F& f, unsigned spare = 0) {
     std::atomic<std::size_t> next = 0;
     std::vector<std::future<void>> workers;
-    for (std::size_t t =
-             std::min<std::size_t>(n, std::max(1u, std::thread::hardware_concurrency()));
-         t > 0; --t) {
+    const unsigned cores = std::thread::hardware_concurrency();
+    for (std::size_t t = std::min<std::size_t>(n, cores > spare ? cores - spare : 1u); t > 0; --t) {
         workers.push_back(std::async(std::launch::async, [&] {
             for (std::size_t i = next++; i < n; i = next++)
                 f(i);
@@ -496,13 +497,15 @@ std::optional<std::vector<u8>> finish(const Canvas& cv, const IslandRequest& req
 
 std::optional<std::vector<u8>> build_island(const IslandRequest& req, const Library& lib,
                                             const GroundColours& gc,
-                                            const sim::TypeRegistry& types) {
+                                            const sim::TypeRegistry& types,
+                                            const std::atomic<bool>* stop) {
     const i32 W = req.size;
     const Wish& wish = kWish[req.climate];
     const Plan p = Geology(W, req.seed * 1000003 + req.climate)
                        .run(wish.land * (0.84 + 0.02 * double(req.seed * 7 % 11)));
     const double land = double(std::count(p.land.begin(), p.land.end(), 1));
     Canvas cv(lib, gc, W, req.seed);
+    cv.stop = stop;
     for (std::size_t k = 0; k < p.coast.size(); ++k)
         cv.guide[k].coast = p.coast[k];
     place_massifs(cv, p, land * wish.mountains, wish.barren_cap);
@@ -518,6 +521,8 @@ std::optional<std::vector<u8>> build_island(const IslandRequest& req, const Libr
             cv.cell[k] = 0;
     cv.fill(growth_order(cv, -11, 6), kTries);
     cv.fill(growth_order(cv, 7, 15), 5000);
+    if (cv.stopped())
+        return std::nullopt; // not every cell is painted: nothing below can work with that
     for (const i32 threshold : {300, 150, 80, 80})
         cv.repair(threshold, kTries);
     if (wish.barren_cap > 0) {
@@ -532,9 +537,25 @@ std::optional<std::vector<u8>> build_island(const IslandRequest& req, const Libr
 
 formats::Result<std::vector<std::vector<std::uint8_t>>, std::string>
 build_islands(const std::filesystem::path& game_dir, const IslandTemplates& templates,
-              const sim::TypeRegistry& types, std::span<const IslandRequest> requests) {
+              const sim::TypeRegistry& types, std::span<const IslandRequest> requests,
+              const std::atomic<bool>* stop) {
     std::vector<std::vector<u8>> out(requests.size());
     if (requests.empty())
+        return out;
+    static std::mutex one_at_a_time;
+    static std::map<IslandRequest, std::vector<u8>> kept;
+    static std::filesystem::path kept_from;
+    const std::scoped_lock lock(one_at_a_time);
+    if (std::exchange(kept_from, game_dir) != game_dir)
+        kept.clear();
+    std::vector<std::size_t> order; // of the islands to build
+    for (std::size_t i = 0; i < requests.size(); ++i) {
+        if (const auto it = kept.find(requests[i]); it != kept.end())
+            out[i] = it->second;
+        else
+            order.push_back(i);
+    }
+    if (order.empty())
         return out;
     const auto game = formats::GameSource::open(game_dir);
     if (!game)
@@ -545,7 +566,8 @@ build_islands(const std::filesystem::path& game_dir, const IslandTemplates& temp
         return "cannot read the ground pictures in " + ground.string();
 
     std::array<bool, 6> wanted{};
-    for (const IslandRequest& r : requests) {
+    for (const std::size_t i : order) {
+        const IslandRequest& r = requests[i];
         if (r.climate >= 6 || r.size < 64 || r.size > 1024 || r.size % 4 != 0)
             return std::string("an island of this kind cannot be built");
         wanted[r.climate] = true;
@@ -582,21 +604,29 @@ build_islands(const std::filesystem::path& game_dir, const IslandTemplates& temp
         if (wanted[c] && (libraries[c].own == 0 || libraries[c].spots[15].empty()))
             return "no original islands of climate " + std::to_string(c);
 
-    std::vector<std::size_t> order(
-        requests.size()); // the largest first, so that no core is left waiting for one
-    for (std::size_t i = 0; i < order.size(); ++i)
-        order[i] = i;
+    // the largest first, so that no core is left waiting for one
     std::stable_sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
         return requests[a].size > requests[b].size;
     });
-    on_all_cores(order.size(), [&](std::size_t k) {
-        const IslandRequest& r = requests[order[k]];
-        if (auto bytes = build_island(r, libraries[r.climate], *gc, types))
-            out[order[k]] = std::move(*bytes);
-    });
+    const auto stopped = [&] { return stop != nullptr && stop->load(); };
+    on_all_cores(
+        order.size(),
+        [&](std::size_t k) {
+            if (stopped())
+                return;
+            const IslandRequest& r = requests[order[k]];
+            if (auto bytes = build_island(r, libraries[r.climate], *gc, types, stop))
+                out[order[k]] = std::move(*bytes);
+        },
+        stop != nullptr ? 2u : 0u);
+    if (stopped())
+        return std::string("not wanted any more");
     for (const auto& bytes : out)
         if (bytes.empty())
             return std::string("an island could not be written");
+    kept.clear();
+    for (std::size_t i = 0; i < requests.size(); ++i)
+        kept.emplace(requests[i], out[i]);
     return out;
 }
 

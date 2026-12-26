@@ -6,6 +6,8 @@
 // (island_painter.hpp).
 #pragma once
 
+#include <atomic>
+#include <compare>
 #include <cstdint>
 #include <filesystem>
 #include <span>
@@ -24,12 +26,16 @@ struct IslandRequest {
     std::uint8_t climate = 2; ///< 0 Polar, 1 Tundra, 2 Nord, 3 Prairie, 4 Jungle, 5 Steppe
     std::uint32_t min_ores = 2;
     std::uint32_t default_ore_type = 1560; ///< EISENERZ
+    auto operator<=>(const IslandRequest&) const = default;
 };
 
 /// One INSEL5 file per request. An island depends on its own request and the game's files only,
-/// not on the other requests or on the number of processor cores that work on them.
+/// not on the other requests or on the number of processor cores that work on them. The islands of
+/// the last call are kept: one that is asked for again is there at once. One call runs at a time.
+/// With `stop` the call works ahead: it leaves two cores alone and gives up when `stop` is set.
 [[nodiscard]] formats::Result<std::vector<std::vector<std::uint8_t>>, std::string>
 build_islands(const std::filesystem::path& game_dir, const IslandTemplates& templates,
-              const sim::TypeRegistry& types, std::span<const IslandRequest> requests);
+              const sim::TypeRegistry& types, std::span<const IslandRequest> requests,
+              const std::atomic<bool>* stop = nullptr);
 
 } // namespace anno::sim_load

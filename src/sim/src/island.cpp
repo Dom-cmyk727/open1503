@@ -77,6 +77,7 @@ bool TileLayer::reset(std::int32_t x0, std::int32_t y0, std::uint32_t w, std::ui
     digest_.assign(chunks, 0);
     dirty_.assign(chunks, 1);
     stamp_.assign(chunks, ++writes_);
+    walk_stamp_.assign(chunks, ++walk_writes_);
     ++owner_writes_;
     ignored_writes_ = 0;
     route_dirty_.mark_all();
@@ -157,6 +158,10 @@ void TileLayer::mark_route(std::uint64_t idx) {
                      std::int64_t{y0_} + static_cast<std::int64_t>(idx / w_));
 }
 
+void TileLayer::mark_walk(std::uint64_t idx) {
+    walk_stamp_[static_cast<std::size_t>(chunk_of(idx))] = ++walk_writes_;
+}
+
 void TileLayer::set_object(std::uint64_t idx, std::uint32_t v) {
     if (idx >= object_.size()) {
         ++ignored_writes_;
@@ -164,6 +169,7 @@ void TileLayer::set_object(std::uint64_t idx, std::uint32_t v) {
     }
     if (object_[static_cast<std::size_t>(idx)] != v) {
         mark_route(idx);
+        mark_walk(idx);
     }
     object_[static_cast<std::size_t>(idx)] = v;
     mark(idx);
@@ -210,6 +216,9 @@ void TileLayer::set_walk_code(std::uint64_t idx, std::uint16_t v) {
         ++ignored_writes_;
         return;
     }
+    if (walk_code_[static_cast<std::size_t>(idx)] != v) {
+        mark_walk(idx);
+    }
     walk_code_[static_cast<std::size_t>(idx)] = v;
     mark(idx);
 }
@@ -217,6 +226,9 @@ void TileLayer::set_walk_mask(std::uint64_t idx, std::uint16_t v) {
     if (idx >= walk_mask_.size()) {
         ++ignored_writes_;
         return;
+    }
+    if (walk_mask_[static_cast<std::size_t>(idx)] != v) {
+        mark_walk(idx);
     }
     walk_mask_[static_cast<std::size_t>(idx)] = v;
     mark(idx);

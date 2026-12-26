@@ -43,6 +43,7 @@
 #include <anno/app/ui_layout.hpp>
 #include <anno/app/ui_mock.hpp>
 #include <anno/app/ui_transform.hpp>
+#include <anno/app/unit_group.hpp>
 #include <anno/app/user_profile.hpp>
 #include <anno/app/view_rotate.hpp>
 #include <anno/app/zoom.hpp>
@@ -271,10 +272,12 @@ struct FramePerf {
 
     struct Window {
         std::vector<double> frame_ms;
+        std::vector<double> work_ms; ///< without the wait for the display
         std::array<double, kCount> sum{};
         std::array<double, kCount> max{};
         void clear() {
             frame_ms.clear();
+            work_ms.clear();
             sum.fill(0.0);
             max.fill(0.0);
         }
@@ -292,6 +295,24 @@ struct FramePerf {
     double slow_ms = 1e9; // --perf-bench: frames above this print their stage split
     double last_frame_ms = 16.0;
     Clock::time_point report_start = frame_start;
+    /// --perf-bench --headless with OPEN1503_BENCH_HZ: waits as a display of that rate would.
+    void wait_for_display() {
+        static const char* const env = std::getenv("OPEN1503_BENCH_HZ");
+        static const double hz = bench && env != nullptr ? std::atof(env) : 0.0;
+        if (hz <= 0.0) {
+            return;
+        }
+        static const auto start = Clock::now();
+        const double period = 1000.0 / hz;
+        const double t = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+        const auto next =
+            start + std::chrono::duration_cast<Clock::duration>(
+                        std::chrono::duration<double, std::milli>(std::ceil(t / period) * period));
+        std::this_thread::sleep_until(next - std::chrono::milliseconds(2));
+        while (Clock::now() < next) {
+            std::this_thread::yield();
+        }
+    }
 
     void mark(Phase p) {
         const auto now = Clock::now();
@@ -309,6 +330,7 @@ struct FramePerf {
                 continue;
             }
             w->frame_ms.push_back(total);
+            w->work_ms.push_back(total - cur[Acquire]);
             for (std::size_t i = 0; i < kCount; ++i) {
                 w->sum[i] += cur[i];
                 w->max[i] = std::max(w->max[i], cur[i]);
@@ -358,6 +380,10 @@ struct FramePerf {
                       pct(w.frame_ms, 0.50), pct(w.frame_ms, 0.95), pct(w.frame_ms, 0.99),
                       pct(w.frame_ms, 1.0));
         std::string s = buf;
+        std::snprintf(buf, sizeof(buf), " work p50=%.2f p95=%.2f p99=%.2f max=%.2f ms |",
+                      pct(w.work_ms, 0.50), pct(w.work_ms, 0.95), pct(w.work_ms, 0.99),
+                      pct(w.work_ms, 1.0));
+        s += buf;
         std::size_t over_60hz = 0, h20 = 0, h33 = 0, h50 = 0;
         for (const double f : w.frame_ms) {
             over_60hz += f > 1000.0 / 60.0 ? 1u : 0u;
@@ -580,10 +606,14 @@ ore_badge_position(const anno::assets::Rgba& dst, const anno::app::PointerFrame&
     return std::pair{cx, cy};
 }
 
-void draw_ore_badge_under(anno::assets::Rgba& dst, std::pair<int, int> position,
-                          const anno::app::GameSessionDriver::OreMarker& ore,
-                          anno::app::UiTexCache* tex_cache = nullptr) {
-    const auto [cx, cy] = position;
+/// The label of an ore deposit (pin, medallion, icon and name), and where in it the deposit is.
+struct OreBadge {
+    anno::assets::Rgba image;
+    int anchor_x = 0, anchor_y = 0;
+};
+const OreBadge& ore_badge(const anno::app::GameSessionDriver::OreMarker& ore,
+                          anno::app::UiTexCache* tex_cache) {
+    static std::map<std::tuple<int, bool, bool>, OreBadge> cache;
     const bool de = anno::ui::is_german();
     std::uint8_t br = 228, bg = 144, bb = 72; // 0 Iron (warm rust-orange)
     const char* label = de ? "Eisen" : "Iron";
@@ -608,20 +638,22 @@ void draw_ore_badge_under(anno::assets::Rgba& dst, std::pair<int, int> position,
     // High-contrast framed medallion showing the authentic Anno 1503 ore icon + clear ore name
     const anno::assets::Rgba* icon =
         tex_cache != nullptr ? tex_cache->decode("toolgfx/fenster.tex", icon_tex) : nullptr;
+    const auto [slot, made] = cache.try_emplace(
+        {std::clamp<int>(ore.kind, 0, 5), de, icon != nullptr && icon->width > 0});
+    if (!made) {
+        return slot->second;
+    }
     constexpr int kIconSz = 22;
     const int label_w = anno::ui::UiCanvas::measure_text(label, 1);
     const int half_w = std::max(24, (icon != nullptr ? (kIconSz + 6 + label_w) : (label_w + 14)) / 2 + 6);
     constexpr int kHalfH = 14;
-    // Render the entire badge (pin + medallion + icon + text) into a tiny local scratch canvas
-    // first, then composite strictly under transparent overlay pixels (alpha == 0) via
-    // blend_under_pixel so no text or icon pixel ever bleeds over the right HUD sidebar chrome.
     const int bw = half_w * 2 + 4;
     const int bh = kHalfH * 2 + 16;
-    const int ox = cx - half_w - 2;
-    const int oy = cy - kHalfH - 2;
-    const int lcx = cx - ox;
-    const int lcy = cy - oy;
-    anno::assets::Rgba badge;
+    const int lcx = half_w + 2;
+    const int lcy = kHalfH + 2;
+    slot->second.anchor_x = lcx;
+    slot->second.anchor_y = lcy;
+    anno::assets::Rgba& badge = slot->second.image;
     badge.width = static_cast<std::uint16_t>(bw);
     badge.height = static_cast<std::uint16_t>(bh);
     badge.pixels.assign(static_cast<std::size_t>(bw) * static_cast<std::size_t>(bh) * 4u, 0u);
@@ -752,6 +784,18 @@ void draw_ore_badge_under(anno::assets::Rgba& dst, std::pair<int, int> position,
         anno::ui::UiCanvas oc(badge);
         oc.draw_text(ltx, lty, label, anno::ui::Color{br, bg, bb, 255}, 1, false);
     }
+    return slot->second;
+}
+
+/// Without the GPU: composited strictly under transparent overlay pixels (alpha == 0), so no text
+/// or icon pixel ever bleeds over the right HUD sidebar chrome.
+void draw_ore_badge_under(anno::assets::Rgba& dst, std::pair<int, int> position,
+                          const anno::app::GameSessionDriver::OreMarker& ore,
+                          anno::app::UiTexCache* tex_cache = nullptr) {
+    const auto& [badge, anchor_x, anchor_y] = ore_badge(ore, tex_cache);
+    const int bw = badge.width, bh = badge.height;
+    const int ox = position.first - anchor_x;
+    const int oy = position.second - anchor_y;
     for (int ly = 0; ly < bh; ++ly) {
         const std::size_t row = static_cast<std::size_t>(ly) * static_cast<std::size_t>(bw) * 4u;
         for (int lx = 0; lx < bw; ++lx) {
@@ -4423,7 +4467,19 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
     double cam_cy = 0.0;
     std::uint8_t cam_rot = 0;
     std::uint8_t build_rot = 0;
-    std::optional<anno::sim::FigureId> selected_ship;
+    std::optional<anno::sim::FigureId> selected_ship; // the one the panel shows
+    // All ships selected together. Counts only while selected_ship is one of them, so whatever
+    // sets or drops selected_ship need not know about it: see fleet().
+    std::vector<anno::sim::FigureId> selected_fleet;
+    const auto fleet = [&]() -> std::vector<anno::sim::FigureId> {
+        if (!selected_ship) {
+            return {};
+        }
+        return std::find(selected_fleet.begin(), selected_fleet.end(), *selected_ship) !=
+                       selected_fleet.end()
+                   ? selected_fleet
+                   : std::vector{*selected_ship};
+    };
     std::vector<anno::sim::FigureId> selected_units;
     struct QueuedWaypoint {
         int tile_x = 0;
@@ -4434,6 +4490,17 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
         bool is_attack = false;
     };
     std::map<anno::sim::FigureId, std::deque<QueuedWaypoint>> waypoint_queues;
+    const auto standing_tiles = [&](const std::vector<anno::sim::FigureId>& ids) {
+        std::vector<anno::sim::TileXY> out;
+        for (const auto id : ids) {
+            const auto* f = driver.world() != nullptr
+                                ? anno::sim::find_figure(driver.world()->figures(), id)
+                                : nullptr;
+            out.push_back(f != nullptr ? anno::sim::TileXY{f->pos.x >> 8, f->pos.y >> 8}
+                                       : anno::sim::TileXY{});
+        }
+        return out;
+    };
     std::optional<anno::sim::BuildingId> selected_building;
     std::optional<anno::sim::FigureId> founding_armed_ship;
     std::size_t prev_own_city_count = 0;
@@ -4463,6 +4530,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
         }
     };
     bool box_dragging = false;
+    bool box_double_click = false;
     int box_x0 = 0, box_y0 = 0;
     bool right_dragging = false;
     bool right_down_chrome = false;
@@ -5274,6 +5342,24 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
     std::optional<anno::sim::EndlessGenParams> new_world;
     int new_world_frames = 0;
 
+    // --fast-forward: runs the world on without a picture and saves it. The hash tells whether two
+    // builds took the same course; the times are the simulation's cost alone.
+    auto fast_forward = [&] {
+        if (opt.fast_forward_min == 0) {
+            return;
+        }
+        const auto ff0 = Clock::now();
+        (void)driver.fast_forward(std::uint64_t{opt.fast_forward_min} * 60'000u);
+        const double secs = std::chrono::duration<double>(Clock::now() - ff0).count();
+        const auto saved = driver.save_game_file("PerfFF" + std::to_string(opt.fast_forward_min));
+        std::fprintf(stderr,
+                     "open1503: fast-forwarded %u min in %.2f s (%.3f ms a step), state %016llx "
+                     "-> %s\n",
+                     opt.fast_forward_min, secs, secs * 1000.0 / (opt.fast_forward_min * 3000.0),
+                     static_cast<unsigned long long>(driver.world()->state_hash()),
+                     saved ? saved.value().string().c_str() : saved.error().c_str());
+    };
+
     if (opt.start_endless) {
         anno::sim::EndlessGenParams ep;
         ep.seed = opt.seed;
@@ -5288,25 +5374,19 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
         ep.seat_is_ai[0] = 0u;
         ep.seat_names.push_back(ui_state.mp_player_name);
         if (auto r = driver.start_endless(ep, true); r.ok()) {
+            boot_mark("world created");
             ui_state.screen = anno::ui::AppScreen::InGame;
             audio.set_music_mood(anno::audio::MusicMood::Normal);
-            if (opt.fast_forward_min > 0) {
-                const auto ff0 = Clock::now();
-                (void)driver.fast_forward(std::uint64_t{opt.fast_forward_min} * 60'000u);
-                const std::string slot = "PerfFF" + std::to_string(opt.fast_forward_min);
-                const auto saved = driver.save_game_file(slot);
-                std::fprintf(stderr, "open1503: fast-forwarded %u min in %.1f s -> %s\n",
-                             opt.fast_forward_min,
-                             std::chrono::duration<double>(Clock::now() - ff0).count(),
-                             saved ? saved.value().string().c_str() : saved.error().c_str());
-            }
+            fast_forward();
             sync_scene_renderer(true);
+            boot_mark("renderer");
         } else {
             ui_state.push_toast("Start failed: " + r.error(), now_ms_fn(), true);
         }
     } else if (opt.load_save) {
         if (auto r = driver.load_save_file(*opt.load_save, true); r.ok()) {
             boot_mark("save loaded");
+            fast_forward();
             ui_state.screen = anno::ui::AppScreen::InGame;
             ui_state.overlay = anno::ui::InGameOverlay::None;
             audio.set_music_mood(anno::audio::MusicMood::Normal);
@@ -5444,7 +5524,9 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
     }
     // --perf-bench: a fixed camera script over the loaded world, one result line per segment.
     struct PerfBench {
-        enum class Kind { Settle, Static, Menu, Pan, Zoom, ZoomSlow, ZoomFast, ZoomReverse, Rotate, Build, Jump };
+        enum class Kind {
+            Settle, Static, Menu, Pan, Zoom, ZoomSlow, ZoomFast, ZoomReverse, Rotate, Build, Jump, Fire
+        };
         struct Segment {
             const char* name;
             Kind kind;
@@ -5681,6 +5763,8 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
             bench.plan.push_back({"zoom_fast", K::ZoomFast, 6.4});
             bench.plan.push_back({"zoom_reverse", K::ZoomReverse, 6.4});
             bench.plan.push_back({"menu", K::Menu, 5.0});
+            // Three houses on fire next to a fire brigade; filmed with OPEN1503_JUMP_TRACE=<dir>.
+            bench.plan.push_back({"fire", K::Fire, 24.0});
             std::vector<PerfBench::Segment> picked;
             for (std::string_view rest{only}; !rest.empty();) {
                 const auto cut = rest.find(',');
@@ -5759,6 +5843,8 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
 
     while (running) {
         perf.begin_frame();
+        driver.join_steps(); // begun while the last frame was drawn
+        perf.mark(FramePerf::Sim);
         if (bench.active && bench.seg < bench.plan.size()) {
             const auto format_frame_diag = [&]() {
                 std::array<std::size_t, FramePerf::kOuterCount> order{};
@@ -5975,6 +6061,54 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                 e.motion.y = static_cast<float>(win_h * 0.5 + r * std::sin(bench.seg_t * 1.3)) /
                              px_density;
                 SDL_PushEvent(&e);
+            }
+            if (s.kind == PerfBench::Kind::Fire && bench.jumps == 0) {
+                bench.jumps = 1;
+                anno::sim::World* w = driver.world_mut();
+                const anno::sim::Building* brigade = nullptr;
+                std::vector<const anno::sim::Building*> houses;
+                const auto each = [&](const auto& fn) {
+                    for (const auto& isl : w->islands()) {
+                        for (std::size_t c = 0; isl && c < isl->cities.size(); ++c) {
+                            for (std::size_t l = 0;
+                                 isl->cities[c] && l < isl->cities[c]->index.lists.size(); ++l) {
+                                for (const auto& b : isl->cities[c]->index.lists[l].slots) {
+                                    if (b) {
+                                        fn(*b);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                };
+                each([&](const anno::sim::Building& b) {
+                    if (b.type.v == 1350u && brigade == nullptr) {
+                        brigade = &b;
+                    }
+                });
+                each([&](const anno::sim::Building& b) {
+                    if (std::holds_alternative<anno::sim::House>(b.payload)) {
+                        houses.push_back(&b);
+                    }
+                });
+                if (!houses.empty()) {
+                    const int x0 = (brigade != nullptr ? brigade : houses[0])->x;
+                    const int y0 = (brigade != nullptr ? brigade : houses[0])->y;
+                    const auto d2 = [&](const anno::sim::Building* b) {
+                        return (b->x - x0) * (b->x - x0) + (b->y - y0) * (b->y - y0);
+                    };
+                    std::stable_sort(houses.begin(), houses.end(),
+                                     [&](const auto* a, const auto* b) { return d2(a) < d2(b); });
+                    // Only these fires, whatever burns in the save.
+                    const_cast<anno::sim::FireState&>(w->extension_rules().fires).fires.clear();
+                    for (std::size_t i = 0; i < std::min<std::size_t>(houses.size(), 3u); ++i) {
+                        (void)anno::sim::sandbox_ignite_building(*w, houses[i]->id);
+                    }
+                    center_camera_on_tile(houses[0]->x, houses[0]->y);
+                    selected_building = houses[0]->id; // its panel shows the damage
+                    std::fprintf(stderr, "[perf-bench] fire at (%d, %d), brigade at (%d, %d)\n",
+                                 houses[0]->x, houses[0]->y, x0, y0);
+                }
             }
             if (s.kind == PerfBench::Kind::Rotate) {
                 while (bench.rotations < static_cast<int>(bench.seg_t + 0.5)) {
@@ -6720,9 +6854,11 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                     } else if (k == SDLK_G && !ev.key.repeat) {
                         // Land / Board Scout & Pack Mule (717+718) or Soldiers from/to ship (14-tile range).
                         if (selected_ship) {
-                            anno::sim::DisembarkScoutPayload dp;
-                            dp.ship = *selected_ship;
-                            driver.submit_command(anno::sim::make_disembark_scout_cmd(dp));
+                            for (const auto ship : fleet()) {
+                                anno::sim::DisembarkScoutPayload dp;
+                                dp.ship = ship;
+                                driver.submit_command(anno::sim::make_disembark_scout_cmd(dp));
+                            }
                             ui_state.push_toast(
                                 "Units landing/boarding — click or drag-box to select, right-click to move/prospect, [G] Board ship.",
                                 now_ms);
@@ -7129,6 +7265,10 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                ui_state.screen == anno::ui::AppScreen::InGame &&
                                ui_state.overlay == anno::ui::InGameOverlay::InGameMenu);
         std::string notice;
+        driver.prepare_endless(ui_state.screen == anno::ui::AppScreen::SingleplayerSetup
+                                   ? &ui_state.endless_params
+                                   : nullptr,
+                               now_ms);
         const bool major = driver.pump(now_ms, notice);
         perf.mark(FramePerf::Sim);
         perf.add(FramePerf::SimAdvance, driver.last_pump_times().advance_ms);
@@ -7355,11 +7495,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
             const double radius = max_half / zoom_levels.tile_w(zoom_group) +
                                   max_half / zoom_levels.tile_h(zoom_group);
             const std::array<double, 4> wb{tx - radius, ty - radius, tx + radius, ty + radius};
-            std::vector<anno::sim::FigureId> keep_fig_ids;
-            keep_fig_ids.reserve(selected_units.size() + (selected_ship ? 1u : 0u));
-            if (selected_ship) {
-                keep_fig_ids.push_back(*selected_ship);
-            }
+            std::vector<anno::sim::FigureId> keep_fig_ids = fleet();
             keep_fig_ids.insert(keep_fig_ids.end(), selected_units.begin(), selected_units.end());
             return driver.figure_snapshots(wb, keep_fig_ids);
         };
@@ -7376,6 +7512,19 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                    return true;
                                }),
                 selected_units.end());
+        }
+        if (selected_ship && !selected_fleet.empty() && driver.world() != nullptr) {
+            // Ships that sank or were sold leave the group; the panel goes on to the next one.
+            auto ships = fleet();
+            std::erase_if(ships, [&](anno::sim::FigureId id) {
+                const auto* f = anno::sim::find_figure(driver.world()->figures(), id);
+                return f == nullptr || f->expiry_stamp.has_value();
+            });
+            if (!ships.empty() &&
+                std::find(ships.begin(), ships.end(), *selected_ship) == ships.end()) {
+                selected_ship = ships.front();
+            }
+            selected_fleet = std::move(ships);
         }
         auto figs = rotate_snapshots_for_view(raw_figs, world_w, world_h, cam_rot);
         const auto [tw_px, th_px] =
@@ -7524,13 +7673,16 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
         const std::optional<anno::sim::FigureId> primary_selected_unit =
             !selected_units.empty() ? std::optional<anno::sim::FigureId>{selected_units.front()}
                                     : std::nullopt;
-        const auto game_hud = driver.build_game_hud_view(
+        auto game_hud = driver.build_game_hud_view(
             selected_ship, cam_rot, fps_smooth, use_gpu,
             ui_state.graphics.water_style == anno::render::WaterStyle::Enhanced, selected_building,
             armed_build_type, demolish_armed, static_cast<float>(cam_tx_d),
             static_cast<float>(cam_ty_d), view_tw, view_th, ui_state.selected_city_idx,
             ui_state.overlay == anno::ui::InGameOverlay::StatisticsPanel,
             ui_state.stats_city_filter, ui_state.stats_horizon_minutes(), primary_selected_unit);
+        if (game_hud.selected_ship) {
+            game_hud.selected_ship->group_size = fleet().size();
+        }
         const auto mp_hud = driver.build_mp_hud_view();
         // S-09 / Review #6: Keep trade price input from outliving its owning sidebar tab, and
         // close KontorPanel when unrelated map selection changes (or the bound city disappears),
@@ -7747,6 +7899,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
         if (base_overlay_rev == 0) {
             ovl_cpu_rev = 0; // menus and the bare in-game overlay draw on ui_overlay untracked
         }
+        std::vector<anno::render::Marker> markers; // drawn by the GPU, under the HUD
         bool overlay_copied = false;
         std::optional<std::pair<std::uint32_t, std::uint32_t>> overlay_rows;
         [[maybe_unused]] std::uint64_t scaled_delta_from = 0;
@@ -9124,111 +9277,12 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                 demolish_drag_start = click_pick->tile;
                             }
                         } else {
-                            std::optional<anno::sim::FigureId> hit_ship;
-                            std::optional<anno::sim::FigureId> hit_unit;
-                            bool hit_unit_is_scout = false;
-                            bool picked_is_ship = false;
-                            double picked_depth_key = 0.0;
-                            if (const auto picked = figures.pick_published(
-                                    lc_x, lc_y, pf, driver.local_player(), cam_rot,
-                                    &picked_is_ship, &hit_unit_is_scout, 8.0, &picked_depth_key)) {
-                                if (picked_is_ship) {
-                                    hit_ship = *picked;
-                                } else {
-                                    hit_unit = *picked;
-                                }
-                            }
-                            // F3-03: If a building pixel (e.g. Kontor roof) sits strictly closer to
-                            // camera than an overlapping ship behind it, select the building.
-                            if (hit_ship) {
-                                if (const auto art =
-                                        anno::app::pick_object_pixel(pf, lc_x, lc_y, now_ms)) {
-                                    const auto bld_under = driver.building_at_tile(
-                                        anno::app::view_to_world_tile(*art, world_w, world_h,
-                                                                      cam_rot));
-                                    if (bld_under &&
-                                        static_cast<double>(art->x + art->y) + 1.0 >
-                                            picked_depth_key) {
-                                        hit_ship.reset();
-                                    }
-                                }
-                            }
-                            if (hit_unit) {
-                                const bool* keys = SDL_GetKeyboardState(nullptr);
-                                const bool shift_held =
-                                    keys[SDL_SCANCODE_LSHIFT] || keys[SDL_SCANCODE_RSHIFT];
-                                if (shift_held) {
-                                    auto it = std::find(selected_units.begin(),
-                                                        selected_units.end(), *hit_unit);
-                                    if (it != selected_units.end()) {
-                                        selected_units.erase(it);
-                                    } else {
-                                        selected_units.push_back(*hit_unit);
-                                    }
-                                } else {
-                                    selected_units = {*hit_unit};
-                                }
-                                selected_ship.reset();
-                                selected_building.reset();
-                                he_hud.construction_open = false;
-                                he_hud.placement_open = false;
-                                if (selected_units.size() == 1u && hit_unit_is_scout) {
-                                    ui_state.push_toast(
-                                        "Scout & Pack Mule selected — Right-click mountains to prospect ores, [M] Market House, [G] Board ship.",
-                                        now_ms);
-                                } else if (!selected_units.empty()) {
-                                    ui_state.push_toast(
-                                        std::to_string(selected_units.size()) +
-                                            " unit(s) selected — Right-click to move/attack/board ship, [G] Board ship.",
-                                        now_ms);
-                                }
-                                audio.play_ui_click();
-                                he_hud.mark_dirty();
-                            } else if (hit_ship) {
-                                if (selected_ship != hit_ship) {
-                                    he_hud.sel_state.ship_subtab = 0;
-                                }
-                                selected_ship = hit_ship;
-                                selected_units.clear();
-                                selected_building.reset();
-                                he_hud.construction_open = false;
-                                he_hud.placement_open = false;
-                                audio.play_ship_sound();
-                                he_hud.mark_dirty();
-                            } else {
-                                box_dragging = true;
-                                box_x0 = lc_x;
-                                box_y0 = lc_y;
-                                selected_ship.reset();
-                                selected_units.clear();
-                                const auto prior = selected_building;
-                                selected_building.reset();
-                                if (const auto art = anno::app::pick_object_pixel(
-                                        pf, lc_x, lc_y, now_ms)) {
-                                    selected_building = driver.building_at_tile(
-                                        anno::app::view_to_world_tile(*art, world_w, world_h, cam_rot));
-                                }
-                                if (!selected_building && click_pick) {
-                                    selected_building = driver.building_at_tile(click_pick->tile);
-                                }
-                                if (selected_building) {
-                                    he_hud.construction_open = false;
-                                    he_hud.placement_open = false;
-                                    const auto& info = game_hud.selected_building;
-                                    // U3: fresh single-click selection on an own Markt/Kontor opens
-                                    // the Übersicht tab (0), while double-clicking jumps straight
-                                    // to the remembered goods sub-tab.
-                                    if (selected_building != prior) {
-                                        he_hud.sel_state.city_subtab = 0;
-                                    } else if (left_double_click && info &&
-                                               info->id == *selected_building && info->is_own &&
-                                               info->is_market_or_kontor) {
-                                        he_hud.sel_state.city_subtab =
-                                            he_hud.sel_state.last_goods_subtab;
-                                    }
-                                }
-                                he_hud.mark_dirty();
-                            }
+                            // What this press means shows when it is released: on the spot it picks
+                            // what is there, after a drag it takes everything inside the box.
+                            box_dragging = true;
+                            box_x0 = lc_x;
+                            box_y0 = lc_y;
+                            box_double_click = left_double_click;
                         }
                     }
                 }
@@ -9237,36 +9291,45 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                 const int box_drag_thresh = std::max(8, static_cast<int>(std::lround(8.0f * dpi)));
                 if (box_dragging && left_down &&
                     (std::abs(mouse_x - box_x0) + std::abs(mouse_y - box_y0)) >= box_drag_thresh) {
-                    ensure_overlay_copied();
                     const int x0 = std::clamp(std::min(box_x0, mouse_x), 0, win_w - 1);
                     const int y0 = std::clamp(std::min(box_y0, mouse_y), 0, win_h - 1);
                     const int x1 = std::clamp(std::max(box_x0, mouse_x), 0, win_w - 1);
                     const int y1 = std::clamp(std::max(box_y0, mouse_y), 0, win_h - 1);
-                    auto put_px = [&](int px, int py) {
-                        const std::size_t off =
-                            (static_cast<std::size_t>(py) * ui_overlay.width +
-                             static_cast<std::size_t>(px)) *
-                            4u;
-                        if (off + 3 < ui_overlay.pixels.size()) {
-                            ui_overlay.pixels[off + 0] = 80;
-                            ui_overlay.pixels[off + 1] = 236;
-                            ui_overlay.pixels[off + 2] = 96;
-                            ui_overlay.pixels[off + 3] = 255;
-                        }
-                    };
-                    for (int px = x0; px <= x1; ++px) {
-                        put_px(px, y0);
-                        put_px(px, y1);
-                    }
-                    for (int py = y0; py <= y1; ++py) {
-                        put_px(x0, py);
-                        put_px(x1, py);
+                    if (use_gpu) {
+                        markers.push_back({.x = x0,
+                                           .y = y0,
+                                           .w = x1 - x0 + 1,
+                                           .h = y1 - y0 + 1,
+                                           .colour = {80, 236, 96, 255}});
+                    } else {
+                        ensure_overlay_copied();
+                        anno::ui::UiCanvas(ui_overlay)
+                            .stroke_rect({x0, y0, x1 - x0 + 1, y1 - y0 + 1}, {80, 236, 96, 255}, 1);
                     }
                 }
 
                 if (left_release_map) {
                     if (box_dragging) {
                         box_dragging = false;
+                        const bool shift_held = (SDL_GetModState() & SDL_KMOD_SHIFT) != 0;
+                        const auto own_ship = [&](anno::sim::FigureId id) {
+                            const auto* f =
+                                driver.world() != nullptr
+                                    ? anno::sim::find_figure(driver.world()->figures(), id)
+                                    : nullptr;
+                            return f != nullptr && f->owner == driver.local_player();
+                        };
+                        const auto select_ships = [&](std::vector<anno::sim::FigureId> ships) {
+                            selected_ship = ships.empty() ? std::nullopt : std::optional{ships[0]};
+                            selected_fleet = std::move(ships);
+                            if (selected_fleet.size() > 1) {
+                                ui_state.push_toast(
+                                    std::to_string(selected_fleet.size()) +
+                                        (anno::ui::is_german() ? " Schiffe ausgew\xC3\xA4hlt"
+                                                               : " ships selected"),
+                                    now_ms, false, 1800);
+                            }
+                        };
                         if (std::abs(lr_x - box_x0) + std::abs(lr_y - box_y0) >= box_drag_thresh) {
                             const int x0 = std::min(box_x0, lr_x);
                             const int y0 = std::min(box_y0, lr_y);
@@ -9274,7 +9337,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                             const int y1 = std::max(box_y0, lr_y);
                             std::vector<anno::sim::FigureId> boxed_units;
                             bool any_scout = false;
-                            std::optional<anno::sim::FigureId> boxed_ship;
+                            std::vector<anno::sim::FigureId> boxed_ships;
                             for (const auto& f : figs) {
                                 if (f.owner != driver.local_player()) {
                                     continue;
@@ -9303,8 +9366,8 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                             f.job == anno::sim::kJobScoutPatrol) {
                                             any_scout = true;
                                         }
-                                    } else if (f.is_ship && !boxed_ship.has_value()) {
-                                        boxed_ship = f.id;
+                                    } else if (f.is_ship) {
+                                        boxed_ships.push_back(f.id);
                                     }
                                 }
                             }
@@ -9326,14 +9389,132 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                 }
                                 audio.play_ui_click();
                                 he_hud.mark_dirty();
-                            } else if (boxed_ship) {
-                                selected_ship = boxed_ship;
+                            } else if (!boxed_ships.empty()) {
+                                if (shift_held) {
+                                    for (const auto id : fleet()) {
+                                        if (own_ship(id) &&
+                                            std::find(boxed_ships.begin(), boxed_ships.end(), id) ==
+                                                boxed_ships.end()) {
+                                            boxed_ships.push_back(id);
+                                        }
+                                    }
+                                }
+                                select_ships(std::move(boxed_ships));
                                 selected_units.clear();
                                 selected_building.reset();
                                 he_hud.construction_open = false;
                                 he_hud.placement_open = false;
                                 he_hud.sel_state.ship_subtab = 0;
                                 audio.play_ship_sound();
+                                he_hud.mark_dirty();
+                            }
+                        } else {
+                            const auto click_pick = pick_world_point(pf, lr_x, lr_y);
+                            std::optional<anno::sim::FigureId> hit_ship;
+                            std::optional<anno::sim::FigureId> hit_unit;
+                            bool hit_unit_is_scout = false;
+                            bool picked_is_ship = false;
+                            double picked_depth_key = 0.0;
+                            if (const auto picked = figures.pick_published(
+                                    lr_x, lr_y, pf, driver.local_player(), cam_rot,
+                                    &picked_is_ship, &hit_unit_is_scout, 8.0, &picked_depth_key)) {
+                                if (picked_is_ship) {
+                                    hit_ship = *picked;
+                                } else {
+                                    hit_unit = *picked;
+                                }
+                            }
+                            // F3-03: If a building pixel (e.g. Kontor roof) sits strictly closer to
+                            // camera than an overlapping ship behind it, select the building.
+                            if (hit_ship) {
+                                if (const auto art =
+                                        anno::app::pick_object_pixel(pf, lr_x, lr_y, now_ms)) {
+                                    const auto bld_under = driver.building_at_tile(
+                                        anno::app::view_to_world_tile(*art, world_w, world_h,
+                                                                      cam_rot));
+                                    if (bld_under &&
+                                        static_cast<double>(art->x + art->y) + 1.0 >
+                                            picked_depth_key) {
+                                        hit_ship.reset();
+                                    }
+                                }
+                            }
+                            if (hit_unit) {
+                                if (shift_held) {
+                                    auto it = std::find(selected_units.begin(),
+                                                        selected_units.end(), *hit_unit);
+                                    if (it != selected_units.end()) {
+                                        selected_units.erase(it);
+                                    } else {
+                                        selected_units.push_back(*hit_unit);
+                                    }
+                                } else {
+                                    selected_units = {*hit_unit};
+                                }
+                                selected_ship.reset();
+                                selected_building.reset();
+                                he_hud.construction_open = false;
+                                he_hud.placement_open = false;
+                                if (selected_units.size() == 1u && hit_unit_is_scout) {
+                                    ui_state.push_toast(
+                                        "Scout & Pack Mule selected — Right-click mountains to prospect ores, [M] Market House, [G] Board ship.",
+                                        now_ms);
+                                } else if (!selected_units.empty()) {
+                                    ui_state.push_toast(
+                                        std::to_string(selected_units.size()) +
+                                            " unit(s) selected — Right-click to move/attack/board ship, [G] Board ship.",
+                                        now_ms);
+                                }
+                                audio.play_ui_click();
+                                he_hud.mark_dirty();
+                            } else if (hit_ship) {
+                                const auto before = selected_ship;
+                                auto ships = fleet();
+                                if (!shift_held || !own_ship(*hit_ship) ||
+                                    (before && !own_ship(*before))) {
+                                    ships = {*hit_ship};
+                                } else if (std::erase(ships, *hit_ship) == 0) {
+                                    ships.push_back(*hit_ship);
+                                }
+                                select_ships(std::move(ships));
+                                if (selected_ship != before) {
+                                    he_hud.sel_state.ship_subtab = 0;
+                                }
+                                selected_units.clear();
+                                selected_building.reset();
+                                he_hud.construction_open = false;
+                                he_hud.placement_open = false;
+                                audio.play_ship_sound();
+                                he_hud.mark_dirty();
+                            } else {
+                                selected_ship.reset();
+                                selected_units.clear();
+                                const auto prior = selected_building;
+                                selected_building.reset();
+                                if (const auto art = anno::app::pick_object_pixel(
+                                        pf, lr_x, lr_y, now_ms)) {
+                                    selected_building = driver.building_at_tile(
+                                        anno::app::view_to_world_tile(*art, world_w, world_h, cam_rot));
+                                }
+                                if (!selected_building && click_pick) {
+                                    selected_building = driver.building_at_tile(click_pick->tile);
+                                }
+                                if (selected_building) {
+                                    he_hud.construction_open = false;
+                                    he_hud.placement_open = false;
+                                    const auto& info = game_hud.selected_building;
+                                    // U3: fresh single-click selection on an own Markt/Kontor opens
+                                    // the Übersicht tab (0), while double-clicking jumps straight
+                                    // to the remembered goods sub-tab.
+                                    if (selected_building != prior) {
+                                        he_hud.sel_state.city_subtab = 0;
+                                    } else if (box_double_click && info &&
+                                               info->id == *selected_building && info->is_own &&
+                                               info->is_market_or_kontor) {
+                                        he_hud.sel_state.city_subtab =
+                                            he_hud.sel_state.last_goods_subtab;
+                                    }
+                                }
                                 he_hud.mark_dirty();
                             }
                         }
@@ -9539,6 +9720,8 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                             he_hud.tabs->overview();
                         }
                         he_hud.mark_dirty();
+                    } else if (driver.world() == nullptr) {
+                        // Nobody to give an order to.
                     } else if (!selected_units.empty()) {
                         const auto rhit = he_hud.ok
                                               ? he_hud.hit_test(win_w, win_h,
@@ -9622,17 +9805,12 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                 if (auto rpick = pick_world_point(pf, rc_x, rc_y)) {
                                     const bool shift_queue =
                                         (SDL_GetModState() & SDL_KMOD_SHIFT) != 0;
-                                    const std::size_t n = selected_units.size();
-                                    const int cols = n <= 1 ? 1 : (n <= 4 ? 2 : 3);
+                                    const auto goals = anno::app::group_targets(
+                                        standing_tiles(selected_units), rpick->tile, 1);
                                     std::size_t max_q_len = 0u;
-                                    for (std::size_t idx = 0; idx < n; ++idx) {
-                                        const int ox =
-                                            n == 1 ? 0 : (static_cast<int>(idx) % cols) - cols / 2;
-                                        const int oy =
-                                            n == 1 ? 0 : (static_cast<int>(idx) / cols) - cols / 2;
+                                    for (std::size_t idx = 0; idx < selected_units.size(); ++idx) {
                                         const auto uid = selected_units[idx];
-                                        const int tx = rpick->tile.x + ox;
-                                        const int ty = rpick->tile.y + oy;
+                                        const auto [tx, ty] = goals[idx];
                                         bool unit_busy = false;
                                         if (shift_queue && driver.world() != nullptr) {
                                             if (const auto* uf = anno::sim::find_figure(
@@ -9682,23 +9860,49 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                               : anno::app::UiHit{};
                         if (!rhit.chrome) {
                             if (auto rpick = pick_world_point(pf, rc_x, rc_y)) {
-                                const bool shift_queue =
-                                    (SDL_GetModState() & SDL_KMOD_SHIFT) != 0;
-                                bool ship_busy = false;
-                                if (shift_queue && driver.world() != nullptr) {
-                                    if (const auto* sf = anno::sim::find_figure(
-                                            driver.world()->figures(), *selected_ship);
-                                        sf != nullptr && sf->nav.has_value()) {
-                                        ship_busy = sf->nav->order.has_value() ||
-                                                    !waypoint_queues[*selected_ship].empty();
+                                const auto& wref = *driver.world();
+                                const auto ships = fleet();
+                                std::size_t queued = 0;
+                                // At once, or with Shift after what the ship still has to do.
+                                const auto order = [&](anno::sim::FigureId ship,
+                                                       const QueuedWaypoint& wp) {
+                                    const auto* sf = anno::sim::find_figure(wref.figures(), ship);
+                                    auto& q = waypoint_queues[ship];
+                                    if ((SDL_GetModState() & SDL_KMOD_SHIFT) != 0 && sf != nullptr &&
+                                        sf->nav.has_value() &&
+                                        (sf->nav->order.has_value() || !q.empty())) {
+                                        if (q.size() < 16u) {
+                                            q.push_back(wp);
+                                        }
+                                        queued = std::max(queued, q.size());
+                                        return;
+                                    }
+                                    waypoint_queues.erase(ship);
+                                    if (wp.is_attack) {
+                                        driver.submit_command(anno::sim::make_attack_move_cmd(
+                                            {ship, wp.tile_x, wp.tile_y, 0u}));
+                                    } else {
+                                        anno::sim::MoveCmd mc;
+                                        mc.ship = ship;
+                                        mc.target_x_q8 = wp.x_q8;
+                                        mc.target_y_q8 = wp.y_q8;
+                                        driver.submit_command(mc);
+                                    }
+                                };
+                                // Right-clicking a hostile ship or coastal building sends the armed
+                                // ships to a naval attack/broadside standoff (kWireAttackMove =
+                                // 0xF105).
+                                std::vector<anno::sim::FigureId> armed;
+                                for (const auto id : ships) {
+                                    if (const auto* sf = anno::sim::find_figure(wref.figures(), id);
+                                        sf != nullptr && sf->owner == driver.local_player() &&
+                                        std::min(sf->cargo_88, anno::sim::ship_max_cannons(
+                                                                   wref.types(), sf->kind)) > 0u) {
+                                        armed.push_back(id);
                                     }
                                 }
-                                // Right-clicking a hostile ship or coastal building with an armed ship
-                                // issues a naval attack/broadside standoff order (kWireAttackMove = 0xF105).
-                                bool issued_attack = false;
-                                if (game_hud.selected_ship && game_hud.selected_ship->cannons > 0u &&
-                                    driver.world() != nullptr) {
-                                    const auto& wref = *driver.world();
+                                std::optional<QueuedWaypoint> target;
+                                if (!armed.empty()) {
                                     bool hit_ship = false;
                                     if (const auto rfig = figures.pick_published(
                                             rc_x, rc_y, pf, driver.local_player(), cam_rot,
@@ -9709,101 +9913,52 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                             tship != nullptr &&
                                             tship->owner != driver.local_player() &&
                                             !tship->expiry_stamp.has_value()) {
-                                            if (shift_queue && ship_busy) {
-                                                auto& q = waypoint_queues[*selected_ship];
-                                                if (q.size() < 16u) {
-                                                    q.push_back(QueuedWaypoint{
-                                                        tship->pos.x >> 8, tship->pos.y >> 8,
-                                                        tship->pos.x, tship->pos.y, true, true});
-                                                }
-                                            } else {
-                                                waypoint_queues.erase(*selected_ship);
-                                                driver.submit_command(
-                                                    anno::sim::make_attack_move_cmd(
-                                                        {*selected_ship, tship->pos.x >> 8,
-                                                         tship->pos.y >> 8, 0u}));
-                                            }
-                                            audio.play_ship_order_sound(/*attack=*/true);
-                                            issued_attack = true;
+                                            target = QueuedWaypoint{
+                                                tship->pos.x >> 8, tship->pos.y >> 8, tship->pos.x,
+                                                tship->pos.y, true, true};
                                         }
                                     }
-                                    const auto* tisl = issued_attack
-                                                           ? nullptr
-                                                           : wref.island_at(rpick->tile.x, rpick->tile.y);
-                                    if (tisl != nullptr) {
-                                        for (const auto& copt : tisl->cities) {
-                                            if (!copt.has_value() ||
-                                                copt->owner == driver.local_player()) {
-                                                continue;
+                                    if (!target) {
+                                        const auto hit = driver.building_at_tile(rpick->tile);
+                                        const auto* isl =
+                                            wref.island_at(rpick->tile.x, rpick->tile.y);
+                                        const anno::sim::City* city = nullptr;
+                                        if (hit && isl != nullptr) {
+                                            if (const auto key = isl->cache.by_id.find(*hit);
+                                                key != isl->cache.by_id.end()) {
+                                                city = isl->city(key->second.city.city);
                                             }
-                                            for (const auto& list : copt->index.lists) {
-                                                for (const auto& bs : list.slots) {
-                                                    if (!bs.has_value()) continue;
-                                                    const auto* bt = wref.types().find(bs->type);
-                                                    if (bt == nullptr) continue;
-                                                    const auto [fw, fh] =
-                                                        anno::sim::footprint(*bt, bs->rotation);
-                                                    if (rpick->tile.x >= bs->x &&
-                                                        rpick->tile.x <
-                                                            bs->x + static_cast<int>(fw) &&
-                                                        rpick->tile.y >= bs->y &&
-                                                        rpick->tile.y <
-                                                            bs->y + static_cast<int>(fh)) {
-                                                        if (shift_queue && ship_busy) {
-                                                            auto& q =
-                                                                waypoint_queues[*selected_ship];
-                                                            if (q.size() < 16u) {
-                                                                q.push_back(QueuedWaypoint{
-                                                                    rpick->tile.x, rpick->tile.y,
+                                        }
+                                        if (city != nullptr && city->owner != driver.local_player()) {
+                                            target = QueuedWaypoint{rpick->tile.x, rpick->tile.y,
                                                                     rpick->x_q8, rpick->y_q8, true,
-                                                                    true});
-                                                            }
-                                                        } else {
-                                                            waypoint_queues.erase(*selected_ship);
-                                                            driver.submit_command(
-                                                                anno::sim::make_attack_move_cmd(
-                                                                    {*selected_ship, rpick->tile.x,
-                                                                     rpick->tile.y, 0u}));
-                                                        }
-                                                        audio.play_ship_order_sound(/*attack=*/true);
-                                                        issued_attack = true;
-                                                        break;
-                                                    }
-                                                }
-                                                if (issued_attack) break;
-                                            }
-                                            if (issued_attack) break;
+                                                                    true};
                                         }
                                     }
                                 }
-                                if (!issued_attack) {
-                                    const auto snapped = driver.snap_ship_move_target(rpick->tile);
-                                    const int tx_q8 =
-                                        (snapped.x != rpick->tile.x || snapped.y != rpick->tile.y)
-                                            ? (snapped.x * 256 + 128)
-                                            : rpick->x_q8;
-                                    const int ty_q8 =
-                                        (snapped.x != rpick->tile.x || snapped.y != rpick->tile.y)
-                                            ? (snapped.y * 256 + 128)
-                                            : rpick->y_q8;
-                                    if (shift_queue && ship_busy) {
-                                        auto& q = waypoint_queues[*selected_ship];
-                                        if (q.size() < 16u) {
-                                            q.push_back(QueuedWaypoint{snapped.x, snapped.y, tx_q8,
-                                                                       ty_q8, true, false});
-                                        }
+                                if (target) {
+                                    for (const auto id : armed) {
+                                        order(id, *target);
+                                    }
+                                    audio.play_ship_order_sound(/*attack=*/true);
+                                } else {
+                                    const auto goals = anno::app::group_targets(
+                                        standing_tiles(ships), rpick->tile, 4);
+                                    for (std::size_t i = 0; i < ships.size(); ++i) {
+                                        const auto at = driver.snap_ship_move_target(goals[i]);
+                                        const bool exact = ships.size() == 1u && at == rpick->tile;
+                                        order(ships[i],
+                                              QueuedWaypoint{
+                                                  at.x, at.y, exact ? rpick->x_q8 : at.x * 256 + 128,
+                                                  exact ? rpick->y_q8 : at.y * 256 + 128, true,
+                                                  false});
+                                    }
+                                    if (queued > 0u) {
                                         ui_state.push_toast(
                                             (anno::ui::is_german() ? "Wegpunkt eingereiht ("
                                                                    : "Waypoint queued (") +
-                                                std::to_string(q.size()) + ")",
+                                                std::to_string(queued) + ")",
                                             now_ms, false, 1800);
-                                    } else {
-                                        waypoint_queues.erase(*selected_ship);
-                                        anno::sim::MoveCmd mc;
-                                        mc.ship = *selected_ship;
-                                        mc.target_x_q8 = tx_q8;
-                                        mc.target_y_q8 = ty_q8;
-                                        driver.submit_command(mc);
                                     }
                                     audio.play_ship_order_sound(/*attack=*/false);
                                 }
@@ -9982,9 +10137,17 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                 pos->second -= 28;
                             }
                             placed_ore_badges.push_back(*pos);
-                            ensure_overlay_copied();
-                            draw_ore_badge_under(ui_overlay, *pos, ore,
-                                                 he_hud.tex_cache ? &*he_hud.tex_cache : nullptr);
+                            anno::app::UiTexCache* tex =
+                                he_hud.tex_cache ? &*he_hud.tex_cache : nullptr;
+                            if (use_gpu) {
+                                const auto& badge = ore_badge(ore, tex);
+                                markers.push_back({.image = &badge.image,
+                                                   .x = pos->first - badge.anchor_x,
+                                                   .y = pos->second - badge.anchor_y});
+                            } else {
+                                ensure_overlay_copied();
+                                draw_ore_badge_under(ui_overlay, *pos, ore, tex);
+                            }
                         }
                     }
                 }
@@ -11413,12 +11576,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
             const auto t_live0 = std::chrono::steady_clock::now();
             perf.add(FramePerf::FigFilter,
                      std::chrono::duration<double, std::milli>(t_live0 - t_flt0).count());
-            std::vector<anno::sim::FigureId> sel_ids;
-            if (selected_ship) {
-                sel_ids.push_back(*selected_ship);
-            } else {
-                sel_ids = selected_units;
-            }
+            const auto sel_ids = selected_ship ? fleet() : selected_units;
             auto sprites = figures.build_sprites(near_figs_scratch,
                                                  std::span<const anno::sim::FigureId>(sel_ids),
                                                  driver.local_player(),
@@ -11735,6 +11893,30 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
         const bool gpu_ovl_was_small = std::exchange(ovl_gpu_was_small, false);
 #ifdef ANNO_VIEWER_GPU
         if (use_gpu && gpu && gpu->frame) {
+            const auto unit_sprites =
+                show_world ? build_all_sprites() : decltype(build_all_sprites()){};
+            if (show_world) {
+                const auto t_pw0 = std::chrono::steady_clock::now();
+                figures.prewarm(figs, 1.0);
+                if (driver.world() != nullptr) {
+                    if (!world_fig_discovered) {
+                        world_fig_discovered =
+                            figures.discover_world(*driver.world(), 0u, /*full_scan=*/true);
+                    } else {
+                        (void)figures.discover_world(*driver.world(), 128u, false);
+                    }
+                }
+                perf.add(FramePerf::FigPrewarm, std::chrono::duration<double, std::milli>(
+                                                    std::chrono::steady_clock::now() - t_pw0)
+                                                    .count());
+                if (bench.active) {
+                    bench.fig_last = figures.last_stats();
+                }
+                perf.mark(FramePerf::Sprites);
+                // Waiting for the display, drawing and presenting need nothing of the world: its
+                // next steps run meanwhile. From here to the end of the frame, no `driver`.
+                driver.step_ahead(now_ms + static_cast<std::uint64_t>(std::min(dt_ms_d, 40.0)));
+            }
             bool acquired = false;
             WGPUSurfaceTexture stex = WGPU_SURFACE_TEXTURE_INIT;
             anno::render::gpu::TextureView owned_tview;
@@ -11745,6 +11927,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                 gpu->ensure_headless_target(sw_w, sw_h);
                 raw_tview = gpu->headless_view.get();
                 acquired = (raw_tview != nullptr);
+                perf.wait_for_display();
                 perf.mark(FramePerf::Acquire);
             } else {
                 wgpuSurfaceGetCurrentTexture(gpu->surface.get(), &stex);
@@ -11773,27 +11956,6 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
 
                 if (show_world) {
                     const auto fv = compute_frame_view(cam_cx, cam_cy, sw_w, sw_h, zoom_scale);
-                    const auto unit_sprites = build_all_sprites();
-                    {
-                        const auto t_pw0 = std::chrono::steady_clock::now();
-                        figures.prewarm(figs, 1.0);
-                        if (driver.world() != nullptr) {
-                            if (!world_fig_discovered) {
-                                world_fig_discovered =
-                                    figures.discover_world(*driver.world(), 0u, /*full_scan=*/true);
-                            } else {
-                                (void)figures.discover_world(*driver.world(), 128u, false);
-                            }
-                        }
-                        perf.add(FramePerf::FigPrewarm,
-                                 std::chrono::duration<double, std::milli>(
-                                     std::chrono::steady_clock::now() - t_pw0)
-                                     .count());
-                    }
-                    if (bench.active) {
-                        bench.fig_last = figures.last_stats();
-                    }
-                    perf.mark(FramePerf::Sprites);
                     const double wake_dt_s =
                         std::max(0.001, dt_s * std::min<double>(water_speed, 2.0));
                     gpu->frame->set_wakes(figures.compute_wakes(figs, wake_dt_s));
@@ -11867,6 +12029,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                         static_cast<float>((cam_rot & 1u) ? world_w : world_h);
                     gpu->frame->set_world_size(view_world_w, view_world_h);
                     gpu->frame->set_water_highlights(gpu_water_highlights);
+                    gpu->frame->set_markers(std::move(markers));
                     gpu->frame->set_range_overlay(range_overlay.active() ? &range_overlay
                                                                          : nullptr);
                     gpu->frame->set_suppressed_anim_tiles(suppressed_anim_tiles);
@@ -11960,6 +12123,31 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                     }
                     shown_missing = rs.chunks_missing + rs.chunks_not_on_gpu; // built and on screen
                     bench.cpu_fallbacks += rs.chunks_cpu_fallback;
+                    const auto save_picture = [&](const std::string& name) {
+                        auto [trace_tex, trace_view] = gpu->frame->offscreen_target(sw_w, sw_h);
+                        stretch_hud();
+                        (void)gpu->frame->render(*frames, scene, fv.view, zoom_group, now_ms,
+                                                 ui_state.graphics.water_style, trace_view.get(),
+                                                 fv.resample_ptr(), ghost_sprites, unit_sprites,
+                                                 final_overlay, false, overlay_rev, nullptr);
+                        auto px = gpu->frame->read_back(trace_tex.get(), sw_w, sw_h, 4);
+                        if (gpu->frame->format() == WGPUTextureFormat_BGRA8Unorm) {
+                            for (std::size_t i = 0; i + 3 < px.size(); i += 4) {
+                                std::swap(px[i + 0], px[i + 2]);
+                            }
+                        }
+                        // PNG encoding takes ~150 ms: off the main thread so the trace stays honest.
+                        std::thread([path = fs::path(bench.trace_dir) / name, w = sw_w, h = sw_h,
+                                     px = std::move(px)] { (void)anno::app::write_png(path, w, h, px); })
+                            .detach();
+                    };
+                    if (bench.active && !bench.trace_dir.empty() && bench.seg < bench.plan.size() &&
+                        bench.plan[bench.seg].kind == PerfBench::Kind::Fire &&
+                        bench.seg_t * 15.0 >= bench.jumps) {
+                        char name[24];
+                        std::snprintf(name, sizeof(name), "fire_%04d.png", bench.jumps++);
+                        save_picture(name);
+                    }
                     // Per jump/turn readiness (always in the bench file as <seg>_events; per frame
                     // on stderr and timed screenshots with OPEN1503_JUMP_TRACE=<dir>).
                     if (bench.active && bench.trace_seg[0] != 0) {
@@ -12018,26 +12206,10 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                             static constexpr double kShots[] = {100, 250, 500, 1000, 1500, 2500};
                             if (bench.trace_n <= 4 && bench.trace_shot < 6 &&
                                 since >= kShots[bench.trace_shot]) {
-                                auto [trace_tex, trace_view] = gpu->frame->offscreen_target(sw_w, sw_h);
-                                stretch_hud();
-                                (void)gpu->frame->render(*frames, scene, fv.view, zoom_group, now_ms,
-                                                         ui_state.graphics.water_style, trace_view.get(),
-                                                         fv.resample_ptr(), ghost_sprites, unit_sprites,
-                                                         final_overlay, false, overlay_rev, nullptr);
-                                auto px = gpu->frame->read_back(trace_tex.get(), sw_w, sw_h, 4);
-                                if (gpu->frame->format() == WGPUTextureFormat_BGRA8Unorm) {
-                                    for (std::size_t i = 0; i + 3 < px.size(); i += 4) {
-                                        std::swap(px[i + 0], px[i + 2]);
-                                    }
-                                }
-                                const std::string name = std::string(bench.trace_seg) + "_" +
-                                                         std::to_string(bench.trace_n) + "_" +
-                                                         std::to_string(static_cast<int>(kShots[bench.trace_shot])) +
-                                                         "ms.png";
-                                // PNG encoding takes ~150 ms: off the main thread so the trace stays honest.
-                                std::thread([path = fs::path(bench.trace_dir) / name, w = sw_w, h = sw_h,
-                                             px = std::move(px)] { (void)anno::app::write_png(path, w, h, px); })
-                                    .detach();
+                                save_picture(std::string(bench.trace_seg) + "_" +
+                                             std::to_string(bench.trace_n) + "_" +
+                                             std::to_string(static_cast<int>(kShots[bench.trace_shot])) +
+                                             "ms.png");
                                 ++bench.trace_shot;
                             }
                         }
@@ -12152,6 +12324,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
 
         // 7. Live Interactive Smoke Driver (real SDL_PushEvent mouse/keyboard through SDL_PollEvent)
         if (smoke.active) {
+            driver.join_steps();
             ++smoke.total_frames;
             auto push_key = [&](SDL_Keycode key) {
                 SDL_Event e{};
@@ -14157,6 +14330,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
     // Teardown order: stop async scene/chunk workers and sim first, then audio, then WebGPU
     // surface/device WHILE the SDL window & X11/Wayland display are still alive (prevents Linux
     // SIGSEGV inside wgpuSurfaceUnconfigure/wgpuSurfaceRelease), and finally SDL window + SDL_Quit.
+    driver.join_steps();
     clear_rot_cache();
     frames.reset();
     rot_bg_workers.reset();

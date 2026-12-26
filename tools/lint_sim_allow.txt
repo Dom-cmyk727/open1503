@@ -205,3 +205,6 @@ src/sim/include/anno/sim/figure_names.hpp:kFigureNamesMaxEntries  # bound of the
 src/sim/include/anno/sim/figure_names.hpp:kMaxCustomNameLen  # wire/save byte length bound for custom city and ship names, not a gameplay count
 src/sim/include/anno/sim/wildlife.hpp:k(?:GoodsFleischtier|GoodsPelztier|HunterFigureKindId|JobHunterBow|WildlifeRespawnTicks|WildlifeCorpseTicks|WildlifeHomeRadius|HunterBowRangeQ8|HunterBowDamage|PredatorSightTiles|PredatorDamage|PredatorSatietyTicks|WildlifeDeadStateBit)  # exact AnnoWelt.dll / FigurenHeader.dat wildlife and bow-hunting constants, not gameplay limits
 src/sim/src/wildlife.cpp:k(?:StepTicksHunter|RepeatHunterStatus|RoadFlagBit)  # exact tProdJagdhaus cadence and road flag bit, not limits
+src/sim/src/enhanced_gameplay.cpp:k(?:NearEnough|Anywhere)\b  # how near a firefighter goes to the walls and how far his water reaches, a tuning of the enhanced rules
+src/sim/include/anno/sim/wildlife_index.hpp:(?:kCell|herd_agents_)\b  # derived lookup, never saved or hashed: its grid and what it was built from
+src/sim/src/wildlife.cpp:kRim\b  # how far around a tile its walkability is read, not a limit

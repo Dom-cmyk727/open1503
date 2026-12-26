@@ -1146,6 +1146,8 @@ void GameSessionDriver::reset_world_caches() {
     stats_tracker_.clear();
     stats_cache_.valid = false;
     sim_fault_.clear();
+    step_notice_.clear();
+    stepped_ = turn_done_ = false;
     sim_step_gen_ = 0;
     last_pop_milestone_ = 0;
     last_stage_mask_ = 0;
@@ -1155,6 +1157,51 @@ void GameSessionDriver::reset_world_caches() {
     last_shortage_notice_sec_ = 0;
     last_shortage_notice_wall_ = {};
     last_shortage_good_.clear();
+}
+
+void GameSessionDriver::prepare_endless(const sim::EndlessGenParams* chosen, std::uint64_t now_ms) {
+    sim::EndlessGenParams lobby;
+    if (mp_ && mp_->phase() == net::SessionPhase::Lobby &&
+        mp_->config().map_mode == net::MapMode::GeneratedEndless) {
+        lobby = lobby_to_endless_params(mp_->config(), mp_->seats());
+        chosen = &lobby;
+    }
+    std::optional<IslandChoice> want;
+    if (chosen != nullptr) {
+        const auto& p = *chosen;
+        want = IslandChoice{p.seed,
+                            p.player_count,
+                            static_cast<std::uint32_t>(p.map_size),
+                            static_cast<std::uint32_t>(p.island_size),
+                            static_cast<std::uint32_t>(p.island_density),
+                            static_cast<std::uint32_t>(p.resources),
+                            static_cast<std::uint32_t>(p.start_mode),
+                            static_cast<std::uint32_t>(p.pirates),
+                            p.enhanced_rules ? 1u : 0u};
+    }
+    if (want != islands_wanted_) {
+        islands_wanted_ = want;
+        islands_wanted_since_ms_ = now_ms;
+    }
+    if (islands_job_.valid()) {
+        if (want && want != islands_built_) {
+            islands_stop_ = true; // another world is wanted; leaving the screen stops nothing
+        }
+        if (islands_job_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+            return;
+        }
+        islands_job_.get();
+        if (islands_stop_) {
+            islands_built_.reset(); // given up; it may be wanted again by now
+        }
+    }
+    if (want && want != islands_built_ && now_ms >= islands_wanted_since_ms_ + 700) {
+        islands_built_ = want;
+        islands_stop_ = false;
+        islands_job_ = std::async(std::launch::async, [this, p = *chosen] {
+            sim_load::prepare_endless_islands(game_dir_, p, islands_stop_);
+        });
+    }
 }
 
 formats::Result<bool, std::string>
@@ -1535,6 +1582,11 @@ GameSessionDriver::start_world_from_lobby(const net::LobbyConfig& cfg,
 }
 
 GameSessionDriver::~GameSessionDriver() {
+    join_steps();
+    islands_stop_ = true;
+    if (islands_job_.valid()) {
+        islands_job_.wait();
+    }
     cancel_async_snapshot();
 }
 
@@ -1973,7 +2025,248 @@ void GameSessionDriver::stop_world() {
     mp_last_turn_ms_ = 0;
 }
 
+void GameSessionDriver::step_mp(std::uint64_t now_ms) {
+    using PumpClock = std::chrono::steady_clock;
+    const auto adv0 = PumpClock::now();
+    const int before = pump_times_.advances;
+    const bool fast_catchup = (mp_->phase() == net::SessionPhase::CatchingUp);
+    int substep_budget = fast_catchup ? 200 : 12;
+    const double max_pump_ms = fast_catchup ? 16.0 : 10.0;
+
+    auto begin_next_turn = [&]() -> bool {
+        auto turn = mp_->poll_ready_turn();
+        if (!turn) {
+            return false;
+        }
+        for (const auto& se : turn->seat_events) {
+            const sim::PlayerId pid = player_for_seat(se.seat);
+            sim::SetAiTakeoverPayload p;
+            p.player = pid;
+            if (se.kind == net::SeatEventKind::ActivateHuman) {
+                p.mode = 2u;
+            } else if (se.kind == net::SeatEventKind::HostChanged) {
+                p.mode = 3u;
+            } else {
+                p.ai_enabled = (se.kind == net::SeatEventKind::SetAiTakeover);
+            }
+            const auto se_res =
+                world_->apply(sim::Command{pid, sim::make_set_ai_takeover_cmd(p)});
+            if (se_res.status != sim::Reject::None) {
+                sim_fault_ = "authoritative seat event failed (seat " +
+                             std::to_string(se.seat) + ")";
+                step_notice_ = "Simulation fault: " + sim_fault_;
+                pending_driver_notices_.push_back(
+                    SimNoticeItem{step_notice_, /*is_error=*/true, 0xFA03u});
+                mp_->report_simulation_fault(sim_fault_);
+                return false;
+            }
+        }
+        for (const auto& entry : turn->entries) {
+            sim::Command cmd = entry.command;
+            if (!seat_to_player_.empty() && cmd.issuer.v >= 1u) {
+                cmd.issuer = player_for_seat(static_cast<std::uint8_t>(cmd.issuer.v - 1u));
+            }
+            const bool is_found = std::holds_alternative<sim::FoundCmd>(cmd.body);
+            const auto res = world_->apply(cmd);
+            if (sandbox_mode_ && is_found && res.status == sim::Reject::None) {
+                sim::sandbox_grant_resources(*world_, cmd.issuer, 10000000, 5000u, false);
+            }
+        }
+        if (turn->paused || turn->step_ms == 0u) {
+            std::optional<std::uint64_t> hash;
+            if (mp_->needs_hash_for_turn(turn->turn)) {
+                world_->prepare_hash(sim_pool_);
+                hash = world_->state_hash();
+            }
+            mp_->report_turn_executed(turn->turn, hash);
+            stepped_ = true;
+            return true;
+        }
+        const std::uint32_t substeps = std::max<std::uint32_t>(1u, (turn->step_ms + 19u) / 20u);
+        const std::uint32_t period = std::max<std::uint32_t>(5u, 100u / substeps);
+        mp_active_turn_ = ActiveMpTurn{turn->turn, turn->step_ms, period};
+        if (mp_substep_last_ms_ == 0u || now_ms > mp_substep_last_ms_ + 200u) {
+            mp_substep_last_ms_ = (now_ms >= period) ? (now_ms - period) : 0u;
+        }
+        return true;
+    };
+
+    world_->set_host_hooks(&host_hooks_);
+    while (substep_budget > 0 && sim_fault_.empty()) {
+        if (pump_times_.advances > before &&
+            std::chrono::duration<double, std::milli>(PumpClock::now() - adv0).count() >=
+                max_pump_ms) {
+            break; // F3: time-slice strictly between indivisible deterministic advances
+        }
+        if (!mp_active_turn_) {
+            if (!begin_next_turn()) {
+                break;
+            }
+            if (!mp_active_turn_) {
+                continue; // paused/zero-ms turn completed immediately
+            }
+        }
+        const std::uint64_t backlog =
+            (mp_->current_turn() > mp_active_turn_->turn)
+                ? (mp_->current_turn() - mp_active_turn_->turn)
+                : 0u;
+        const std::uint32_t base_period = mp_active_turn_->substep_period_ms;
+        const std::uint32_t effective_period =
+            (fast_catchup || backlog >= 3u)
+                ? 0u
+                : (backlog >= 1u ? std::max<std::uint32_t>(1u, base_period / 2u)
+                                 : base_period);
+        if (effective_period > 0u && now_ms < mp_substep_last_ms_ + effective_period) {
+            break;
+        }
+        const std::uint32_t sub = std::min<std::uint32_t>(mp_active_turn_->remaining_ms, 20u);
+        const auto a0 = PumpClock::now();
+        phase_at_.fill(a0);
+        if (!advance_checked(sub, step_notice_)) {
+            break;
+        }
+        ++pump_times_.advances;
+        const double took =
+            std::chrono::duration<double, std::milli>(PumpClock::now() - a0).count();
+        if (took > pump_times_.advance_max_ms) {
+            pump_times_.advance_max_ms = took;
+            for (std::size_t k = 0; k < pump_times_.slowest_phases.size(); ++k) {
+                pump_times_.slowest_phases[k] = std::max(
+                    0.0, std::chrono::duration<double, std::milli>(phase_at_[k + 1] -
+                                                                   phase_at_[k])
+                             .count());
+            }
+        }
+        mp_active_turn_->remaining_ms -= sub;
+        ++sim_step_gen_;
+        mp_substep_last_ms_ =
+            (effective_period == 0u) ? now_ms : (mp_substep_last_ms_ + effective_period);
+        mp_last_turn_ms_ = now_ms;
+        last_step_real_ms_ = (effective_period > 0u) ? effective_period : base_period;
+        stepped_ = true;
+        --substep_budget;
+
+        if (mp_active_turn_->remaining_ms == 0u) {
+            const std::uint64_t done_turn = mp_active_turn_->turn;
+            mp_active_turn_.reset();
+            std::optional<std::uint64_t> hash;
+            if (mp_->needs_hash_for_turn(done_turn)) {
+                world_->prepare_hash(sim_pool_);
+                hash = world_->state_hash();
+            }
+            mp_->report_turn_executed(done_turn, hash);
+            turn_done_ = true;
+            // Launch/deliver any pending async snapshots strictly at this turn boundary!
+            drain_async_snapshots();
+        }
+    }
+    pump_times_.advance_ms +=
+        std::chrono::duration<double, std::milli>(PumpClock::now() - adv0).count();
+}
+
+void GameSessionDriver::step_sp(std::uint64_t now_ms) {
+    if (sp_last_turn_ms_ == 0 || sp_paused_ || sp_menu_paused_) {
+        sp_last_turn_ms_ = now_ms;
+    } else {
+        if (now_ms > sp_last_turn_ms_ + 200u) {
+            sp_last_turn_ms_ = now_ms - 20u;
+        }
+        // Game-time 20 ms advances per 20 ms of real time (0.5x: one 10 ms advance; 8x: two
+        // 20 ms advances every 5 ms = exact 160 ms game / 20 ms real). Spread evenly over the
+        // 20 ms window so frames stay smooth.
+        const std::uint32_t substeps = sp_speed_ >= 800u ? 2u : 1u;
+        const std::uint32_t period = sp_period_ms();
+        const std::uint32_t step_ms = sp_speed_ <= 50u ? 10u : 20u;
+        int max_steps = static_cast<int>(160u / period); // catch-up bound: 160 ms real
+        using PumpClock = std::chrono::steady_clock;
+        const auto adv0 = PumpClock::now();
+        const int before = pump_times_.advances;
+        world_->set_host_hooks(&host_hooks_);
+        auto advance = [&](std::uint32_t ms) -> bool {
+            const auto a0 = PumpClock::now();
+            phase_at_.fill(a0);
+            if (!advance_checked(ms, step_notice_)) {
+                return false;
+            }
+            ++pump_times_.advances;
+            const double took =
+                std::chrono::duration<double, std::milli>(PumpClock::now() - a0).count();
+            if (took > pump_times_.advance_max_ms) {
+                pump_times_.advance_max_ms = took;
+                for (std::size_t k = 0; k < pump_times_.slowest_phases.size(); ++k) {
+                    pump_times_.slowest_phases[k] = std::max(
+                        0.0, std::chrono::duration<double, std::milli>(phase_at_[k + 1] -
+                                                                       phase_at_[k])
+                                 .count());
+                }
+            }
+            return true;
+        };
+        while (now_ms >= sp_last_turn_ms_ + period && max_steps-- > 0 && sim_fault_.empty()) {
+            if (pump_times_.advances > before &&
+                std::chrono::duration<double, std::milli>(PumpClock::now() - adv0).count() >=
+                    8.0) {
+                break; // F3: time-slice catch-up strictly between indivisible advances
+            }
+            sp_last_turn_ms_ += period;
+            for (std::uint32_t sub = 0; sub < substeps; ++sub) {
+                if (!advance(step_ms)) {
+                    break;
+                }
+            }
+            ++sim_step_gen_;
+            last_step_real_ms_ = period;
+            stepped_ = turn_done_ = true;
+        }
+        pump_times_.advance_ms +=
+            std::chrono::duration<double, std::milli>(PumpClock::now() - adv0).count();
+    }
+}
+
+void GameSessionDriver::step_ahead(std::uint64_t until_ms) {
+    if (!world_ || !sim_fault_.empty()) {
+        return;
+    }
+    if (mp_) {
+        const bool due = !mp_active_turn_ || until_ms >= mp_substep_last_ms_ +
+                                                             mp_active_turn_->substep_period_ms;
+        if (!due || client_snap_busy_ || pending_lobby_start_cfg_) {
+            return;
+        }
+    } else if (is_paused() || sp_menu_paused_ || sp_last_turn_ms_ == 0 ||
+               until_ms < sp_last_turn_ms_ + sp_period_ms()) {
+        return;
+    }
+    steps_ = std::async(std::launch::async, [this, until_ms] {
+        mp_ ? step_mp(until_ms) : step_sp(until_ms);
+    });
+}
+
+void GameSessionDriver::join_steps() {
+    if (steps_.valid()) {
+        steps_.get();
+    }
+}
+
+void GameSessionDriver::settle_steps(std::string& out_notice) {
+    if (!step_notice_.empty()) {
+        out_notice = std::exchange(step_notice_, {});
+    }
+    last_pump_times_ = std::exchange(pump_times_, {});
+    if (!std::exchange(stepped_, false) || !world_) {
+        return;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    if (std::exchange(turn_done_, false)) {
+        stats_tracker_.sample(*world_, local_player_);
+    }
+    check_scene_dirty();
+    last_pump_times_.scene_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+}
+
 bool GameSessionDriver::pump(std::uint64_t now_ms, std::string& out_notice) {
+    join_steps();
     bool major_change = false;
     if (lan_browser_) {
         lan_browser_->poll(now_ms);
@@ -2011,154 +2304,9 @@ bool GameSessionDriver::pump(std::uint64_t now_ms, std::string& out_notice) {
         // Execute authoritative lockstep turns in strict order with smooth 20ms substep pacing
         // across render frames (high FPS, no 100ms frame spikes, turn-boundary snapshot safety).
         if (world_ && sim_fault_.empty() && !client_snap_busy_) {
-            using PumpClock = std::chrono::steady_clock;
-            const auto adv0 = PumpClock::now();
-            pump_times_ = {};
-            bool any_step = false;
-            bool completed_turn = false;
-            const bool fast_catchup = (mp_->phase() == net::SessionPhase::CatchingUp);
-            int substep_budget = fast_catchup ? 200 : 12;
-            const double max_pump_ms = fast_catchup ? 16.0 : 10.0;
-
-            auto begin_next_turn = [&]() -> bool {
-                auto turn = mp_->poll_ready_turn();
-                if (!turn) {
-                    return false;
-                }
-                for (const auto& se : turn->seat_events) {
-                    const sim::PlayerId pid = player_for_seat(se.seat);
-                    sim::SetAiTakeoverPayload p;
-                    p.player = pid;
-                    if (se.kind == net::SeatEventKind::ActivateHuman) {
-                        p.mode = 2u;
-                    } else if (se.kind == net::SeatEventKind::HostChanged) {
-                        p.mode = 3u;
-                    } else {
-                        p.ai_enabled = (se.kind == net::SeatEventKind::SetAiTakeover);
-                    }
-                    const auto se_res =
-                        world_->apply(sim::Command{pid, sim::make_set_ai_takeover_cmd(p)});
-                    if (se_res.status != sim::Reject::None) {
-                        sim_fault_ = "authoritative seat event failed (seat " +
-                                     std::to_string(se.seat) + ")";
-                        out_notice = "Simulation fault: " + sim_fault_;
-                        pending_driver_notices_.push_back(
-                            SimNoticeItem{out_notice, /*is_error=*/true, 0xFA03u});
-                        mp_->report_simulation_fault(sim_fault_);
-                        return false;
-                    }
-                }
-                for (const auto& entry : turn->entries) {
-                    sim::Command cmd = entry.command;
-                    if (!seat_to_player_.empty() && cmd.issuer.v >= 1u) {
-                        cmd.issuer = player_for_seat(static_cast<std::uint8_t>(cmd.issuer.v - 1u));
-                    }
-                    const bool is_found = std::holds_alternative<sim::FoundCmd>(cmd.body);
-                    const auto res = world_->apply(cmd);
-                    if (sandbox_mode_ && is_found && res.status == sim::Reject::None) {
-                        sim::sandbox_grant_resources(*world_, cmd.issuer, 10000000, 5000u, false);
-                    }
-                }
-                if (turn->paused || turn->step_ms == 0u) {
-                    std::optional<std::uint64_t> hash;
-                    if (mp_->needs_hash_for_turn(turn->turn)) {
-                        world_->prepare_hash(sim_pool_);
-                        hash = world_->state_hash();
-                    }
-                    mp_->report_turn_executed(turn->turn, hash);
-                    any_step = true;
-                    return true;
-                }
-                const std::uint32_t substeps = std::max<std::uint32_t>(1u, (turn->step_ms + 19u) / 20u);
-                const std::uint32_t period = std::max<std::uint32_t>(5u, 100u / substeps);
-                mp_active_turn_ = ActiveMpTurn{turn->turn, turn->step_ms, period};
-                if (mp_substep_last_ms_ == 0u || now_ms > mp_substep_last_ms_ + 200u) {
-                    mp_substep_last_ms_ = (now_ms >= period) ? (now_ms - period) : 0u;
-                }
-                return true;
-            };
-
-            world_->set_host_hooks(&host_hooks_);
-            while (substep_budget > 0 && sim_fault_.empty()) {
-                if (pump_times_.advances >= 1 &&
-                    std::chrono::duration<double, std::milli>(PumpClock::now() - adv0).count() >=
-                        max_pump_ms) {
-                    break; // F3: time-slice strictly between indivisible deterministic advances
-                }
-                if (!mp_active_turn_) {
-                    if (!begin_next_turn()) {
-                        break;
-                    }
-                    if (!mp_active_turn_) {
-                        continue; // paused/zero-ms turn completed immediately
-                    }
-                }
-                const std::uint64_t backlog =
-                    (mp_->current_turn() > mp_active_turn_->turn)
-                        ? (mp_->current_turn() - mp_active_turn_->turn)
-                        : 0u;
-                const std::uint32_t base_period = mp_active_turn_->substep_period_ms;
-                const std::uint32_t effective_period =
-                    (fast_catchup || backlog >= 3u)
-                        ? 0u
-                        : (backlog >= 1u ? std::max<std::uint32_t>(1u, base_period / 2u)
-                                         : base_period);
-                if (effective_period > 0u && now_ms < mp_substep_last_ms_ + effective_period) {
-                    break;
-                }
-                const std::uint32_t sub = std::min<std::uint32_t>(mp_active_turn_->remaining_ms, 20u);
-                const auto a0 = PumpClock::now();
-                phase_at_.fill(a0);
-                if (!advance_checked(sub, out_notice)) {
-                    break;
-                }
-                ++pump_times_.advances;
-                const double took =
-                    std::chrono::duration<double, std::milli>(PumpClock::now() - a0).count();
-                if (took > pump_times_.advance_max_ms) {
-                    pump_times_.advance_max_ms = took;
-                    for (std::size_t k = 0; k < pump_times_.slowest_phases.size(); ++k) {
-                        pump_times_.slowest_phases[k] = std::max(
-                            0.0, std::chrono::duration<double, std::milli>(phase_at_[k + 1] -
-                                                                           phase_at_[k])
-                                     .count());
-                    }
-                }
-                mp_active_turn_->remaining_ms -= sub;
-                ++sim_step_gen_;
-                mp_substep_last_ms_ =
-                    (effective_period == 0u) ? now_ms : (mp_substep_last_ms_ + effective_period);
-                mp_last_turn_ms_ = now_ms;
-                last_step_real_ms_ = (effective_period > 0u) ? effective_period : base_period;
-                any_step = true;
-                --substep_budget;
-
-                if (mp_active_turn_->remaining_ms == 0u) {
-                    const std::uint64_t done_turn = mp_active_turn_->turn;
-                    mp_active_turn_.reset();
-                    std::optional<std::uint64_t> hash;
-                    if (mp_->needs_hash_for_turn(done_turn)) {
-                        world_->prepare_hash(sim_pool_);
-                        hash = world_->state_hash();
-                    }
-                    mp_->report_turn_executed(done_turn, hash);
-                    completed_turn = true;
-                    // Launch/deliver any pending async snapshots strictly at this turn boundary!
-                    drain_async_snapshots();
-                }
-            }
-            const auto adv1 = PumpClock::now();
-            if (any_step) {
-                if (completed_turn) {
-                    stats_tracker_.sample(*world_, local_player_);
-                }
-                check_scene_dirty();
-            }
-            pump_times_.advance_ms =
-                std::chrono::duration<double, std::milli>(adv1 - adv0).count();
-            pump_times_.scene_ms =
-                std::chrono::duration<double, std::milli>(PumpClock::now() - adv1).count();
+            step_mp(now_ms);
         }
+        settle_steps(out_notice);
         drain_async_snapshots();
         return major_change;
     }
@@ -2166,72 +2314,9 @@ bool GameSessionDriver::pump(std::uint64_t now_ms, std::string& out_notice) {
     // Singleplayer turn stepping at 50 Hz (20ms fixed sub-steps scaled by speed percent)
     // so ships, carts, and workers advance smoothly without 10 Hz stepping judder.
     if (world_ && sim_fault_.empty()) {
-        if (sp_last_turn_ms_ == 0 || sp_paused_ || sp_menu_paused_) {
-            sp_last_turn_ms_ = now_ms;
-        } else {
-            if (now_ms > sp_last_turn_ms_ + 200u) {
-                sp_last_turn_ms_ = now_ms - 20u;
-            }
-            bool did_step = false;
-            // Game-time 20 ms advances per 20 ms of real time (0.5x: one 10 ms advance; 8x: two
-            // 20 ms advances every 5 ms = exact 160 ms game / 20 ms real). Spread evenly over the
-            // 20 ms window so frames stay smooth.
-            const std::uint32_t per_window = sp_speed_ >= 400u ? 4u : sp_speed_ >= 200u ? 2u : 1u;
-            const std::uint32_t substeps = sp_speed_ >= 800u ? 2u : 1u;
-            const std::uint32_t period = 20u / per_window;
-            const std::uint32_t step_ms = sp_speed_ <= 50u ? 10u : 20u;
-            int max_steps = 8 * static_cast<int>(per_window); // catch-up bound: 160 ms real
-            using PumpClock = std::chrono::steady_clock;
-            const auto adv0 = PumpClock::now();
-            pump_times_ = {};
-            world_->set_host_hooks(&host_hooks_);
-            auto advance = [&](std::uint32_t ms) -> bool {
-                const auto a0 = PumpClock::now();
-                phase_at_.fill(a0);
-                if (!advance_checked(ms, out_notice)) {
-                    return false;
-                }
-                ++pump_times_.advances;
-                const double took =
-                    std::chrono::duration<double, std::milli>(PumpClock::now() - a0).count();
-                if (took > pump_times_.advance_max_ms) {
-                    pump_times_.advance_max_ms = took;
-                    for (std::size_t k = 0; k < pump_times_.slowest_phases.size(); ++k) {
-                        pump_times_.slowest_phases[k] = std::max(
-                            0.0, std::chrono::duration<double, std::milli>(phase_at_[k + 1] -
-                                                                           phase_at_[k])
-                                     .count());
-                    }
-                }
-                return true;
-            };
-            while (now_ms >= sp_last_turn_ms_ + period && max_steps-- > 0 && sim_fault_.empty()) {
-                if (pump_times_.advances >= 1 &&
-                    std::chrono::duration<double, std::milli>(PumpClock::now() - adv0).count() >=
-                        8.0) {
-                    break; // F3: time-slice catch-up strictly between indivisible advances
-                }
-                sp_last_turn_ms_ += period;
-                for (std::uint32_t sub = 0; sub < substeps; ++sub) {
-                    if (!advance(step_ms)) {
-                        break;
-                    }
-                }
-                ++sim_step_gen_;
-                last_step_real_ms_ = period;
-                did_step = true;
-            }
-            const auto adv1 = PumpClock::now();
-            if (did_step) {
-                stats_tracker_.sample(*world_, local_player_);
-                check_scene_dirty();
-            }
-            pump_times_.advance_ms =
-                std::chrono::duration<double, std::milli>(adv1 - adv0).count();
-            pump_times_.scene_ms =
-                std::chrono::duration<double, std::milli>(PumpClock::now() - adv1).count();
-        }
+        step_sp(now_ms);
     }
+    settle_steps(out_notice);
     return major_change;
 }
 
@@ -6711,6 +6796,12 @@ ui::GameHudView GameSessionDriver::build_game_hud_view(
             bi.tile_x = b->x;
             bi.tile_y = b->y;
             bi.rotation = static_cast<std::uint8_t>(b->rotation & 3u);
+            if (bt != nullptr && bt->max_hp > 0u &&
+                w.extension_rules().fires.find(b->id) != nullptr) {
+                bi.burning_hp_pct = static_cast<int>(std::clamp<std::uint64_t>(
+                    std::uint64_t{sim::building_current_hp(*b, w.types())} * 100u / bt->max_hp, 1u,
+                    100u));
+            }
             if (bt != nullptr) {
                 const bool odd = (b->rotation & 1u) != 0u;
                 bi.footprint_w = static_cast<std::uint8_t>(odd ? bt->height : bt->width);
@@ -7781,7 +7872,11 @@ ui::GameHudView GameSessionDriver::build_game_hud_view(
                     sh.crew_units.push_back(std::move(cr));
                 }
             }
-            sh.has_order = slot->nav->order.has_value();
+            // Still sailing in the moment between two orders or legs of a route (0.6 s).
+            if (slot->nav->order.has_value()) {
+                sailing_ = {slot->id, w.clock().tick()};
+            }
+            sh.has_order = sailing_.first == slot->id && w.clock().tick() < sailing_.second + 300u;
             if (const auto* fr = w.freight_route(slot->id); fr != nullptr) {
                 sh.has_freight_route = true;
                 sh.freight_suspended = (fr->status == sim::FreightStatus::Suspended);
@@ -8204,13 +8299,32 @@ GameSessionDriver::run_mp_udp_self_test(const std::filesystem::path& game_dir) {
 
     std::uint64_t now = 0;
     std::string note;
-    auto pump_all = [&](int ms) {
+    // Every second one takes its steps ahead, as a game that draws does; the worlds stay the same.
+    auto pump_once = [&](GameSessionDriver* late) {
+        now += 20;
+        std::string late_note;
+        for (std::size_t i = 0; i < kPeers; ++i) {
+            (void)drivers[i]->pump(now, note);
+        }
+        if (late != nullptr) {
+            (void)late->pump(now, late_note);
+            late->step_ahead(now + 20);
+        }
+        for (std::size_t i = 0; i < kPeers; i += 2) {
+            drivers[i]->step_ahead(now + 20);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        for (auto& d : drivers) {
+            d->join_steps();
+        }
+        if (late != nullptr) {
+            late->join_steps();
+        }
+        return late_note;
+    };
+    auto pump_all = [&](int ms, GameSessionDriver* late = nullptr) {
         for (int t = 0; t < ms; t += 20) {
-            now += 20;
-            for (std::size_t i = 0; i < kPeers; ++i) {
-                (void)drivers[i]->pump(now, note);
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            (void)pump_once(late);
         }
     };
 
@@ -8293,16 +8407,9 @@ GameSessionDriver::run_mp_udp_self_test(const std::filesystem::path& game_dir) {
     }
     std::string jip_note;
     for (int t = 0; t < 12000; t += 20) {
-        now += 20;
-        for (std::size_t i = 0; i < kPeers; ++i) {
-            (void)drivers[i]->pump(now, note);
-        }
-        std::string n2;
-        (void)jip->pump(now, n2);
-        if (!n2.empty()) {
+        if (const std::string n2 = pump_once(jip.get()); !n2.empty()) {
             jip_note = n2;
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(2));
         if (jip->mp_session()->phase() == net::SessionPhase::Playing && jip->has_world() &&
             jip->scene() != nullptr) {
             break;
@@ -8325,23 +8432,9 @@ GameSessionDriver::run_mp_udp_self_test(const std::filesystem::path& game_dir) {
     }
     jip->submit_command(
         sim::make_diplomacy_cmd({sim::PlayerId{1}, sim::DiplomacyKind::SendTribute, 75}));
-    for (int t = 0; t < 1200; t += 20) {
-        now += 20;
-        for (std::size_t i = 0; i < kPeers; ++i) {
-            (void)drivers[i]->pump(now, note);
-        }
-        (void)jip->pump(now, note);
-        std::this_thread::sleep_for(std::chrono::milliseconds(2));
-    }
+    pump_all(1200, jip.get());
     drivers[0]->set_paused(true);
-    for (int t = 0; t < 800; t += 20) {
-        now += 20;
-        for (std::size_t i = 0; i < kPeers; ++i) {
-            (void)drivers[i]->pump(now, note);
-        }
-        (void)jip->pump(now, note);
-        std::this_thread::sleep_for(std::chrono::milliseconds(2));
-    }
+    pump_all(800, jip.get());
     drivers[0]->world_mut()->prepare_hash(sim::serial_executor());
     jip->world_mut()->prepare_hash(sim::serial_executor());
     const std::uint64_t h_final = drivers[0]->world()->state_hash();

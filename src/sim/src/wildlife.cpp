@@ -17,6 +17,7 @@
 #include <anno/sim/tick.hpp>
 #include <anno/sim/transport.hpp>
 #include <anno/sim/wildlife.hpp>
+#include <anno/sim/wildlife_index.hpp>
 
 namespace anno::sim {
 namespace {
@@ -259,27 +260,87 @@ std::vector<TileXY> compute_chunk_spawn_tiles(const Island& isl, const TypeRegis
     return out;
 }
 
-bool segment_walkable(const Island& isl, const TypeRegistry& types, const SimConfig& cfg,
-                      std::int32_t x0, std::int32_t y0, std::int32_t x1, std::int32_t y1,
-                      bool avoid_roads) {
+// Whether an animal picking a resting place on (gx, gy) would stand too close to houses, roads, a
+// riverbank or a cliff.
+bool near_civilization_or_cliff(const Island& isl, const TypeRegistry& types, const SimConfig& cfg,
+                                std::int32_t gx, std::int32_t gy) {
+    const auto vgrid = VertexGrid::of(isl);
+    for (int dy = -2; dy <= 2; ++dy) {
+        for (int dx = -2; dx <= 2; ++dx) {
+            const Slot ni = isl.tile_index(gx + dx, gy + dy);
+            if (ni == kNoSlot) {
+                continue;
+            }
+            const std::uint32_t no = isl.tiles.object(ni);
+            if (no >= 2701u && no <= 2707u && std::max(std::abs(dx), std::abs(dy)) <= 1) {
+                return true; // keep clear of riverbanks
+            }
+            if (no != 0u) {
+                if (const BuildingType* nbt = types.find(TypeId{no}); nbt != nullptr) {
+                    if (cfg.layout.list_for(nbt->prodtype).has_value()) {
+                        return true; // stay 2 tiles clear of houses, farms, markets & quarries
+                    }
+                    if (std::max(std::abs(dx), std::abs(dy)) <= 1 &&
+                        is_wildlife_road_object(*nbt)) {
+                        return true; // stay 1 tile clear of roads
+                    }
+                }
+            }
+            if (std::max(std::abs(dx), std::abs(dy)) <= 1 && vgrid.ok()) {
+                const auto a = vgrid.at(gx + dx, gy + dy);
+                const auto b = vgrid.at(gx + dx + 1, gy + dy);
+                const auto c = vgrid.at(gx + dx, gy + dy + 1);
+                const auto d = vgrid.at(gx + dx + 1, gy + dy + 1);
+                if (a && b && c && d) {
+                    const std::uint8_t lo = std::min({*a, *b, *c, *d});
+                    const std::uint8_t hi = std::max({*a, *b, *c, *d});
+                    if (hi > 80u || static_cast<unsigned>(hi - lo) > 16u) {
+                        return true; // stay 1 tile clear of bare rock cliffs & mountain scree
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}
+
+// The ground of one island as the animals ask about it: through the world's index when the context
+// carries one, else straight from the tiles. The answers are the same.
+struct Ground {
+    const Island& isl;
+    const TypeRegistry& types;
+    const SimConfig& cfg;
+    WildlifeIndex* index;
+    bool walkable(std::int32_t x, std::int32_t y, bool avoid_roads) const {
+        return index != nullptr ? index->walkable(isl, types, cfg, x, y, avoid_roads)
+                                : wildlife_tile_walkable(isl, types, cfg, x, y, avoid_roads);
+    }
+    bool near_civilization(std::int32_t x, std::int32_t y) const {
+        return index != nullptr ? index->near_civilization(isl, types, cfg, x, y)
+                                : near_civilization_or_cliff(isl, types, cfg, x, y);
+    }
+};
+
+bool segment_walkable(const Ground& ground, std::int32_t x0, std::int32_t y0, std::int32_t x1,
+                      std::int32_t y1, bool avoid_roads) {
     const std::int32_t dx = std::abs(x1 - x0);
     const std::int32_t dy = std::abs(y1 - y0);
     const std::int32_t steps = std::max(dx, dy);
     if (steps == 0) {
-        return wildlife_tile_walkable(isl, types, cfg, x1, y1, avoid_roads);
+        return ground.walkable(x1, y1, avoid_roads);
     }
     std::int32_t px = x0;
     std::int32_t py = y0;
     for (std::int32_t s = 1; s <= steps; ++s) {
         const std::int32_t tx = x0 + ((x1 - x0) * s) / steps;
         const std::int32_t ty = y0 + ((y1 - y0) * s) / steps;
-        if (!wildlife_tile_walkable(isl, types, cfg, tx, ty, avoid_roads)) {
+        if (!ground.walkable(tx, ty, avoid_roads)) {
             return false;
         }
         // Prevent diagonal corner-cutting across impassable or blocked orthogonal neighbors.
         if (tx != px && ty != py) {
-            if (!wildlife_tile_walkable(isl, types, cfg, tx, py, avoid_roads) ||
-                !wildlife_tile_walkable(isl, types, cfg, px, ty, avoid_roads)) {
+            if (!ground.walkable(tx, py, avoid_roads) ||
+                !ground.walkable(px, ty, avoid_roads)) {
                 return false;
             }
         }
@@ -291,8 +352,8 @@ bool segment_walkable(const Island& isl, const TypeRegistry& types, const SimCon
 
 // Quarter-tile Q8 straight-line walkability check matching walk_ticks() interpolation so an
 // off-center start position never immediately clips an adjacent blocked tile corner on tick 1.
-bool fixed_segment_walkable(const Island& isl, const TypeRegistry& types, const SimConfig& cfg,
-                            FixedPos a, FixedPos b, bool avoid_roads, bool allow_start_tile) {
+bool fixed_segment_walkable(const Ground& ground, FixedPos a, FixedPos b, bool avoid_roads,
+                            bool allow_start_tile) {
     const std::int64_t dx = static_cast<std::int64_t>(b.x) - a.x;
     const std::int64_t dy = static_cast<std::int64_t>(b.y) - a.y;
     const std::int64_t span = std::max(std::abs(dx), std::abs(dy));
@@ -310,14 +371,14 @@ bool fixed_segment_walkable(const Island& isl, const TypeRegistry& types, const 
             continue;
         }
         if (!(allow_start_tile && tx == sx && ty == sy) &&
-            !wildlife_tile_walkable(isl, types, cfg, tx, ty, avoid_roads)) {
+            !ground.walkable(tx, ty, avoid_roads)) {
             return false;
         }
         if (tx != px && ty != py) {
             const bool c1_ok = (allow_start_tile && tx == sx && py == sy) ||
-                               wildlife_tile_walkable(isl, types, cfg, tx, py, avoid_roads);
+                               ground.walkable(tx, py, avoid_roads);
             const bool c2_ok = (allow_start_tile && px == sx && ty == sy) ||
-                               wildlife_tile_walkable(isl, types, cfg, px, ty, avoid_roads);
+                               ground.walkable(px, ty, avoid_roads);
             if (!c1_ok || !c2_ok) {
                 return false;
             }
@@ -330,8 +391,7 @@ bool fixed_segment_walkable(const Island& isl, const TypeRegistry& types, const 
 
 // Bounded 4-way BFS (up to 6 tiles) to evacuate an animal stranded on an invalidated tile (e.g. a
 // newly planted crop field or urban margin) back to the nearest genuine wilderness tile.
-bool wildlife_escape_bfs(const Island& isl, const TypeRegistry& types, const SimConfig& cfg,
-                         TileXY start, std::vector<TileXY>& out_path) {
+bool wildlife_escape_bfs(const Ground& ground, TileXY start, std::vector<TileXY>& out_path) {
     out_path.clear();
     const std::int32_t rad = 6;
     const std::int32_t k_w = 13;
@@ -360,7 +420,7 @@ bool wildlife_escape_bfs(const Island& isl, const TypeRegistry& types, const Sim
     while (head < tail) {
         const std::size_t cur = queue[head++];
         const TileXY p = pt_of(cur);
-        if (cur != sidx && wildlife_tile_walkable(isl, types, cfg, p.x, p.y, true)) {
+        if (cur != sidx && ground.walkable(p.x, p.y, true)) {
             found = cur;
             break;
         }
@@ -375,7 +435,7 @@ bool wildlife_escape_bfs(const Island& isl, const TypeRegistry& types, const Sim
             }
             // Allow stepping across crop/urban tiles strictly to exit back to wilderness,
             // while still forbidding buildings, water, rivers, rocks, and steep cliffs.
-            if (!wildlife_tile_walkable(isl, types, cfg, q.x, q.y, false)) {
+            if (!ground.walkable(q.x, q.y, false)) {
                 parent[qidx] = -2;
                 continue;
             }
@@ -826,6 +886,133 @@ bool wildlife_tile_walkable(const Island& isl, const TypeRegistry& types, const 
     return true;
 }
 
+template <class Compute>
+bool WildlifeIndex::cached(const Island& isl, Slot idx, unsigned question, Compute&& compute) {
+    const std::size_t slot = isl.index.valid() ? isl.index.v : 0u;
+    if (slot >= tiles_.size()) {
+        tiles_.resize(slot + 1u);
+    }
+    Tiles& t = tiles_[slot];
+    if (t.writes != isl.tiles.walk_writes() || t.terrain != isl.terrain ||
+        t.flags.size() != isl.tiles.tile_count()) {
+        sync_tiles(isl, t);
+    }
+    std::uint8_t& f = t.flags[static_cast<std::size_t>(idx)];
+    const unsigned known = 1u << question;
+    const unsigned yes = 8u << question;
+    if ((f & known) == 0u) {
+        f = static_cast<std::uint8_t>(f | known | (compute() ? yes : 0u));
+    }
+    return (f & yes) != 0u;
+}
+
+void WildlifeIndex::sync_tiles(const Island& isl, Tiles& t) {
+    const TileLayer& tl = isl.tiles;
+    if (t.terrain != isl.terrain || t.flags.size() != tl.tile_count() ||
+        t.stamps.size() != tl.walk_stamps().size()) {
+        t.flags.assign(static_cast<std::size_t>(tl.tile_count()), 0u);
+    } else {
+        // An answer reads the tiles up to 2 away, so a changed chunk forgets that rim as well.
+        constexpr std::uint32_t kRim = 2u;
+        const std::uint32_t edge = tl.chunk_edge();
+        for (std::size_t k = 0; k < t.stamps.size(); ++k) {
+            if (t.stamps[k] == tl.walk_stamps()[k]) {
+                continue;
+            }
+            const auto cx = static_cast<std::uint32_t>(k % tl.chunks_x());
+            const auto cy = static_cast<std::uint32_t>(k / tl.chunks_x());
+            const std::uint32_t x0 = cx * edge < kRim ? 0u : cx * edge - kRim;
+            const std::uint32_t y0 = cy * edge < kRim ? 0u : cy * edge - kRim;
+            const std::uint32_t x1 = std::min(tl.width(), (cx + 1u) * edge + kRim);
+            const std::uint32_t y1 = std::min(tl.height(), (cy + 1u) * edge + kRim);
+            for (std::uint32_t y = y0; y < y1; ++y) {
+                const auto row = t.flags.begin() + std::ptrdiff_t{y} * tl.width();
+                std::fill(row + x0, row + x1, std::uint8_t{0});
+            }
+        }
+    }
+    t.stamps = tl.walk_stamps();
+    t.writes = tl.walk_writes();
+    t.terrain = isl.terrain;
+}
+
+bool WildlifeIndex::walkable(const Island& isl, const TypeRegistry& types, const SimConfig& cfg,
+                             std::int32_t wx, std::int32_t wy, bool avoid_roads) {
+    const Slot idx = isl.tile_index(wx, wy);
+    return idx != kNoSlot && cached(isl, idx, avoid_roads ? 0u : 1u, [&] {
+               return wildlife_tile_walkable(isl, types, cfg, wx, wy, avoid_roads);
+           });
+}
+
+bool WildlifeIndex::near_civilization(const Island& isl, const TypeRegistry& types,
+                                      const SimConfig& cfg, std::int32_t wx, std::int32_t wy) {
+    const Slot idx = isl.tile_index(wx, wy);
+    auto compute = [&] { return near_civilization_or_cliff(isl, types, cfg, wx, wy); };
+    return idx != kNoSlot ? cached(isl, idx, 2u, compute) : compute();
+}
+
+void WildlifeIndex::sync_herds(const WildlifeState& ws) {
+    const FigureId last = ws.agents.empty() ? FigureId{} : ws.agents.back().figure;
+    if (herd_agents_ == ws.agents.size() && herd_last_ == last) {
+        return;
+    }
+    herd_agents_ = ws.agents.size();
+    herd_last_ = last;
+    // One pass for each island's extent, one to count the cells, one to fill them.
+    struct Extent {
+        std::int32_t x1 = 0, y1 = 0;
+        bool any = false;
+    };
+    std::vector<Extent> extent;
+    for (const WildlifeAgent& a : ws.agents) {
+        if (!a.island.valid()) {
+            continue;
+        }
+        if (a.island.v >= herds_.size()) {
+            herds_.resize(a.island.v + 1u);
+        }
+        extent.resize(herds_.size());
+        Herd& h = herds_[a.island.v];
+        Extent& e = extent[a.island.v];
+        h.x0 = e.any ? std::min(h.x0, a.home_x) : a.home_x;
+        h.y0 = e.any ? std::min(h.y0, a.home_y) : a.home_y;
+        e.x1 = e.any ? std::max(e.x1, a.home_x) : a.home_x;
+        e.y1 = e.any ? std::max(e.y1, a.home_y) : a.home_y;
+        e.any = true;
+    }
+    extent.resize(herds_.size());
+    for (std::size_t i = 0; i < herds_.size(); ++i) {
+        Herd& h = herds_[i];
+        h.members.clear();
+        h.columns = extent[i].any ? (extent[i].x1 - h.x0) / kCell + 1 : 0;
+        h.rows = extent[i].any ? (extent[i].y1 - h.y0) / kCell + 1 : 0;
+        h.start.assign(static_cast<std::size_t>(h.columns) * static_cast<std::size_t>(h.rows) + 2u,
+                       0u);
+    }
+    auto cell_of = [](const Herd& h, const WildlifeAgent& a) {
+        return static_cast<std::size_t>(h.row(a.home_y) * h.columns + h.column(a.home_x));
+    };
+    for (const WildlifeAgent& a : ws.agents) {
+        if (a.island.valid()) {
+            Herd& h = herds_[a.island.v];
+            ++h.start[cell_of(h, a) + 2u];
+        }
+    }
+    for (Herd& h : herds_) {
+        for (std::size_t c = 1; c < h.start.size(); ++c) {
+            h.start[c] += h.start[c - 1u];
+        }
+        h.members.resize(h.start.back());
+    }
+    // start[c + 1] runs from the cell's first member to its end, which is the next cell's start.
+    for (std::size_t i = 0; i < ws.agents.size(); ++i) {
+        if (ws.agents[i].island.valid()) {
+            Herd& h = herds_[ws.agents[i].island.v];
+            h.members[h.start[cell_of(h, ws.agents[i]) + 1u]++] = static_cast<std::uint32_t>(i);
+        }
+    }
+}
+
 std::optional<FigureId> find_nearest_huntable_prey(const Island& isl, const TypeRegistry& types,
                                                    const SimConfig& cfg,
                                                    const FigureRegistry& figs,
@@ -976,6 +1163,17 @@ void tick_wildlife_agent(const TickContext& tc, SerialWorld& sw, Figure& fig) {
     if (ticks == 0u) {
         return;
     }
+    const Ground ground{*isl, tc.types, tc.cfg, tc.wildlife_index};
+    // The agents of this island whose home lies within `reach` tiles, until fn returns true.
+    auto any_agent_near = [&](std::int32_t x, std::int32_t y, std::int32_t reach, auto&& fn) {
+        if (tc.wildlife_index != nullptr) {
+            return tc.wildlife_index->any_near(*tc.wildlife, ag.island, x, y, reach, fn);
+        }
+        return std::ranges::any_of(tc.wildlife->agents, [&](const WildlifeAgent& a) {
+            return a.island == ag.island && std::abs(a.home_x - x) <= reach &&
+                   std::abs(a.home_y - y) <= reach && fn(a);
+        });
+    };
 
     const WildlifeSpeciesInfo* sp = wildlife_species_info(fig.kind);
     const FigureType* ft = tc.types.find_figure_type(fig.kind);
@@ -1060,7 +1258,7 @@ void tick_wildlife_agent(const TickContext& tc, SerialWorld& sw, Figure& fig) {
                     WalkRef walk{tr.route, tr.next, tr.along};
                     const std::uint32_t sprint = (base_speed * 11u) / 5u;
                     (void)walk_ticks(fig.pos, walk, ticks, sprint);
-                    if (!segment_walkable(*isl, tc.types, tc.cfg, tile_of_q8(prev.x),
+                    if (!segment_walkable(ground, tile_of_q8(prev.x),
                                           tile_of_q8(prev.y), tile_of_q8(fig.pos.x),
                                           tile_of_q8(fig.pos.y), true)) {
                         fig.pos = prev;
@@ -1095,19 +1293,14 @@ void tick_wildlife_agent(const TickContext& tc, SerialWorld& sw, Figure& fig) {
             FigureId best_prey{};
             std::int64_t best_d2 = sight_sq + 1LL;
             std::uint32_t nearby_game = 0u;
-            for (const WildlifeAgent& other : tc.wildlife->agents) {
-                if (other.island != ag.island || other.figure == fig.id ||
-                    other.corpse_until != 0u) {
-                    continue;
-                }
-                if (std::abs(other.home_x - pred_tx) > pred_home_cull ||
-                    std::abs(other.home_y - pred_ty) > pred_home_cull) {
-                    continue;
+            any_agent_near(pred_tx, pred_ty, pred_home_cull, [&](const WildlifeAgent& other) {
+                if (other.figure == fig.id || other.corpse_until != 0u) {
+                    return false;
                 }
                 const Figure* pf = sw.find_figure(other.figure);
                 if (pf == nullptr || pf->expiry_stamp.has_value() || pf->hp == 0u ||
                     (pf->state_word & kWildlifeDeadStateBit) != 0u) {
-                    continue;
+                    return false;
                 }
                 const WildlifeSpeciesInfo* pinfo = wildlife_species_info(pf->kind);
                 const std::int64_t dx = static_cast<std::int64_t>(pf->pos.x) - fig.pos.x;
@@ -1118,18 +1311,20 @@ void tick_wildlife_agent(const TickContext& tc, SerialWorld& sw, Figure& fig) {
                     ++nearby_game;
                 }
                 if (!predator_hunts_prey(fig.kind, pf->kind)) {
-                    continue;
+                    return false;
                 }
                 if (dx < -sight_q8 || dx > sight_q8 || dy < -sight_q8 || dy > sight_q8) {
-                    continue;
+                    return false;
                 }
                 const std::int64_t d2 = dx * dx + dy * dy;
-                if (d2 < best_d2 &&
-                    fixed_segment_walkable(*isl, tc.types, tc.cfg, fig.pos, pf->pos, true, false)) {
+                // The nearest reachable one; of two at the same distance the older figure.
+                if ((d2 < best_d2 || (d2 == best_d2 && pf->id < best_prey)) &&
+                    fixed_segment_walkable(ground, fig.pos, pf->pos, true, false)) {
                     best_d2 = d2;
                     best_prey = pf->id;
                 }
-            }
+                return false;
+            });
             // Keep predators from hunting the last remaining Fleischtier near a lodge to extinction.
             if (best_prey.valid()) {
                 const Figure* bpf = sw.find_figure(best_prey);
@@ -1175,13 +1370,13 @@ void tick_wildlife_agent(const TickContext& tc, SerialWorld& sw, Figure& fig) {
         // Evaluate tile walkability lazily: on 96% of ticks the animal stays inside the same tile
         // and only needs 1 check instead of 3 (prev_ok, dest_ok, next_ok).
         const bool next_ok =
-            wildlife_tile_walkable(*isl, tc.types, tc.cfg, next_tx, next_ty, step_avoid_roads);
+            ground.walkable(next_tx, next_ty, step_avoid_roads);
         const bool next_evac_ok =
             next_ok ||
-            wildlife_tile_walkable(*isl, tc.types, tc.cfg, next_tx, next_ty, false);
+            ground.walkable(next_tx, next_ty, false);
         bool step_path_ok = next_ok;
         if (step_path_ok && !same_tile) {
-            step_path_ok = segment_walkable(*isl, tc.types, tc.cfg, prev_tx, prev_ty, next_tx,
+            step_path_ok = segment_walkable(ground, prev_tx, prev_ty, next_tx,
                                             next_ty, step_avoid_roads);
         }
         // Permit smooth evacuation off an invalidated tile (e.g. a newly planted potato field,
@@ -1189,12 +1384,12 @@ void tick_wildlife_agent(const TickContext& tc, SerialWorld& sw, Figure& fig) {
         // reject the step when crossing from an invalid source tile onto a valid neighbor or along
         // a multi-tile BFS escape path across non-blocking crops.
         const bool dest_wild_ok =
-            wildlife_tile_walkable(*isl, tc.types, tc.cfg, dest_tx, dest_ty, step_avoid_roads);
+            ground.walkable(dest_tx, dest_ty, step_avoid_roads);
         const bool evacuating_source =
             !step_path_ok && dest_wild_ok &&
             ((same_tile && !arrived && (fig.pos != prev || base_speed == 0u)) ||
              (!same_tile && next_evac_ok &&
-              !wildlife_tile_walkable(*isl, tc.types, tc.cfg, prev_tx, prev_ty, step_avoid_roads)));
+              !ground.walkable(prev_tx, prev_ty, step_avoid_roads)));
         if (!step_path_ok && !evacuating_source) {
             fig.pos = prev;
             tr.route.clear();
@@ -1206,7 +1401,7 @@ void tick_wildlife_agent(const TickContext& tc, SerialWorld& sw, Figure& fig) {
             const std::uint64_t rh = det_hash(fig.id.v, tc.tick, 0xE7ACULL);
             const bool cur_invalid =
                 same_tile ? !next_ok
-                          : !wildlife_tile_walkable(*isl, tc.types, tc.cfg, prev_tx, prev_ty, true);
+                          : !ground.walkable(prev_tx, prev_ty, true);
             tr.wait = cur_invalid ? (400u + static_cast<std::uint32_t>(rh % 300u))
                                   : (1000u + static_cast<std::uint32_t>(rh % 800u));
             commit_agent();
@@ -1236,62 +1431,18 @@ void tick_wildlife_agent(const TickContext& tc, SerialWorld& sw, Figure& fig) {
     // 6. Pick next wander waypoint inside authentic +-7 home box.
     const std::int32_t cur_x = tile_of_q8(fig.pos.x);
     const std::int32_t cur_y = tile_of_q8(fig.pos.y);
-    const auto vgrid = VertexGrid::of(*isl);
-    auto near_civilization_or_cliff = [&](std::int32_t gx, std::int32_t gy) -> bool {
-        for (int dy = -2; dy <= 2; ++dy) {
-            for (int dx = -2; dx <= 2; ++dx) {
-                const Slot ni = isl->tile_index(gx + dx, gy + dy);
-                if (ni == kNoSlot) {
-                    continue;
-                }
-                const std::uint32_t no = isl->tiles.object(ni);
-                if (no >= 2701u && no <= 2707u && std::max(std::abs(dx), std::abs(dy)) <= 1) {
-                    return true; // keep clear of riverbanks
-                }
-                if (no != 0u) {
-                    if (const BuildingType* nbt = tc.types.find(TypeId{no}); nbt != nullptr) {
-                        if (tc.cfg.layout.list_for(nbt->prodtype).has_value()) {
-                            return true; // stay 2 tiles clear of houses, farms, markets & quarries
-                        }
-                        if (std::max(std::abs(dx), std::abs(dy)) <= 1 &&
-                            is_wildlife_road_object(*nbt)) {
-                            return true; // stay 1 tile clear of roads
-                        }
-                    }
-                }
-                if (std::max(std::abs(dx), std::abs(dy)) <= 1 && vgrid.ok()) {
-                    const auto a = vgrid.at(gx + dx, gy + dy);
-                    const auto b = vgrid.at(gx + dx + 1, gy + dy);
-                    const auto c = vgrid.at(gx + dx, gy + dy + 1);
-                    const auto d = vgrid.at(gx + dx + 1, gy + dy + 1);
-                    if (a && b && c && d) {
-                        const std::uint8_t lo = std::min({*a, *b, *c, *d});
-                        const std::uint8_t hi = std::max({*a, *b, *c, *d});
-                        if (hi > 80u || static_cast<unsigned>(hi - lo) > 16u) {
-                            return true; // stay 1 tile clear of bare rock cliffs & mountain scree
-                        }
-                    }
-                }
-            }
-        }
-        return false;
-    };
     auto tile_crowded_by_peer = [&](std::int32_t gx, std::int32_t gy) -> bool {
         if (tc.wildlife == nullptr) {
             return false;
         }
         const std::int32_t peer_home_cull = kWildlifeHomeRadius + 2;
-        for (const auto& peer : tc.wildlife->agents) {
-            if (peer.figure == fig.id || peer.island != ag.island || peer.corpse_until != 0u) {
-                continue;
-            }
-            if (std::abs(peer.home_x - gx) > peer_home_cull ||
-                std::abs(peer.home_y - gy) > peer_home_cull) {
-                continue;
+        return any_agent_near(gx, gy, peer_home_cull, [&](const WildlifeAgent& peer) {
+            if (peer.figure == fig.id || peer.corpse_until != 0u) {
+                return false;
             }
             const Figure* pf = sw.find_figure(peer.figure);
             if (pf == nullptr || pf->expiry_stamp.has_value()) {
-                continue;
+                return false;
             }
             const std::int32_t px = tile_of_q8(pf->pos.x);
             const std::int32_t py = tile_of_q8(pf->pos.y);
@@ -1305,10 +1456,10 @@ void tick_wildlife_agent(const TickContext& tc, SerialWorld& sw, Figure& fig) {
                     return true;
                 }
             }
-        }
-        return false;
+            return false;
+        });
     };
-    const bool cur_walkable = wildlife_tile_walkable(*isl, tc.types, tc.cfg, cur_x, cur_y, true);
+    const bool cur_walkable = ground.walkable(cur_x, cur_y, true);
     if (cur_walkable) {
         std::optional<FixedPos> best_goal;
         int best_turn = 100;
@@ -1330,7 +1481,7 @@ void tick_wildlife_agent(const TickContext& tc, SerialWorld& sw, Figure& fig) {
             if (gx == cur_x && gy == cur_y) {
                 continue;
             }
-            if (!segment_walkable(*isl, tc.types, tc.cfg, cur_x, cur_y, gx, gy, true)) {
+            if (!segment_walkable(ground, cur_x, cur_y, gx, gy, true)) {
                 continue;
             }
             // Avoid steering into player-owned cleared town tiles (neutral_owner = 15 is wilderness;
@@ -1343,14 +1494,14 @@ void tick_wildlife_agent(const TickContext& tc, SerialWorld& sw, Figure& fig) {
                     continue;
                 }
             }
-            if (near_civilization_or_cliff(gx, gy) ||
+            if (ground.near_civilization(gx, gy) ||
                 (attempt < 6u && tile_crowded_by_peer(gx, gy))) {
                 continue;
             }
             const std::int32_t jx = static_cast<std::int32_t>((h >> 16) % 97u) - 48;
             const std::int32_t jy = static_cast<std::int32_t>((h >> 24) % 97u) - 48;
             const FixedPos goal{gx * 256 + 128 + jx, gy * 256 + 128 + jy};
-            if (!fixed_segment_walkable(*isl, tc.types, tc.cfg, fig.pos, goal, true, false)) {
+            if (!fixed_segment_walkable(ground, fig.pos, goal, true, false)) {
                 continue;
             }
             // Prefer gentle heading turns over sudden 180-degree flips during idle wandering.
@@ -1399,13 +1550,13 @@ void tick_wildlife_agent(const TickContext& tc, SerialWorld& sw, Figure& fig) {
             const TileXY d = kNeigh[idx];
             const std::int32_t nx = cur_x + d.x;
             const std::int32_t ny = cur_y + d.y;
-            if (!wildlife_tile_walkable(*isl, tc.types, tc.cfg, nx, ny, true)) {
+            if (!ground.walkable(nx, ny, true)) {
                 continue;
             }
             const bool diag = (d.x != 0 && d.y != 0);
             if (diag) {
-                if (!wildlife_tile_walkable(*isl, tc.types, tc.cfg, cur_x + d.x, cur_y, true) ||
-                    !wildlife_tile_walkable(*isl, tc.types, tc.cfg, cur_x, cur_y + d.y, true)) {
+                if (!ground.walkable(cur_x + d.x, cur_y, true) ||
+                    !ground.walkable(cur_x, cur_y + d.y, true)) {
                     continue;
                 }
             }
@@ -1422,7 +1573,7 @@ void tick_wildlife_agent(const TickContext& tc, SerialWorld& sw, Figure& fig) {
         if (found_step) {
             const FixedPos goal{best_step.x * 256 + 128, best_step.y * 256 + 128};
             const bool direct_ok =
-                fixed_segment_walkable(*isl, tc.types, tc.cfg, fig.pos, goal, true, !cur_walkable);
+                fixed_segment_walkable(ground, fig.pos, goal, true, !cur_walkable);
             tr.route.clear();
             tr.route.push_back(fig.pos);
             if (!direct_ok && fig.pos != cur_center) {
@@ -1441,7 +1592,7 @@ void tick_wildlife_agent(const TickContext& tc, SerialWorld& sw, Figure& fig) {
         // Stranded deeper inside newly planted crops or urban margin: BFS a clean orthogonal exit
         // back to wilderness tiles before retiring.
         std::vector<TileXY> esc;
-        if (!cur_walkable && wildlife_escape_bfs(*isl, tc.types, tc.cfg, {cur_x, cur_y}, esc)) {
+        if (!cur_walkable && wildlife_escape_bfs(ground, {cur_x, cur_y}, esc)) {
             tr.route.clear();
             tr.route.push_back(fig.pos);
             if (fig.pos != cur_center) {

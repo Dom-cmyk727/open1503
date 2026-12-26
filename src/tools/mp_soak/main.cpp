@@ -42,6 +42,8 @@
 #endif
 #include <windows.h>
 #include <psapi.h>
+#undef near // names of ours, which these headers define as nothing
+#undef far
 #endif
 
 #include <anno/app/building_delta.hpp>

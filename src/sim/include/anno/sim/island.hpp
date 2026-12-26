@@ -287,6 +287,11 @@ class TileLayer {
     /// every chunk). Derived, never hashed or saved: a reader that remembers writes() re-reads
     /// only the chunks whose stamp is above it (the scene diff, instead of every tile).
     [[nodiscard]] std::uint64_t writes() const { return writes_; }
+    /// Like writes() and chunk_stamp(), but only for writes that changed an object id, a walk code
+    /// or a walk mask (growth phases and owners leave them alone): what a cached walkability
+    /// answer depends on.
+    [[nodiscard]] std::uint64_t walk_writes() const { return walk_writes_; }
+    [[nodiscard]] const std::vector<std::uint64_t>& walk_stamps() const { return walk_stamp_; }
     /// Counts the owner writes that changed a tile's owner (reset counts too). Derived like
     /// writes(): the territory view re-copies an island's owners only when this moved.
     [[nodiscard]] std::uint64_t owner_writes() const { return owner_writes_; }
@@ -302,6 +307,7 @@ class TileLayer {
 
     void mark(std::uint64_t idx);
     void mark_route(std::uint64_t idx);
+    void mark_walk(std::uint64_t idx);
 
     std::int32_t x0_ = 0, y0_ = 0;
     std::uint32_t w_ = 0, h_ = 0, edge_ = 0, cx_ = 0, cy_ = 0;
@@ -333,6 +339,8 @@ class TileLayer {
     std::vector<std::uint64_t> stamp_;
     std::uint64_t writes_ = 0;
     std::uint64_t owner_writes_ = 0;
+    std::vector<std::uint64_t> walk_stamp_; // see walk_writes()
+    std::uint64_t walk_writes_ = 0;
     // Diagnostic, not state: writes dropped for an index beyond the layer.
     std::uint64_t ignored_writes_ = 0;
     // Derived, never saved: the tiles the ship-route predicate must re-read.

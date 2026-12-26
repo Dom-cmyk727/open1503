@@ -187,6 +187,7 @@ struct ShipCrewRow {
 
 struct ShipHudInfo {
     sim::FigureId id;
+    std::size_t group_size = 1; // how many ships are selected together with this one
     std::uint32_t kind = 0;
     std::string label;
     sim::PlayerId owner;
@@ -290,6 +291,7 @@ struct BuildingHudInfo {
     int efficiency_pct = -1;  // 0..100 live efficiency for output line 0, -1 if N/A
     int efficiency_pct2 = -1; // 0..100 live efficiency for output line 1 (SmallFarm/Hunter/Weapons), -1 if N/A
     std::string status_badge;
+    int burning_hp_pct = -1; // what is left of the walls while the building burns, else -1
     std::optional<HuntHudInfo> hunt;
     sim::GoodsId toggle_goods = 0;
     std::string input_summary;

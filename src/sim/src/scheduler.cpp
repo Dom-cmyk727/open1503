@@ -32,6 +32,7 @@
 #include <anno/sim/timers.hpp>
 #include <anno/sim/transport.hpp>
 #include <anno/sim/wildlife.hpp>
+#include <anno/sim/wildlife_index.hpp>
 #include <anno/sim/world.hpp>
 
 #include "scheduler_internal.hpp"
@@ -309,7 +310,7 @@ void Scheduler::merge(World& w, Effects& fx, std::uint64_t tick, std::uint32_t t
                 if (sp.figure.valid() || sp.ready_tick > tick) {
                     continue;
                 }
-                if (!wildlife_tile_walkable(*isl, *w.types_, w.config_, sp.x, sp.y, true)) {
+                if (!w.wildlife_index_.walkable(*isl, *w.types_, w.config_, sp.x, sp.y, true)) {
                     continue;
                 }
                 std::uint64_t h_slot =
@@ -435,7 +436,7 @@ void Scheduler::merge(World& w, Effects& fx, std::uint64_t tick, std::uint32_t t
                 if (sp.figure.valid() || sp.ready_tick > tick) {
                     continue;
                 }
-                if (!wildlife_tile_walkable(*isl, *w.types_, w.config_, sp.x, sp.y, true)) {
+                if (!w.wildlife_index_.walkable(*isl, *w.types_, w.config_, sp.x, sp.y, true)) {
                     continue;
                 }
                 // Bind each spawn slot's species role deterministically to (island, x, y) without
@@ -1728,7 +1729,9 @@ std::uint64_t Scheduler::advance(World& w, std::uint32_t game_ms) {
     PopResult events = run_events(w, ctx, draw);
     phase(3);
     // 3. The figure registry ( via world +0x114, slot +0x20).
-    run_figures(w, ctx, draw);
+    TickContext figure_ctx = ctx;
+    figure_ctx.wildlife_index = &w.wildlife_index_;
+    run_figures(w, figure_ctx, draw);
     phase(4);
     if (w.faulted_) {
         // A resident fault recorded by the figure phase (its merge ran right after the call)

@@ -362,6 +362,7 @@ class FigureLayer {
     std::array<std::optional<render::UnitSprite>, 24> min_proxies_;
     std::vector<assets::unit::VolumeReader> par_readers_;
     std::vector<render::UnitSprite> rings_;
+    std::vector<render::UnitSprite> long_ship_rings_;
     std::vector<render::UnitSprite> land_rings_;
     std::vector<render::UnitSprite> hp_bars_;
     std::vector<render::UnitSprite> land_hp_bars_;
@@ -374,7 +375,6 @@ class FigureLayer {
     std::vector<render::UnitSprite> vfx_fire_smokes_;
     std::vector<render::UnitSprite> vfx_water_stream_;
     std::vector<render::UnitSprite> vfx_water_spray_;
-    std::vector<render::UnitSprite> vfx_water_impact_;
     std::vector<render::UnitSprite> vfx_water_steam_;
     /// The loop: full size, the same without smoke, half size, the same without smoke.
     std::array<std::vector<render::UnitSprite>, 4> building_fire_;
@@ -418,6 +418,21 @@ class FigureLayer {
     void append_burning_buildings(std::vector<render::UnitSprite>& out, std::uint64_t ambient_ms,
                                   const render::Scene* scene, const sim::World& world,
                                   std::uint8_t cam_rot);
+    /// The water of one firefighter.
+    struct WaterJet {
+        /// A point of a building: x, y, z, then per zoom step the pixels its picture is off by.
+        using Aim = std::array<float, 3 + 2 * render::kGroups>;
+        Aim hose{}, tip{};            ///< where the hose points and where its water still goes
+        float x = 0, y = 0, ground = 0; ///< the firefighter
+        float left = 1;               ///< of the fire
+        std::uint64_t start_ms = 0, seen_ms = 0;
+        std::uint8_t cam_rot = 0;
+    };
+    std::map<sim::FigureId, WaterJet> jets_;
+    std::uint64_t jets_ms_ = 0; ///< when `jets_` was last brought up to date
+    void append_water_jets(std::vector<render::UnitSprite>& out, std::uint64_t ambient_ms,
+                           const render::Scene* scene, const sim::World& world,
+                           std::uint8_t cam_rot);
     struct ActiveCombatVfx {
         sim::CombatVfxEvent ev;
         std::uint64_t start_ms = 0;
@@ -475,13 +490,20 @@ class FigureLayer {
         std::uint32_t next_serial = 0;
         std::size_t building_count = 0;
         std::uint64_t last_check_tick = 0;
-        std::uint64_t tile_hash = 0;
+        const sim::Terrain* terrain = nullptr;
+        std::uint64_t walk_writes = 0;       // sim::TileLayer::walk_writes() at the last check
+        std::vector<std::uint64_t> stamps;   // and its walk_stamps(): which chunks to read again
+        std::vector<std::uint8_t> ground;    // per tile: what it is to an animal
+        bool reading = false;                // chunks of `ground` still wait to be read
+        bool changed = false;                // and `ground` no longer fits the animals
         std::vector<AmbientAnimal> animals;
     };
     const IslandWildlifeCache& ensure_island_wildlife(const sim::World& world,
                                                       const sim::Island& isl);
     const sim::World* last_wildlife_world_ = nullptr;
     std::unordered_map<std::uint32_t, IslandWildlifeCache> wildlife_cache_;
+    const sim::TypeRegistry* ground_types_ = nullptr; // ground_of_type_ was read from this one
+    std::vector<std::uint8_t> ground_of_type_;        // by type id, 0xFF until asked for
     std::map<sim::FigureId, InterpTrack> interp_tracks_;
     std::map<sim::FigureId, ShipHeadingTrack> ship_headings_;
     std::map<sim::FigureId, ShipWakeTrack> ship_wakes_;

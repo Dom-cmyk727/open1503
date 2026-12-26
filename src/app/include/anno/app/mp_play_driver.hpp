@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
@@ -78,6 +79,11 @@ class GameSessionDriver {
     /// the driver keeps the multiplayer session alive. Without it the driver only waits.
     void set_wait_hook(std::function<std::uint64_t()> hook) { wait_hook_ = std::move(hook); }
 
+    /// To be called every frame with the world chosen in the setup screen (null: none is). Once the
+    /// choice has rested for a moment its islands are built in the background, so that
+    /// start_endless() finds them ready. In a multiplayer lobby the lobby's world is taken.
+    void prepare_endless(const sim::EndlessGenParams* chosen, std::uint64_t now_ms);
+
     [[nodiscard]] formats::Result<bool, std::string>
     start_scenario(const std::filesystem::path& scenario_file, bool enhanced_rules,
                    bool with_scene = true, bool multiplayer = false,
@@ -107,6 +113,12 @@ class GameSessionDriver {
     /// Advances LAN discovery, MP networking, lockstep/SP turns, and refreshes scene when mutated.
     /// Returns true if the world or scene was newly created or resynced (caller should reset GPU).
     bool pump(std::uint64_t now_ms, std::string& out_notice);
+    /// Runs the steps due until `until_ms`, when the next pump() is expected, on another thread
+    /// while this one draws. pump() runs what is due without it, so the steps and their order are
+    /// the same with and without. Until join_steps() or pump() nothing else of the driver, and no
+    /// part of its world, may be touched.
+    void step_ahead(std::uint64_t until_ms);
+    void join_steps();
 
     // --- Commands & Controls ---
     bool submit_command(sim::Body body);
@@ -128,7 +140,7 @@ class GameSessionDriver {
         /// AI), the rest (sim::HostHooks::phase).
         std::array<double, 6> slowest_phases{};
     };
-    [[nodiscard]] PumpTimes last_pump_times() const { return pump_times_; }
+    [[nodiscard]] PumpTimes last_pump_times() const { return last_pump_times_; }
 
     // --- State Accessors ---
     [[nodiscard]] bool has_world() const { return world_.has_value(); }
@@ -396,6 +408,16 @@ class GameSessionDriver {
     void flush_active_mp_turn();
     void cancel_async_snapshot();
     bool advance_checked(std::uint32_t ms, std::string& out_notice);
+    void step_mp(std::uint64_t now_ms); ///< runs the steps due at `now_ms`
+    void step_sp(std::uint64_t now_ms);
+    /// Real time between two singleplayer steps.
+    [[nodiscard]] std::uint32_t sp_period_ms() const {
+        return sp_speed_ >= 400u ? 5u : sp_speed_ >= 200u ? 10u : 20u;
+    }
+    void settle_steps(std::string& out_notice); ///< tells the rest of the game what they did
+    std::future<void> steps_;                   ///< step_ahead()'s work
+    std::string step_notice_;
+    bool stepped_ = false, turn_done_ = false; ///< since the last settle_steps()
     [[nodiscard]] sim::PlayerId player_for_seat(std::uint8_t seat) const;
     void rebuild_seat_player_map(bool authored_scenario);
     void refresh_initial_camera();
@@ -430,6 +452,12 @@ class GameSessionDriver {
     bool sandbox_mode_ = false;
     bool with_scene_ = true;
     std::function<std::uint64_t()> wait_hook_;
+    // prepare_endless(): what the islands depend on, since when it is wanted, and the work on it
+    using IslandChoice = std::array<std::uint32_t, 9>;
+    std::optional<IslandChoice> islands_wanted_, islands_built_;
+    std::uint64_t islands_wanted_since_ms_ = 0;
+    std::atomic<bool> islands_stop_ = false;
+    std::future<void> islands_job_;
 
     // Scene backing metadata for initial builds, incremental ScenePicture diffs & saves
     MapOrigin map_origin_ = MapOrigin::Endless;
@@ -485,7 +513,7 @@ class GameSessionDriver {
     std::uint64_t sp_last_turn_ms_ = 0;
     std::uint64_t mp_last_turn_ms_ = 0;
     std::uint32_t last_step_real_ms_ = 20u;
-    PumpTimes pump_times_;
+    PumpTimes pump_times_, last_pump_times_;
     std::uint64_t sim_step_gen_ = 0;
 
     // Presentation-only advisor milestone, shortage & rolling statistics trackers (never sim state)
@@ -507,6 +535,8 @@ class GameSessionDriver {
         AutoPlantPlan plan;
     };
     mutable AutoPlantCache auto_plant_cache_;
+    /// The panel's ship and when it last had somewhere to go (build_game_hud_view).
+    mutable std::pair<sim::FigureId, std::uint64_t> sailing_{};
     StatisticsTracker stats_tracker_;
     struct StatsHudCache {
         bool valid = false;

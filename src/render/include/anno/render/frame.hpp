@@ -409,6 +409,17 @@ class FrameRenderer;
                                                               bool skip_animated = false,
                                                               const FrameRenderer* frames = nullptr);
 
+/// A small picture (an ore label) or, without one, an outlined box (the selection rectangle) at
+/// target pixels, over the world and under `ui_overlay`: it can move every frame without the
+/// overlay being copied or uploaded.
+struct Marker {
+    /// At most kMaxW x kMaxH. Uploaded once: it must neither change nor go away while in use.
+    const assets::Rgba* image = nullptr;
+    int x = 0, y = 0, w = 0, h = 0; // w and h of the box only
+    std::array<std::uint8_t, 4> colour{};
+    static constexpr std::uint32_t kMaxW = 192, kMaxH = 48, kMaxImages = 16;
+};
+
 /// Renders frames of a Scene into 0RGB buffers.
 /// View-space water tile highlighted right on the sea surface (beneath buildings, roofs, and
 /// ships) when a Shipyard is selected (shared by GPU and CPU renderers).

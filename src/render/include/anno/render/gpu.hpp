@@ -658,6 +658,7 @@ struct ChunkPlanes {
 /// Shared with `anno::render::WaterHighlightTile` (frame.hpp) for GPU & CPU parity.
 using anno::render::BuildingHighlightKind;
 using anno::render::HighlightedBuilding;
+using anno::render::Marker;
 using anno::render::RangeOverlaySpec;
 using anno::render::WaterHighlightTile;
 
@@ -699,6 +700,9 @@ class GpuFrame {
     /// app::scale_ui_layer's premultiplied bilinear filter (edges clamped). Without it,
     /// `ui_overlay` is drawn 1:1.
     void set_ui_overlay_rect(int x0, int y0, int x1, int y1);
+
+    /// The markers of the next render(); replaces the previous list.
+    void set_markers(std::vector<Marker> markers);
 
     /// View-space world tile dimensions for hard black world-border clipping in the sea pass
     /// (0, 0 disables clipping, preserving unbounded ocean for unit tests and intro views).

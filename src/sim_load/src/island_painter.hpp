@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
@@ -653,6 +654,8 @@ class Canvas {
     std::vector<u8> locked; ///< mountains and rivers: never repainted
     std::vector<Placement> pl{Placement{}};
     SplitMix64 rng;
+    const std::atomic<bool>* stop = nullptr; ///< set: the island is not wanted any more
+    [[nodiscard]] bool stopped() const { return stop != nullptr && stop->load(); }
 
     Canvas(const Library& l, const GroundColours& g, i32 w, std::uint64_t seed)
         : lib(l), gc(g), W(w), guide(z(w * w)), cell(z(w * w), -1), locked(z(w * w), 0), rng(seed),
@@ -685,6 +688,8 @@ class Canvas {
     /// Paints every empty cell of `order` (and what a patch around it covers).
     void fill(const std::vector<i32>& order, i32 tries) {
         for (const i32 c : order) {
+            if (stopped())
+                return;
             if (cell[z(c)] >= 0)
                 continue;
             const i32 cx = c % W, cy = c / W;
@@ -729,6 +734,8 @@ class Canvas {
         std::sort(bad.begin(), bad.end());
         std::vector<u8> skip(cell.size(), 0);
         for (const auto& [s, c] : bad) {
+            if (stopped())
+                return;
             const i32 cx = c % W, cy = c / W;
             if (skip[z(c)])
                 continue;

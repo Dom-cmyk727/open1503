@@ -43,6 +43,7 @@
 #include <anno/sim/tick.hpp>
 #include <anno/sim/timers.hpp>
 #include <anno/sim/types.hpp>
+#include <anno/sim/wildlife_index.hpp>
 
 namespace anno::sim {
 
@@ -487,8 +488,8 @@ class World {
     /// section version, or in the extension context, so it cannot be left
     /// outside hash and save.
     static constexpr void field_list_canary(const World& w) {
-        // host_events_, out_, transport_stats_, host_hooks_, fault_message_ and route_cache_ are
-        // host-facing,
+        // host_events_, out_, transport_stats_, host_hooks_, fault_message_, route_cache_ and
+        // wildlife_index_ are host-facing,
         // freight_work_ is a host counter. All are diagnostic or derived, deliberately not in the
         // field list (not state).
         [[maybe_unused]] const auto& [clock_member, rng_member, settings_member, config_member,
@@ -498,7 +499,8 @@ class World {
                                       event750_acc_member, faulted_member, fault_message_member,
                                       host_events_member, out_member, transport_stats_member,
                                       host_hooks_member, freight_work_member,
-                                      route_cache_member, shipyard_orders_member] = w;
+                                      route_cache_member, shipyard_orders_member,
+                                      wildlife_index_member] = w;
     }
 
     /// Advances the world by `game_ms` (original order, D: AnnoWelt.dll
@@ -587,6 +589,8 @@ class World {
     RouteCache route_cache_;
     // Enhanced Mode timed shipyard build queue (deterministic, ticked via enhanced_ai_pass).
     std::vector<ShipyardBuildOrder> shipyard_orders_;
+    // Not state (derived, never hashed or saved): what the wildlife tick looks up.
+    WildlifeIndex wildlife_index_;
 };
 
 } // namespace anno::sim

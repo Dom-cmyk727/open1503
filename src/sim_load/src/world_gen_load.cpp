@@ -26,10 +26,10 @@ std::optional<std::vector<std::uint8_t>> read_all(const fs::path& p) {
     return formats::read_file(p);
 }
 
-} // namespace
-
+/// With `ahead` it only builds the new islands, see prepare_endless_islands().
 formats::Result<ResolvedEndlessWorld, std::string>
-create_endless_world(const fs::path& game_dir, const sim::EndlessGenParams& params) {
+create_world(const fs::path& game_dir, const sim::EndlessGenParams& params,
+             const std::atomic<bool>* ahead) {
     auto reg = load_original_registry(game_dir, FigureEntries::Required);
     if (!reg.types) {
         return reg.error.empty() ? std::string("failed to load original registry") : reg.error;
@@ -412,9 +412,12 @@ create_endless_world(const fs::path& game_dir, const sim::EndlessGenParams& para
         template_paths.emplace_back(lk.number, chosen_path);
     }
 
-    auto built = build_islands(game_dir, templates, *reg.types, new_islands);
+    auto built = build_islands(game_dir, templates, *reg.types, new_islands, ahead);
     if (!built) {
         return built.error();
+    }
+    if (ahead != nullptr) {
+        return std::string("only the islands were asked for");
     }
     for (std::size_t k = 0; k < new_islands.size(); ++k) {
         const std::size_t i = new_island_links[k];
@@ -649,6 +652,32 @@ create_endless_world(const fs::path& game_dir, const sim::EndlessGenParams& para
                             std::int64_t best_fb_d2 = (1LL << 60);
                             std::optional<CoastCand> best_fb;
                             const auto& hm = isl.terrain->height;
+                            // The open sea: water joined to the island's edge. A lake is not.
+                            std::vector<std::uint8_t> sea(hm.size(), 0u);
+                            std::vector<std::size_t> flood;
+                            const auto wet = [&](std::size_t at) {
+                                if (sea[at] == 0u && hm[at] <= 16u) {
+                                    sea[at] = 1u;
+                                    flood.push_back(at);
+                                }
+                            };
+                            for (std::uint32_t ex = 0u; ex < isl.w; ++ex) {
+                                wet(ex);
+                                wet((std::size_t{isl.h} - 1u) * isl.w + ex);
+                            }
+                            for (std::uint32_t ey = 0u; ey < isl.h; ++ey) {
+                                wet(std::size_t{ey} * isl.w);
+                                wet(std::size_t{ey} * isl.w + isl.w - 1u);
+                            }
+                            while (!flood.empty()) {
+                                const std::size_t at = flood.back();
+                                flood.pop_back();
+                                const std::size_t col = at % isl.w;
+                                if (col > 0u) wet(at - 1u);
+                                if (col + 1u < isl.w) wet(at + 1u);
+                                if (at >= isl.w) wet(at - isl.w);
+                                if (at + isl.w < hm.size()) wet(at + isl.w);
+                            }
                             auto is_footprint_free = [&](std::uint32_t lx, std::uint32_t ly,
                                                          std::uint32_t fw, std::uint32_t fh) {
                                 for (std::uint32_t dy = 0u; dy < fh; ++dy) {
@@ -660,9 +689,10 @@ create_endless_world(const fs::path& game_dir, const sim::EndlessGenParams& para
                                 }
                                 return true;
                             };
-                            auto has_water_approach = [&](std::uint32_t lx, std::uint32_t ly,
-                                                          std::uint32_t fw, std::uint32_t fh,
-                                                          std::uint8_t rot) {
+                            // Sea tiles along the water side; nothing at all if a lake lies there.
+                            auto sea_approach = [&](std::uint32_t lx, std::uint32_t ly,
+                                                    std::uint32_t fw, std::uint32_t fh,
+                                                    std::uint8_t rot) -> std::optional<bool> {
                                 const std::uint32_t span = (rot & 1u) ? fh : fw;
                                 std::uint32_t sea_ok = 0u;
                                 for (std::uint32_t wi = 0u; wi < span; ++wi) {
@@ -686,10 +716,16 @@ create_endless_world(const fs::path& game_dir, const sim::EndlessGenParams& para
                                         sy = static_cast<std::int64_t>(ly) + wi;
                                         break;
                                     }
-                                    if (sx < 0 || sy < 0 || sx >= isl.w || sy >= isl.h ||
-                                        hm[static_cast<std::size_t>(sy) * isl.w +
-                                           static_cast<std::size_t>(sx)] <= 16u) {
+                                    if (sx < 0 || sy < 0 || sx >= isl.w || sy >= isl.h) {
                                         ++sea_ok;
+                                        continue;
+                                    }
+                                    const std::size_t at = static_cast<std::size_t>(sy) * isl.w +
+                                                           static_cast<std::size_t>(sx);
+                                    if (sea[at] != 0u) {
+                                        ++sea_ok;
+                                    } else if (hm[at] <= 16u) {
+                                        return std::nullopt;
                                     }
                                 }
                                 return sea_ok * 2u >= span;
@@ -701,6 +737,11 @@ create_endless_world(const fs::path& game_dir, const sim::EndlessGenParams& para
                                         if (!is_footprint_free(lx, ly, fw, fh)) {
                                             continue;
                                         }
+                                        const auto approach = sea_approach(lx, ly, fw, fh, rot);
+                                        if (!approach) {
+                                            continue; // a lake shore: ships never get there
+                                        }
+                                        const bool sea_access = *approach;
                                         const std::int64_t ddx = static_cast<std::int64_t>(lx) - cx;
                                         const std::int64_t ddy = static_cast<std::int64_t>(ly) - cy;
                                         const std::int64_t d2 = ddx * ddx + ddy * ddy;
@@ -715,8 +756,6 @@ create_endless_world(const fs::path& game_dir, const sim::EndlessGenParams& para
                                                 }
                                                 return hm[gy * isl.w + gx];
                                             });
-                                        const bool sea_access =
-                                            has_water_approach(lx, ly, fw, fh, rot);
                                         if (tv.result == sim::site::TerrainResult::Accepted) {
                                             const std::uint8_t ch = tv.result_byte != 0u
                                                                         ? tv.result_byte
@@ -996,6 +1035,18 @@ create_endless_world(const fs::path& game_dir, const sim::EndlessGenParams& para
     return ResolvedEndlessWorld{std::move(world).value(), std::move(reg.types),
                                 std::move(gen).value(), std::move(res).value(),
                                 std::move(template_paths), std::move(inline_bytes)};
+}
+
+} // namespace
+
+formats::Result<ResolvedEndlessWorld, std::string>
+create_endless_world(const fs::path& game_dir, const sim::EndlessGenParams& params) {
+    return create_world(game_dir, params, nullptr);
+}
+
+void prepare_endless_islands(const fs::path& game_dir, const sim::EndlessGenParams& params,
+                             const std::atomic<bool>& stop) {
+    (void)create_world(game_dir, params, &stop); // a failure is reported when the world is created
 }
 
 } // namespace anno::sim_load

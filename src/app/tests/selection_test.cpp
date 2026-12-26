@@ -3,6 +3,7 @@
 #include <doctest/doctest.h>
 
 #include <anno/app/selection.hpp>
+#include <anno/app/unit_group.hpp>
 
 namespace app = anno::app;
 namespace sim = anno::sim;
@@ -139,4 +140,24 @@ TEST_CASE("selection: a press and release within the slop is a click, beyond it 
     CHECK(app::is_click(4.0, -4.0, 4.0));
     CHECK_FALSE(app::is_click(4.5, 0.0, 4.0));
     CHECK_FALSE(app::is_click(0.0, -12.0, 4.0));
+}
+
+TEST_CASE("selection: a group sent to a place keeps its order and nobody shares a tile") {
+    const std::vector<sim::TileXY> standing{{50, 10}, {10, 10}, {30, 11}, {12, 40}, {48, 41}};
+    const auto to = app::group_targets(standing, {200, 300}, 4);
+    REQUIRE(to.size() == standing.size());
+    // Three in the first row from west to east, two in the second.
+    CHECK(to[1].x < to[2].x);
+    CHECK(to[2].x < to[0].x);
+    CHECK(to[3].x < to[4].x);
+    CHECK(to[1].y == to[0].y);
+    CHECK(to[3].y > to[2].y);
+    for (std::size_t i = 0; i < to.size(); ++i) {
+        CHECK(std::abs(to[i].x - 200) <= 8);
+        CHECK(std::abs(to[i].y - 300) <= 8);
+        for (std::size_t k = 0; k < i; ++k) {
+            CHECK(std::max(std::abs(to[i].x - to[k].x), std::abs(to[i].y - to[k].y)) >= 4);
+        }
+    }
+    CHECK(app::group_targets(std::vector<sim::TileXY>{{5, 5}}, {9, 9}, 4)[0] == sim::TileXY{9, 9});
 }

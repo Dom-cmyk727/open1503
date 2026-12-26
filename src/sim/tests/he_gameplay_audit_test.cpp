@@ -1,5 +1,8 @@
+#include <algorithm>
+#include <array>
 #include <cstdio>
 #include <iostream>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -12,6 +15,7 @@
 #include <anno/sim/production.hpp>
 #include <anno/sim/site_checks.hpp>
 #include <anno/sim/synthetic.hpp>
+#include <anno/sim/wildlife_index.hpp>
 #include <anno/sim/world.hpp>
 #include <anno/sim/world_gen.hpp>
 #include <anno/sim_load/original_registry.hpp>
@@ -783,11 +787,12 @@ TEST_CASE("he_audit: Settler+ city fire spread, firebreak demolish, Fire Brigade
         bool saw_firefighter = false;
         for (int i = 0; i < 60; ++i) {
             w.advance(500u); // 30s -> firefighter walks out along road & extinguishes cleanly!
+            int crew = 0;
             for (const auto& f : w.figures().list.slots) {
-                if (f && f->job == kJobFirefighter) {
-                    saw_firefighter = true;
-                }
+                crew += f && f->job == kJobFirefighter;
             }
+            saw_firefighter |= crew > 0;
+            CHECK(crew <= 2);
         }
         CAPTURE(fb_w);
         CAPTURE(fb_h);
@@ -1047,4 +1052,94 @@ TEST_CASE("he_audit: wildlife strictly avoids town roads and settled building bl
     CHECK(wildlife_ticks_checked > 0u);
     CHECK(road_violations == 0u);
     CHECK(w.check_invariants().empty());
+}
+
+TEST_CASE("wildlife index: every answer equals the direct one, also after the ground changes") {
+    const auto dir = anno::test::game_dir();
+    if (!dir) {
+        return;
+    }
+    EndlessGenParams ep;
+    ep.seed = 1503;
+    ep.player_count = 2;
+    ep.human_count = 1;
+    ep.map_size = GenMapSize::Small;
+    auto made = anno::sim_load::create_endless_world(*dir, ep);
+    REQUIRE(made.ok());
+    World& w = made.value().world;
+    WildlifeIndex index;
+    std::array<std::size_t, 2> walkable{};
+    const auto compare = [&](std::size_t round) {
+        WildlifeIndex fresh;
+        std::size_t wrong = 0;
+        for (const auto& isl : w.islands()) {
+            if (!isl) {
+                continue;
+            }
+            const auto r = isl->rect();
+            for (std::int32_t y = r.y0 - 1; y <= r.y0 + std::int32_t(r.h); ++y) {
+                for (std::int32_t x = r.x0 - 1; x <= r.x0 + std::int32_t(r.w); ++x) {
+                    for (const bool avoid_roads : {false, true}) {
+                        const bool got =
+                            index.walkable(*isl, w.types(), w.config(), x, y, avoid_roads);
+                        walkable[round] += got;
+                        wrong += got != wildlife_tile_walkable(*isl, w.types(), w.config(), x, y,
+                                                               avoid_roads);
+                    }
+                    wrong += index.near_civilization(*isl, w.types(), w.config(), x, y) !=
+                             fresh.near_civilization(*isl, w.types(), w.config(), x, y);
+                }
+            }
+        }
+        CHECK(wrong == 0u);
+    };
+    compare(0);
+    for (int second = 0; second < 600; ++second) {
+        w.advance(1000u); // the computer player settles and builds
+    }
+    compare(1);
+    CHECK(walkable[0] != walkable[1]);
+
+    // The herds: the same animals as a scan of all of them, also when some come and go.
+    WildlifeState ws;
+    std::mt19937_64 rng(5);
+    for (std::uint32_t id = 1; id <= 400; ++id) {
+        WildlifeAgent a;
+        a.figure = FigureId{id};
+        a.island = IslandId{rng() % 3u == 0u ? 1u : 0u};
+        a.home_x = static_cast<std::int32_t>(rng() % 300u);
+        a.home_y = static_cast<std::int32_t>(rng() % 200u);
+        ws.agents.push_back(a);
+    }
+    for (int round = 0; round < 3; ++round) {
+        for (int q = 0; q < 200; ++q) {
+            const IslandId island{static_cast<std::uint32_t>(rng() % 3u)};
+            const auto x = static_cast<std::int32_t>(rng() % 340u) - 20;
+            const auto y = static_cast<std::int32_t>(rng() % 240u) - 20;
+            const auto reach = static_cast<std::int32_t>(rng() % 40u);
+            std::vector<std::uint64_t> got, want;
+            (void)index.any_near(ws, island, x, y, reach, [&](const WildlifeAgent& a) {
+                got.push_back(a.figure.v);
+                return false;
+            });
+            for (const WildlifeAgent& a : ws.agents) {
+                if (a.island == island && std::abs(a.home_x - x) <= reach &&
+                    std::abs(a.home_y - y) <= reach) {
+                    want.push_back(a.figure.v);
+                }
+            }
+            std::sort(got.begin(), got.end());
+            CHECK(got == want);
+        }
+        if (round == 0) {
+            ws.agents.erase(ws.agents.begin() + 100, ws.agents.begin() + 150);
+        } else {
+            WildlifeAgent a;
+            a.figure = FigureId{500};
+            a.island = IslandId{0};
+            a.home_x = 290;
+            a.home_y = 7;
+            ws.agents.push_back(a);
+        }
+    }
 }

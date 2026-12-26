@@ -2474,6 +2474,49 @@ fn ui_overlay_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     return textureLoad(ui_overlay_src, vec2<i32>(i32(pos.x), i32(pos.y)), 0);
 }
 
+// Markers (GpuFrame::set_markers): small pictures and outlined boxes over the world, under the UI.
+struct MarkerOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) local: vec2<f32>,
+    @location(1) @interpolate(flat) size: vec2<f32>,
+    @location(2) @interpolate(flat) cell_y: i32,
+    @location(3) @interpolate(flat) colour: vec4<f32>,
+}
+
+@vertex
+fn marker_vs(
+    @builtin(vertex_index) i: u32,
+    @location(0) ndc: vec4<f32>,
+    @location(1) size: vec2<f32>,
+    @location(2) cell_y: i32,
+    @location(3) colour: vec4<f32>,
+) -> MarkerOut {
+    var corner = array<vec2<f32>, 6>(
+        vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 0.0), vec2<f32>(0.0, 1.0),
+        vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 0.0), vec2<f32>(1.0, 1.0),
+    );
+    let c = corner[i];
+    var out: MarkerOut;
+    out.pos = vec4<f32>(mix(ndc.xy, ndc.zw, c), 0.0, 1.0);
+    out.local = c * size;
+    out.size = size;
+    out.cell_y = cell_y;
+    out.colour = colour;
+    return out;
+}
+
+@fragment
+fn marker_fs(in: MarkerOut) -> @location(0) vec4<f32> {
+    if in.cell_y >= 0 {
+        return textureLoad(ui_overlay_src, vec2<i32>(i32(in.local.x), i32(in.local.y) + in.cell_y), 0);
+    }
+    let edge = min(in.local, in.size - in.local);
+    if min(edge.x, edge.y) > 1.0 {
+        discard;
+    }
+    return in.colour;
+}
+
 // The UI overlay at its own size (e.g. 1920x1080 HUD in a 3840x2160 window) stretched onto
 // [x0, x1) x [y0, y1) of the target: app::scale_ui_layer's premultiplied bilinear filter with
 // clamped edges, outputting straight alpha for the same blend as ui_overlay_fs. Reuses group 3

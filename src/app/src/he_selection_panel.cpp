@@ -694,7 +694,10 @@ void draw_ship_panel(assets::Rgba& canvas, int dx, UiTexCache& cache, const ui::
         fill_rect_rgba(canvas, 976 + dx, 256, 1, 26, 242, 206, 92, 255);
         draw_ui_text_rgba(canvas, cache, st.rename_draft + "_", 791 + dx, 261, false, 184, kGold);
     } else {
-        draw_ui_text_rgba(canvas, cache, sh.label, 788 + dx, 261, true, 192, kWhite);
+        draw_ui_text_rgba(canvas, cache,
+                          sh.group_size > 1 ? sh.label + " +" + std::to_string(sh.group_size - 1)
+                                            : sh.label,
+                          788 + dx, 261, true, 192, kWhite);
     }
 
     if (!sh.is_own) {
@@ -779,7 +782,7 @@ void draw_ship_panel(assets::Rgba& canvas, int dx, UiTexCache& cache, const ui::
                        (sh.nearby_city_name.empty() ? std::string("Kontor") : sh.nearby_city_name))
                     : (sh.has_order
                            ? std::string(trs("Sailing"))
-                           : ((sh.can_found || sh.nearby_island.has_value())
+                           : (sh.nearby_island.has_value()
                                   ? std::string(de ? "Vor K\xC3\xBCste verankert"
                                                    : "Anchored off coast")
                                   : std::string(trs("Anchored at sea"))));
@@ -2287,6 +2290,15 @@ void draw_he_selection_panel(assets::Rgba& canvas, int ui_w, int ui_h, const Hud
         break;
     case ActivePanelMode::None:
         break;
+    }
+    if (mode != ActivePanelMode::Ship && mode != ActivePanelMode::Unit &&
+        game_hud.selected_building && game_hud.selected_building->burning_hp_pct >= 0) {
+        // On every building's panel, right under its name: what the fire has left of it.
+        const int pct = game_hud.selected_building->burning_hp_pct;
+        fill_rect_rgba(canvas, 796 + dx, 291, 214, 20, 30, 12, 8, 255);
+        fill_rect_rgba(canvas, 797 + dx, 292, 212 * pct / 100, 18, 168, 44, 20, 255);
+        draw_ui_text_in_rect_rgba(canvas, cache, trs("On fire!") + "  " + std::to_string(pct) + "%",
+                                  796 + dx, 291, 214, 20, kWhite);
     }
 }
 

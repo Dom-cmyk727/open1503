@@ -39,7 +39,7 @@ constexpr std::uint32_t kVfxFireSmokeFigId = 0xFFF6u;
 constexpr std::uint32_t kBuildingFireFigId = 0xFFF5u;
 constexpr std::uint32_t kVfxWaterStreamFigId = 0xFFF4u;
 constexpr std::uint32_t kVfxWaterSprayFigId = 0xFFF3u;
-constexpr std::uint32_t kVfxWaterImpactFigId = 0xFFF2u;
+constexpr std::uint32_t kJetDirections = 16u; // of the pieces of a water jet, over half a turn
 constexpr std::uint32_t kVfxWaterSteamFigId = 0xFFF1u;
 // The sheet of tools/fire_showcase/capture.py game: supports the current 60 FPS sheet (tiles 56,
 // 28, 14, 7 px wide drawn 1.5x with bilinear filtering) and the legacy 20 FPS sheet (84, 42, 20, 10).
@@ -55,7 +55,6 @@ constexpr std::uint32_t kHunterArrowFigKind = 1586u;    // JAEGER (108) bow arro
 constexpr std::uint32_t kFireFlameLargeFigKind = 1596u; // EffektFeuer01 (30 frames)
 constexpr std::uint32_t kFireFlameSmallFigKind = 1598u; // EffektFeuer02 (30 frames)
 constexpr std::uint32_t kFireSmokeFigKind = 1610u;      // Effekt_Feuerrauch01 (32 frames)
-constexpr std::uint32_t kFireWaterSplashFigKind = 1613u;// Effekt_Feuerwehrwasser01 (12 frames)
 constexpr std::uint32_t kFireWaterJetFigKind = 1614u;   // Effekt_Feuerwehrwasser02 (12 frames)
 constexpr std::uint32_t kJobFirefighter = 0x20u;        // Authentic ROUTETYPE::LOESCH (FIG 145)
 constexpr std::uint32_t kJobWhalerBoat = 0x3Fu;
@@ -66,12 +65,12 @@ constexpr std::uint32_t kJobSoldierPatrol = 0x3Bu;
 constexpr std::uint32_t kJobScoutMule = 0x3Au;
 constexpr std::uint32_t kJobFurTrapper = 0x0Du;
 
-render::UnitFrame make_ring_frame(std::size_t group, std::uint32_t rgb, bool compact = false) {
+/// `tenths`: radius of the ring in tenths of a tile.
+render::UnitFrame make_ring_frame(std::size_t group, std::uint32_t rgb, std::uint32_t tenths) {
     const auto [tw, th] = render::kTile[group];
-    const int rx = compact ? std::max(4, static_cast<int>(tw * 3 / 10))
-                           : std::max(5, static_cast<int>(tw * 4 / 5));
-    const int ry = compact ? std::max(2, static_cast<int>(th * 3 / 10))
-                           : std::max(3, static_cast<int>(th * 4 / 5));
+    const bool compact = tenths < 8u;
+    const int rx = std::max(compact ? 4 : 5, static_cast<int>(tw * tenths / 10));
+    const int ry = std::max(compact ? 2 : 3, static_cast<int>(th * tenths / 10));
     const int thick = std::max(1, static_cast<int>(tw / (compact ? 28 : 24)));
     const int w = 2 * rx + 3, h = 2 * ry + 3;
     auto img = std::make_shared<render::Rgba>();
@@ -104,7 +103,7 @@ render::UnitFrame make_ring_frame(std::size_t group, std::uint32_t rgb, bool com
     return render::UnitFrame{
         frame, img,
         render::UnitFrameId{true, kRingFigId,
-                            static_cast<std::uint32_t>(group + (compact ? 8u : 0u)), rgb}};
+                            static_cast<std::uint32_t>(group + 8u * tenths), rgb}};
 }
 
 render::UnitFrame make_wake_foam_frame(std::size_t group, std::uint32_t phase) {
@@ -380,23 +379,6 @@ std::size_t count_island_buildings(const sim::Island& isl) {
         }
     }
     return n;
-}
-
-std::uint64_t hash_island_tile_objects(const sim::Island& isl) {
-    std::uint64_t h = 0xCBF29CE484222325ULL;
-    const sim::TileRect r = isl.rect();
-    const std::size_t n = static_cast<std::size_t>(r.w) * static_cast<std::size_t>(r.h);
-    for (std::size_t i = 0; i < n; ++i) {
-        const sim::Slot sl = static_cast<sim::Slot>(i);
-        const std::uint32_t obj = isl.tiles.object(sl);
-        const std::uint16_t wc = isl.tiles.walk_code(sl);
-        if (obj != 0u || wc == 0u || wc == 3u) {
-            h ^= (static_cast<std::uint64_t>(i) << 32) ^ (static_cast<std::uint64_t>(obj) << 4) ^
-                 static_cast<std::uint64_t>(wc);
-            h *= 0x100000001B3ULL;
-        }
-    }
-    return h;
 }
 
 } // namespace
@@ -802,16 +784,17 @@ FigureLayer::snapshot_world(const sim::World& world,
 void FigureLayer::ensure_rings() {
     if (rings_.empty()) {
         for (const std::uint32_t rgb : {0xFFE040u, 0x48C8FFu}) {
-            render::UnitSprite ring;
-            render::UnitSprite lring;
-            for (std::size_t g = 0; g < render::kGroups; ++g) {
-                ring.frames.push_back(make_ring_frame(g, rgb, false));
-                ring.shadows.emplace_back();
-                lring.frames.push_back(make_ring_frame(g, rgb, true));
-                lring.shadows.emplace_back();
-            }
-            rings_.push_back(std::move(ring));
-            land_rings_.push_back(std::move(lring));
+            const auto ring = [&](std::uint32_t tenths) {
+                render::UnitSprite sp;
+                for (std::size_t g = 0; g < render::kGroups; ++g) {
+                    sp.frames.push_back(make_ring_frame(g, rgb, tenths));
+                    sp.shadows.emplace_back();
+                }
+                return sp;
+            };
+            rings_.push_back(ring(8u));
+            long_ship_rings_.push_back(ring(11u));
+            land_rings_.push_back(ring(3u));
         }
     }
     if (hp_bars_.empty()) {
@@ -2088,33 +2071,28 @@ void FigureLayer::ensure_combat_vfx_sprites() {
         }
         vfx_fire_smokes_.push_back(std::move(sp));
     }
-    // 7. High-pressure firefighter water stream segments (6 animated frames: luminous whitewater
-    //    core -> crisp cyan-aqua stream -> feathered spray halo)
-    for (std::uint32_t v = 0; v < 6u; ++v) {
-        const double phase = static_cast<double>(v) * 1.0471975;
+    // 7. A piece of the firefighters' water jet in each of 16 directions. Its ends fade out so that
+    //    pieces laid one over the next show one unbroken stream.
+    for (std::uint32_t v = 0; v < kJetDirections; ++v) {
+        const double turn = static_cast<double>(v) * 3.14159265358979323846 / kJetDirections;
         render::UnitSprite sp;
         for (std::size_t g = 0; g < render::kGroups; ++g) {
-            const int r = (g == 0 ? (6 + static_cast<int>(v % 3u)) : (g == 1 ? 4 : 3));
+            const int r = (g == 0 ? 15 : (g == 1 ? 9 : 5));
+            // Half the width, as a share of the length: never thinner than a pixel can show.
+            const double half = g == 0 ? 0.17 : (g == 1 ? 0.19 : 0.27);
             sp.frames.push_back(make_circle(
                 r, kVfxWaterStreamFigId, v, g,
-                [phase](double nx, double ny, double d) -> std::array<std::uint8_t, 4> {
-                    const double ripple = 0.14 * std::sin(phase + nx * 4.5 + ny * 3.0);
-                    const double ed = d + ripple * d;
-                    if (ed > 1.0) {
-                        return {0, 0, 0, 0};
-                    }
-                    const double core = std::clamp(1.0 - ed * 1.45, 0.0, 1.0);
-                    const double body = std::clamp(1.0 - ed * ed, 0.0, 1.0);
-                    // Pure glistening white center -> bright sky-aqua stream -> soft cobalt edge.
-                    const auto rr = static_cast<std::uint8_t>(
-                        std::clamp(155.0 + 100.0 * core + 35.0 * body, 0.0, 255.0));
-                    const auto gg = static_cast<std::uint8_t>(
-                        std::clamp(215.0 + 40.0 * core + 20.0 * body, 0.0, 255.0));
-                    const auto bb = static_cast<std::uint8_t>(
-                        std::clamp(242.0 + 13.0 * core, 0.0, 255.0));
-                    const auto aa = static_cast<std::uint8_t>(
-                        std::clamp((0.35 * body + 0.65 * std::pow(body, 0.7)) * 228.0, 0.0, 228.0));
-                    return {rr, gg, bb, aa};
+                [turn, half](double nx, double ny, double) -> std::array<std::uint8_t, 4> {
+                    const double along = nx * std::cos(turn) + ny * std::sin(turn);
+                    const double across = (ny * std::cos(turn) - nx * std::sin(turn)) / half;
+                    const double window = std::pow(std::cos(along * 1.5707963), 2.0);
+                    const double body = std::exp(-across * across);
+                    const double core = std::exp(-across * across * 4.0);
+                    const auto a = static_cast<std::uint8_t>(window * body * 235.0);
+                    // White where the water is thick, the colour of the sky at its edges.
+                    return {static_cast<std::uint8_t>(172.0 + 78.0 * core),
+                            static_cast<std::uint8_t>(208.0 + 45.0 * core),
+                            static_cast<std::uint8_t>(232.0 + 23.0 * core), a};
                 }));
             sp.shadows.emplace_back();
         }
@@ -2152,35 +2130,7 @@ void FigureLayer::ensure_combat_vfx_sprites() {
         }
         vfx_water_spray_.push_back(std::move(sp));
     }
-    // 9. Frothy multi-lobed impact splash crown where the pressurized water hits the fire (6 frames)
-    for (std::uint32_t v = 0; v < 6u; ++v) {
-        const double ph = static_cast<double>(v) * 1.0471975;
-        render::UnitSprite sp;
-        for (std::size_t g = 0; g < render::kGroups; ++g) {
-            const int r = (g == 0 ? 16 : (g == 1 ? 10 : 6));
-            sp.frames.push_back(make_circle(
-                r, kVfxWaterImpactFigId, v, g,
-                [ph](double nx, double ny, double d) -> std::array<std::uint8_t, 4> {
-                    const double ang = std::atan2(ny, nx);
-                    const double petals = 0.72 + 0.28 * std::cos(ang * 5.0 + ph) * std::sin(ang * 3.0 - ph * 0.7);
-                    const double ed = d / std::max(0.35, petals);
-                    if (ed > 1.0) {
-                        return {0, 0, 0, 0};
-                    }
-                    const double foam = std::clamp(1.0 - ed * 0.92, 0.0, 1.0);
-                    const double ring = std::exp(-std::pow((ed - 0.68) * 5.2, 2.0));
-                    const double val = std::clamp(foam * 0.65 + ring * 0.55, 0.0, 1.0);
-                    const auto rr = static_cast<std::uint8_t>(std::clamp(192.0 + 63.0 * val, 0.0, 255.0));
-                    const auto gg = static_cast<std::uint8_t>(std::clamp(232.0 + 23.0 * val, 0.0, 255.0));
-                    const auto bb = 255u;
-                    const auto aa = static_cast<std::uint8_t>(std::clamp(val * 225.0, 0.0, 225.0));
-                    return {rr, gg, bb, aa};
-                }));
-            sp.shadows.emplace_back();
-        }
-        vfx_water_impact_.push_back(std::move(sp));
-    }
-    // 10. Soft white extinguishing steam puffs rising from doused flames (4 frames)
+    // 9. Soft white extinguishing steam puffs rising from doused flames (4 frames)
     for (std::uint32_t v = 0; v < 4u; ++v) {
         const int vi = static_cast<int>(v);
         render::UnitSprite sp;
@@ -2401,6 +2351,13 @@ void show_mixed(std::vector<render::UnitSprite>& out,
     }
 }
 
+/// What makes the marks and the flicker of a building differ from those of its neighbours.
+std::uint32_t burning_seed(std::int32_t x, std::int32_t y) {
+    return (static_cast<std::uint32_t>(x) * 73856093u ^ static_cast<std::uint32_t>(y) * 19349663u) *
+               2654435761u >>
+           12;
+}
+
 } // namespace
 
 /// The buildings that burn or have burned: each in its burnt picture, then for every hole in it the
@@ -2412,14 +2369,55 @@ void FigureLayer::append_burning_buildings(std::vector<render::UnitSprite>& out,
     using namespace std::chrono_literals;
     constexpr std::ptrdiff_t kPainters = 8;      // pictures painted at the same time
     constexpr std::uint64_t kForgetMs = 10'000u; // out of view this long, a picture is dropped
-    int sync_painted_this_frame = 0;
+    const std::uint8_t rot_slot = cam_rot & 3u;
+    // Has the picture of the building at that step painted, seen from the side of this view.
+    const auto paint = [&](BurningBuilding& e, const sim::Building& b, int step) {
+        auto view = view_building(b, world, scene, rot_slot);
+        if (!view) {
+            return false;
+        }
+        const std::uint32_t seed = burning_seed(e.x, e.y);
+        e.next_look = {rot_slot, step};
+        e.next = std::async(async_only_ ? std::launch::async : std::launch::deferred, burn_building,
+                            *std::move(view), seed, step, burnt_pictures_);
+        burnt_pictures_ += kBurntPictureIds;
+        return true;
+    };
+    const auto take_painted = [](BurningBuilding& e) { // waits for it if need be
+        BurntBuilding picture = e.next.get();
+        e.pictures[e.next_look.first & 3u].insert_or_assign(e.next_look.second, std::move(picture));
+    };
     // shortcut: with more fires in view than this, the walls stop flickering and the steps fade
     // quickly, or their pictures crowd the flames out of the GPU's room for figures; revisit when
     // that room (hot_atlas_max_layers) grows.
     const bool many = std::exchange(fires_in_view_, 0) > 8;
     const float seconds =
         ambient_ms > burning_ms_ ? static_cast<float>(ambient_ms - burning_ms_) / 1000.0f : 0.0f;
-    burning_ms_ = ambient_ms;
+    const std::uint64_t last_ms = std::exchange(burning_ms_, ambient_ms);
+    // The view was turned: the fires in it must not go out for a moment. All their pictures from
+    // the new side are painted side by side, and this one frame waits for them.
+    // shortcut: of more fires than there are painters the rest come some frames later; paint the
+    // other sides ahead of time if that shows.
+    std::vector<BurningBuilding*> turned;
+    for (auto& [id, e] : burning_) {
+        const sim::Building* b = world.find_building(id);
+        const int step = static_cast<int>(std::round(e.burnt.now));
+        auto& pics = e.pictures[rot_slot];
+        if (last_ms == 0u || e.seen_ms != last_ms || e.cam_rot == rot_slot || b == nullptr ||
+            pics.contains(step) || turned.size() >= static_cast<std::size_t>(kPainters)) {
+            continue;
+        }
+        if (e.next.valid()) {
+            take_painted(e);
+        }
+        pics.clear();
+        if (paint(e, *b, step)) {
+            turned.push_back(&e);
+        }
+    }
+    for (BurningBuilding* e : turned) {
+        take_painted(*e);
+    }
     const auto& fires = world.extension_rules().fires;
     for (const sim::BuildingFire& f : fires.fires) {
         if (const sim::Building* b = world.find_building(f.building)) {
@@ -2485,7 +2483,6 @@ void FigureLayer::append_burning_buildings(std::vector<render::UnitSprite>& out,
             continue;
         }
         e.seen_ms = ambient_ms;
-        const std::uint8_t rot_slot = cam_rot & 3u;
         e.cam_rot = rot_slot;
         auto& pics = e.pictures[rot_slot];
 
@@ -2503,43 +2500,21 @@ void FigureLayer::append_burning_buildings(std::vector<render::UnitSprite>& out,
         const auto [first, last] = std::minmax({from, to, then});
         pics.erase(pics.begin(), pics.lower_bound(first));
         pics.erase(pics.upper_bound(last), pics.end());
-        const std::uint32_t seed = (static_cast<std::uint32_t>(e.x) * 73856093u ^
-                                    static_cast<std::uint32_t>(e.y) * 19349663u) *
-                                       2654435761u >>
-                                   12;
-        if (e.next.valid() && e.next.wait_for(0s) != std::future_status::timeout) {
-            BurntBuilding picture = e.next.get();
-            e.pictures[e.next_look.first & 3u].insert_or_assign(e.next_look.second,
-                                                                std::move(picture));
+        const auto painted = [&e] {
+            return e.next.valid() && e.next.wait_for(0s) != std::future_status::timeout;
+        };
+        if (painted()) {
+            take_painted(e);
         }
-        // On a camera rotation to a not-yet-cached orientation, synchronously paint the initial
-        // step (bounded per frame) so burning houses never blink out for 2+ frames on rotation!
-        if (!gone && pics.empty() && !e.next.valid() && sync_painted_this_frame < 6) {
-            if (auto view = view_building(*b, world, scene, rot_slot)) {
-                pics.insert_or_assign(from,
-                                      burn_building(*std::move(view), seed, from, burnt_pictures_));
-                burnt_pictures_ += kBurntPictureIds;
-                ++sync_painted_this_frame;
-            }
+        const int missing = !pics.contains(from) ? from : !pics.contains(to) ? to : then;
+        if (!gone && !pics.contains(missing) && !e.next.valid() &&
+            std::count_if(burning_.begin(), burning_.end(), [](const auto& o) {
+                return o.second.next.valid();
+            }) < kPainters) {
+            paint(e, *b, missing);
         }
-        const int missing2 = !pics.contains(from) ? from
-                             : !pics.contains(to) ? to
-                                                  : then;
-        if (!gone && !pics.contains(missing2) && !e.next.valid() &&
-            std::count_if(burning_.begin(), burning_.end(),
-                          [](const auto& o) { return o.second.next.valid(); }) < kPainters) {
-            if (auto view = view_building(*b, world, scene, rot_slot)) {
-                e.next_look = {rot_slot, missing2};
-                e.next =
-                    std::async(async_only_ ? std::launch::async : std::launch::deferred,
-                               burn_building, *std::move(view), seed, missing2, burnt_pictures_);
-                burnt_pictures_ += kBurntPictureIds;
-            }
-        }
-        if (e.next.valid() && e.next.wait_for(0s) != std::future_status::timeout) {
-            BurntBuilding picture = e.next.get();
-            e.pictures[e.next_look.first & 3u].insert_or_assign(e.next_look.second,
-                                                                std::move(picture));
+        if (painted()) {
+            take_painted(e);
         }
         const auto less = pics.find(from), more = pics.find(to);
         if (less == pics.end() || more == pics.end()) {
@@ -2550,6 +2525,7 @@ void FigureLayer::append_burning_buildings(std::vector<render::UnitSprite>& out,
         // in lockstep and wall glow interpolates continuously between adjacent frames.
         const double frames_d = static_cast<double>(fire_frames_);
         const double step_f = static_cast<double>(ambient_ms) * fire_fps_ / 1000.0;
+        const std::uint32_t seed = burning_seed(e.x, e.y);
         const double offset_f =
             fire_fps_ > 25.0
                 ? static_cast<double>(seed % 10007u) * frames_d / 10007.0
@@ -2621,6 +2597,229 @@ void FigureLayer::append_burning_buildings(std::vector<render::UnitSprite>& out,
     }
 }
 
+/// The water of the firefighters: from each hose one stream into the flames as the pictures of the
+/// burning building show them, moving slowly from one to the next. Everything goes evenly over
+/// time, the opening and closing of the hose too, so nothing blinks when the rules change.
+void FigureLayer::append_water_jets(std::vector<render::UnitSprite>& out, std::uint64_t ambient_ms,
+                                    const render::Scene* scene, const sim::World& world,
+                                    std::uint8_t cam_rot) {
+    constexpr float kPxPerHeight = 2.059f; // iso.hpp: what one HEIGHT unit measures at group 0
+    constexpr std::uint64_t kOpenMs = 380u, kSteamMs = 1700u;
+    const float dt = ambient_ms > jets_ms_ ? static_cast<float>(ambient_ms - jets_ms_) / 1000.0f
+                                           : 0.0f;
+    jets_ms_ = ambient_ms;
+    const auto& fires = world.extension_rules().fires;
+    const int ww = static_cast<int>(world.settings().world_width);
+    const int wh = static_cast<int>(world.settings().world_height);
+    if (!fires.fires.empty()) {
+        for (const auto& f : world.figures().list.slots) {
+            if (!f || f->expiry_stamp || f->job != kJobFirefighter ||
+                f->transport.step != sim::TransportStep::Load) {
+                continue;
+            }
+            const sim::BuildingFire* fire = fires.find(f->transport.target);
+            const sim::Building* b =
+                fire != nullptr ? world.find_building(f->transport.target) : nullptr;
+            if (b == nullptr) {
+                continue;
+            }
+            const auto at = world_to_view_pt(f->pos.x / 256.0, f->pos.y / 256.0, ww, wh, cam_rot);
+            if (view_box && (at.first < (*view_box)[0] - 8.0 || at.first > (*view_box)[2] + 8.0 ||
+                             at.second < (*view_box)[1] - 8.0 || at.second > (*view_box)[3] + 8.0)) {
+                continue;
+            }
+            // Into the flames, one after the other; without pictures of them into the middle.
+            const auto* bt = world.types().find(b->type);
+            const auto [bw, bh] = bt != nullptr
+                                      ? sim::footprint(*bt, b->rotation)
+                                      : std::pair<std::uint32_t, std::uint32_t>{2u, 2u};
+            const auto mid = world_to_view_pt(b->x + bw * 0.5, b->y + bh * 0.5, ww, wh, cam_rot);
+            WaterJet::Aim goal{};
+            goal[0] = static_cast<float>(mid.first);
+            goal[1] = static_cast<float>(mid.second);
+            goal[2] = static_cast<float>(b->byte0f) + 12.0f;
+            if (const auto e = burning_.find(b->id); e != burning_.end()) {
+                const auto& pictures = e->second.pictures[cam_rot & 3u];
+                const auto shown = pictures.find(static_cast<int>(e->second.burnt.now));
+                std::vector<const FireSeat*> seats;
+                if (shown != pictures.end()) {
+                    for (const FireSeat& seat : shown->second.seats) {
+                        if (seat.size > 0.05f) {
+                            seats.push_back(&seat);
+                        }
+                    }
+                }
+                if (!seats.empty()) {
+                    const FireSeat& seat = *seats[(ambient_ms / 2300u + f->id.v) % seats.size()];
+                    goal = {seat.x, seat.y, seat.z};
+                    for (std::size_t g = 0; g < render::kGroups; ++g) {
+                        // The foot of the flames, and a little up into them.
+                        goal[3 + 2 * g] = static_cast<float>(seat.foot[g].first);
+                        goal[4 + 2 * g] = static_cast<float>(seat.foot[g].second) +
+                                          5.0f * static_cast<float>(render::kTile[g].h) /
+                                              static_cast<float>(render::kTile[0].h);
+                    }
+                }
+            }
+            auto [it, fresh] = jets_.try_emplace(f->id);
+            WaterJet& jet = it->second;
+            if (fresh || jet.cam_rot != cam_rot || ambient_ms > jet.seen_ms + kOpenMs ||
+                ambient_ms < jet.start_ms) {
+                jet.start_ms = ambient_ms;
+                jet.cam_rot = cam_rot;
+                jet.hose = jet.tip = goal;
+            }
+            // The hose turns to its next flames, and the far end of the water follows it.
+            const auto follow = [&](WaterJet::Aim& aim, float seconds) {
+                const float part = 1.0f - std::exp(-dt / seconds);
+                for (std::size_t i = 0; i < aim.size(); ++i) {
+                    aim[i] += (goal[i] - aim[i]) * part;
+                }
+            };
+            follow(jet.hose, 0.35f);
+            follow(jet.tip, 0.75f);
+            jet.x = static_cast<float>(at.first);
+            jet.y = static_cast<float>(at.second);
+            jet.ground = (scene != nullptr ? scene->walkable_height(jet.x, jet.y) : std::nullopt)
+                             .value_or(static_cast<float>(b->byte0f));
+            jet.left = std::min(static_cast<float>(fire->intensity) / 100.0f, 1.0f);
+            jet.seen_ms = ambient_ms;
+        }
+    }
+    if (jets_.empty()) {
+        return;
+    }
+    ensure_combat_vfx_sprites();
+    const double t = static_cast<double>(ambient_ms) * 0.001;
+    for (auto it = jets_.begin(); it != jets_.end();) {
+        const WaterJet& jet = it->second;
+        if (jet.cam_rot != cam_rot || ambient_ms > jet.seen_ms + kSteamMs ||
+            ambient_ms < jet.start_ms) {
+            it = jets_.erase(it);
+            continue;
+        }
+        const double own = static_cast<double>(it->first.v % 97u) * 0.61;
+        ++it;
+        const float since = static_cast<float>(ambient_ms - jet.seen_ms);
+        const float head =
+            std::min(static_cast<float>(ambient_ms - jet.start_ms) / static_cast<float>(kOpenMs),
+                     1.0f);
+        const float tail = std::min(since / static_cast<float>(kOpenMs), 1.0f);
+
+        // Puts a picture on a point of the scene, moved by `foot` pixels of each zoom step.
+        const auto put = [&](render::UnitSprite sp, float x, float y, float z,
+                             const WaterJet::Aim* foot, float share, float scale, float opacity) {
+            sp.x = x;
+            sp.y = y;
+            sp.z = z;
+            // Its first part can be hidden, as the firefighter can; from there on it is in the air.
+            sp.depth_test = share < 0.25f;
+            sp.scale = scale;
+            sp.opacity = std::clamp(opacity, 0.0f, 1.0f);
+            for (std::size_t g = 0; g < render::kGroups; ++g) {
+                if (sp.frames[g]) {
+                    auto& at = sp.frames[g]->frame;
+                    const auto moved = [&](std::int16_t anchor, std::size_t i) {
+                        const float by = foot != nullptr ? (*foot)[3 + 2 * g + i] * share : 0.0f;
+                        return static_cast<std::int16_t>(
+                            std::lround(static_cast<float>(anchor) * scale + by));
+                    };
+                    at.anchor_x = moved(at.anchor_x, 0);
+                    at.anchor_y = moved(at.anchor_y, 1);
+                }
+            }
+            out.push_back(std::move(sp));
+        };
+        const float reach = std::hypot(jet.hose[0] - jet.x, jet.hose[1] - jet.y);
+        const float ux = reach > 0.01f ? (jet.hose[0] - jet.x) / reach : 0.7f;
+        const float uy = reach > 0.01f ? (jet.hose[1] - jet.y) / reach : 0.7f;
+        const float rise = std::clamp(2.0f + reach * 3.0f, 4.0f, 24.0f);
+        struct Point {
+            float x, y, z, sx, sy; // sx, sy: on the screen at group 0
+        };
+        const auto along = [&](float u) {
+            WaterJet::Aim aim;
+            for (std::size_t i = 0; i < aim.size(); ++i) {
+                aim[i] = std::lerp(jet.hose[i], jet.tip[i], u);
+            }
+            const float x0 = jet.x + ux * 0.22f, y0 = jet.y + uy * 0.22f;
+            Point p{};
+            p.x = std::lerp(x0, aim[0], u);
+            p.y = std::lerp(y0, aim[1], u);
+            p.z = std::lerp(jet.ground + 13.0f, aim[2], u) + rise * 4.0f * u * (1.0f - u);
+            const auto [sx, sy] =
+                render::tile_screen(p.x, p.y, static_cast<float>(render::kTile[0].w),
+                                    static_cast<float>(render::kTile[0].h));
+            p.sx = sx - aim[3] * u;
+            p.sy = sy - p.z * kPxPerHeight - aim[4] * u;
+            return p;
+        };
+        const Point from = along(0.0f), top = along(0.5f), to = along(1.0f);
+        const float length = std::hypot(top.sx - from.sx, top.sy - from.sy) +
+                             std::hypot(to.sx - top.sx, to.sy - top.sy);
+        if (tail < 1.0f) {
+            const int pieces = std::clamp(static_cast<int>(length / 5.0f), 6, 70);
+            for (int i = 0; i <= pieces; ++i) {
+                const float u = static_cast<float>(i) / static_cast<float>(pieces);
+                if (u < tail || u > head) {
+                    continue;
+                }
+                const Point p = along(u), q = along(u + 0.02f);
+                const double angle = std::atan2(q.sy - p.sy, q.sx - p.sx);
+                const auto dir = static_cast<std::size_t>(
+                    static_cast<int>(std::lround(angle / 3.14159265358979323846 * kJetDirections)) +
+                    2 * static_cast<int>(kJetDirections)) %
+                    kJetDirections;
+                // Thicker and thinner water runs along it; it widens and tears up on its way.
+                const float run = static_cast<float>(
+                    0.5 + 0.28 * std::sin(u * length * 0.11 - t * 17.0 + own) +
+                    0.22 * std::sin(u * length * 0.043 - t * 9.3 + own * 2.0));
+                put(vfx_water_stream_[dir], p.x, p.y, p.z, &jet.tip, u, 0.5f + 0.5f * u,
+                    (0.85f - 0.42f * u) * (1.0f - (0.15f + 0.45f * u) * (1.0f - run)));
+            }
+            // Drops that leave the stream on its way.
+            for (int i = 0; i < 6; ++i) {
+                const double life = std::fmod(t * 1.7 + own + i * 0.1667, 1.0);
+                const float u = 0.35f + 0.65f * static_cast<float>(life);
+                if (u < tail || u > head) {
+                    continue;
+                }
+                const Point p = along(u);
+                const float side = 0.10f * static_cast<float>(std::sin(i * 2.4 + own) * life);
+                put(vfx_water_spray_[static_cast<std::size_t>(i) % vfx_water_spray_.size()],
+                    p.x - uy * side, p.y + ux * side, p.z - 2.5f * static_cast<float>(life * life),
+                    &jet.tip, u, 0.6f, 0.65f * static_cast<float>(std::sin(life * 3.14159)));
+            }
+        }
+        // It bursts on the wall: drops fly back off it and fall.
+        if (head >= 1.0f && tail < 1.0f) {
+            for (int i = 0; i < 9; ++i) {
+                const double life = std::fmod(t * 2.6 + own + i * 0.3819660, 1.0);
+                const double turn = std::sin(i * 12.9898 + std::floor(t * 2.6 + own + i * 0.38)) * 1.2;
+                const float out_by = static_cast<float>(life * (0.10 + 0.16 * std::cos(turn)));
+                const float side = static_cast<float>(life * 0.30 * std::sin(turn));
+                const float up = static_cast<float>(life * 7.0 - life * life * 11.0);
+                put(vfx_water_spray_[static_cast<std::size_t>(i) % vfx_water_spray_.size()],
+                    to.x - ux * out_by - uy * side, to.y - uy * out_by + ux * side, to.z + up,
+                    &jet.tip, 1.0f, 0.8f, 0.9f * (1.0f - static_cast<float>(life)) * (1.0f - tail));
+            }
+        }
+        // And turns to steam, the more the less fire is left.
+        const float steam = (head >= 1.0f ? 1.0f : 0.0f) *
+                            (1.0f - since / static_cast<float>(kSteamMs)) *
+                            (1.0f - 0.35f * jet.left);
+        for (int i = 0; steam > 0.0f && i < 4; ++i) {
+            const double life = std::fmod(t * 0.62 + own + i * 0.25, 1.0);
+            const float grown = static_cast<float>(life);
+            const float drift = static_cast<float>(std::sin(t * 0.7 + i * 1.9 + own)) * 0.10f;
+            put(vfx_water_steam_.back(), to.x + 0.05f - 0.25f * grown + drift,
+                to.y + 0.05f + 0.10f * grown - drift, to.z + 1.0f + 20.0f * grown, &jet.tip, 1.0f,
+                0.4f + 0.6f * grown,
+                steam * static_cast<float>(std::sin(std::sqrt(life) * 3.14159)));
+        }
+    }
+}
+
 void FigureLayer::append_combat_vfx(std::vector<render::UnitSprite>& out, std::uint64_t ambient_ms,
                                     const render::Scene* scene, const sim::World* world,
                                     std::uint8_t cam_rot) {
@@ -2674,7 +2873,7 @@ void FigureLayer::append_combat_vfx(std::vector<render::UnitSprite>& out, std::u
     };
     // Opportunistically load authentic Anno 1503 VFX sprites from FigurenHeader.dat:
     // cannonball (1539), muzzle (1580), arrow (1586), building fires (1596/1598), fire smoke
-    // (1610), and firefighter water splash/stream (1613/1614).
+    // (1610).
     const AnimSet* auth_ball = ensure_loaded(kShipCannonballFigKind, FigureAction::Idle, 0u, 0u);
     const AnimSet* auth_muzzle = ensure_loaded(kShipMuzzleFigKind, FigureAction::Idle, 0u, 0u);
     const AnimSet* auth_arrow = ensure_loaded(kHunterArrowFigKind, FigureAction::Idle, 0u, 0u);
@@ -2685,8 +2884,6 @@ void FigureLayer::append_combat_vfx(std::vector<render::UnitSprite>& out, std::u
         original_fire ? ensure_loaded(kFireFlameSmallFigKind, FigureAction::Idle, 0u, 0u) : nullptr;
     const AnimSet* auth_fire_smoke =
         original_fire ? ensure_loaded(kFireSmokeFigKind, FigureAction::Idle, 0u, 0u) : nullptr;
-    const AnimSet* auth_water_splash =
-        has_fires ? ensure_loaded(kFireWaterSplashFigKind, FigureAction::Idle, 0u, 0u) : nullptr;
     constexpr double kPi = 3.14159265358979323846;
 
     for (const SeaFight::Ball& b : balls) {
@@ -2996,120 +3193,6 @@ void FigureLayer::append_combat_vfx(std::vector<render::UnitSprite>& out, std::u
                 }
             }
         }
-
-        // 3. Realistic pressurized Firefighter parabolic water jet + sparkling mist + frothy
-        //    impact splash + white extinguishing steam from every actively dousing kJobFirefighter!
-        for (const auto& fslot : world->figures().list.slots) {
-            if (!fslot || fslot->expiry_stamp || fslot->job != kJobFirefighter ||
-                fslot->transport.step != sim::TransportStep::Load ||
-                !fslot->transport.target.valid()) {
-                continue;
-            }
-            const sim::Building* tb = world->find_building(fslot->transport.target);
-            if (tb == nullptr || world->extension_rules().fires.find(tb->id) == nullptr) {
-                continue;
-            }
-            const auto* tbt = world->types().find(tb->type);
-            const auto [tfw, tfh] = tbt != nullptr
-                                        ? sim::footprint(*tbt, tb->rotation)
-                                        : std::pair<std::uint32_t, std::uint32_t>{2u, 2u};
-            const auto [fx, fy] = to_view(fslot->pos);
-            const auto [cx, cy] = to_view(sim::FixedPos{
-                static_cast<std::int32_t>(tb->x * 256 + static_cast<int>(tfw) * 128),
-                static_cast<std::int32_t>(tb->y * 256 + static_cast<int>(tfh) * 128)});
-            const float dx = cx - fx;
-            const float dy = cy - fy;
-            const float dist = std::hypot(dx, dy);
-            const float ux = dist > 0.01f ? dx / dist : 0.707f;
-            const float uy = dist > 0.01f ? dy / dist : 0.707f;
-            // Perpendicular vector for subtle pressurized nozzle sway & mist spread.
-            const float px = -uy;
-            const float py = ux;
-            // Start at firefighter's held nozzle (~0.24 tile ahead, chest height) and aim at the
-            // near roof/facade of the burning building (~0.45 tile short of far center).
-            const float nx0 = fx + ux * 0.22f;
-            const float ny0 = fy + uy * 0.22f;
-            const float pull = std::min(0.45f, dist * 0.22f);
-            const float tx = cx - ux * pull;
-            const float ty = cy - uy * pull;
-            const float arc_peak = std::clamp(16.0f + dist * 6.5f, 18.0f, 38.0f);
-            const double t_sec = static_cast<double>(ambient_ms) * 0.001;
-            const double flow_phase = std::fmod(t_sec * 3.8 + static_cast<double>(fslot->id.v % 7u) * 0.19, 1.0);
-
-            // Continuous pressurized water core: 20 tightly overlapping droplets/segments forming a
-            // gleaming unbroken parabolic stream with lively hydraulic pulsing near the landing tip.
-            if (!vfx_water_stream_.empty()) {
-                constexpr int kSegs = 20;
-                const std::size_t ns = vfx_water_stream_.size();
-                for (int i = 0; i < kSegs; ++i) {
-                    const float u_base =
-                        (static_cast<float>(i) + static_cast<float>(flow_phase)) /
-                        static_cast<float>(kSegs);
-                    const float u = std::clamp(u_base, 0.02f, 0.99f);
-                    const float sway =
-                        static_cast<float>(std::sin(t_sec * 11.0 - static_cast<double>(u) * 7.5)) *
-                        (0.055f * u * u);
-                    const float wx = nx0 + (tx - nx0) * u + px * sway;
-                    const float wy = ny0 + (ty - ny0) * u + py * sway;
-                    const float z = 14.0f + 10.0f * u + arc_peak * 4.0f * u * (1.0f - u);
-                    const std::size_t fi = static_cast<std::size_t>(
-                        (static_cast<std::uint64_t>(i) + ambient_ms / 45u) % ns);
-                    emit_lifted(vfx_water_stream_[fi], wx + 0.08f, wy + 0.08f, z, false,
-                                /*decorative=*/false);
-                }
-            }
-            // Atomized spray mist & sparkling stray droplets trailing along the outer half of the arc.
-            if (!vfx_water_spray_.empty()) {
-                constexpr int kMist = 7;
-                const std::size_t nm = vfx_water_spray_.size();
-                for (int m = 0; m < kMist; ++m) {
-                    const float mu =
-                        0.32f +
-                        0.66f * static_cast<float>(std::fmod(
-                                    flow_phase * 1.15 + static_cast<double>(m) / kMist, 1.0));
-                    const float side =
-                        static_cast<float>(std::sin(t_sec * 7.5 + static_cast<double>(m) * 2.1)) *
-                        (0.16f * mu);
-                    const float mx = nx0 + (tx - nx0) * mu + px * side;
-                    const float my = ny0 + (ty - ny0) * mu + py * side;
-                    const float mz =
-                        11.0f + 9.0f * mu + arc_peak * 4.0f * mu * (1.0f - mu) - 5.0f * mu * mu;
-                    const std::size_t mi =
-                        static_cast<std::size_t>((ambient_ms / 60u + static_cast<std::uint64_t>(m)) % nm);
-                    emit_lifted(vfx_water_spray_[mi], mx + 0.10f, my + 0.10f, mz, false,
-                                /*decorative=*/false);
-                }
-            }
-            // Multi-layered frothy impact splash crown at fire contact point (+ optional authentic 1613).
-            if (!vfx_water_impact_.empty()) {
-                const std::size_t ni = vfx_water_impact_.size();
-                const std::size_t ii0 = static_cast<std::size_t>((ambient_ms / 50u) % ni);
-                const std::size_t ii1 = static_cast<std::size_t>((ambient_ms / 65u + 3u) % ni);
-                emit_lifted(vfx_water_impact_[ii0], tx + 0.14f, ty + 0.14f, 23.0f, false,
-                            /*decorative=*/false);
-                emit_lifted(vfx_water_impact_[ii1], tx + px * 0.16f + 0.12f,
-                            ty + py * 0.16f + 0.12f, 20.0f, false, /*decorative=*/false);
-            } else if (auth_water_splash != nullptr && !auth_water_splash->frames.empty()) {
-                const std::size_t si =
-                    static_cast<std::size_t>((ambient_ms / 70u) % auth_water_splash->frames.size());
-                emit_lifted(auth_water_splash->frames[si], tx + 0.14f, ty + 0.14f, 20.0f, false,
-                            /*decorative=*/false);
-            }
-            // Rising white extinguishing steam mist where pressurized water meets burning timber.
-            if (!vfx_water_steam_.empty()) {
-                const std::size_t nst = vfx_water_steam_.size();
-                for (std::size_t s = 0u; s < 3u; ++s) {
-                    const std::uint64_t cyc = (ambient_ms + s * 320u) % 960u;
-                    const float su = static_cast<float>(cyc) / 960.0f;
-                    const std::size_t si = std::min<std::size_t>(nst - 1u, (cyc * nst) / 960u);
-                    const float drift =
-                        static_cast<float>(std::sin(t_sec * 2.5 + static_cast<double>(s) * 2.0)) *
-                        0.12f;
-                    emit_lifted(vfx_water_steam_[si], tx + drift + 0.10f, ty - drift + 0.10f,
-                                25.0f + su * 28.0f, false, /*decorative=*/false);
-                }
-            }
-        }
     }
 }
 
@@ -3122,169 +3205,203 @@ FigureLayer::ensure_island_wildlife(const sim::World& world, const sim::Island& 
     const sim::TileRect r = isl.rect();
     const std::size_t bldg_cnt = count_island_buildings(isl);
     const std::uint64_t tick = world.clock().tick();
-    if (auto it = wildlife_cache_.find(isl.index.v); it != wildlife_cache_.end()) {
-        IslandWildlifeCache& c = it->second;
-        const bool struct_same = (c.rect.x0 == r.x0 && c.rect.y0 == r.y0 && c.rect.w == r.w &&
-                                  c.rect.h == r.h && c.climate == isl.climate &&
-                                  c.next_serial == isl.next_serial &&
-                                  c.building_count == bldg_cnt);
-        if (struct_same) {
-            if (tick < c.last_check_tick + 2000u) {
-                return c;
-            }
-            c.last_check_tick = tick;
-            const std::uint64_t th = hash_island_tile_objects(isl);
-            if (th == c.tile_hash) {
-                return c;
-            }
-        }
+    const sim::TileLayer& tl = isl.tiles;
+    IslandWildlifeCache& cache = wildlife_cache_[isl.index.v];
+    const bool same_island =
+        cache.terrain == isl.terrain.get() && cache.rect.x0 == r.x0 && cache.rect.y0 == r.y0 &&
+        cache.rect.w == r.w && cache.rect.h == r.h && cache.climate == isl.climate &&
+        cache.stamps.size() == tl.walk_stamps().size() && !cache.stamps.empty();
+    if (same_island && !cache.reading && cache.next_serial == isl.next_serial &&
+        cache.building_count == bldg_cnt &&
+        (cache.walk_writes == tl.walk_writes() ||
+         (tick >= cache.last_check_tick && tick < cache.last_check_tick + 2000u))) {
+        return cache; // a new building counts at once, growing crops and trees every four seconds
     }
-
-    IslandWildlifeCache cache;
-    cache.rect = r;
-    cache.climate = isl.climate;
     cache.next_serial = isl.next_serial;
     cache.building_count = bldg_cnt;
     cache.last_check_tick = tick;
-    cache.tile_hash = hash_island_tile_objects(isl);
-
-    if (r.w < 16u || r.h < 16u) {
-        return wildlife_cache_.insert_or_assign(isl.index.v, std::move(cache)).first->second;
-    }
+    cache.walk_writes = tl.walk_writes();
 
     const int w = static_cast<int>(r.w);
     const int h = static_cast<int>(r.h);
     const std::size_t total = static_cast<std::size_t>(w) * static_cast<std::size_t>(h);
-    std::vector<std::uint8_t> walkable(total, 1u);
-    std::vector<std::uint8_t> tree_tile(total, 0u);
-    std::vector<std::uint8_t> bldg_tile(total, 0u);
-    std::vector<std::uint8_t> road_tile(total, 0u);
-    std::vector<std::uint8_t> river_tile(total, 0u);
-    std::vector<std::uint8_t> bad_terrain(total, 0u);
+    if (!same_island) {
+        cache.terrain = isl.terrain.get();
+        cache.rect = r;
+        cache.climate = isl.climate;
+        cache.changed = true;
+        cache.animals.clear();
+        cache.stamps.assign(tl.walk_stamps().size(), 0u); // no chunk has this one: all are read
+        cache.ground.assign(total, 0u);
+    }
+    if (r.w < 16u || r.h < 16u) {
+        return cache;
+    }
 
+    // 1. What each tile is to an animal, one bit a kind. Only the chunks whose tiles changed are
+    //    read again, and a change that leaves every bit alone (a crop growing) moves no animal.
+    //    A whole island new in view is read over several pictures, so none of them comes late.
+    enum : std::uint8_t { kShut = 1, kRough = 2, kRoad = 4, kRiver = 8, kHouse = 16, kTree = 32 };
     const auto& types = world.types();
     const auto& layout = world.config().layout;
     const auto vgrid = sim::VertexGrid::of(isl);
-
-    // 1. Single O(w*h) scan: classify terrain, rivers, roads, buildings, and trees (at most 1 type
-    //    lookup per occupied tile — replaces per-tick 150-lookup sim walkability scans).
-    for (int ly = 0; ly < h; ++ly) {
-        const std::int32_t wy = r.y0 + ly;
-        for (int lx = 0; lx < w; ++lx) {
-            const std::int32_t wx = r.x0 + lx;
-            const std::size_t idx = static_cast<std::size_t>(ly) * static_cast<std::size_t>(w) +
-                                    static_cast<std::size_t>(lx);
-            if (lx < 3 || ly < 3 || lx >= w - 3 || ly >= h - 3) {
-                walkable[idx] = 0u;
+    if (ground_types_ != &types) {
+        ground_types_ = &types;
+        ground_of_type_.clear();
+    }
+    auto type_ground = [&](std::uint32_t obj) -> std::uint8_t {
+        if (obj == 0u) {
+            return 0u;
+        }
+        constexpr std::uint8_t kUnread = 0xFFu;
+        if (obj >= ground_of_type_.size()) {
+            if (obj > 0xFFFFu) {
+                return 0u;
             }
-            const sim::Slot ti = isl.tile_index(wx, wy);
-            if (ti == sim::kNoSlot) {
-                walkable[idx] = 0u;
-                bad_terrain[idx] = 1u;
-                continue;
-            }
-            if (vgrid.ok()) {
-                const auto h00 = vgrid.at(wx, wy);
-                const auto h10 = vgrid.at(wx + 1, wy);
-                const auto h01 = vgrid.at(wx, wy + 1);
-                const auto h11 = vgrid.at(wx + 1, wy + 1);
-                if (!h00 || !h10 || !h01 || !h11) {
-                    bad_terrain[idx] = 1u;
-                } else {
-                    const std::uint8_t lo_h = std::min({*h00, *h10, *h01, *h11});
-                    const std::uint8_t hi_h = std::max({*h00, *h10, *h01, *h11});
-                    if (lo_h < 32u || hi_h >= 64u || static_cast<unsigned>(hi_h - lo_h) > 16u) {
-                        bad_terrain[idx] = 1u;
-                    }
+            ground_of_type_.resize(obj + 1u, kUnread);
+        }
+        std::uint8_t& g = ground_of_type_[obj];
+        if (g == kUnread) {
+            g = 0u;
+            if (obj >= 2701u && obj <= 2707u) {
+                g = kRiver;
+            } else if (const sim::BuildingType* bt = types.find(sim::TypeId{obj}); bt != nullptr) {
+                if (layout.list_for(bt->prodtype).has_value()) {
+                    g |= kHouse;
                 }
-            } else if (isl.terrain && ti < isl.terrain->height.size() &&
-                       isl.terrain->height[ti] < 32u) {
-                bad_terrain[idx] = 1u;
-            }
-            const std::uint16_t wc = isl.tiles.walk_code(ti);
-            if ((isl.tiles.walk_mask(ti) & 0x1ffu) == 0x1ffu || wc == 3u) {
-                walkable[idx] = 0u;
-            }
-            if (wc == 0u) {
-                road_tile[idx] = 1u;
-            }
-            const std::uint32_t obj = isl.tiles.object(ti);
-            if (obj != 0u) {
-                if (obj >= 2701u && obj <= 2707u) {
-                    river_tile[idx] = 1u;
-                } else if (const sim::BuildingType* bt = types.find(sim::TypeId{obj});
-                           bt != nullptr) {
-                    if (layout.list_for(bt->prodtype).has_value()) {
-                        bldg_tile[idx] = 1u;
-                    }
-                    if ((bt->flags_word & sim::kRoadFlag) != 0u || sim::is_land_road(*bt) ||
-                        sim::is_road_ramp(*bt) || sim::is_road_pier(*bt)) {
-                        road_tile[idx] = 1u;
-                    }
-                    if (sim::is_hunt_tree(*bt, &types)) {
-                        tree_tile[idx] = 1u;
-                    }
+                if ((bt->flags_word & sim::kRoadFlag) != 0u || sim::is_land_road(*bt) ||
+                    sim::is_road_ramp(*bt) || sim::is_road_pier(*bt)) {
+                    g |= kRoad;
+                }
+                if (sim::is_hunt_tree(*bt, &types)) {
+                    g |= kTree;
                 }
             }
         }
+        return g;
+    };
+    auto read_tile = [&](int lx, int ly) -> std::uint8_t {
+        const std::int32_t wx = r.x0 + lx;
+        const std::int32_t wy = r.y0 + ly;
+        const sim::Slot ti = isl.tile_index(wx, wy);
+        if (ti == sim::kNoSlot) {
+            return kShut | kRough;
+        }
+        std::uint8_t g = type_ground(tl.object(ti));
+        if (lx < 3 || ly < 3 || lx >= w - 3 || ly >= h - 3) {
+            g |= kShut;
+        }
+        const std::uint16_t wc = tl.walk_code(ti);
+        if ((tl.walk_mask(ti) & 0x1ffu) == 0x1ffu || wc == 3u) {
+            g |= kShut;
+        }
+        if (wc == 0u) {
+            g |= kRoad;
+        }
+        if (vgrid.ok()) {
+            const auto h00 = vgrid.at(wx, wy);
+            const auto h10 = vgrid.at(wx + 1, wy);
+            const auto h01 = vgrid.at(wx, wy + 1);
+            const auto h11 = vgrid.at(wx + 1, wy + 1);
+            if (!h00 || !h10 || !h01 || !h11) {
+                g |= kRough;
+            } else {
+                const std::uint8_t lo_h = std::min({*h00, *h10, *h01, *h11});
+                const std::uint8_t hi_h = std::max({*h00, *h10, *h01, *h11});
+                if (lo_h < 32u || hi_h >= 64u || static_cast<unsigned>(hi_h - lo_h) > 16u) {
+                    g |= kRough;
+                }
+            }
+        } else if (isl.terrain && ti < isl.terrain->height.size() &&
+                   isl.terrain->height[ti] < 32u) {
+            g |= kRough;
+        }
+        return g;
+    };
+    int chunks_left = async_only_ ? 12 : std::numeric_limits<int>::max();
+    const int edge = static_cast<int>(tl.chunk_edge());
+    for (std::size_t k = 0; k < cache.stamps.size(); ++k) {
+        if (cache.stamps[k] == tl.walk_stamps()[k]) {
+            continue;
+        }
+        cache.reading = chunks_left-- == 0;
+        if (cache.reading) {
+            return cache;
+        }
+        cache.stamps[k] = tl.walk_stamps()[k];
+        const int x0 = static_cast<int>(k % tl.chunks_x()) * edge;
+        const int y0 = static_cast<int>(k / tl.chunks_x()) * edge;
+        for (int ly = y0; ly < std::min(h, y0 + edge); ++ly) {
+            for (int lx = x0; lx < std::min(w, x0 + edge); ++lx) {
+                std::uint8_t& g = cache.ground[static_cast<std::size_t>(ly) *
+                                                   static_cast<std::size_t>(w) +
+                                               static_cast<std::size_t>(lx)];
+                const std::uint8_t now = read_tile(lx, ly);
+                cache.changed = cache.changed || now != g;
+                g = now;
+            }
+        }
+    }
+    if (!std::exchange(cache.changed, false)) {
+        return cache;
     }
 
-    auto stamp_clear = [&](const std::vector<std::uint8_t>& src, int rad) {
+    // Keep wildlife strictly clear of coastlines/cliffs (rad 1), roads (rad 1), rivers (rad 2),
+    // and town building footprints (rad 3 = 4 tiles clear, allowing scenic forest-edge herds
+    // near towns without ever entering yards or clipping walls).
+    std::vector<std::uint8_t> blocked(total, 0u); // 0: an animal may stand there
+    std::vector<std::uint8_t> rows(total);
+    for (std::size_t i = 0; i < total; ++i) {
+        blocked[i] = cache.ground[i] & kShut;
+    }
+    auto keep_clear = [&](std::uint8_t kinds, int rad) {
+        // Along the rows, then across them: plain loops over bytes, which the compiler vectorises.
+        const std::size_t width = static_cast<std::size_t>(w);
+        std::fill(rows.begin(), rows.end(), std::uint8_t{0});
         for (int ly = 0; ly < h; ++ly) {
-            for (int lx = 0; lx < w; ++lx) {
-                if (!src[static_cast<std::size_t>(ly) * static_cast<std::size_t>(w) +
-                         static_cast<std::size_t>(lx)]) {
-                    continue;
+            const std::uint8_t* src = &cache.ground[static_cast<std::size_t>(ly) * width];
+            std::uint8_t* dst = &rows[static_cast<std::size_t>(ly) * width];
+            for (int d = -rad; d <= rad; ++d) {
+                const int x1 = std::min(w, w - d);
+                for (int lx = std::max(0, -d); lx < x1; ++lx) {
+                    dst[lx] |= static_cast<std::uint8_t>(src[lx + d] & kinds);
                 }
-                const int y0 = std::max(0, ly - rad);
-                const int y1 = std::min(h - 1, ly + rad);
-                const int x0 = std::max(0, lx - rad);
-                const int x1 = std::min(w - 1, lx + rad);
-                for (int yy = y0; yy <= y1; ++yy) {
-                    std::uint8_t* row = &walkable[static_cast<std::size_t>(yy) *
-                                                  static_cast<std::size_t>(w)];
-                    for (int xx = x0; xx <= x1; ++xx) {
-                        row[xx] = 0u;
-                    }
+            }
+        }
+        for (int ly = 0; ly < h; ++ly) {
+            std::uint8_t* dst = &blocked[static_cast<std::size_t>(ly) * width];
+            for (int yy = std::max(0, ly - rad); yy <= std::min(h - 1, ly + rad); ++yy) {
+                const std::uint8_t* src = &rows[static_cast<std::size_t>(yy) * width];
+                for (int lx = 0; lx < w; ++lx) {
+                    dst[lx] |= src[lx];
                 }
             }
         }
     };
-    // Keep wildlife strictly clear of coastlines/cliffs (rad 1), roads (rad 1), rivers (rad 2),
-    // and town building footprints (rad 3 = 4 tiles clear, allowing scenic forest-edge herds
-    // near towns without ever entering yards or clipping walls).
-    stamp_clear(bad_terrain, 1);
-    stamp_clear(road_tile, 1);
-    stamp_clear(river_tile, 2);
-    stamp_clear(bldg_tile, 3);
+    keep_clear(kRough | kRoad, 1);
+    keep_clear(kRiver, 2);
+    keep_clear(kHouse, 3);
 
-    // 2. Forest habitat mask (>= 2 tree tiles in a 3x3 neighborhood).
-    std::vector<std::uint8_t> forest(total, 0u);
-    for (int ly = 1; ly < h - 1; ++ly) {
-        for (int lx = 1; lx < w - 1; ++lx) {
-            const std::size_t idx = static_cast<std::size_t>(ly) * static_cast<std::size_t>(w) +
-                                    static_cast<std::size_t>(lx);
-            if (!walkable[idx]) {
-                continue;
-            }
-            int trees = 0;
-            for (int dy = -1; dy <= 1; ++dy) {
-                for (int dx = -1; dx <= 1; ++dx) {
-                    trees += tree_tile[static_cast<std::size_t>(ly + dy) *
-                                           static_cast<std::size_t>(w) +
-                                       static_cast<std::size_t>(lx + dx)];
-                }
-            }
-            if (trees >= 2) {
-                forest[idx] = 1u;
+    // 2. Forest habitat: at least 2 tree tiles in the 3x3 neighborhood.
+    auto is_forest = [&](int lx, int ly) {
+        int trees = 0;
+        for (int yy = ly - 1; yy <= ly + 1; ++yy) {
+            for (int xx = lx - 1; xx <= lx + 1; ++xx) {
+                trees += (cache.ground[static_cast<std::size_t>(yy) * static_cast<std::size_t>(w) +
+                                       static_cast<std::size_t>(xx)] &
+                          kTree) != 0
+                             ? 1
+                             : 0;
             }
         }
-    }
+        return trees >= 2;
+    };
+    cache.animals.clear();
 
     auto is_walk = [&](int lx, int ly) -> bool {
         return lx >= 0 && ly >= 0 && lx < w && ly < h &&
-               walkable[static_cast<std::size_t>(ly) * static_cast<std::size_t>(w) +
-                        static_cast<std::size_t>(lx)] != 0u;
+               blocked[static_cast<std::size_t>(ly) * static_cast<std::size_t>(w) +
+                       static_cast<std::size_t>(lx)] == 0u;
     };
     auto seg_walk = [&](int x0, int y0, int x1, int y1) -> bool {
         const int steps = std::max(std::abs(x1 - x0), std::abs(y1 - y0));
@@ -3311,7 +3428,7 @@ FigureLayer::ensure_island_wildlife(const sim::World& world, const sim::Island& 
         }
     }
     if (species.empty()) {
-        return wildlife_cache_.insert_or_assign(isl.index.v, std::move(cache)).first->second;
+        return cache;
     }
 
     // 3. Deterministically seed lush climate-matched grazing herds (~3x denser than legacy sim
@@ -3380,11 +3497,11 @@ FigureLayer::ensure_island_wildlife(const sim::World& world, const sim::Island& 
             3 + static_cast<int>((hv >> 16) % static_cast<std::uint64_t>(std::max(1, h - 6)));
         const std::size_t idx = static_cast<std::size_t>(ly) * static_cast<std::size_t>(w) +
                                 static_cast<std::size_t>(lx);
-        if (!walkable[idx] || herd_used[idx]) {
+        if (blocked[idx] != 0u || herd_used[idx]) {
             continue;
         }
         const bool prefer_forest = (attempt < forest_cutoff) && (isl.climate <= 4u);
-        if (prefer_forest && !forest[idx]) {
+        if (prefer_forest && !is_forest(lx, ly)) {
             continue;
         }
         const std::uint32_t kind = species[(hv >> 32) % species.size()];
@@ -3420,7 +3537,7 @@ FigureLayer::ensure_island_wildlife(const sim::World& world, const sim::Island& 
             ++added;
         }
     }
-    return wildlife_cache_.insert_or_assign(isl.index.v, std::move(cache)).first->second;
+    return cache;
 }
 
 void FigureLayer::append_ambient_land_wildlife(std::vector<render::UnitSprite>& out,
@@ -4001,7 +4118,9 @@ FigureLayer::build_sprites(const std::vector<LiveFigureSnapshot>& figs,
                         it->second.action_hold_until_ms = now_ms + 260u;
                     }
                 } else if (f.action == FigureAction::Walk) {
-                    it->second.action_hold_until_ms = now_ms + 220u;
+                    // Long enough for the moment between two orders or legs of a route, in which
+                    // the ship has nothing to do.
+                    it->second.action_hold_until_ms = now_ms + 600u;
                 }
             }
         }
@@ -4070,7 +4189,9 @@ FigureLayer::build_sprites(const std::vector<LiveFigureSnapshot>& figs,
             f.action != FigureAction::Die &&
             (id_in_selection(f.id) || (f.linked_scout && id_in_selection(*f.linked_scout)));
         if (is_sel) {
-            const auto& ring_pool = f.is_ship ? rings_ : land_rings_;
+            const auto& ring_pool = f.kind == sim::kGolondrinaKind ? long_ship_rings_
+                                    : f.is_ship                    ? rings_
+                                                                   : land_rings_;
             render::UnitSprite ring = ring_pool[f.owner == local_player ? 0 : 1];
             ring.x = x;
             ring.y = y;
@@ -4187,6 +4308,10 @@ FigureLayer::build_sprites(const std::vector<LiveFigureSnapshot>& figs,
         if (f.is_ship && !is_fallback) {
             sea_fight_.dress(sp, f, draw_dir16, draw_action == FigureAction::Walk, fallen_view);
         }
+        std::array<int, render::kGroups> above{}; // pixels from the figure's place to its top
+        for (std::size_t g = 0; g < render::kGroups && g < sp.frames.size(); ++g) {
+            above[g] = sp.frames[g] ? sp.frames[g]->frame.anchor_y : 0;
+        }
         out.push_back(std::move(sp));
         // Anno 1503 Market Cart (220 = Marktler\Wagen) is paired with its human pusher (221 = Marktler\Träger)
         // walking right behind it along the opposite heading vector.
@@ -4222,9 +4347,15 @@ FigureLayer::build_sprites(const std::vector<LiveFigureSnapshot>& figs,
              (f.kind == 717u || f.kind == 718u || f.job == kJobScoutPatrol ||
               f.job == kJobSoldierPatrol || f.job == kJobScoutMule));
         if (f.is_ship && f.max_hp > 0 && (f.hp < f.max_hp || is_sel)) {
-            out.push_back(make_hp_bar_sprite(x, y,
-                                             static_cast<float>(f.hp) / static_cast<float>(f.max_hp),
-                                             std::nullopt, false));
+            auto bar = make_hp_bar_sprite(
+                x, y, static_cast<float>(f.hp) / static_cast<float>(f.max_hp), std::nullopt, false);
+            for (std::size_t g = 0; g < render::kGroups && g < bar.frames.size(); ++g) {
+                // Never across the sails of a tall ship.
+                auto& fr = bar.frames[g]->frame;
+                fr.anchor_y = static_cast<std::int16_t>(
+                    std::max<int>(fr.anchor_y, above[g] + fr.height + 1));
+            }
+            out.push_back(std::move(bar));
         } else if (is_combat_or_scout && f.max_hp > 0 && (f.hp < f.max_hp || is_sel)) {
             // Land units (including Scout + Pack Mule pair: two bars, one above each) sit at ground_z.
             out.push_back(make_hp_bar_sprite(x, y,
@@ -4254,6 +4385,9 @@ FigureLayer::build_sprites(const std::vector<LiveFigureSnapshot>& figs,
     append_ambient_birds(out, scene, world, ambient_ms, cam_rot);
     if (world != nullptr && has_building_fire()) {
         append_burning_buildings(out, ambient_ms, scene, *world, cam_rot);
+    }
+    if (world != nullptr) {
+        append_water_jets(out, ambient_ms, scene, *world, cam_rot);
     }
     fallen_.append(out, fallen_view);
     sea_fight_.append(
@@ -4352,8 +4486,9 @@ FigureLayer::compute_wakes(const std::vector<LiveFigureSnapshot>& figs, double d
         }
         const float spd = std::sqrt(emit_vx * emit_vx + emit_vy * emit_vy);
         if (spd > 0.05f) {
-            // Boost real Anno 1503 ship speeds (~1.2 tiles/s) into FluidGpu's crisp Kelvin wake band
-            const float gain = std::min(3.5f, 7.0f / spd);
+            // Boost real Anno 1503 ship speeds (~1.2 tiles/s) into FluidGpu's crisp Kelvin wake
+            // band. Faster ships stay in it: beyond, the trough behind the stern turns dark.
+            const float gain = std::min(3.5f, 4.6f / spd);
             render::fluid::ShipWake w;
             w.x = tr.draw_x;
             w.y = tr.draw_y;

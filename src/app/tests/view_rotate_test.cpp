@@ -495,9 +495,38 @@ TEST_CASE(
         int smoke = 0;
         for (const auto& s : flames) {
             CHECK(s.frames[0]->image->pixels[3] == 200);
-            smoke += s.frames[0]->image->pixels[(2 * 2 + 1) * 4 + 3];
+            const auto& pixels = s.frames[0]->image->pixels;
+            constexpr std::size_t kSmokeAt = (2 * 2 + 1) * 4 + 3; // the ones without are smaller
+            smoke += pixels.size() > kSmokeAt ? pixels[kSmokeAt] : 0;
         }
         CHECK(smoke == 200);
+    }
+
+    {
+        // In the game the pictures are painted on the side and no frame waits for them, except when
+        // the view turns: the fire must be there at once from the new side too.
+        FigureLayer live(*dir);
+        live.set_async_only(true);
+        REQUIRE(live.set_building_fire(toy_fire_sheet()));
+        std::array<std::shared_ptr<const anno::render::Scene>, 4> seen;
+        for (std::uint8_t cam_rot = 0; cam_rot < 4u; ++cam_rot) {
+            seen[cam_rot] = rotate_scene_for_view(
+                driver.scene(), static_cast<int>(world->settings().world_width),
+                static_cast<int>(world->settings().world_height), cam_rot);
+        }
+        const auto flames = [&](std::uint8_t cam_rot) {
+            now += 50;
+            return only(live.build_sprites({}, std::nullopt, sim::PlayerId{0}, seen[cam_rot].get(),
+                                           now, world, 1.0f, 0u, cam_rot),
+                        kFlames)
+                .size();
+        };
+        for (int i = 0; i < 1000 && flames(0u) < holes; ++i) { // until it has burnt that far too
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        for (std::uint8_t cam_rot = 0; cam_rot < 4u; ++cam_rot) {
+            CHECK(flames(cam_rot) > 0u);
+        }
     }
 
     REQUIRE(const_cast<sim::FireState&>(world->extension_rules().fires).extinguish(house.id));
@@ -619,6 +648,99 @@ TEST_CASE("mp_play_driver: Kontor preview height_byte=32 and Pioneer house varia
     CHECK(measure_game_ms(100u, true) == 0u);
     CHECK(measure_game_ms(100u, false) == 1000u);
     (void)coast_site;
+}
+
+TEST_CASE("mp_play_driver: steps taken ahead while drawing are the steps pump() would take") {
+    const auto game_dir = anno::test::game_dir();
+    if (!game_dir) {
+        return;
+    }
+    anno::sim::EndlessGenParams ep;
+    ep.seed = 1503;
+    ep.player_count = 2;
+    ep.human_count = 1;
+    ep.map_size = anno::sim::GenMapSize::Small;
+    GameSessionDriver plain(*game_dir), ahead(*game_dir);
+    REQUIRE(plain.start_endless(ep, /*with_scene=*/false).ok());
+    REQUIRE(ahead.start_endless(ep, /*with_scene=*/false).ok());
+    std::string note;
+    std::uint64_t now = 10000;
+    int earlier = 0;
+    for (std::uint64_t k = 0; k < 600; ++k) {
+        (void)plain.pump(now, note);
+        (void)ahead.pump(now, note);
+        const std::uint32_t speed = k < 200 ? 100u : k < 400 ? 800u : 50u;
+        plain.set_speed(speed);
+        ahead.set_speed(speed);
+        // Uneven frames: some come earlier than foretold, some later.
+        const auto length = [](std::uint64_t f) { return 3 + f * 7 % 11; };
+        ahead.step_ahead(now + length(k + 1));
+        if (k % 3 == 0) {
+            ahead.join_steps();
+            earlier += ahead.world()->clock().ms > plain.world()->clock().ms;
+        }
+        now += length(k);
+    }
+    CHECK(earlier > 20);
+    ahead.join_steps();
+    now += 40;
+    (void)plain.pump(now, note);
+    (void)ahead.pump(now, note);
+    CHECK(note.empty());
+    CHECK(ahead.world()->clock().ms > 10000u);
+    REQUIRE(ahead.world()->clock().ms == plain.world()->clock().ms);
+    CHECK(ahead.world()->state_hash() == plain.world()->state_hash());
+}
+
+TEST_CASE("mp_play_driver: islands built ahead in the setup screen give the same world") {
+    const auto game_dir = anno::test::game_dir();
+    if (!game_dir) {
+        return;
+    }
+    anno::sim::EndlessGenParams wanted;
+    wanted.seed = 77;
+    wanted.player_count = 2;
+    wanted.human_count = 1;
+    wanted.map_size = anno::sim::GenMapSize::Small;
+    wanted.island_size = anno::sim::GenIslandSize::Medium;
+    auto other = wanted;
+    other.seed = 78;
+
+    using Clock = std::chrono::steady_clock;
+    const auto t0 = Clock::now();
+    const auto ms = [&] {
+        return static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count());
+    };
+    GameSessionDriver driver(*game_dir);
+    const auto start = [&](const anno::sim::EndlessGenParams& p) {
+        const auto from = ms();
+        REQUIRE(driver.start_endless(p, /*with_scene=*/false).ok());
+        MESSAGE("seed " << p.seed << " started in " << ms() - from << " ms");
+        return driver.world()->state_hash();
+    };
+    // Only the islands of the last world are kept, so each of these is built from nothing.
+    const auto other_hash = start(other);
+    const auto hash = start(wanted);
+    REQUIRE(start(other) == other_hash);
+
+    // Given up in the middle of the work, chosen again, and only then left to finish.
+    std::uint64_t screen = 1000;
+    const auto show = [&](const anno::sim::EndlessGenParams& p, std::uint64_t for_ms) {
+        for (const auto until = ms() + for_ms; ms() < until; screen += 10) {
+            driver.prepare_endless(&p, screen);
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+    };
+    screen += 1000;
+    show(wanted, 900);
+    show(other, 20);
+    show(wanted, 6000);
+    CHECK(start(wanted) == hash);
+    // Given up for good, then started all the same.
+    show(other, 900);
+    driver.prepare_endless(&wanted, screen);
+    CHECK(start(other) == other_hash);
 }
 
 TEST_CASE("view_rotate: incremental update_rotated_scene_islands matches fresh rotation") {

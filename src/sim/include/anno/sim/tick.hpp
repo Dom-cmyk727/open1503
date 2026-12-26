@@ -39,6 +39,7 @@
 
 namespace anno::sim {
 
+class WildlifeIndex; // wildlife_index.hpp
 struct TransportStats; // transport.hpp (T29, measurement only; not sim state)
 
 // Opaque declarations of the typed population faults (house_transition.hpp, resident.hpp,
@@ -236,6 +237,9 @@ struct TickContext {
     /// Header tag 5: when true, roads touching ANY orthogonal side of a production/market building
     /// enable goods pickup & delivery.
     bool any_side_road_access = false;
+    /// The figure phase only (it is filled while it is read); null elsewhere and in contexts that
+    /// have no world behind them. Changes no answer (wildlife_index.hpp).
+    WildlifeIndex* wildlife_index = nullptr;
 };
 
 /// A figure a building asks for. The building's own counter was already raised in
