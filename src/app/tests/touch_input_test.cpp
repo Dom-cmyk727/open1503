@@ -185,3 +185,27 @@ TEST_CASE("a dragged preview stays above the finger, a tapped one is where the t
     send(t, SDL_EVENT_FINGER_MOTION, 1, 300, 30, 3010);
     CHECK(t.hovered()->second == doctest::Approx(0)); // not off the screen
 }
+
+TEST_CASE("a long press on the interface explains: the pointer moves there and nothing is clicked") {
+    TouchInput t;
+    t.explains_at = [](float x, float) { return x > 800; };
+    send(t, SDL_EVENT_FINGER_DOWN, 1, 900, 100, 1000);
+    auto all = frame(t, 1010);
+    CHECK(count(all, SDL_EVENT_MOUSE_MOTION) == 1);
+    for (const auto& e : frame(t, 1450)) {
+        all.push_back(e);
+    }
+    send(t, SDL_EVENT_FINGER_MOTION, 1, 900, 200, 1500); // on to the next icon
+    for (const auto& e : frame(t, 1510)) {
+        all.push_back(e);
+    }
+    CHECK(all.back().motion.y == doctest::Approx(200));
+    send(t, SDL_EVENT_FINGER_UP, 1, 900, 200, 1600);
+    for (const auto& e : frame(t, 1610)) {
+        all.push_back(e);
+    }
+    CHECK(count(all, SDL_EVENT_MOUSE_BUTTON_DOWN) == 0);
+    CHECK(count(all, SDL_EVENT_MOUSE_BUTTON_UP) == 0);
+    send(t, SDL_EVENT_FINGER_DOWN, 1, 300, 100, 3000); // on the map it stays an order
+    CHECK(count(frame(t, 3450), SDL_EVENT_MOUSE_BUTTON_DOWN, SDL_BUTTON_RIGHT) == 1);
+}

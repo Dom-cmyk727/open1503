@@ -2,7 +2,8 @@
 // Touch gestures as the mouse events the game already understands (Android).
 //   tap                     left click
 //   one-finger drag         pans the map; over the interface or with a tool armed: left drag
-//   long press              right click (order, cancel)
+//   long press              right click (order, cancel); on the interface it only moves the
+//                           pointer there, which shows the explanation a mouse gets by hovering
 //   two fingers             pinch zooms; moving both pans
 // While a building is being placed, a tap or one-finger drag only moves its preview (hover);
 // confirm() then clicks there. A dragged preview keeps `lift` above the finger, to stay visible.
@@ -32,6 +33,8 @@ public:
     std::function<Drag(float, float)> drag_at = [](float, float) { return Drag::Left; };
     /// True where a tap only moves a building preview instead of clicking.
     std::function<bool(float, float)> tap_hovers = [](float, float) { return false; };
+    /// True where a long press explains instead of clicking right.
+    std::function<bool(float, float)> explains_at = [](float, float) { return false; };
     /// Movement, in window units, below which a touch is still a tap.
     float slop = 16.0f;
     /// How far above the finger a dragged building preview is held.
@@ -54,6 +57,11 @@ public:
     void begin_frame(std::uint64_t now_ms) {
         blocked_ = false;
         if (mode_ == Mode::Pending && now_ms - down_ms_ >= kLongPressMs) {
+            if (explains_at(start_x_, start_y_)) {
+                motion(start_x_, start_y_);
+                mode_ = Mode::Explain;
+                return;
+            }
             press(SDL_BUTTON_RIGHT, start_x_, start_y_);
             release(SDL_BUTTON_RIGHT, start_x_, start_y_);
             mode_ = Mode::Done;
@@ -98,7 +106,7 @@ public:
     }
 
 private:
-    enum class Mode { Idle, Pending, Left, Pan, Hover, Pinch, Done };
+    enum class Mode { Idle, Pending, Left, Pan, Hover, Explain, Pinch, Done };
     struct Finger {
         SDL_FingerID id;
         float x, y;
@@ -111,6 +119,9 @@ private:
             down_ms_ = now;
             start_x_ = x;
             start_y_ = y;
+            if (!tap_hovers(x, y)) {
+                motion(x, y); // the game learns what lies under the finger before it acts
+            }
         } else if (fingers_.size() == 2) {
             end_hold();
             mode_ = Mode::Pinch;
@@ -140,7 +151,7 @@ private:
         if (mode_ == Mode::Hover) {
             hover(x, std::max(0.0f, y - lift));
         }
-        if (mode_ == Mode::Left || mode_ == Mode::Pan) {
+        if (mode_ == Mode::Left || mode_ == Mode::Pan || mode_ == Mode::Explain) {
             motion(x, y);
         } else if (mode_ == Mode::Pinch && fingers_.size() >= 2) {
             const auto [cx, cy] = centre();

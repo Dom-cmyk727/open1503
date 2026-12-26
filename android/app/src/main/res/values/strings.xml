@@ -19,4 +19,7 @@
     <string name="pause">Pause</string>
     <string name="resume">Continue</string>
     <string name="speed">Game speed</string>
+    <string name="report">Share error report</string>
+    <string name="crashed">The game ended with an error last time. You can share a report with its log; it also names the device model and Android version.</string>
+    <string name="report_failed">The report could not be created: %1$s</string>
 </resources>

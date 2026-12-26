@@ -22,7 +22,8 @@ The APK is written to `android/app/build/outputs/apk/debug/app-debug.apk`. It ne
 |---|---|
 | Tap | Click; while placing a building, move its preview |
 | Drag | Pan the map; draw roads, fields and houses; move a building preview |
-| Long press | Right click: order, cancel |
+| Long press on the map | Right click: order, cancel |
+| Long press on the interface | Explain the icon under the finger |
 | Two fingers | Zoom and pan |
 | Back | Esc |
 
@@ -34,6 +35,8 @@ While a tool is active: cancel, rotate, place. Demolition is only marked by a ta
 place button carries it out, cancel removes the mark.
 
 ## Saving and battery
+
+"Continue" in the main menu loads the newest save.
 
 Single-player games are saved as `Autosave` when leaving the app and after every five minutes of
 play; `Autosave 2` and `Autosave 3` are the two five-minute saves before.
@@ -51,7 +54,11 @@ the coastal wave simulation is off on phones.
   `src/app/tests/touch_input_test.cpp`.
 - Finger test with real game files, on a PC: `OPEN1503_TOUCH_SMOKE=1 OPEN1503_GAME_DIR=<game>
   XDG_DATA_HOME=<empty folder> open1503 --headless --interactive-smoke <output folder>`.
-- Logs: `adb logcat -s open1503`.
+  A higher `OPEN1503_TOUCH_SMOKE`, such as 2.75, stands for the pixel density of a phone.
+- Logs: `adb logcat -s open1503`. The start screen can also share them as an error report; after a
+  crash it says so. `src/app/src/crash_log.hpp` writes the log and, on a crash, the call stack. To
+  name its `libmain.so+0x...` entries, use the library `build.sh` keeps for each version:
+  `llvm-symbolizer --obj=build/libmain-arm64-v8a-<versionCode>.so 0x...`.
 
 `app/src/main/java/org/libsdl/app/` is copied unchanged from SDL 3.4.18 and must match the SDL
 version in the top-level `CMakeLists.txt`.

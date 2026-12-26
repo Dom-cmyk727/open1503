@@ -19,6 +19,8 @@ BIN=$(echo "$NDK"/toolchains/llvm/prebuilt/*)
 "$BIN/bin/llvm-strip" -o "$OUT/libmain.so" "$(find "$B" -name libmain.so)"
 "$BIN/bin/llvm-strip" -o "$OUT/libSDL3.so" "$(find "$B" -name libSDL3.so | head -1)"
 cp "$BIN/sysroot/usr/lib/$T/libc++_shared.so" "$OUT/"
+# The unstripped library turns the offsets in an error report into function names.
+cp "$(find "$B" -name libmain.so)" "build/libmain-$ABI-$(sed -n 's/.*versionCode //p' android/app/build.gradle).so"
 mkdir -p android/app/src/main/assets/data/ui
 cp data/ui/*.txt android/app/src/main/assets/data/ui/
 cd android && ./gradlew --no-daemon assembleDebug

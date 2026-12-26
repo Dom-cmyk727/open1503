@@ -7,6 +7,7 @@ import android.net.Uri;
 import android.os.Bundle;
 import android.provider.DocumentsContract;
 import android.view.Gravity;
+import android.view.View;
 import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.LinearLayout;
@@ -22,7 +23,7 @@ import java.util.Locale;
 /** Imports the player's own game files, then starts the game. */
 public class SetupActivity extends Activity {
     private TextView status;
-    private Button choose, play;
+    private Button choose, play, report;
     private static volatile boolean copying;
     private int files;
     private long bytes, shown;
@@ -45,9 +46,25 @@ public class SetupActivity extends Activity {
         box.addView(status);
         box.addView(play);
         box.addView(choose);
+        report = new Button(this);
+        report.setText(R.string.report);
+        report.setOnClickListener(v -> shareReport());
+        box.addView(report);
         setContentView(box);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        refresh();
+    }
+
+    @Override protected void onResume() { // also after the game has ended
+        super.onResume();
+        if (!copying) refresh();
+    }
+
+    private void shareReport() {
+        try {
+            startActivity(Intent.createChooser(Report.share(this), getString(R.string.report)));
+        } catch (IOException | RuntimeException e) {
+            status.setText(getString(R.string.report_failed, e.getMessage()));
+        }
     }
 
     private static boolean isGame(File dir) {
@@ -62,7 +79,8 @@ public class SetupActivity extends Activity {
 
     private void refresh() {
         boolean ready = !copying && isGame(GameActivity.gameDir(this));
-        status.setText(ready ? R.string.ready : R.string.intro);
+        status.setText(!ready ? R.string.intro : Report.lastRunFailed(this) ? R.string.crashed : R.string.ready);
+        report.setVisibility(GameActivity.log(this).exists() ? View.VISIBLE : View.GONE);
         play.setEnabled(ready);
         choose.setEnabled(!copying);
     }

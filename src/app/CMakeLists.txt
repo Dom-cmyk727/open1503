@@ -192,7 +192,7 @@ if(ANNO_BUILD_TESTS)
     add_executable(anno_app_input_tests tests/main.cpp tests/dev_tool_test.cpp
       tests/dev_feedback_test.cpp tests/dev_tool_mod_test.cpp
       tests/dev_barrier_test.cpp tests/dev_script_test.cpp tests/live_resize_test.cpp
-      tests/touch_input_test.cpp)
+      tests/touch_input_test.cpp tests/crash_log_test.cpp)
     target_link_libraries(anno_app_input_tests PRIVATE anno_app_sdl anno_test_support
       doctest::doctest)
     target_compile_definitions(anno_app_input_tests PRIVATE

@@ -83,6 +83,7 @@ struct SaveSlotInfo {
     std::string name;
     std::uint64_t bytes = 0;
     std::string modified_label;
+    std::filesystem::file_time_type modified{};
 };
 
 struct ToastNotice {

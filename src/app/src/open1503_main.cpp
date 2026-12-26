@@ -77,6 +77,9 @@
 #include "gpu_surface.hpp"
 #endif
 #include "touch_input.hpp"
+#ifdef __ANDROID__
+#include "crash_log.hpp"
+#endif
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -3775,7 +3778,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                 }
             }
             std::sort(primary.begin(), primary.end(), [](const auto& a, const auto& b) {
-                return a.modified_label > b.modified_label;
+                return a.modified > b.modified;
             });
         }
         ui_state.saves = std::move(primary);
@@ -5508,6 +5511,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
     int mouse_x = -1, mouse_y = -1;
     bool prev_ui_captures_mouse = false;
     anno::app::TouchInput touch;
+    std::string hud_tip;           // the explanation shown beside the sidebar
     bool touch_used = false;       // a finger has been seen: mouse play is left alone until then
     bool touch_demolish_go = false;
     bool touch_box_select = false; // the next one-finger drag on the map selects units
@@ -5581,6 +5585,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
         double saved_cam_cx = 0.0, saved_cam_cy = 0.0;
         double saved_tx = 0.0, saved_ty = 0.0;
         double saved_zoom = 0.0;
+        std::uint64_t saved_ms = 0;
         std::uint8_t saved_build_rot = 0;
         std::size_t saved_bldg_count = 0;
         anno::sim::TileXY kontor_tile{0, 0};
@@ -6566,13 +6571,18 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
             }
             return armed_build_type ? Drag::Left : Drag::Pan;
         };
+        // Without a mouse, holding a finger on the interface shows what a mouse would by hovering.
+        touch.explains_at = [&](float x, float y) { return !touch_on_map(x, y); };
         touch.tap_hovers = [&](float x, float y) { return touch_placing && touch_on_map(x, y); };
         // Window units per dp; a picture with fewer pixels than the screen has fewer of them.
-        const float per_dp = std::max(1.0f, SDL_GetWindowDisplayScale(window)) / dpi
+        float per_dp = std::max(1.0f, SDL_GetWindowDisplayScale(window)) / dpi
 #ifdef __ANDROID__
                              * static_cast<float>(ui_state.graphics.render_percent) / 100.0f
 #endif
             ;
+        if (const char* dense = std::getenv("OPEN1503_TOUCH_SMOKE"); dense != nullptr && smoke.active) {
+            per_dp = std::max(1.0f, std::strtof(dense, nullptr)); // tests a phone's density on a PC
+        }
         touch.slop = 10.0f * per_dp;
         touch.lift = 56.0f * per_dp; // clear of the fingertip
         touch.begin_frame(now_ms);
@@ -11516,6 +11526,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                         he_hud.dirty = true;
                     }
                 }
+                hud_tip.clear();
                 // Live hover tooltip for House need/service gauges, Ship slots/cannons, Market
                 // Stands, Production inputs/outputs, and Construction Grid cells (U7: kept beside
                 // the sidebar on all resolutions, surviving stationary sidebar hover during pan).
@@ -11688,6 +11699,10 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                         tip = std::move(s);
                     }
                     if (tip && !tip->empty()) {
+                        hud_tip = *tip;
+                        // By touch the text keeps a readable size on a dense screen.
+                        const int ts =
+                            touch_used ? std::clamp(static_cast<int>(std::lround(per_dp)), 1, 3) : 1;
                         ensure_overlay_copied();
                         anno::ui::UiCanvas tc(ui_overlay);
                         // Anchor right-sidebar tooltips cleanly to the left of the entire right
@@ -11699,11 +11714,11 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                             win_w - static_cast<int>(std::lround(268.0 * ht_tf.k));
                         const bool bottom_bar_tip = (mouse_y >= win_h - 64 && mouse_x < panel_left);
                         const int max_box_w =
-                            std::max(160, bottom_bar_tip ? std::min(win_w - 16, 480)
-                                                         : std::min(panel_left - 16, 440));
-                        const int max_text_w = std::max(80, max_box_w - 18);
+                            std::max(160, bottom_bar_tip ? std::min(win_w - 16, 480 * ts)
+                                                         : std::min(panel_left - 16, 440 * ts));
+                        const int max_text_w = std::max(80, max_box_w - 18 * ts);
                         std::vector<std::string> tip_lines;
-                        if (anno::ui::UiCanvas::measure_text(*tip, 1) <= max_text_w) {
+                        if (anno::ui::UiCanvas::measure_text(*tip, ts) <= max_text_w) {
                             tip_lines.push_back(*tip);
                         } else {
                             std::string cur;
@@ -11715,7 +11730,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                                              : tip->substr(pos, next_sp - pos);
                                 const std::string cand = cur.empty() ? word : (cur + " " + word);
                                 if (!cur.empty() &&
-                                    anno::ui::UiCanvas::measure_text(cand, 1) > max_text_w) {
+                                    anno::ui::UiCanvas::measure_text(cand, ts) > max_text_w) {
                                     tip_lines.push_back(cur);
                                     cur = word;
                                 } else {
@@ -11730,10 +11745,10 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                         }
                         int max_lw = 0;
                         for (const auto& ln : tip_lines) {
-                            max_lw = std::max(max_lw, anno::ui::UiCanvas::measure_text(ln, 1));
+                            max_lw = std::max(max_lw, anno::ui::UiCanvas::measure_text(ln, ts));
                         }
-                        const int tw = std::min(max_box_w, max_lw + 18);
-                        const int th = 10 + static_cast<int>(tip_lines.size()) * 16;
+                        const int tw = std::min(max_box_w, max_lw + 18 * ts);
+                        const int th = (10 + static_cast<int>(tip_lines.size()) * 16) * ts;
                         const int tx = bottom_bar_tip
                                            ? std::clamp(mouse_x - tw / 2, 8,
                                                         std::max(8, panel_left - tw - 8))
@@ -11749,8 +11764,8 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                         tc.fill_rect(tr, anno::ui::Color{28, 22, 16, 238});
                         tc.stroke_rect(tr, anno::ui::theme::kGoldBorder, 1);
                         for (std::size_t li = 0; li < tip_lines.size(); ++li) {
-                            tc.draw_text(tx + 9, ty + 5 + static_cast<int>(li) * 16, tip_lines[li],
-                                         anno::ui::theme::kGoldBright, 1, true);
+                            tc.draw_text(tx + 9 * ts, ty + (5 + static_cast<int>(li) * 16) * ts, tip_lines[li],
+                                         anno::ui::theme::kGoldBright, ts, true);
                         }
                     }
                 }
@@ -13550,6 +13565,36 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                     autosave_play_ms = 0.0;
                     push_key(SDLK_P);
                     push_key(SDLK_F5);
+                    he_hud.construction_open = false;
+                    he_hud.mark_dirty();
+                    push_key(SDLK_B);
+                    smoke.wait_frames = 8;
+                    smoke.phase = 9020;
+                    break;
+                }
+                case 9020: { // Hold a finger on a category of the build menu
+                    const auto cr = find_cat_ref("farms");
+                    smoke.check(he_hud.construction_open && cr, "Touch: the build menu is open");
+                    if (cr) {
+                        const auto [px, py] = ref_to_win(cr->first, cr->second);
+                        push_finger(SDL_EVENT_FINGER_DOWN, 1, px, py);
+                    }
+                    smoke.saved_ms = now_ms;
+                    smoke.wait_frames = 2;
+                    smoke.phase = 9021;
+                    break;
+                }
+                case 9021: {
+                    if (now_ms - smoke.saved_ms < 700) {
+                        break; // a long press takes time, not frames
+                    }
+                    smoke.check(!hud_tip.empty(), "Touch: holding explains (" + hud_tip + ")");
+                    smoke.check(he_hud.construction_open, "Touch: holding keeps the menu open");
+                    smoke.pending_shot = "touch_04_explain.png";
+                    if (const auto cr = find_cat_ref("farms")) {
+                        const auto [px, py] = ref_to_win(cr->first, cr->second);
+                        push_finger(SDL_EVENT_FINGER_UP, 1, px, py);
+                    }
                     ui_state.graphics.fps_limit = 30;
                     smoke.wait_frames = 90;
                     smoke.phase = 9010;
@@ -14977,28 +15022,21 @@ int wmain(int argc, wchar_t** argv) {
 }
 #else
 #ifdef __ANDROID__
-/// The game reports to stderr, which Android discards: forwards it to logcat.
-static void forward_stderr_to_logcat() {
-    int fds[2];
-    if (::pipe(fds) != 0) {
-        return;
+/// The game reports to stderr, which Android discards: it goes to logcat and to a file that the
+/// start screen can share.
+static void start_android_log() {
+    const auto echo = [](const char* line) {
+        __android_log_write(ANDROID_LOG_INFO, "open1503", line);
+    };
+    if (const char* log = std::getenv("OPEN1503_LOG"); log != nullptr) {
+        (void)anno::app::crash_log::start(log, echo);
     }
-    ::dup2(fds[1], STDERR_FILENO);
-    ::close(fds[1]);
-    std::setvbuf(stderr, nullptr, _IOLBF, 1024);
-    std::thread([fd = fds[0]] {
-        FILE* in = ::fdopen(fd, "r");
-        char line[1024];
-        while (in != nullptr && std::fgets(line, sizeof line, in) != nullptr) {
-            __android_log_write(ANDROID_LOG_INFO, "open1503", line);
-        }
-    }).detach();
 }
 #endif
 
-int main(int argc, char** argv) {
+static int run_app(int argc, char** argv) {
 #ifdef __ANDROID__
-    forward_stderr_to_logcat();
+    start_android_log();
     // GameActivity unpacks data/ui here; relative paths are looked up from the working folder.
     if (const char* dir = std::getenv("OPEN1503_APP_DIR"); dir != nullptr && ::chdir(dir) != 0) {
         std::fprintf(stderr, "open1503: cannot enter %s\n", dir);
@@ -15027,5 +15065,13 @@ int main(int argc, char** argv) {
     }
 #endif
     return run_interactive_app(opt, game_dir);
+}
+
+int main(int argc, char** argv) {
+    const int code = run_app(argc, argv);
+#ifdef __ANDROID__
+    anno::app::crash_log::finish(code);
+#endif
+    return code;
 }
 #endif

@@ -26,6 +26,7 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.PrintWriter;
 
 /** Runs the native game. Paths reach it through the environment variables it already reads. */
 public class GameActivity extends SDLActivity {
@@ -35,8 +36,14 @@ public class GameActivity extends SDLActivity {
 
     @Override protected String[] getArguments() { return new String[] {"--skip-intro"}; }
 
+    /** The engine writes its log here, "<log>.old" for the session before, "<log>.failed" after a failure. */
+    static File log(Context c) { return new File(c.getFilesDir(), "logs/game.log"); }
+
     @Override protected void onCreate(Bundle state) {
+        logJavaErrors();
         try {
+            log(this).getParentFile().mkdirs();
+            Os.setenv("OPEN1503_LOG", log(this).getPath(), true);
             unpack("data/ui");
             Os.setenv("OPEN1503_APP_DIR", getFilesDir().getPath(), true);
             Os.setenv("OPEN1503_GAME_DIR", gameDir(this).getPath(), true);
@@ -48,6 +55,22 @@ public class GameActivity extends SDLActivity {
         }
         super.onCreate(state);
         if (mLayout != null) addButtons();
+    }
+
+    /** An error in this wrapper goes into the engine's log as well, then to Android as usual. */
+    private void logJavaErrors() {
+        Thread.UncaughtExceptionHandler before = Thread.getDefaultUncaughtExceptionHandler();
+        File log = log(this);
+        Thread.setDefaultUncaughtExceptionHandler((thread, error) -> {
+            try (PrintWriter out = new PrintWriter(new FileOutputStream(log, true))) {
+                out.println("=== CRASH: Java");
+                error.printStackTrace(out);
+                new File(log.getPath() + ".failed").createNewFile();
+            } catch (IOException e) {
+                // Android's own report still follows
+            }
+            if (before != null) before.uncaughtException(thread, error);
+        });
     }
 
     /** The game's surface, which can hold fewer pixels than it covers; the display scales it up. */

@@ -4,6 +4,10 @@
 #include <anno/ui/version.hpp>
 #include <doctest/doctest.h>
 
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+
 using namespace anno::ui;
 
 namespace {
@@ -1854,4 +1858,43 @@ TEST_CASE("ui: reworked Multiplayer Home/Lobby tabs and road settings render cle
         CHECK(val.empty());
         CHECK(c.take_copy_request() == "10.0.0.88");
     }
+}
+
+TEST_CASE("ui: Continue in the main menu loads the newest save") {
+    const auto dir = std::filesystem::temp_directory_path() / "open1503_continue_test";
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    const auto now = std::filesystem::file_time_type::clock::now();
+    const std::string long_name(80, 'W');
+    int age = 2; // seconds apart: the label shows only minutes
+    for (const std::string& name : {std::string("A"), long_name, std::string("Imported")}) {
+        const auto file = dir / (name + (name == "Imported" ? ".sav" : ".o153save"));
+        std::ofstream(file) << "x";
+        std::filesystem::last_write_time(file, now - std::chrono::seconds(age--));
+    }
+    anno::assets::Rgba target;
+    target.width = 1280;
+    target.height = 720;
+    target.pixels.assign(std::size_t{1280} * 720 * 4u, 0u);
+    UiState st;
+    st.screen = AppScreen::MainMenu;
+    st.startup_name_prompt = false;
+    UiInput click;
+    click.mouse_x = 640;
+    click.mouse_y = 720 / 2 - 255 - 24 + 96 + 46 + 38 + 19;
+    click.mouse_clicked = true;
+    st.saves = scan_save_slots(dir);
+    REQUIRE(st.saves.size() == 3u);
+    CHECK(st.saves[0].name == "Imported");
+    const auto res = render_and_handle_ui(target, st, {}, {}, click, 100);
+    REQUIRE(res.actions.size() == 1u);
+    REQUIRE(std::holds_alternative<ActLoadSave>(res.actions[0]));
+    CHECK(std::get<ActLoadSave>(res.actions[0]).file == dir / (long_name + ".o153save"));
+    CHECK(st.screen == AppScreen::MainMenu);
+
+    st.saves.clear(); // without a save the menu is as before
+    click.mouse_y = 720 / 2 - 255 + 96 + 46 + 38 + 19;
+    CHECK(render_and_handle_ui(target, st, {}, {}, click, 200).actions.empty());
+    CHECK(st.screen == AppScreen::SingleplayerSetup);
+    std::filesystem::remove_all(dir);
 }

@@ -345,10 +345,15 @@ void render_main_menu(UiCanvas& c, UiState& st, const GameHudView& game, const U
     const int W = c.width();
     const int H = c.height();
     const int cx = W / 2;
-    const int top_y = std::max(24, H / 2 - 255);
+    // The newest save, to go on with; imported .sav files are left to the list.
+    const auto newest = std::find_if(st.saves.begin(), st.saves.end(), [](const SaveSlotInfo& s) {
+        return s.path.extension() == ".o153save";
+    });
+    const int extra = newest != st.saves.end() ? 48 : 0;
+    const int top_y = std::max(24, H / 2 - 255 - extra / 2);
     draw_title_banner(c, cx, top_y);
 
-    const Rect panel{cx - 210, top_y + 96, 420, 404};
+    const Rect panel{cx - 210, top_y + 96, 420, 404 + extra};
     c.draw_parchment_panel(panel, "MAIN MENU");
 
     int by = panel.y + 46;
@@ -378,6 +383,22 @@ void render_main_menu(UiCanvas& c, UiState& st, const GameHudView& game, const U
         }
     }
     by += 38;
+    if (extra != 0) {
+        std::string label = std::string(tr("Continue")) + ": " + newest->name;
+        if (UiCanvas::measure_text(label, 1) > bw - 16) {
+            while (UiCanvas::measure_text(label + "...", 1) > bw - 16) {
+                while ((static_cast<unsigned char>(label.back()) & 0xC0u) == 0x80u) {
+                    label.pop_back(); // the rest of a UTF-8 character
+                }
+                label.pop_back();
+            }
+            label += "...";
+        }
+        if (c.button(Rect{bx, by, bw, bh}, label, in, menu_enabled, theme::kAccentGreen)) {
+            out.actions.push_back(ActLoadSave{newest->path});
+        }
+        by += bh + gap;
+    }
     if (c.button(Rect{bx, by, bw, bh}, "New Endless Game (Enhanced)", in, menu_enabled,
                  theme::kAccentGreen)) {
         st.endless_params.allow_golondrina = false;
@@ -5975,6 +5996,7 @@ std::vector<SaveSlotInfo> scan_save_slots(const std::filesystem::path& saves_dir
         info.name = entry.path().stem().string();
         info.bytes = entry.file_size(ec);
         auto ftime = entry.last_write_time(ec);
+        info.modified = ftime;
         auto sctp = std::chrono::time_point_cast<std::chrono::system_clock::duration>(
             ftime - std::filesystem::file_time_type::clock::now() +
             std::chrono::system_clock::now());
@@ -5992,7 +6014,7 @@ std::vector<SaveSlotInfo> scan_save_slots(const std::filesystem::path& saves_dir
         out.push_back(std::move(info));
     }
     std::sort(out.begin(), out.end(), [](const SaveSlotInfo& a, const SaveSlotInfo& b) {
-        return a.modified_label > b.modified_label;
+        return a.modified > b.modified;
     });
     return out;
 }

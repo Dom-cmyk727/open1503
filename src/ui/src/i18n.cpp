@@ -31,6 +31,7 @@ const std::unordered_map<std::string_view, std::string_view>& german_table() {
         {"New Endless Game (Enhanced)", "Neues Endlosspiel (Enhanced)"},
         {"Multiplayer (LAN / Direct IP)", "Mehrspieler (LAN / Direkt-IP)"},
         {"Scenarios & Campaigns", "Szenarien & Kampagnen"},
+        {"Continue", "Fortsetzen"},
         {"Load Saved Game", "Spielstand laden"},
         {"Graphics, Water & Audio Settings", "Grafik-, Wasser- & Audio-Einstellungen"},
         {"Exit to Desktop", "Spiel beenden"},
