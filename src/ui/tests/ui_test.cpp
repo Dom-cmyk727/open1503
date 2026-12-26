@@ -1898,3 +1898,75 @@ TEST_CASE("ui: Continue in the main menu loads the newest save") {
     CHECK(st.screen == AppScreen::SingleplayerSetup);
     std::filesystem::remove_all(dir);
 }
+
+TEST_CASE("ui: a zoomed canvas leaves no gaps, clips in units and reports pixel rows") {
+    anno::assets::Rgba img;
+    img.width = 101;
+    img.height = 61;
+    img.pixels.assign(std::size_t{101} * 61 * 4u, 0u);
+    UiCanvas c(img, 1.0f, 1.7f);
+    for (int y = 0; y < c.height(); ++y) {
+        for (int x = 0; x < c.width(); ++x) {
+            c.fill_rect(Rect{x, y, 1, 1}, theme::kInk);
+        }
+    }
+    CHECK(count_non_transparent(img) == std::size_t{101} * 61);
+    CHECK(c.dirty_rows() == std::pair{0u, 61u});
+    img.pixels.assign(img.pixels.size(), 0u);
+    UiCanvas d(img, 1.0f, 2.0f);
+    d.set_clip(Rect{5, 5, 10, 10});
+    d.fill_rect(Rect{0, 0, 12, 100}, theme::kInk);
+    CHECK(count_non_transparent(img) == 14u * 20u);
+    CHECK(d.dirty_rows() == std::pair{10u, 30u});
+}
+
+TEST_CASE("ui: enlarged menus take clicks where they are drawn, and long lists of saves scroll") {
+    anno::assets::Rgba target; // a phone
+    target.width = 2400;
+    target.height = 1080;
+    target.pixels.assign(std::size_t{2400} * 1080 * 4u, 0u);
+    UiState st;
+    st.startup_name_prompt = false;
+    st.max_zoom = 2.75f;
+    for (int i = 1; i <= 25; ++i) {
+        SaveSlotInfo s;
+        s.name = "Save " + std::to_string(i);
+        s.path = s.name + ".o153save";
+        st.saves.push_back(s);
+    }
+    std::uint64_t ms = 100;
+    const auto at = [&](float zoom, int x, int y, bool clicked, bool down) {
+        UiInput in;
+        in.mouse_x = static_cast<int>(static_cast<float>(x) * zoom);
+        in.mouse_y = static_cast<int>(static_cast<float>(y) * zoom);
+        in.mouse_clicked = clicked;
+        in.mouse_down = down;
+        return render_and_handle_ui(target, st, {}, {}, in, ms += 16);
+    };
+    // Main menu: 576 units high, so everything is 1.875 times its size.
+    st.screen = AppScreen::MainMenu;
+    auto res = at(1.875f, 640, 24 + 96 + 46 + 38 + 19, true, true);
+    REQUIRE(res.actions.size() == 1u);
+    CHECK(std::get<ActLoadSave>(res.actions[0]).file == "Save 1.o153save");
+
+    // Load screen: 528 units high; the rows start at 84 and are 38 apart.
+    const float z = 1080.0f / 528.0f;
+    const int mid = static_cast<int>(std::ceil(2400.0f / z)) / 2;
+    st.screen = AppScreen::LoadGame;
+    (void)at(z, mid - 200, 84 + 38 * 6, true, true); // drag the rows up by four
+    (void)at(z, mid - 200, 84 + 38 * 2, false, true);
+    (void)at(z, mid - 200, 84 + 38 * 2, false, false);
+    CHECK(st.save_scroll == 4);
+    (void)at(z, mid - 200, 84, false, false); // released: moving on changes nothing
+    CHECK(st.save_scroll == 4);
+    (void)at(z, mid + 280, 84 + 330, true, true); // the end of the scroll bar
+    CHECK(st.save_scroll == 25 - 9);
+    (void)at(z, mid, 84, false, false);
+    res = at(z, mid + 200, 84 + 38 * 8 + 16, true, true); // "Load" in the last row
+    REQUIRE(res.actions.size() == 1u);
+    CHECK(std::get<ActLoadSave>(res.actions[0]).file == "Save 25.o153save");
+
+    st.saves.resize(3); // fewer saves than rows: back to the start, no bar
+    (void)at(z, mid, 84, false, false);
+    CHECK(st.save_scroll == 0);
+}

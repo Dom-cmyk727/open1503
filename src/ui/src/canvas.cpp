@@ -165,8 +165,9 @@ std::string font_bytes(std::string_view text, std::size_t max_glyphs) {
     return bytes;
 }
 
-UiCanvas::UiCanvas(assets::Rgba& target, float scale)
+UiCanvas::UiCanvas(assets::Rgba& target, float scale, float zoom)
     : target_(target), scale_(std::clamp(scale, 0.75f, 2.5f)),
+      zoom_(std::clamp(zoom, 1.0f, 4.0f)),
       clip_{0, 0, static_cast<int>(target.width), static_cast<int>(target.height)} {}
 
 int UiCanvas::px(int logical) const {
@@ -175,7 +176,7 @@ int UiCanvas::px(int logical) const {
 
 void UiCanvas::clear(Color c) {
     const std::size_t n = static_cast<std::size_t>(target_.width) * target_.height;
-    mark_dirty_y(0, height());
+    mark_dirty_y(0, static_cast<int>(target_.height));
     if (c.r == 0 && c.g == 0 && c.b == 0 && c.a == 0) {
         std::memset(target_.pixels.data(), 0, n * 4);
         return;
@@ -188,16 +189,17 @@ void UiCanvas::clear(Color c) {
     std::fill_n(dst, n, packed);
 }
 
-void UiCanvas::set_clip(Rect r) {
+void UiCanvas::set_clip(Rect units) {
+    const Rect r = to_pixels(units);
     const int x0 = std::max(0, r.x);
     const int y0 = std::max(0, r.y);
-    const int x1 = std::min(width(), r.right());
-    const int y1 = std::min(height(), r.bottom());
+    const int x1 = std::min(static_cast<int>(target_.width), r.right());
+    const int y1 = std::min(static_cast<int>(target_.height), r.bottom());
     clip_ = Rect{x0, y0, std::max(0, x1 - x0), std::max(0, y1 - y0)};
 }
 
 void UiCanvas::clear_clip() {
-    clip_ = Rect{0, 0, width(), height()};
+    clip_ = Rect{0, 0, static_cast<int>(target_.width), static_cast<int>(target_.height)};
 }
 
 void UiCanvas::blend_pixel(int x, int y, Color c) {
@@ -227,7 +229,9 @@ void UiCanvas::blend_pixel(int x, int y, Color c) {
     dst[3] = static_cast<std::uint8_t>(std::min<std::uint32_t>(255u, out_a));
 }
 
-void UiCanvas::fill_rect(Rect r, Color c) {
+void UiCanvas::fill_rect(Rect r, Color c) { fill_pixels(to_pixels(r), c); }
+
+void UiCanvas::fill_pixels(Rect r, Color c) {
     if (c.a == 0 || r.w <= 0 || r.h <= 0) {
         return;
     }
@@ -285,7 +289,8 @@ void UiCanvas::fill_rect(Rect r, Color c) {
     }
 }
 
-void UiCanvas::fill_gradient_v(Rect r, Color top, Color bot) {
+void UiCanvas::fill_gradient_v(Rect units, Color top, Color bot) {
+    const Rect r = to_pixels(units);
     if (r.w <= 0 || r.h <= 0) {
         return;
     }
@@ -315,7 +320,7 @@ void UiCanvas::fill_gradient_v(Rect r, Color top, Color bot) {
         return;
     }
     for (int y = y0; y < y1; ++y) {
-        fill_rect(Rect{x0, y, static_cast<int>(span), 1},
+        fill_pixels(Rect{x0, y, static_cast<int>(span), 1},
                   lerp_color(top, bot, static_cast<float>(y - r.y) * inv_h));
     }
 }
@@ -384,7 +389,11 @@ void UiCanvas::draw_line(int x0, int y0, int x1, int y1, Color c) {
     int sy = y0 < y1 ? 1 : -1;
     int err = dx + dy;
     for (;;) {
-        blend_pixel(x0, y0, c);
+        if (zoom_ == 1.0f) {
+            blend_pixel(x0, y0, c);
+        } else {
+            fill_rect(Rect{x0, y0, 1, 1}, c);
+        }
         if (x0 == x1 && y0 == y1) {
             break;
         }
@@ -455,13 +464,17 @@ void UiCanvas::copy_opaque_rgba(const assets::Rgba& src) {
     if (src.width == target_.width && src.height == target_.height &&
         src.pixels.size() == target_.pixels.size()) {
         std::memcpy(target_.pixels.data(), src.pixels.data(), src.pixels.size());
-        mark_dirty_y(0, height());
+        mark_dirty_y(0, static_cast<int>(target_.height));
         return;
     }
     blit_rgba(0, 0, src);
 }
 
 void UiCanvas::blit_rgba(int x, int y, const assets::Rgba& src) {
+    if (zoom_ != 1.0f) {
+        blit_rgba_scaled(Rect{x, y, static_cast<int>(src.width), static_cast<int>(src.height)}, src);
+        return;
+    }
     for (std::uint32_t sy = 0; sy < src.height; ++sy) {
         for (std::uint32_t sx = 0; sx < src.width; ++sx) {
             const std::uint8_t* p = &src.pixels[(sy * src.width + sx) * 4];
@@ -473,7 +486,8 @@ void UiCanvas::blit_rgba(int x, int y, const assets::Rgba& src) {
     }
 }
 
-void UiCanvas::blit_rgba_scaled(Rect dst, const assets::Rgba& src) {
+void UiCanvas::blit_rgba_scaled(Rect units, const assets::Rgba& src) {
+    const Rect dst = to_pixels(units);
     if (dst.w <= 0 || dst.h <= 0 || src.width == 0 || src.height == 0 ||
         src.pixels.size() < static_cast<std::size_t>(src.width) * src.height * 4u) {
         return;

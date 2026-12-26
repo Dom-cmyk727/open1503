@@ -3,6 +3,7 @@
 #pragma once
 
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -94,10 +95,19 @@ struct UiInput {
 
 class UiCanvas {
   public:
-    explicit UiCanvas(assets::Rgba& target, float scale = 1.0f);
+    /// With a `zoom`, everything is laid out in units of that many pixels: width(), height() and
+    /// all coordinates are units, and only the drawing below turns them into pixels.
+    explicit UiCanvas(assets::Rgba& target, float scale = 1.0f, float zoom = 1.0f);
 
-    [[nodiscard]] int width() const { return static_cast<int>(target_.width); }
-    [[nodiscard]] int height() const { return static_cast<int>(target_.height); }
+    [[nodiscard]] int width() const { return units(target_.width); }
+    [[nodiscard]] int height() const { return units(target_.height); }
+    [[nodiscard]] float zoom() const { return zoom_; }
+    [[nodiscard]] const assets::Rgba& target() const { return target_; }
+    /// The pixel edge at a unit coordinate; neighbouring rectangles share it, so no gaps appear.
+    [[nodiscard]] int edge(int unit) const {
+        return zoom_ == 1.0f ? unit
+                             : static_cast<int>(std::lround(static_cast<float>(unit) * zoom_));
+    }
     [[nodiscard]] float scale() const { return scale_; }
     [[nodiscard]] int px(int logical) const;
 
@@ -151,7 +161,7 @@ class UiCanvas {
     void set_tooltip(Rect r, const UiInput& in, std::string text);
     void draw_deferred_tooltip(const UiInput& in);
     [[nodiscard]] const std::string& pending_tooltip() const { return tooltip_text_; }
-    /// Conservative vertical row band [first, end) written by this canvas (0, 0 if nothing drawn).
+    /// Conservative vertical pixel row band [first, end) written by this canvas (0, 0 if nothing drawn).
     [[nodiscard]] std::pair<std::uint32_t, std::uint32_t> dirty_rows() const {
         if (dirty_y0_ >= dirty_y1_) {
             return {0u, 0u};
@@ -166,9 +176,20 @@ class UiCanvas {
             if (y1 > dirty_y1_) dirty_y1_ = y1;
         }
     }
+    [[nodiscard]] int units(std::uint32_t pixels) const {
+        return zoom_ == 1.0f ? static_cast<int>(pixels)
+                             : static_cast<int>(std::ceil(static_cast<float>(pixels) / zoom_));
+    }
+    [[nodiscard]] Rect to_pixels(Rect r) const {
+        const int x = edge(r.x), y = edge(r.y);
+        return Rect{x, y, edge(r.right()) - x, edge(r.bottom()) - y};
+    }
+    // In pixels, as are clip_ and the dirty rows.
     void blend_pixel(int x, int y, Color c);
+    void fill_pixels(Rect r, Color c);
     assets::Rgba& target_;
     float scale_ = 1.0f;
+    float zoom_ = 1.0f;
     Rect clip_;
     int dirty_y0_ = 0x3FFFFFFF;
     int dirty_y1_ = 0;

@@ -6584,6 +6584,11 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
             per_dp = std::max(1.0f, std::strtof(dense, nullptr)); // tests a phone's density on a PC
         }
         touch.slop = 10.0f * per_dp;
+#ifdef __ANDROID__
+        ui_state.max_zoom = per_dp; // menus at finger size
+#else
+        ui_state.max_zoom = smoke.active ? per_dp : 1.0f;
+#endif
         touch.lift = 56.0f * per_dp; // clear of the fingertip
         touch.begin_frame(now_ms);
         // Translated touch events come first, then SDL's own; fingers only feed the translator.

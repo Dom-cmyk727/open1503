@@ -812,6 +812,13 @@ struct UiState {
     std::string save_name_input = "Colony_1";
     bool save_name_focused = false;
     int save_scroll = 0;
+    struct SaveGrab {
+        int y = 0, scroll = 0;
+        bool bar = false;
+    };
+    std::optional<SaveGrab> save_grab; // the list of saves is being dragged
+    /// Largest enlargement of menus and panels, for touch screens; each uses what fits it.
+    float max_zoom = 1.0f;
     std::string save_overwrite_pending;
     int diplomacy_scroll = 0;
 

@@ -261,14 +261,16 @@ void draw_maritime_backdrop(UiCanvas& c, std::uint64_t now_ms, std::string_view 
     static std::string cached_edition;
     static bool cached_german = false;
     const bool de = is_german();
-    if (static_cast<int>(cached_bg.width) != W || static_cast<int>(cached_bg.height) != H ||
-        cached_edition != edition_label || cached_german != de) {
-        cached_bg.width = static_cast<std::uint16_t>(W);
-        cached_bg.height = static_cast<std::uint16_t>(H);
-        cached_bg.pixels.resize(static_cast<std::size_t>(W) * static_cast<std::size_t>(H) * 4u);
+    static float cached_zoom = 1.0f;
+    if (cached_bg.width != c.target().width || cached_bg.height != c.target().height ||
+        cached_zoom != c.zoom() || cached_edition != edition_label || cached_german != de) {
+        cached_bg.width = c.target().width;
+        cached_bg.height = c.target().height;
+        cached_bg.pixels.resize(c.target().pixels.size());
+        cached_zoom = c.zoom();
         cached_edition = std::string(edition_label);
         cached_german = de;
-        UiCanvas bc(cached_bg);
+        UiCanvas bc(cached_bg, 1.0f, c.zoom());
         bc.fill_gradient_v(Rect{0, 0, W, H}, theme::kMenuBgTop, theme::kMenuBgBot);
         const int sea_y = H * 2 / 3;
         bc.fill_gradient_v(Rect{0, sea_y, W, H - sea_y}, Color{18, 48, 76, 255},
@@ -335,8 +337,9 @@ draw_toasts(UiCanvas& c, UiState& state, std::uint64_t now_ms) {
         c.draw_text_centered(r, t.text, Color{255, 248, 232, 255}, tscale, true);
         y += bar_h + 8;
     }
-    return {static_cast<std::uint32_t>(std::min(first, c.height())),
-            static_cast<std::uint32_t>(std::min(y - 8, c.height()))};
+    const int rows = static_cast<int>(c.target().height);
+    return {static_cast<std::uint32_t>(std::min(c.edge(first), rows)),
+            static_cast<std::uint32_t>(std::min(c.edge(y - 8), rows))};
 }
 
 void render_main_menu(UiCanvas& c, UiState& st, const GameHudView& game, const UiInput& in,
@@ -705,6 +708,42 @@ void render_scenario_browser(UiCanvas& c, UiState& st, const GameHudView& game, 
     }
 }
 
+/// Scrolls the list of saves by wheel, by dragging the rows and by its bar. Returns the width the
+/// bar takes from the rows, 0 when all of them fit.
+int save_list_scroll(UiCanvas& c, UiState& st, const UiInput& in, Rect list, int row_h) {
+    const int count = static_cast<int>(st.saves.size());
+    const int visible = std::max(1, list.h / row_h);
+    const int max_scroll = std::max(0, count - visible);
+    constexpr int kBarW = 26;
+    const Rect bar{list.right() - kBarW + 4, list.y, kBarW - 4, list.h};
+    if (!in.mouse_down || max_scroll == 0) {
+        st.save_grab.reset();
+    }
+    if (max_scroll > 0) {
+        const int thumb_h = std::max(28, bar.h * visible / count);
+        const int travel = std::max(1, bar.h - thumb_h);
+        if (list.contains(in.mouse_x, in.mouse_y)) {
+            st.save_scroll -= in.wheel_y;
+            if (in.mouse_clicked && in.mouse_down) {
+                st.save_grab = {in.mouse_y, st.save_scroll, bar.contains(in.mouse_x, in.mouse_y)};
+            }
+        }
+        if (st.save_grab && st.save_grab->bar) {
+            st.save_scroll = ((in.mouse_y - bar.y - thumb_h / 2) * max_scroll + travel / 2) / travel;
+        } else if (st.save_grab) {
+            st.save_scroll = st.save_grab->scroll + (st.save_grab->y - in.mouse_y) / row_h;
+        }
+        st.save_scroll = std::clamp(st.save_scroll, 0, max_scroll);
+        c.fill_rect(bar, theme::kParchmentDark);
+        c.stroke_rect(bar, theme::kTimberLight, 1);
+        c.fill_rect(Rect{bar.x + 2, bar.y + travel * st.save_scroll / max_scroll, bar.w - 4, thumb_h},
+                    theme::kButtonHover);
+        return kBarW;
+    }
+    st.save_scroll = 0;
+    return 0;
+}
+
 void render_load_screen(UiCanvas& c, UiState& st, const GameHudView& game, const UiInput& in,
                         std::uint64_t now_ms, UiRenderResult& out) {
     draw_maritime_backdrop(c, now_ms, game.edition_label);
@@ -720,10 +759,14 @@ void render_load_screen(UiCanvas& c, UiState& st, const GameHudView& game, const
     if (st.saves.empty()) {
         c.draw_text_centered(list_box, "No saved games in saves/ folder yet.", theme::kInkMuted);
     } else {
-        int y = list_box.y + 8;
-        for (std::size_t i = 0; i < st.saves.size() && y + 34 < list_box.bottom(); ++i) {
+        constexpr int kRowH = 38;
+        const Rect rows{list_box.x + 8, list_box.y + 8, list_box.w - 16, 9 * kRowH};
+        const int bar_w = save_list_scroll(c, st, in, rows, kRowH);
+        int y = rows.y;
+        for (std::size_t i = static_cast<std::size_t>(st.save_scroll);
+             i < st.saves.size() && y + 34 < list_box.bottom(); ++i) {
             const auto& s = st.saves[i];
-            const Rect row{list_box.x + 8, y, list_box.w - 16, 32};
+            const Rect row{rows.x, y, rows.w - bar_w, 32};
             c.fill_rect(row, theme::kParchment);
             c.stroke_rect(row, theme::kTimberLight, 1);
             char info[128];
@@ -735,7 +778,7 @@ void render_load_screen(UiCanvas& c, UiState& st, const GameHudView& game, const
                          theme::kAccentGreen)) {
                 out.actions.push_back(ActLoadSave{s.path});
             }
-            y += 38;
+            y += kRowH;
         }
     }
 
@@ -1814,18 +1857,13 @@ void render_ingame_menu(UiCanvas& c, UiState& st, const GameHudView& game, const
         } else {
             const Rect list_r{x, y, bw, std::max(34, body.bottom() - 10 - y)};
             constexpr int kRowH = 34;
-            const int vis = std::max(1, list_r.h / kRowH);
-            const int max_scroll = std::max(0, static_cast<int>(st.saves.size()) - vis);
-            if (list_r.contains(in.mouse_x, in.mouse_y) && in.wheel_y != 0) {
-                st.save_scroll = std::clamp(st.save_scroll - in.wheel_y, 0, max_scroll);
-            }
-            st.save_scroll = std::clamp(st.save_scroll, 0, max_scroll);
+            const int bar_w = save_list_scroll(c, st, in, list_r, kRowH);
             c.set_clip(list_r);
             int ry = list_r.y;
             for (int si = st.save_scroll;
                  si < static_cast<int>(st.saves.size()) && ry + 30 <= list_r.bottom() + 2; ++si) {
                 const auto& s = st.saves[static_cast<std::size_t>(si)];
-                const Rect row{list_r.x, ry, list_r.w, 30};
+                const Rect row{list_r.x, ry, list_r.w - bar_w, 30};
                 const Rect load_btn{row.right() - 88, row.y + 3, 82, 24};
                 const bool selected = ci_eq(s.name, clean_slot);
                 const bool hovered =
@@ -2185,7 +2223,7 @@ void render_ingame_menu(UiCanvas& c, UiState& st, const GameHudView& game, const
 }
 
 Rect kontor_panel_rect(const UiCanvas& c, bool use_he_hud) {
-    return kontor_panel_default_rect(c.width(), c.height(), use_he_hud, c.scale());
+    return kontor_panel_default_rect(c.width(), c.height(), use_he_hud, c.scale() / c.zoom());
 }
 
 Rect trade_route_panel_rect(const UiCanvas& c, bool use_he_hud) {
@@ -5862,17 +5900,46 @@ void render_ingame_hud(UiCanvas& c, UiState& st, const GameHudView& game, const 
     (void)now_ms;
 }
 
+/// As large as allowed, while the screen shown keeps the units its fixed layout needs.
+float view_zoom(const assets::Rgba& target, const UiState& st) {
+    int w = 900, h = 600; // panels in the game adapt to the height
+    switch (st.screen) {
+    case AppScreen::MainMenu: h = 576; break;
+    case AppScreen::SingleplayerSetup: h = 656; break;
+    case AppScreen::ScenarioBrowser: h = 568; break;
+    case AppScreen::LoadGame: h = 528; break;
+    case AppScreen::MultiplayerHome: h = 632; break;
+    case AppScreen::MultiplayerLobby: w = 964; h = 704; break;
+    case AppScreen::InGame: break;
+    }
+    if (st.overlay == InGameOverlay::InGameMenu) {
+        h = std::max(h, 600);
+    }
+    const float fits = std::min(static_cast<float>(target.width) / static_cast<float>(w),
+                                static_cast<float>(target.height) / static_cast<float>(h));
+    return std::max(1.0f, std::min(st.max_zoom, fits));
+}
+
 } // namespace
 
 UiRenderResult render_and_handle_ui(assets::Rgba& target, UiState& state, const GameHudView& game,
-                                    const MpHudView& mp, const UiInput& input,
+                                    const MpHudView& mp, const UiInput& window_input,
                                     std::uint64_t now_ms, const UiIconProvider* icons) {
     UiRenderResult res;
     if (target.width == 0 || target.height == 0) {
         return res;
     }
     set_active_language(state.language);
-    UiCanvas canvas(target, state.graphics.ui_scale);
+    const float zoom = view_zoom(target, state);
+    UiCanvas canvas(target, state.graphics.ui_scale, zoom);
+    UiInput input = window_input;
+    if (zoom != 1.0f) {
+        const auto unit = [zoom](int v) {
+            return static_cast<int>(std::floor(static_cast<float>(v) / zoom));
+        };
+        input.mouse_x = unit(input.mouse_x);
+        input.mouse_y = unit(input.mouse_y);
+    }
     canvas.set_text_select_all(&state.text_select_all);
     // The HE HUD is already in the target. Without panels, MP chrome or a match
     // result, the notification stack is the only part of the window we touch.
@@ -5969,7 +6036,7 @@ Rect kontor_panel_default_rect(int canvas_w, int canvas_h, bool use_he_hud, floa
     const int sidebar_w =
         (use_he_hud && canvas_w >= 960)
             ? std::min(canvas_w / 3,
-                       static_cast<int>(std::lround(252.0f * std::clamp(ui_scale, 1.0f, 3.0f))))
+                       static_cast<int>(std::lround(252.0f * std::clamp(ui_scale, 0.25f, 3.0f))))
             : 0;
     const int usable_w = std::max(pw, canvas_w - sidebar_w);
     const int px = std::clamp((usable_w - pw) / 2, 0, std::max(0, canvas_w - pw));

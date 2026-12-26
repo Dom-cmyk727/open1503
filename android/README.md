@@ -38,6 +38,9 @@ place button carries it out, cancel removes the mark.
 
 "Continue" in the main menu loads the newest save.
 
+Menus and panels are enlarged to finger size, as far as the screen has room for their layout
+(`view_zoom` in `src/ui/src/screens.cpp`). Long lists of saves scroll by dragging.
+
 Single-player games are saved as `Autosave` when leaving the app and after every five minutes of
 play; `Autosave 2` and `Autosave 3` are the two five-minute saves before.
 
