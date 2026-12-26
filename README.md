@@ -62,6 +62,10 @@ cmake --build --preset linux-gcc --target open1503
 
 Additional presets in [`CMakePresets.json`](CMakePresets.json): `msvc-offline`, `linux-clang`, and `linux-asan`.
 
+### Android (experimental)
+
+See [`android/README.md`](android/README.md).
+
 ## Running OPEN1503
 
 Point `OPEN1503_GAME_DIR` (or `ANNO1503_GAME_DIR`) at your local Anno 1503 installation if it is not in a default Steam/GOG folder, then run `open1503`:

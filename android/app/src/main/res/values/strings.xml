@@ -1,0 +1,19 @@
+<resources>
+    <string name="app_name">Open1503</string>
+    <string name="intro">Open1503 needs the files of your own copy of the game (Steam History Edition or GOG). Copy the installation folder to this device, then choose it here. The files are copied into the app; allow a few GB of free space.</string>
+    <string name="choose">Choose game folder</string>
+    <string name="play">Play</string>
+    <string name="ready">Game files are ready.</string>
+    <string name="copying">Copying: %1$d files, %2$d MB</string>
+    <string name="wrong_folder">This folder has no Anlagen.addon or Anlagen.dat. Choose the main installation folder.</string>
+    <string name="failed">Copying failed: %1$s</string>
+    <string name="turn_left">Turn map left</string>
+    <string name="turn_right">Turn map right</string>
+    <string name="select">Select units with a box</string>
+    <string name="next_ship">Next ship</string>
+    <string name="board">Land or board</string>
+    <string name="market">Build market house</string>
+    <string name="cancel">Cancel</string>
+    <string name="rotate">Rotate building</string>
+    <string name="place">Place here</string>
+</resources>

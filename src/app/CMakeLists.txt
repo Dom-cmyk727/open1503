@@ -108,7 +108,13 @@ if(ANNO_BUILD_VIEWER)
   endif()
 
   # OPEN1503 Enhanced Edition standalone Windows game client
-  add_executable(open1503 src/open1503_main.cpp)
+  if(ANDROID) # loaded by SDLActivity as libmain.so
+    add_library(open1503 SHARED src/open1503_main.cpp)
+    set_target_properties(open1503 PROPERTIES OUTPUT_NAME main)
+    target_link_libraries(open1503 PRIVATE log)
+  else()
+    add_executable(open1503 src/open1503_main.cpp)
+  endif()
   target_link_libraries(open1503 PRIVATE anno_app_sdl)
   if(ANNO_HAVE_WGPU)
     target_sources(open1503 PRIVATE src/gpu_surface.cpp)
@@ -185,7 +191,8 @@ if(ANNO_BUILD_TESTS)
     # The developer tool through the window's own SDL mapping (synthetic SDL events; no window).
     add_executable(anno_app_input_tests tests/main.cpp tests/dev_tool_test.cpp
       tests/dev_feedback_test.cpp tests/dev_tool_mod_test.cpp
-      tests/dev_barrier_test.cpp tests/dev_script_test.cpp tests/live_resize_test.cpp)
+      tests/dev_barrier_test.cpp tests/dev_script_test.cpp tests/live_resize_test.cpp
+      tests/touch_input_test.cpp)
     target_link_libraries(anno_app_input_tests PRIVATE anno_app_sdl anno_test_support
       doctest::doctest)
     target_compile_definitions(anno_app_input_tests PRIVATE

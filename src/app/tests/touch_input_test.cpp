@@ -1,0 +1,161 @@
+#include <doctest/doctest.h>
+
+#include "../src/touch_input.hpp"
+
+#include <vector>
+
+using anno::app::TouchInput;
+
+namespace {
+SDL_Event finger(Uint32 type, SDL_FingerID id, float x, float y) {
+    SDL_Event e{};
+    e.type = type;
+    e.tfinger.fingerID = id;
+    e.tfinger.x = x / 1000.0f;
+    e.tfinger.y = y / 1000.0f;
+    return e;
+}
+void send(TouchInput& t, Uint32 type, SDL_FingerID id, float x, float y, std::uint64_t ms) {
+    CHECK(t.handle(finger(type, id, x, y), 1000.0f, 1000.0f, ms));
+}
+std::vector<SDL_Event> frame(TouchInput& t, std::uint64_t ms) {
+    t.begin_frame(ms);
+    std::vector<SDL_Event> out;
+    while (auto e = t.next()) {
+        out.push_back(*e);
+    }
+    return out;
+}
+int count(const std::vector<SDL_Event>& v, Uint32 type, int button = 0) {
+    int n = 0;
+    for (const auto& e : v) {
+        n += e.type == type && (button == 0 || e.button.button == button) ? 1 : 0;
+    }
+    return n;
+}
+} // namespace
+
+TEST_CASE("a tap presses and releases left in separate frames") {
+    TouchInput t;
+    send(t, SDL_EVENT_FINGER_DOWN, 1, 100, 100, 1000);
+    send(t, SDL_EVENT_FINGER_UP, 1, 100, 100, 1050);
+    const auto a = frame(t, 1060);
+    CHECK(count(a, SDL_EVENT_MOUSE_BUTTON_DOWN, SDL_BUTTON_LEFT) == 1);
+    CHECK(count(a, SDL_EVENT_MOUSE_BUTTON_UP) == 0);
+    CHECK(count(frame(t, 1076), SDL_EVENT_MOUSE_BUTTON_UP, SDL_BUTTON_LEFT) == 1);
+    CHECK(frame(t, 2000).empty());
+}
+
+TEST_CASE("a one-finger drag pans the map and left-drags the interface") {
+    for (const bool ui : {false, true}) {
+        TouchInput t;
+        t.drag_at = [ui](float, float) { return ui ? TouchInput::Drag::Left : TouchInput::Drag::Pan; };
+        const int button = ui ? SDL_BUTTON_LEFT : SDL_BUTTON_RIGHT;
+        send(t, SDL_EVENT_FINGER_DOWN, 1, 100, 100, 1000);
+        send(t, SDL_EVENT_FINGER_MOTION, 1, 105, 100, 1010); // still a tap
+        CHECK(count(frame(t, 1016), SDL_EVENT_MOUSE_BUTTON_DOWN) == 0);
+        send(t, SDL_EVENT_FINGER_MOTION, 1, 200, 100, 1030);
+        const auto press = frame(t, 1032);
+        REQUIRE(count(press, SDL_EVENT_MOUSE_BUTTON_DOWN, button) == 1);
+        CHECK(press.back().button.x == doctest::Approx(100)); // starts where the finger did
+        const auto drag = frame(t, 1048);
+        REQUIRE(count(drag, SDL_EVENT_MOUSE_MOTION) == 1);
+        CHECK(drag.front().motion.x == doctest::Approx(200));
+        send(t, SDL_EVENT_FINGER_UP, 1, 200, 100, 1060);
+        CHECK(count(frame(t, 1064), SDL_EVENT_MOUSE_BUTTON_UP, button) == 1);
+    }
+}
+
+TEST_CASE("a long press is one right click and no left click") {
+    TouchInput t;
+    send(t, SDL_EVENT_FINGER_DOWN, 1, 100, 100, 1000);
+    CHECK(count(frame(t, 1200), SDL_EVENT_MOUSE_BUTTON_DOWN) == 0);
+    CHECK(count(frame(t, 1450), SDL_EVENT_MOUSE_BUTTON_DOWN, SDL_BUTTON_RIGHT) == 1);
+    CHECK(count(frame(t, 1466), SDL_EVENT_MOUSE_BUTTON_UP, SDL_BUTTON_RIGHT) == 1);
+    send(t, SDL_EVENT_FINGER_UP, 1, 100, 100, 1500);
+    CHECK(frame(t, 1510).empty());
+}
+
+TEST_CASE("a pinch zooms and leaves no button held") {
+    TouchInput t;
+    send(t, SDL_EVENT_FINGER_DOWN, 1, 400, 500, 1000);
+    send(t, SDL_EVENT_FINGER_DOWN, 2, 600, 500, 1010);
+    (void)frame(t, 1016);
+    for (int i = 1; i <= 10; ++i) {
+        send(t, SDL_EVENT_FINGER_MOTION, 2, 600.0f + 10.0f * static_cast<float>(i), 500, 1016);
+    }
+    float wheel = 0;
+    for (const std::uint64_t ms : {1032u, 1033u}) { // the pan's button press ends the first frame
+        for (const auto& e : frame(t, ms)) {
+            wheel += e.type == SDL_EVENT_MOUSE_WHEEL ? e.wheel.y : 0.0f;
+        }
+    }
+    CHECK(std::pow(1.18f, wheel) == doctest::Approx(1.5f).epsilon(0.02));
+    send(t, SDL_EVENT_FINGER_UP, 1, 400, 500, 1040);
+    send(t, SDL_EVENT_FINGER_UP, 2, 700, 500, 1041);
+    CHECK(count(frame(t, 1048), SDL_EVENT_MOUSE_BUTTON_UP, SDL_BUTTON_RIGHT) == 1);
+    CHECK(frame(t, 1064).empty());
+}
+
+TEST_CASE("a centred pinch never presses a button, so it gives no order") {
+    TouchInput t;
+    send(t, SDL_EVENT_FINGER_DOWN, 1, 400, 500, 1000);
+    send(t, SDL_EVENT_FINGER_DOWN, 2, 600, 500, 1010);
+    int buttons = 0, wheels = 0;
+    std::uint64_t ms = 1016;
+    for (int i = 1; i <= 10; ++i, ms += 16) {
+        const float d = 8.0f * static_cast<float>(i);
+        send(t, SDL_EVENT_FINGER_MOTION, 1, 400.0f - d, 500, ms);
+        send(t, SDL_EVENT_FINGER_MOTION, 2, 600.0f + d, 500, ms);
+        const auto f = frame(t, ms);
+        buttons += count(f, SDL_EVENT_MOUSE_BUTTON_DOWN);
+        wheels += count(f, SDL_EVENT_MOUSE_WHEEL);
+    }
+    send(t, SDL_EVENT_FINGER_UP, 1, 320, 500, ms);
+    send(t, SDL_EVENT_FINGER_UP, 2, 680, 500, ms);
+    buttons += count(frame(t, ms + 16), SDL_EVENT_MOUSE_BUTTON_DOWN);
+    CHECK(buttons == 0);
+    CHECK(wheels > 0);
+}
+
+TEST_CASE("placing: taps and drags move the preview, confirm clicks there") {
+    TouchInput t;
+    t.tap_hovers = [](float, float) { return true; };
+    t.drag_at = [](float, float) { return TouchInput::Drag::Hover; };
+    t.confirm(); // nothing placed yet
+    CHECK(frame(t, 990).empty());
+    send(t, SDL_EVENT_FINGER_DOWN, 1, 300, 300, 1000);
+    send(t, SDL_EVENT_FINGER_UP, 1, 300, 300, 1040);
+    send(t, SDL_EVENT_FINGER_DOWN, 1, 300, 300, 1100);
+    send(t, SDL_EVENT_FINGER_MOTION, 1, 420, 350, 1120);
+    send(t, SDL_EVENT_FINGER_UP, 1, 420, 350, 1140);
+    CHECK(count(frame(t, 1150), SDL_EVENT_MOUSE_BUTTON_DOWN) == 0);
+    CHECK(t.idle());
+    t.confirm();
+    const auto f = frame(t, 1166);
+    REQUIRE(count(f, SDL_EVENT_MOUSE_BUTTON_DOWN, SDL_BUTTON_LEFT) == 1);
+    CHECK(f.back().button.x == doctest::Approx(420));
+    CHECK(count(frame(t, 1182), SDL_EVENT_MOUSE_BUTTON_UP, SDL_BUTTON_LEFT) == 1);
+}
+
+TEST_CASE("two quick taps are a double click, and a cancelled drag releases") {
+    TouchInput t;
+    int clicks = 0;
+    for (const std::uint64_t ms : {1000u, 1200u}) {
+        send(t, SDL_EVENT_FINGER_DOWN, 1, 100, 100, ms);
+        send(t, SDL_EVENT_FINGER_UP, 1, 100, 100, ms + 40);
+        for (const auto& e : frame(t, ms + 50)) {
+            clicks = e.type == SDL_EVENT_MOUSE_BUTTON_DOWN ? e.button.clicks : clicks;
+        }
+        (void)frame(t, ms + 66);
+    }
+    CHECK(clicks == 2);
+    send(t, SDL_EVENT_FINGER_DOWN, 1, 100, 100, 3000);
+    send(t, SDL_EVENT_FINGER_MOTION, 1, 300, 100, 3010);
+    t.cancel();
+    int up = 0;
+    for (std::uint64_t ms = 3020; ms < 3100; ms += 16) {
+        up += count(frame(t, ms), SDL_EVENT_MOUSE_BUTTON_UP);
+    }
+    CHECK(up == 1);
+}

@@ -1,0 +1,42 @@
+# Open1503 for Android
+
+An Android app around the Open1503 engine. It contains no original game files: the setup screen
+copies them from your own Anno 1503 installation (GOG, or Steam History Edition).
+
+Status: builds and packages; not yet tried on a device.
+
+## Build
+
+Needs JDK 17+ (`JAVA_HOME`), CMake, Ninja and the Android SDK (`ANDROID_HOME`) with
+`platforms/android-35`, `build-tools/35.0.0` and `ndk/28.2.13676358`.
+
+    ./android/build.sh                 # arm64-v8a
+    ABI=x86_64 ./android/build.sh      # emulator
+    JOBS=2 ./android/build.sh          # fewer parallel compilers
+
+The APK is written to `android/app/build/outputs/apk/debug/app-debug.apk`. It needs Android 10.
+
+## Controls
+
+| Touch | Action |
+|---|---|
+| Tap | Click; while placing a building, move its preview |
+| Drag | Pan the map; draw roads, fields and houses; move a building preview |
+| Long press | Right click: order, cancel |
+| Two fingers | Zoom and pan |
+| Back | Esc |
+
+Buttons on the left: turn the map, select units with a box, next ship, land/board, market house.
+While a tool is active: cancel, rotate, place.
+
+## How it fits together
+
+- `app/src/main/java/org/open1503/android/SetupActivity.java` imports the game files.
+- `GameActivity.java` starts the engine and shows the buttons. The engine sends it a bit mask
+  (`SDL_SendAndroidMessage`); each button sends a key the engine handles.
+- `src/app/src/touch_input.hpp` turns fingers into mouse events; tests in
+  `src/app/tests/touch_input_test.cpp`.
+- Logs: `adb logcat -s open1503`.
+
+`app/src/main/java/org/libsdl/app/` is copied unchanged from SDL 3.4.18 and must match the SDL
+version in the top-level `CMakeLists.txt`.

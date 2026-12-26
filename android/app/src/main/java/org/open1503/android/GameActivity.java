@@ -1,0 +1,147 @@
+package org.open1503.android;
+
+import android.graphics.Color;
+import android.graphics.drawable.GradientDrawable;
+import android.os.Bundle;
+import android.system.ErrnoException;
+import android.system.Os;
+
+import android.view.Gravity;
+import android.view.KeyEvent;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.TextView;
+
+import org.libsdl.app.SDLActivity;
+
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+
+/** Runs the native game. Paths reach it through the environment variables it already reads. */
+public class GameActivity extends SDLActivity {
+    static File gameDir(android.content.Context c) { return new File(c.getExternalFilesDir(null), "game"); }
+
+    @Override protected String[] getLibraries() { return new String[] {"SDL3", "main"}; }
+
+    @Override protected String[] getArguments() { return new String[] {"--skip-intro"}; }
+
+    @Override protected void onCreate(Bundle state) {
+        try {
+            unpack("data/ui");
+            Os.setenv("OPEN1503_APP_DIR", getFilesDir().getPath(), true);
+            Os.setenv("OPEN1503_GAME_DIR", gameDir(this).getPath(), true);
+            Os.setenv("HOME", getFilesDir().getPath(), true);
+            Os.setenv("XDG_DATA_HOME", getExternalFilesDir(null).getPath(), true);
+            Os.setenv("TMPDIR", getCacheDir().getPath(), true);
+        } catch (ErrnoException | IOException e) {
+            throw new IllegalStateException(e);
+        }
+        super.onCreate(state);
+        if (mLayout != null) addButtons();
+    }
+
+    // On-screen buttons. The game says which to show; each one sends a key it already handles.
+    private static final int MESSAGE_BUTTONS = 0x8001;
+    private static final int SHOW_MAP = 1, SHOW_PLACE = 2, SHOW_TOOL = 4, SELECTING = 8, SHOW_BOARD = 16, SHOW_MARKET = 32;
+    private LinearLayout side, tools;
+    private View place, rotate, select, board, market;
+
+    private void addButtons() {
+        side = new LinearLayout(this);
+        side.setOrientation(LinearLayout.VERTICAL);
+        button(side, "⟲", R.string.turn_left, KeyEvent.KEYCODE_Q);
+        button(side, "⟳", R.string.turn_right, KeyEvent.KEYCODE_E);
+        select = button(side, "⬚", R.string.select, KeyEvent.KEYCODE_SCROLL_LOCK);
+        button(side, "⛵", R.string.next_ship, KeyEvent.KEYCODE_F4);
+        board = button(side, "⚓", R.string.board, KeyEvent.KEYCODE_G);
+        market = button(side, "⌂", R.string.market, KeyEvent.KEYCODE_M);
+        tools = new LinearLayout(this);
+        button(tools, "✕", R.string.cancel, KeyEvent.KEYCODE_ESCAPE);
+        rotate = button(tools, "↻", R.string.rotate, KeyEvent.KEYCODE_R);
+        place = button(tools, "✓", R.string.place, KeyEvent.KEYCODE_BREAK);
+        FrameLayout frame = new FrameLayout(this);
+        int wrap = ViewGroup.LayoutParams.WRAP_CONTENT;
+        frame.addView(side, new FrameLayout.LayoutParams(wrap, wrap, Gravity.START | Gravity.CENTER_VERTICAL));
+        frame.addView(tools, new FrameLayout.LayoutParams(wrap, wrap, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL));
+        frame.setOnApplyWindowInsetsListener((v, insets) -> { // keep clear of a camera cutout
+            if (insets.getDisplayCutout() != null) {
+                v.setPadding(insets.getDisplayCutout().getSafeInsetLeft(), 0, insets.getDisplayCutout().getSafeInsetRight(), dp(12));
+            }
+            return insets;
+        });
+        frame.setPadding(0, 0, 0, dp(12));
+        int match = ViewGroup.LayoutParams.MATCH_PARENT;
+        mLayout.addView(frame, new ViewGroup.LayoutParams(match, match));
+        showButtons(0);
+    }
+
+    private int dp(int v) { return Math.round(v * getResources().getDisplayMetrics().density); }
+
+    private View button(LinearLayout row, String symbol, int name, int key) {
+        TextView b = new TextView(this);
+        b.setText(symbol);
+        b.setContentDescription(getString(name));
+        b.setTooltipText(getString(name));
+        b.setTextColor(Color.WHITE);
+        b.setTextSize(22);
+        b.setGravity(Gravity.CENTER);
+        b.setFocusable(false); // keyboard focus stays with the game
+        paint(b, 0xB0123F4B);
+        b.setOnClickListener(v -> { onNativeKeyDown(key); onNativeKeyUp(key); });
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(dp(48), dp(48));
+        p.setMargins(dp(4), dp(4), dp(4), dp(4));
+        row.addView(b, p);
+        return b;
+    }
+
+    private void paint(View b, int colour) {
+        GradientDrawable d = new GradientDrawable();
+        d.setColor(colour);
+        d.setCornerRadius(dp(12));
+        d.setStroke(dp(1), 0xFFE59A4C);
+        b.setBackground(d);
+    }
+
+    private static void show(View v, boolean on) { v.setVisibility(on ? View.VISIBLE : View.GONE); }
+
+    private void showButtons(int bits) {
+        show(side, (bits & SHOW_MAP) != 0);
+        show(tools, (bits & SHOW_TOOL) != 0);
+        show(place, (bits & SHOW_PLACE) != 0);
+        show(rotate, (bits & SHOW_PLACE) != 0);
+        show(board, (bits & SHOW_BOARD) != 0);
+        show(market, (bits & SHOW_MARKET) != 0);
+        paint(select, (bits & SELECTING) != 0 ? 0xE0B36A1E : 0xB0123F4B);
+    }
+
+    @Override protected boolean onUnhandledMessage(int command, Object param) {
+        if (command != MESSAGE_BUTTONS || side == null) return super.onUnhandledMessage(command, param);
+        showButtons((Integer) param);
+        return true;
+    }
+
+    /** Copies the engine's own layout files (small text files) out of the APK. */
+    private void unpack(String dir) throws IOException {
+        File to = new File(getFilesDir(), dir);
+        if (!to.isDirectory() && !to.mkdirs()) throw new IOException(to.getPath());
+        byte[] buffer = new byte[16384];
+        for (String name : getAssets().list(dir)) {
+            try (InputStream in = getAssets().open(dir + "/" + name);
+                 OutputStream out = new FileOutputStream(new File(to, name))) {
+                for (int n; (n = in.read(buffer)) > 0; ) out.write(buffer, 0, n);
+            }
+        }
+    }
+
+    // SDL keeps native state after the activity ends; a fresh process makes a restart safe.
+    @Override protected void onDestroy() {
+        boolean finishing = isFinishing();
+        super.onDestroy();
+        if (finishing) System.exit(0);
+    }
+}

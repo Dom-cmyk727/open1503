@@ -2,6 +2,11 @@
 // Launches directly into the Main Menu with auto-detected Anno 1503 - History Edition assets,
 // Enhanced Water ON by default, robust UDP lockstep multiplayer, and the brand-new In-Game Menu.
 #include <SDL3/SDL.h>
+#ifdef __ANDROID__
+#include <SDL3/SDL_main.h> // renames main to SDL_main, which SDLActivity calls
+
+#include <android/log.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -70,6 +75,7 @@
 
 #include "gpu_surface.hpp"
 #endif
+#include "touch_input.hpp"
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -1567,7 +1573,11 @@ struct HeHudShell {
         if (win_h >= 2100 && setting <= 1.01f) {
             setting = 2.0f;
         }
-        return anno::app::he_ui_transform(win_w, win_h, setting, scale_rule);
+        auto rule = scale_rule;
+#ifdef __ANDROID__
+        rule.force_one_max_h = 0; // phones are dense: scale below 1200 lines too, as far as it fits
+#endif
+        return anno::app::he_ui_transform(win_w, win_h, setting, rule);
     }
 
     anno::app::UiMockSpec current_spec() const {
@@ -2195,6 +2205,22 @@ struct WindowGpu {
 
     std::size_t prewarm_budget_mb() const {
         return (ctx.adapter_type == WGPUAdapterType_DiscreteGPU) ? 1024u : 256u;
+    }
+
+    /// Android destroys the window's surface in the background: makes one for the new window.
+    bool recreate_surface(SDL_Window* win) {
+        if (headless) {
+            return true;
+        }
+        surface.reset();
+        auto made = anno::app::create_surface(ctx.instance.get(), win, metal_view);
+        if (!made) {
+            std::fprintf(stderr, "open1503: %s\n", made.error().c_str());
+            return false;
+        }
+        surface = std::move(made).value();
+        configure(width, height);
+        return true;
     }
 
     void configure(std::uint32_t w, std::uint32_t h) {
@@ -3682,6 +3708,9 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                          10);
         }
     };
+    // Fingers are translated by TouchInput; SDL must not also turn them into mouse events.
+    SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
+    SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO)) {
         std::fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
         return 1;
@@ -3699,7 +3728,9 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
         return 1;
     }
     if (!opt.headless) {
+#ifndef __ANDROID__ // would keep the on-screen keyboard open
         SDL_StartTextInput(window);
+#endif
         SDL_GetWindowSizeInPixels(window, &win_w, &win_h);
     }
     win_w = std::max(320, win_w);
@@ -3772,6 +3803,19 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
             anno::app::load_profile_value(driver.saves_dir(), "any_side_road_access")) {
         ui_state.graphics.any_side_road_access = (*saved_as == "1");
         ui_state.endless_params.any_side_road_access = ui_state.graphics.any_side_road_access;
+    }
+    if (const auto saved_scale = anno::app::load_profile_value(driver.saves_dir(), "ui_scale")) {
+        const double v = std::atof(saved_scale->c_str());
+        if (v >= 1.0 && v <= 2.0) {
+            ui_state.graphics.ui_scale = static_cast<float>(v);
+        }
+    } else {
+#ifdef __ANDROID__
+        // Finger-sized by default, as far as the screen keeps room for the original layout.
+        const float wanted = SDL_GetWindowDisplayScale(window) / 1.5f;
+        const float room = static_cast<float>(std::min(win_w, win_h)) / 768.0f;
+        ui_state.graphics.ui_scale = std::clamp(std::min(wanted, room), 1.0f, 2.0f);
+#endif
     }
     // Borderless fullscreen by default, remembered in the profile; --window and the automated
     // modes keep a window, --fullscreen forces it.
@@ -3931,6 +3975,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                     win_w = std::max(320, ev.window.data1);
                     win_h = std::max(240, ev.window.data2);
                 } else if (ev.type == SDL_EVENT_KEY_DOWN ||
+                           ev.type == SDL_EVENT_FINGER_DOWN ||
                            ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
                     skipped = true;
                 }
@@ -5439,6 +5484,13 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
     bool running = true;
     int mouse_x = -1, mouse_y = -1;
     bool prev_ui_captures_mouse = false;
+    anno::app::TouchInput touch;
+    bool touch_used = false;       // a finger has been seen: mouse play is left alone until then
+    bool touch_box_select = false; // the next one-finger drag on the map selects units
+    std::optional<std::uint32_t> touch_tool; // the tool whose preview `touch` holds
+#ifdef __ANDROID__
+    int touch_buttons_sent = -1;
+#endif
     auto is_modal_overlay = [](anno::ui::InGameOverlay ov) {
         return ov != anno::ui::InGameOverlay::None &&
                ov != anno::ui::InGameOverlay::KontorPanel &&
@@ -6418,8 +6470,100 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
             he_hud.mark_dirty();
         };
 
+        const auto touch_on_map = [&](float x, float y) {
+            return ui_state.screen == anno::ui::AppScreen::InGame &&
+                   !is_modal_overlay(ui_state.overlay) && !prev_ui_captures_mouse &&
+                   !(he_hud.ok && he_hud
+                                      .hit_test(win_w, win_h, ui_state.graphics.ui_scale, to_px(x),
+                                                to_px(y), driver.is_paused())
+                                      .chrome);
+        };
+        // Buildings are positioned first and confirmed with a button; roads are drawn directly,
+        // and fields and houses can be dragged out as a block.
+        bool touch_single = founding_armed_ship.has_value(), touch_block = false;
+        if (armed_build_type && driver.registry() != nullptr) {
+            if (const auto* bt = driver.registry()->find(*armed_build_type)) {
+                touch_block = bt->prodtype == 226u || bt->cls == anno::sim::RuntimeClass::House;
+                touch_single = !touch_block && (bt->flags_word & anno::sim::kRoadFlag) == 0u &&
+                               !anno::sim::is_road_family(*bt);
+            }
+        }
+        const bool touch_placing = (touch_single || touch_block) &&
+                                   ui_state.screen == anno::ui::AppScreen::InGame &&
+                                   !is_modal_overlay(ui_state.overlay) && !driver.is_paused();
+        touch.drag_at = [&](float x, float y) {
+            using Drag = anno::app::TouchInput::Drag;
+            if (!touch_on_map(x, y) || touch_box_select || demolish_armed || touch_block) {
+                return Drag::Left;
+            }
+            if (touch_single) {
+                return Drag::Hover;
+            }
+            return armed_build_type ? Drag::Left : Drag::Pan;
+        };
+        touch.tap_hovers = [&](float x, float y) { return touch_placing && touch_on_map(x, y); };
+        touch.slop = 10.0f * std::max(1.0f, SDL_GetWindowDisplayScale(window)) / dpi;
+        touch.begin_frame(now_ms);
+        // Translated touch events come first, then SDL's own; fingers only feed the translator.
+        auto next_event = [&](SDL_Event& e) {
+            for (;;) {
+                if (auto t = touch.next()) {
+                    e = *t;
+                    return true;
+                }
+                if (!SDL_PollEvent(&e)) {
+                    return false;
+                }
+                if (e.type == SDL_EVENT_WINDOW_FOCUS_LOST) {
+                    touch.cancel();
+                }
+                if (e.type == SDL_EVENT_KEY_DOWN && e.key.key == SDLK_AC_BACK) {
+                    e.key.key = SDLK_ESCAPE;
+                }
+#if defined(__ANDROID__) && defined(ANNO_VIEWER_GPU)
+                if (e.type == SDL_EVENT_DID_ENTER_FOREGROUND && gpu) {
+                    (void)gpu->recreate_surface(window);
+                }
+#endif
+                touch_used = touch_used || e.type == SDL_EVENT_FINGER_DOWN;
+                // Keys of the on-screen buttons (GameActivity) that no keyboard shortcut covers.
+                if (e.type == SDL_EVENT_KEY_DOWN && e.key.key == SDLK_PAUSE) {
+                    if (touch_placing) {
+                        touch.confirm();
+                    }
+                    continue;
+                }
+                if (e.type == SDL_EVENT_KEY_DOWN && e.key.key == SDLK_SCROLLLOCK) {
+                    touch_box_select = !touch_box_select;
+                    continue;
+                }
+                if (!touch.handle(e, static_cast<float>(win_w) / dpi,
+                                  static_cast<float>(win_h) / dpi, now_ms)) {
+                    return true;
+                }
+            }
+        };
+
+        // A new tool shows its preview in the middle of the map; after a tap on the interface or a
+        // pinch the preview returns to where it was put.
+        const std::optional<std::uint32_t> tool_now =
+            !touch_placing        ? std::nullopt
+            : founding_armed_ship ? std::optional<std::uint32_t>{0xffffffffu}
+                                  : std::optional<std::uint32_t>{armed_build_type->v};
+        if (tool_now != touch_tool) {
+            touch_tool = tool_now;
+            touch.forget_hover();
+        }
+        if (touch_used && touch_placing && touch.idle()) {
+            const auto at = touch.hovered().value_or(std::pair{
+                static_cast<float>(win_w) * 0.45f / dpi, static_cast<float>(win_h) * 0.5f / dpi});
+            if (!touch.hovered() || mouse_x != to_px(at.first) || mouse_y != to_px(at.second)) {
+                touch.hover(at.first, at.second);
+            }
+        }
+
         SDL_Event ev;
-        while (SDL_PollEvent(&ev)) {
+        while (next_event(ev)) {
             if (ev.type == SDL_EVENT_QUIT) {
                 running = false;
             } else if (ev.type == SDL_EVENT_WINDOW_FOCUS_LOST ||
@@ -8011,6 +8155,34 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
             }
         }
         prev_ui_captures_mouse = ui_res.captures_mouse;
+#ifdef __ANDROID__
+        {
+            // The on-screen keyboard follows the focused text field; tapping it again reopens it.
+            const bool typing =
+                ui_state.save_name_focused || ui_state.mp_name_focused ||
+                ui_state.main_name_focused || ui_state.startup_name_focused ||
+                ui_state.mp_lobby_name_focused || ui_state.mp_ip_focused ||
+                ui_state.mp_chat_focused || ui_state.in_game_chat_open ||
+                he_hud.sel_state.rename_active || he_hud.sel_state.trade_draft.price_input_active;
+            if (typing && (!SDL_TextInputActive(window) || uin.mouse_clicked)) {
+                SDL_StartTextInput(window);
+            } else if (!typing && SDL_TextInputActive(window)) {
+                SDL_StopTextInput(window);
+            }
+            // Which on-screen buttons GameActivity shows (its BUTTONS_* bits).
+            const bool playing = ui_state.screen == anno::ui::AppScreen::InGame &&
+                                 !is_modal_overlay(ui_state.overlay) && !driver.is_paused() && !typing;
+            const bool tool = armed_build_type || demolish_armed || founding_armed_ship;
+            const int buttons = !playing ? 0
+                                         : 1 | (touch_placing ? 2 : 0) | (tool ? 4 : 0) |
+                                               (touch_box_select ? 8 : 0) |
+                                               (selected_ship || !selected_units.empty() ? 16 : 0) |
+                                               (!selected_units.empty() ? 32 : 0);
+            if (buttons != touch_buttons_sent && SDL_SendAndroidMessage(0x8001, buttons)) {
+                touch_buttons_sent = buttons;
+            }
+        }
+#endif
         if (ui_res.stats_jump_tile.has_value()) {
             center_camera_on_tile(ui_res.stats_jump_tile->x, ui_res.stats_jump_tile->y);
             if (ui_res.stats_jump_building.has_value()) {
@@ -8250,6 +8422,8 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                     (void)anno::app::save_profile_value(driver.saves_dir(), "fullscreen",
                                                         act_gfx->settings.fullscreen ? "1" : "0");
                 }
+                (void)anno::app::save_profile_value(driver.saves_dir(), "ui_scale",
+                                                    std::to_string(act_gfx->settings.ui_scale));
                 (void)anno::app::save_profile_value(
                     driver.saves_dir(), "show_road_markers",
                     act_gfx->settings.show_road_markers ? "1" : "0");
@@ -9311,6 +9485,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                 if (left_release_map) {
                     if (box_dragging) {
                         box_dragging = false;
+                        touch_box_select = false;
                         const bool shift_held = (SDL_GetModState() & SDL_KMOD_SHIFT) != 0;
                         const auto own_ship = [&](anno::sim::FigureId id) {
                             const auto* f =
@@ -14398,7 +14573,34 @@ int wmain(int argc, wchar_t** argv) {
     return run_interactive_app(opt, game_dir);
 }
 #else
+#ifdef __ANDROID__
+/// The game reports to stderr, which Android discards: forwards it to logcat.
+static void forward_stderr_to_logcat() {
+    int fds[2];
+    if (::pipe(fds) != 0) {
+        return;
+    }
+    ::dup2(fds[1], STDERR_FILENO);
+    ::close(fds[1]);
+    std::setvbuf(stderr, nullptr, _IOLBF, 1024);
+    std::thread([fd = fds[0]] {
+        FILE* in = ::fdopen(fd, "r");
+        char line[1024];
+        while (in != nullptr && std::fgets(line, sizeof line, in) != nullptr) {
+            __android_log_write(ANDROID_LOG_INFO, "open1503", line);
+        }
+    }).detach();
+}
+#endif
+
 int main(int argc, char** argv) {
+#ifdef __ANDROID__
+    forward_stderr_to_logcat();
+    // GameActivity unpacks data/ui here; relative paths are looked up from the working folder.
+    if (const char* dir = std::getenv("OPEN1503_APP_DIR"); dir != nullptr && ::chdir(dir) != 0) {
+        std::fprintf(stderr, "open1503: cannot enter %s\n", dir);
+    }
+#endif
     std::vector<std::string> raw(argv + 1, argv + argc);
     const LaunchOptions opt = parse_launch_options(raw);
     if (opt.players < 1u || opt.players > anno::sim::kMaxEndlessPlayers) {
