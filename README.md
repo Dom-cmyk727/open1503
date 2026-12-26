@@ -28,6 +28,14 @@ An open-source, clean-room **C++20** engine reimplementation for **Anno 1503**, 
   - Main Menu (with build version footer), Singleplayer Endless World Generator (with 12-color banner picker), Scenario Browser, Save/Load (`*.o153save`), Multiplayer Lobby, In-Game Menu (`Esc`), Kontor/Warehouse & Trade (`K`), Trade Route Editor (`T`), Research Tree (`U`), Diplomacy (`F11`), Statistics (`F2`), Event Chronicle (`L`), optional road-connection point indicators, and Chat (`Enter`).
   - Native SDL3 multi-bus audio mixer (Master, Music, SFX, Speech) with PCM and Microsoft IMA-ADPCM (`0x0011`) WAV decoding.
 
+## La Golondrina
+
+This optional Spanish trade caravel starts **off** in every new world. Enable **Allow La Golondrina construction** in world setup or under **Esc → Game**. In multiplayer, the host controls the setting. The choice is saved with the world. Switching it off stops new orders while existing ships and paid orders continue.
+
+Research the Medium Trader, then select the fourth merchant hull at either shipyard. It costs the same 2,500 gold, 25 t of wood, 10 t of cloth and 7 t of ropes. The ship has four 50 t holds, two troop spaces, 7,000 HP and space for two optional cannons. At full health it sails at 8.40 tiles per game second empty, 75% faster than the Large Trader, and 7.476 fully loaded under the standard cargo rules.
+
+The original model in `tools/golondrina.cjs` generates the two sail poses, 16 headings, three zoom levels and shipyard icon. Run `node tools/golondrina.cjs` only when changing the artwork. CMake embeds the supplied sprites in the game.
+
 ## Requirements
 
 - A legally purchased installation of **Anno 1503 - History Edition** (Steam) or **Anno 1503 A.D.** (GOG Classic).

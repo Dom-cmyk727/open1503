@@ -95,9 +95,9 @@ TEST_CASE("MpSession gameplay revision rejects old builds in lobby, JIP and endp
     MpSession client(net.create_endpoint());
     ContentIdentity current;
     current.rules_digest = kGameplayRevision;
-    CHECK(kGameplayRevision == 0x1503E00Au);
+    CHECK(kGameplayRevision == 0x1503E00Bu);
     ContentIdentity old = current;
-    old.rules_digest = 0x1503E009u; // Review #2: reject previous revision before plan-1/review changes.
+    old.rules_digest = 0x1503E00Au; // Previous builds cannot simulate La Golondrina.
     host.set_content_identity(current);
     LobbyConfig cfg;
     cfg.max_players = 3;
@@ -421,6 +421,8 @@ TEST_CASE("lobby 10-colour picker prevents occupied collisions and allows Open s
     cfg.sandbox_mode = true;
     cfg.ai_mode = 1;
     cfg.ai_subsidy = true;
+    CHECK_FALSE(cfg.allow_golondrina);
+    cfg.allow_golondrina = true;
 
     REQUIRE(host->session->host(15040, cfg, "Host", /*advertise_lan=*/false).ok());
     REQUIRE(client->session->join(host->session->local_endpoint(), "Client").ok());
@@ -468,6 +470,14 @@ TEST_CASE("lobby 10-colour picker prevents occupied collisions and allows Open s
     CHECK(client->session->config().sandbox_mode == true);
     CHECK(client->session->config().ai_mode == 1);
     CHECK(client->session->config().ai_subsidy == true);
+    CHECK(client->session->config().allow_golondrina);
+    CHECK_FALSE(client->session->config().any_side_road_access);
+    cfg.allow_golondrina = false;
+    cfg.any_side_road_access = true;
+    host->session->update_config(cfg);
+    step_both(400);
+    CHECK_FALSE(client->session->config().allow_golondrina);
+    CHECK(client->session->config().any_side_road_access);
 
     // Host takes remaining Open seat 3's colour (3) and starts match -> start_game() MUST
     // deduplicate Open seat colours so all 5 seats have strictly unique colours!
@@ -681,6 +691,7 @@ TEST_CASE("MpSession security: blocks spoofed HostSyncAck and client kWireSetAiT
     evil.player = anno::sim::PlayerId{2};
     evil.mode = 3u;
     client->session->submit_command(anno::sim::make_set_ai_takeover_cmd(evil));
+    CHECK_FALSE(client->session->submit_command(anno::sim::make_set_golondrina_cmd(true)));
     step(800);
 
     CHECK(host->world.cmds_applied == 0u);

@@ -5659,6 +5659,66 @@ TEST_CASE("review #6/#8/#12/#13/#15: inline trade finalize, Pikeman 702, Foreste
     CHECK(s2.buildings[0].upkeep_per_min == booked_upkeep);
 }
 
+TEST_CASE("shipyard: La Golondrina is an optional fourth trader with Medium Trader research") {
+    anno::ui::GameHudView game;
+    game.gold = 2500;
+    auto& yard = game.selected_building.emplace();
+    yard.id = anno::sim::BuildingId{77u};
+    yard.is_own = true;
+    yard.is_shipyard = true;
+    yard.is_large_shipyard = true;
+    yard.shipyard_ship_researched.fill(true);
+    yard.shipyard_wood_t = 25u;
+    yard.shipyard_cloth_t = 10u;
+    yard.shipyard_ropes_t = 7u;
+    yard.shipyard_cannons_t = 4u;
+    HeSelectionState state;
+    const auto click = [&](double x, double y) {
+        return click_he_selection_panel(game, state, false, false, x, y);
+    };
+    const auto check_choice = [&](double x, double y, std::uint32_t expected) {
+        CHECK(hover_shipyard_grid_kind(game, false, false, x, y) == expected);
+        const auto action = click(x, y);
+        CHECK(action.kind == HePanelActionKind::ShipyardStageShip);
+        CHECK(action.u32_arg == expected);
+    };
+    CHECK_FALSE(game.allow_golondrina);
+    check_choice(865.5, 400, 1502u);
+    check_choice(931.5, 400, 1505u);
+    check_choice(997.5, 400, 1503u);
+    game.allow_golondrina = true;
+    check_choice(848.5, 400, 1502u);
+    check_choice(849, 400, 1505u);
+    check_choice(947.5, 400, 1503u);
+    check_choice(948, 442.5, anno::sim::kGolondrinaKind);
+    check_choice(820, 443, 1504u);
+    check_choice(890, 443, 1506u);
+    check_choice(970, 443, 1501u);
+    CHECK(hover_shipyard_grid_kind(game, false, false, 998, 400) == 0u);
+
+    yard.is_large_shipyard = false;
+    yard.shipyard_ship_researched[1] = false;
+    CHECK(click(970, 400).kind == HePanelActionKind::None);
+    CHECK(click(870, 400).kind == HePanelActionKind::None);
+    yard.shipyard_ship_researched[1] = true;
+    state.shipyard_staged_cannons = 4u;
+    check_choice(970, 400, anno::sim::kGolondrinaKind);
+    CHECK(state.shipyard_staged_cannons == 2u);
+    CHECK(click(960, 615).kind == HePanelActionKind::None);
+    const auto order = click(845, 710);
+    CHECK(order.kind == HePanelActionKind::ShipyardStartBuild);
+    CHECK(order.u32_arg == anno::sim::kGolondrinaKind);
+    CHECK(order.int_arg == 2);
+
+    // Disabling drops an unsubmitted order but preserves controls for one already in progress.
+    game.allow_golondrina = false;
+    CHECK(click(845, 710).kind == HePanelActionKind::None);
+    CHECK(state.shipyard_staged_kind == 0u);
+    CHECK(state.shipyard_staged_cannons == 0u);
+    yard.shipyard_build_kind = anno::sim::kGolondrinaKind;
+    CHECK(click(945, 710).kind == HePanelActionKind::ShipyardCancelBuild);
+}
+
 TEST_CASE("feedback 06: Shipyard aligned controls, Ship upkeep, House pop boxes, and full-building demolish footprint") {
     const auto game_dir = anno::test::game_dir();
     if (!game_dir) {

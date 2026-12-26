@@ -1,9 +1,9 @@
 // Portable 128-bit unsigned arithmetic for the ship movement integrator (MAP-NAV-2 package B;
 // ). The simulation must not assume a compiler 128-bit integer
 // (MSVC has none), and the products of the exact-rational integrator exceed 64 bits: a budget
-// B = ticks * speed_q32 * V is below 2^51, a diagonal axis step multiplies it by a constant below
-// 2^24 (up to 2^75), and the conversion of leftover time between two speeds multiplies two such
-// values (up to 2^86). Only what that integrator needs exists here: a full 64 x 64 -> 128 product,
+// B = ticks * speed_q32 * V is below 2^52, a diagonal axis step multiplies it by a constant below
+// 2^24 (up to 2^76), and the conversion of leftover time between two speeds multiplies two such
+// values (up to 2^88). Only what that integrator needs exists here: a full 64 x 64 -> 128 product,
 // an add, a right shift, a comparison and a 128 / 64 division. Everything is constexpr, integer
 // only and defined for every input (no undefined behaviour; division by zero is reported, not
 // executed). Checked against Python big integers by fixtures/synthetic/sim/nav/wide_vectors.txt.

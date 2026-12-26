@@ -30,7 +30,7 @@ inline constexpr std::size_t kMaxTurnBundleBytes = 480u * 1024u;
 
 // Bump when deterministic gameplay changes, even if packet and save formats stay compatible.
 // The game driver checks this on join (including JIP) and in the Turn-0 rules digest.
-inline constexpr std::uint64_t kGameplayRevision = 0x1503E00Au;
+inline constexpr std::uint64_t kGameplayRevision = 0x1503E00Bu;
 
 /// Edition-neutral simulation identity checked during handshake (ADR 0005 / ADR 0006).
 struct ContentIdentity {
@@ -84,6 +84,7 @@ struct LobbyConfig {
     std::uint8_t ai_mode = 1; // 0=Classic, 1=Improved (default flipped after Phase A gate)
     bool ai_subsidy = false;  // AI gold bonus (handicap; off by default after Phase C gate)
     bool any_side_road_access = false; // Connect roads to any side of production buildings
+    bool allow_golondrina = false; // Allow construction of the optional fast trader
 };
 
 struct ChatMessage {

@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <anno/sim/types.hpp>
 #include <anno/ui/screens.hpp>
 #include <anno/ui/version.hpp>
 #include <doctest/doctest.h>
@@ -629,6 +630,29 @@ TEST_CASE("ui: 4h-6h gaps - multi-stop trade route editor, research tree, shipya
         }
     }
     CHECK(got_build_ship);
+
+    // The optional fourth row shares the Medium Trader's research unlock.
+    ship_click.mouse_y = 622;
+    const auto commissions_golondrina = [&] {
+        const auto expected = anno::sim::make_build_ship_cmd({c0.ref, anno::sim::kGolondrinaKind});
+        const auto result = render_and_handle_ui(target, st, game, mp, ship_click, 4160);
+        for (const auto& action : result.actions) {
+            if (const auto* cmd = std::get_if<ActSimCommand>(&action)) {
+                if (const auto* raw = std::get_if<anno::sim::LegacyRawCmd>(&cmd->body);
+                    raw && raw->type == anno::sim::kWireBuildShip &&
+                    raw->payload == std::get<anno::sim::LegacyRawCmd>(expected).payload) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+    game.selected_building->shipyard_ship_researched[1] = true;
+    CHECK_FALSE(commissions_golondrina());
+    game.allow_golondrina = true;
+    CHECK(commissions_golondrina());
+    game.selected_building->shipyard_ship_researched[1] = false;
+    CHECK_FALSE(commissions_golondrina());
 
     // 4. H4: Chronicle Panel renders recorded alerts cleanly
     st.overlay = InGameOverlay::ChroniclePanel;
@@ -1656,6 +1680,82 @@ TEST_CASE("ui: main menu backdrop re-renders on language change and intro skip t
     CHECK(std::memcmp(en_img.pixels.data() + footer_off, de_img.pixels.data() + footer_off,
                       en_img.pixels.size() - footer_off) != 0);
     set_active_language(UiLanguage::English);
+}
+
+TEST_CASE("ui: La Golondrina is opt-in per world and only the host can change it in multiplayer") {
+    anno::assets::Rgba target;
+    target.width = 1280;
+    target.height = 720;
+    target.pixels.assign(std::size_t{1280} * 720 * 4u, 0u);
+    UiState st;
+    GameHudView game;
+    MpHudView mp;
+    const auto click = [&](int x, int y) {
+        UiInput in;
+        in.mouse_x = x;
+        in.mouse_y = y;
+        in.mouse_clicked = true;
+        return render_and_handle_ui(target, st, game, mp, in, 100);
+    };
+
+    SUBCASE("New Endless and scenario setup") {
+        st.screen = AppScreen::SingleplayerSetup;
+        st.sp_player_colour = 0;
+        CHECK_FALSE(st.endless_params.allow_golondrina);
+        (void)click(180, 548);
+        CHECK(st.endless_params.allow_golondrina);
+        const auto start = click(580, 648);
+        REQUIRE(start.actions.size() == 1);
+        REQUIRE(std::holds_alternative<ActStartEndless>(start.actions.front()));
+        CHECK(std::get<ActStartEndless>(start.actions.front()).params.allow_golondrina);
+
+        st.screen = AppScreen::ScenarioBrowser;
+        st.scenarios.emplace_back();
+        CHECK_FALSE(st.scenario_allow_golondrina);
+        (void)click(485, 596);
+        const auto play = click(850, 596);
+        REQUIRE(play.actions.size() == 1);
+        REQUIRE(std::holds_alternative<ActStartScenario>(play.actions.front()));
+        CHECK(std::get<ActStartScenario>(play.actions.front()).allow_golondrina);
+    }
+
+    SUBCASE("Lobby rules") {
+        st.screen = AppScreen::MultiplayerLobby;
+        st.mp_lobby_settings_tab = 1u;
+        mp.active = true;
+        mp.is_host = false;
+        CHECK_FALSE(mp.config.allow_golondrina);
+        CHECK(click(1020, 478).actions.empty());
+        mp.is_host = true;
+        const auto change = click(1020, 478);
+        REQUIRE(change.actions.size() == 1);
+        REQUIRE(std::holds_alternative<ActLobbyConfig>(change.actions.front()));
+        CHECK(std::get<ActLobbyConfig>(change.actions.front()).config.allow_golondrina);
+    }
+
+    SUBCASE("Game menu uses the current world value, including after loading a save") {
+        st.screen = AppScreen::InGame;
+        st.overlay = InGameOverlay::InGameMenu;
+        st.menu_tab = InGameMenuTab::Game;
+        for (bool multiplayer : {false, true}) {
+            mp.active = multiplayer;
+            mp.is_host = multiplayer;
+            for (bool enabled : {false, true}) {
+                game.allow_golondrina = enabled;
+                const auto toggle = click(490, 380);
+                REQUIRE(toggle.actions.size() == 1);
+                const auto* cmd = std::get_if<ActSimCommand>(&toggle.actions.front());
+                REQUIRE(cmd != nullptr);
+                const auto* raw = std::get_if<anno::sim::LegacyRawCmd>(&cmd->body);
+                REQUIRE(raw != nullptr);
+                CHECK(raw->type == anno::sim::kWireSetGolondrina);
+                REQUIRE(raw->payload.size() == 1);
+                CHECK(raw->payload.front() == (enabled ? 0u : 1u));
+            }
+        }
+        mp.is_host = false;
+        CHECK(click(490, 380).actions.empty());
+    }
 }
 
 TEST_CASE("ui: reworked Multiplayer Home/Lobby tabs and road settings render cleanly at 1024x768 and 1280x720") {

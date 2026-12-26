@@ -6871,6 +6871,147 @@ TEST_CASE("enhanced quarry placement clears ramp ghost walk_mask and front block
     CHECK(w.check_invariants().empty());
 }
 
+TEST_CASE("La Golondrina is opt-in, host-controlled and saved only when enabled") {
+    auto spec = synthetic::empty_scenario();
+    const auto types = TypeRegistry::empty();
+    SimConfig cfg;
+    cfg.host_player = PlayerId{1};
+    cfg.multiplayer = true;
+    for (const auto id : {1u, 2u}) {
+        ScenarioSpec::PlayerSpec player;
+        player.id = PlayerId{id};
+        player.kind = 8u;
+        spec.players.push_back(player);
+    }
+
+    auto made = World::create(spec, types, cfg, {}, enhanced_seams(cfg));
+    REQUIRE(made.ok());
+    World& w = made.value();
+    CHECK_FALSE(EndlessGenParams{}.allow_golondrina);
+    CHECK_FALSE(w.allow_golondrina());
+    const auto baseline = w.save();
+    const auto baseline_hash = w.state_hash();
+    auto wire = encode_record(make_set_golondrina_cmd(true));
+    REQUIRE(wire.ok());
+    auto enabled = decode_record(wire.value());
+    REQUIRE(enabled.ok());
+    CHECK(w.apply(Command{PlayerId{2}, enabled.value()}).status == Reject::UnknownIssuer);
+    const LegacyRawCmd invalid{kWireSetGolondrina, {2u}};
+    CHECK(w.apply(Command{cfg.host_player, invalid}).status == Reject::BadValue);
+    CHECK_FALSE(w.allow_golondrina());
+    REQUIRE(w.apply(Command{cfg.host_player, enabled.value()}).ok());
+    CHECK(w.allow_golondrina());
+    CHECK_FALSE(w.any_side_road_access());
+    CHECK(w.state_hash() != baseline_hash);
+    const auto saved = w.save();
+    CHECK(saved.size() == baseline.size() + 7u);
+    auto loaded = World::load(saved, types, enhanced_seams(cfg));
+    REQUIRE(loaded.ok());
+    CHECK(loaded.value().allow_golondrina());
+    CHECK(loaded.value().state_hash() == w.state_hash());
+    REQUIRE(loaded.value().apply(Command{cfg.host_player, make_set_golondrina_cmd(false)}).ok());
+    CHECK_FALSE(loaded.value().allow_golondrina());
+    CHECK(loaded.value().save().size() == baseline.size());
+}
+
+TEST_CASE("La Golondrina shares medium trader costs and research, with two cannon mounts") {
+    TypeRegistry::Builder builder;
+    FigureType trader{1505u, 0, 0, 0, 0};
+    trader.bewohntype = 113u;
+    trader.nav = NavFacts{154618816u, 472446400u, 8000u, 6u, 2u, 0u, 1280u};
+    builder.walk_tables(synthetic_walk_tables())
+        .add_plain(TypeId{1020u}, 70u)
+        .add_plain(TypeId{1302u}, 35u)
+        .figure_type(trader);
+    auto built = builder.build();
+    REQUIRE_MESSAGE(built.ok(), (built.ok() ? std::string() : built.error()));
+    const auto types = built.value();
+    CHECK(ship_build_ticks(kGolondrinaKind) == ship_build_ticks(1505u));
+    CHECK(ship_max_cannons(*types, kGolondrinaKind) == 2u);
+    CHECK(ship_max_cannons(*types, 1505u) == 4u);
+    CHECK(ship_cannon_dps(*types, kGolondrinaKind, 0u) == 0u);
+    CHECK(ship_cannon_dps(*types, kGolondrinaKind, 5u) == ship_cannon_dps(*types, 1505u, 2u));
+
+    const SimConfig cfg;
+    auto spec = synthetic::empty_scenario();
+    spec.settings.world_width = spec.settings.world_height = 64;
+    ScenarioSpec::PlayerSpec player;
+    player.id = PlayerId{1};
+    player.kind = 8u;
+    player.money = 10000;
+    spec.players.push_back(player);
+    auto island = synthetic::plain_island(0, 20, 20, 24, 24);
+    island.players_present = {player.id};
+    synthetic::give_flat_terrain(island);
+    auto city = synthetic::plain_city(0, player.id.v);
+    city.stock = std::vector<std::uint32_t>(cfg.warehouse_goods, 50u * kTon);
+    city.capacity = 100u * kTon;
+    city.buildings.push_back({TypeId{1302u}, 24, 24, 0u, 48u});
+    city.buildings.push_back({TypeId{1020u}, 22, 32, 0u, 48u});
+    island.cities.push_back(std::move(city));
+    island.owner_runs = {{0u, 24u * 24u}};
+    spec.islands.push_back(std::move(island));
+    auto made = World::create(spec, types, cfg, enhanced_mode_rules({}), enhanced_seams(cfg),
+                              serial_executor(), enhanced_mode_extensions());
+    REQUIRE_MESSAGE(made.ok(), (made.ok() ? std::string() : made.error()));
+    auto& w = made.value();
+    const CityRef ref{IslandId{0}, CityNo{0}};
+    const auto* yard = w.islands()[0]->building_at(cfg.layout, ref.city, 22, 32);
+    REQUIRE(yard != nullptr);
+    const auto order = [&](std::uint32_t kind, std::uint32_t cannons) {
+        return Command{player.id, make_start_ship_build_cmd({ref, yard->id, kind, cannons})};
+    };
+    const Command direct{player.id, make_build_ship_cmd({ref, kGolondrinaKind})};
+    CHECK(w.apply(direct).status == Reject::Unsupported);
+    CHECK(w.apply(order(kGolondrinaKind, 0u)).status == Reject::Unsupported);
+    REQUIRE(w.apply(Command{player.id, make_set_golondrina_cmd(true)}).ok());
+    CHECK(w.apply(order(1505u, 0u)).status == Reject::NotResearched);
+    CHECK(w.apply(order(kGolondrinaKind, 0u)).status == Reject::NotResearched);
+    WorldTestAccess::players(w).find(player.id)->research.state[33] = 3u;
+    REQUIRE(w.apply(order(1505u, 0u)).ok());
+    REQUIRE(w.shipyard_order(yard->id) != nullptr);
+    const auto medium = *w.shipyard_order(yard->id);
+    REQUIRE(w.apply(Command{player.id, make_cancel_ship_build_cmd({ref, yard->id})}).ok());
+    CHECK(w.apply(order(kGolondrinaKind, 3u)).status == Reject::BadValue);
+    REQUIRE(w.apply(order(kGolondrinaKind, 2u)).ok());
+    const auto* pending = w.shipyard_order(yard->id);
+    REQUIRE(pending != nullptr);
+    CHECK(pending->paid_gold == medium.paid_gold);
+    CHECK(pending->paid_wood == medium.paid_wood);
+    CHECK(pending->paid_cloth == medium.paid_cloth);
+    CHECK(pending->paid_ropes == medium.paid_ropes);
+    CHECK(pending->paid_cannons == 2u * kTon);
+    CHECK(pending->total_ticks == medium.total_ticks);
+    CHECK(w.players().find(player.id)->money == 7500);
+
+    // Disabling new orders must never strand a paid hull or erase an active ship.
+    REQUIRE(w.apply(Command{player.id, make_set_golondrina_cmd(false)}).ok());
+    auto loaded = World::load(w.save(), types, enhanced_seams(cfg));
+    REQUIRE_MESSAGE(loaded.ok(), (loaded.ok() ? std::string() : loaded.error()));
+    auto& resumed = loaded.value();
+    CHECK_FALSE(resumed.allow_golondrina());
+    REQUIRE(resumed.shipyard_order(yard->id) != nullptr);
+    for (int i = 0; i < 32; ++i) {
+        resumed.advance(1000);
+    }
+    CHECK(resumed.shipyard_order(yard->id) == nullptr);
+    const Figure* launched = nullptr;
+    for (const auto& sl : resumed.figures().list.slots) {
+        if (sl && sl->kind == kGolondrinaKind && sl->owner == player.id) {
+            launched = &*sl;
+            break;
+        }
+    }
+    REQUIRE(launched != nullptr);
+    CHECK(launched->cargo_88 == 2u);
+    CHECK(resumed.apply(Command{player.id, make_ship_cannons_cmd({launched->id, 1})}).status ==
+          Reject::BadValue);
+    CHECK(resumed.apply(Command{player.id, make_ship_cannons_cmd({launched->id, -1})}).ok());
+    CHECK(launched->cargo_88 == 1u);
+    CHECK(resumed.apply(direct).status == Reject::Unsupported);
+    CHECK(resumed.check_invariants().empty());
+}
+
 TEST_CASE("road_access_rules tag 5 roundtrips, zero-byte default, and kWireSetRoadAccess auth") {
     const auto spec = synthetic::empty_scenario();
     const auto types = TypeRegistry::empty();

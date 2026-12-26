@@ -1511,10 +1511,10 @@ void MpSession::handle_ch0_message(PeerState* peer, const Endpoint& /*from*/, Ms
             if (!decoded) {
                 break;
             }
-            // Authoritative seat/host mutations and internal AI state may never be injected
-            // by a client over ClientCommand (they enter only via TurnBundle::seat_events / sim).
+            // Only the host may change game rules, seat ownership or internal AI state.
             if (const auto* raw = std::get_if<sim::LegacyRawCmd>(&decoded.value())) {
-                if (raw->type == sim::kWireSetAiTakeover || raw->type == sim::kWireAiState) {
+                if (raw->type == sim::kWireSetAiTakeover || raw->type == sim::kWireAiState ||
+                    raw->type == sim::kWireSetGolondrina) {
                     break;
                 }
             }
@@ -2825,7 +2825,8 @@ bool MpSession::submit_command(sim::Body body) {
     }
     if (!is_host_) {
         if (const auto* raw = std::get_if<sim::LegacyRawCmd>(&body);
-            raw && (raw->type == sim::kWireSetAiTakeover || raw->type == sim::kWireAiState)) {
+            raw && (raw->type == sim::kWireSetAiTakeover || raw->type == sim::kWireAiState ||
+                    raw->type == sim::kWireSetGolondrina)) {
             return false; // never queue orders the host must discard without an echo
         }
     }
@@ -3357,6 +3358,8 @@ std::vector<std::uint8_t> MpSession::encode_lobby_state() const {
     }
     // Trailing v5 field: optional any-side building road access rule
     w.u8(config_.any_side_road_access ? 1u : 0u);
+    // Trailing v6 field: optional La Golondrina construction
+    w.u8(config_.allow_golondrina ? 1u : 0u);
     return w.take();
 }
 
@@ -3431,13 +3434,11 @@ bool MpSession::decode_lobby_state(std::span<const std::uint8_t> payload) {
             next[i].last_executed_turn = r.u64();
             next[i].last_verified_turn = r.u64();
         }
-        if (r.remaining() >= 1u) {
-            config_.any_side_road_access = r.u8() != 0;
-        } else {
-            config_.any_side_road_access = false;
-        }
+        config_.any_side_road_access = r.remaining() >= 1u && r.u8() != 0;
+        config_.allow_golondrina = r.remaining() >= 1u && r.u8() != 0;
     } else {
         config_.any_side_road_access = false;
+        config_.allow_golondrina = false;
         for (std::uint8_t i = 0; i < n; ++i) {
             next[i].player_id = static_cast<std::uint32_t>(next[i].seat_index + 1u);
         }

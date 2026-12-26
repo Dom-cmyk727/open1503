@@ -36,9 +36,9 @@ struct HeSelectionState {
     std::uint32_t ship_load_amount = 10; // 1, 5, 10, or 50 tons
     // Authentic HE in-sidebar Shipyard staging state (resets when switching shipyards)
     sim::BuildingId shipyard_id;
-    std::uint32_t shipyard_staged_kind = 0;    // 0 = none, else 1501..1506
+    std::uint32_t shipyard_staged_kind = 0;    // 0 = none, else ship figure kind
     std::uint32_t shipyard_staged_cannons = 0; // 0..12 pre-build cannons (dims incapable hulls)
-    std::uint32_t shipyard_hover_kind = 0;     // hovered ship in 3x2 grid for lower cost section
+    std::uint32_t shipyard_hover_kind = 0;     // hovered ship for lower cost section
     bool sheaf_hovered = false;                // hovered ADDON_FELDERBAUEN (1578) auto-plant button
     bool sheaf_pressed = false;                // pressed state for auto-plant button
     int fortress_page = 0;                     // 0..1 page in inline Fortress training panel
@@ -188,7 +188,7 @@ void draw_he_selection_panel(assets::Rgba& canvas, int ui_w, int ui_h, const Hud
 bool drag_he_trade_slider(const ui::GameHudView& game_hud, HeSelectionState& sel_state,
                           bool construction_open, bool info_view_open, double rx);
 
-/// Returns the ship figure kind (1501..1506) currently hovered in the Shipyard 3x2 grid, or 0.
+/// Returns the ship figure kind currently hovered in the Shipyard grid, or 0.
 [[nodiscard]] std::uint32_t
 hover_shipyard_grid_kind(const ui::GameHudView& game_hud, bool construction_open,
                          bool info_view_open, double rx, double ry);

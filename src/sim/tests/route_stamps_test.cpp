@@ -228,7 +228,7 @@ TEST_CASE(
     near_edge.vel_x_q32 = kV;
     CHECK(stamp_of(near_edge).tile_x == 12);
     sim::LocalShip fast = ship(1, 10.5, 20.5);
-    fast.vel_x_q32 = 1 << 28; // the supported maximum speed 1/16 tile per unit: +1.5625
+    fast.vel_x_q32 = 1 << 28; // a speed of 1/16 tile per unit: +1.5625
     CHECK(stamp_of(fast).tile_x == 12);
     sim::LocalShip d = ship(1, 10.5, 20.5);
     // A diagonal component of speed 0.036: 154618816 * 11863283 / 2^24 (exact, truncated).

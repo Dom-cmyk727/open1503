@@ -76,7 +76,8 @@ class GameSessionDriver {
     start_scenario(const std::filesystem::path& scenario_file, bool enhanced_rules,
                    bool with_scene = true, bool multiplayer = false,
                    std::uint32_t mp_human_seat_mask = 0, std::uint8_t ai_mode = 0,
-                   bool ai_subsidy = false, bool any_side_road_access = false);
+                   bool ai_subsidy = false, bool any_side_road_access = false,
+                   bool allow_golondrina = false);
 
     [[nodiscard]] formats::Result<bool, std::string>
     load_save_file(const std::filesystem::path& save_path, bool with_scene = true);

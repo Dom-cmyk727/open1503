@@ -7,6 +7,7 @@
 #include <set>
 
 #include <anno/app/shipwreck.hpp>
+#include <anno/sim/types.hpp>
 
 namespace anno::app::ragdoll {
 
@@ -29,6 +30,8 @@ double axis_of(std::uint32_t kind) {
 /// carry none.
 std::vector<V3> guns_of(std::uint32_t kind) {
     switch (kind) {
+    case sim::kGolondrinaKind:
+        return {{6, 30, 30}};
     case 1501u:
         return {{-67, 39, 27}, {-45, 41, 27}, {-22, 41, 27}, {0, 41, 27},  {22, 41, 27},
                 {44, 39, 27},  {66, 35, 27},  {-55, 41, 12}, {-33, 41, 12}, {-11, 42, 11},

@@ -232,22 +232,22 @@ TEST_CASE("nav facts: the loader converts the file's f32 values and bytes exactl
           2U);
     // Just below the speed domain is kept; the edge itself, and beyond, is a load error naming the
     // field (a mod ship that silently could not be ordered would be worse).
-    const float below = std::nextafter(0.0625F, 0.0F); // 2^-4 - 2^-28 -> q32 2^28 - 16
+    const float below = std::nextafter(0.125F, 0.0F); // 2^-3 - 2^-27 -> q32 2^29 - 32
     REQUIRE(loaded("SHIP", head_of(0.11F, below), logic_of(10)).has_value());
-    CHECK(loaded("SHIP", head_of(0.11F, below), logic_of(10))->speed_q32 == (1U << 28) - 16U);
+    CHECK(loaded("SHIP", head_of(0.11F, below), logic_of(10))->speed_q32 == (1U << 29) - 32U);
     const auto navigation_error = [](float f0, float f1, const std::vector<std::uint8_t>& logic) {
         return load_error("SHIP", head_of(f0, f1), logic);
     };
-    CHECK(navigation_error(0.11F, 0.0625F, logic_of(10)) ==
-          "figure 1502: navigation: speed_q32 268435456 is not in 1 .. 268435455");
+    CHECK(navigation_error(0.11F, 0.125F, logic_of(10)) ==
+          "figure 1502: navigation: speed_q32 536870912 is not in 1 .. 536870911");
     CHECK(navigation_error(0.11F, 0.5F, logic_of(10)) ==
-          "figure 1502: navigation: speed_q32 2147483648 is not in 1 .. 268435455");
+          "figure 1502: navigation: speed_q32 2147483648 is not in 1 .. 536870911");
     CHECK(navigation_error(0.11F, 0.0F, logic_of(10)) ==
-          "figure 1502: navigation: speed_q32 0 is not in 1 .. 268435455");
+          "figure 1502: navigation: speed_q32 0 is not in 1 .. 536870911");
     CHECK(navigation_error(0.11F, std::ldexp(1.0F, -33), logic_of(10)) ==
-          "figure 1502: navigation: speed_q32 0 is not in 1 .. 268435455"); // tie 0.5 -> even 0
+          "figure 1502: navigation: speed_q32 0 is not in 1 .. 536870911"); // tie 0.5 -> even 0
     CHECK(navigation_error(0.11F, std::numeric_limits<float>::denorm_min(), logic_of(10)) ==
-          "figure 1502: navigation: speed_q32 0 is not in 1 .. 268435455");
+          "figure 1502: navigation: speed_q32 0 is not in 1 .. 536870911");
     CHECK(navigation_error(0.0F, 0.036F, logic_of(10)) ==
           "figure 1502: navigation: turn_step_q32 is 0");
     CHECK(navigation_error(1.0F, 0.036F, logic_of(10)) ==
@@ -283,7 +283,7 @@ TEST_CASE("nav facts: the registry seal refuses every value outside its domain")
     // The valid edges.
     for (const sim::NavFacts ok :
          {sim::NavFacts{1, 1, 1, 0, 0, 0, 1},
-          sim::NavFacts{(1U << 28) - 1, 0xFFFFFFFFU, 65535, 255, 255, 255, 8160}, kFacts}) {
+          sim::NavFacts{(1U << 29) - 1, 0xFFFFFFFFU, 65535, 255, 255, 255, 8160}, kFacts}) {
         const auto r = seal_nav(ok);
         REQUIRE_MESSAGE(r.ok(), (r.ok() ? std::string() : r.error()));
         CHECK(*r.value()->find_figure_type(1502)->nav == ok);
@@ -300,7 +300,7 @@ TEST_CASE("nav facts: the registry seal refuses every value outside its domain")
     };
     const Bad bad[] = {
         {"speed_q32 0", with([](auto& n) { n.speed_q32 = 0; })},
-        {"speed_q32 2^28", with([](auto& n) { n.speed_q32 = 1U << 28; })},
+        {"speed_q32 2^29", with([](auto& n) { n.speed_q32 = 1U << 29; })},
         {"speed_q32 max", with([](auto& n) { n.speed_q32 = 0xFFFFFFFFU; })},
         {"turn_step_q32 0", with([](auto& n) { n.turn_step_q32 = 0; })},
         {"max_hp 0", with([](auto& n) { n.max_hp = 0; })},
@@ -379,7 +379,7 @@ TEST_CASE("nav motion: invalid states are refused with a diagnostic, valid contr
          }},
         {"nav.seg.speed_q32: outside", [](sim::World& w) { figure(w, 1).nav->seg.speed_q32 = 0; }},
         {"nav.seg.speed_q32: outside",
-         [](sim::World& w) { figure(w, 1).nav->seg.speed_q32 = 1U << 28; }},
+         [](sim::World& w) { figure(w, 1).nav->seg.speed_q32 = 1U << 29; }},
         {"turn or idle segment has factor 100",
          [](sim::World& w) { figure(w, 2).nav->seg.factor_percent = 99; }},
         {"turn or idle segment has factor 100",

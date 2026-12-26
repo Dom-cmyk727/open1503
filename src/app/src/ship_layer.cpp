@@ -1,10 +1,12 @@
 #include <algorithm>
 #include <cmath>
 
+#include <anno/app/golondrina.hpp>
 #include <anno/app/loader.hpp>
 #include <anno/app/ship_layer.hpp>
 #include <anno/assets/figure.hpp>
 #include <anno/render/iso.hpp>
+#include <anno/sim/types.hpp>
 
 namespace anno::app {
 
@@ -93,6 +95,10 @@ ShipLayer::load(const std::filesystem::path& game_dir, const std::vector<Wanted>
         }
         if (w.first > 0xFFFEU) {
             return "figure kind " + std::to_string(w.first) + " is not a FigurenHeader entry";
+        }
+        if (w.first == sim::kGolondrinaKind) {
+            layer->sets_.emplace(w, golondrina_facings(false, palette[w.second % palette.size()]));
+            continue;
         }
         auto sprites = load_figure_facings(game_dir, static_cast<std::uint16_t>(w.first), 16,
                                            palette[w.second % palette.size()]);

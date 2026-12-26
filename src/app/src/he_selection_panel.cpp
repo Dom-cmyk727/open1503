@@ -2,9 +2,11 @@
 #include <array>
 #include <string>
 
+#include <anno/app/golondrina.hpp>
 #include <anno/app/he_selection_panel.hpp>
 #include <anno/app/view_rotate.hpp>
 #include <anno/assets/figure.hpp>
+#include <anno/sim/types.hpp>
 #include <anno/ui/i18n.hpp>
 
 namespace anno::app {
@@ -180,9 +182,8 @@ void blit_tex(assets::Rgba& canvas, UiTexCache& cache, const char* file, int tid
     }
 }
 
-void blit_tex_scaled(assets::Rgba& canvas, UiTexCache& cache, const char* file, int tid, int x,
-                     int y, int tw, int th, bool dimmed) {
-    const assets::Rgba* sp = cache.decode(file, tid);
+void blit_scaled(assets::Rgba& canvas, const assets::Rgba* sp, int x, int y, int tw, int th,
+                 bool dimmed) {
     if (sp == nullptr || sp->width == 0u || sp->height == 0u || tw <= 0 || th <= 0) {
         return;
     }
@@ -228,6 +229,11 @@ void blit_tex_scaled(assets::Rgba& canvas, UiTexCache& cache, const char* file, 
             canvas.pixels[di + 3] = 255u;
         }
     }
+}
+
+void blit_tex_scaled(assets::Rgba& canvas, UiTexCache& cache, const char* file, int tid, int x,
+                     int y, int tw, int th, bool dimmed) {
+    blit_scaled(canvas, cache.decode(file, tid), x, y, tw, th, dimmed);
 }
 
 void blit_tex_dimmed(assets::Rgba& canvas, UiTexCache& cache, const char* file, int tid, int x,
@@ -352,18 +358,21 @@ struct ShipyardShipMeta {
     std::uint32_t upkeep = 0;
     bool needs_large = false;
     int tex_offset = 0; // offset from kTexShipyardShip0 (1254)
+    std::size_t research_slot = 0;
 };
 
 // Authentic Anno 1503 3x2 Shipyard Grid (costs, holds, troops, cannons, upkeep from FigurenHeader.dat):
 // Row 0 (Trade): Small Trader (1502), Med Trader (1505), Large Trader (1503)
 // Row 1 (War):   Small Warship (1504), Med Warship (1506), Large Warship (1501)
-constexpr std::array<ShipyardShipMeta, 6> kShipyardShips = {{
-    {1502u, "Small Trader", 1500, 15u, 8u, 5u, 4u, 2u, 0u, 10u, false, 0},
-    {1505u, "Medium Trader", 2500, 25u, 10u, 7u, 6u, 2u, 4u, 15u, false, 2},
-    {1503u, "Large Trader", 3500, 35u, 15u, 10u, 8u, 3u, 6u, 15u, true, 4},
-    {1504u, "Small Warship", 1500, 15u, 8u, 5u, 2u, 6u, 6u, 10u, false, 6},
-    {1506u, "Medium Warship", 2500, 25u, 10u, 7u, 3u, 8u, 8u, 15u, false, 8},
-    {1501u, "Large Warship", 4000, 40u, 15u, 10u, 4u, 12u, 12u, 25u, true, 10},
+constexpr std::array<ShipyardShipMeta, 7> kShipyardShips = {{
+    {1502u, "Small Trader", 1500, 15u, 8u, 5u, 4u, 2u, 0u, 10u, false, 0, 0},
+    {1505u, "Medium Trader", 2500, 25u, 10u, 7u, 6u, 2u, 4u, 15u, false, 2, 1},
+    {1503u, "Large Trader", 3500, 35u, 15u, 10u, 8u, 3u, 6u, 15u, true, 4, 2},
+    {1504u, "Small Warship", 1500, 15u, 8u, 5u, 2u, 6u, 6u, 10u, false, 6, 3},
+    {1506u, "Medium Warship", 2500, 25u, 10u, 7u, 3u, 8u, 8u, 15u, false, 8, 4},
+    {1501u, "Large Warship", 4000, 40u, 15u, 10u, 4u, 12u, 12u, 25u, true, 10, 5},
+    // Optional fourth trader, unlocked with the Medium Trader.
+    {sim::kGolondrinaKind, "La Golondrina", 2500, 25u, 10u, 7u, 4u, 2u, 2u, 15u, false, -1, 1},
 }};
 
 const ShipyardShipMeta* find_shipyard_ship(std::uint32_t kind) {
@@ -375,13 +384,37 @@ const ShipyardShipMeta* find_shipyard_ship(std::uint32_t kind) {
     return nullptr;
 }
 
-int shipyard_ship_index(std::uint32_t kind) {
-    for (int i = 0; i < 6; ++i) {
-        if (kShipyardShips[static_cast<std::size_t>(i)].kind == kind) {
-            return i;
+// Preserve the two 66px rows and the cost card. Only the trader row is divided into
+// four cells when enabled. Drawing, hover and clicks use the same integer boundaries.
+struct ShipyardCell {
+    int x, y, w;
+};
+
+constexpr ShipyardCell shipyard_cell(std::size_t index, bool expanded) {
+    const int i = static_cast<int>(index);
+    if (expanded && (i < 3 || i == 6)) {
+        const int col = i == 6 ? 3 : i;
+        const int left = col * 198 / 4;
+        return {800 + left, 377, (col + 1) * 198 / 4 - left};
+    }
+    return {800 + i % 3 * 66, 377 + i / 3 * 66, 66};
+}
+
+const ShipyardShipMeta* shipyard_hit(bool expanded, double x, double y) {
+    const std::size_t count = expanded ? kShipyardShips.size() : 6u;
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto cell = shipyard_cell(i, expanded);
+        if (in_rect(x, y, cell.x, cell.y, cell.w, 66)) {
+            return &kShipyardShips[i];
         }
     }
-    return -1;
+    return nullptr;
+}
+
+bool valid_staging(const ui::GameHudView& hud, const ui::BuildingHudInfo& bi,
+                   const HeSelectionState& st) {
+    return st.shipyard_id == bi.id &&
+           (hud.allow_golondrina || st.shipyard_staged_kind != sim::kGolondrinaKind);
 }
 
 void draw_help_tab_selected(assets::Rgba& canvas, UiTexCache& cache, int dx) {
@@ -1956,36 +1989,48 @@ void draw_shipyard_panel(assets::Rgba& canvas, int dx, int ui_h, UiTexCache& cac
     blit_tex(canvas, cache, kFenster, kTexShipSep, 814 + dx, 358);
 
     const bool building_active = (bi.shipyard_build_kind != 0u);
-    const bool same_sy = (st.shipyard_id == bi.id);
+    const bool same_sy = valid_staging(hud, bi, st);
     const std::uint32_t staged_kind =
         building_active ? bi.shipyard_build_kind : (same_sy ? st.shipyard_staged_kind : 0u);
     const std::uint32_t staged_cannons =
         building_active ? bi.shipyard_build_cannons : (same_sy ? st.shipyard_staged_cannons : 0u);
     const bool de = ui::is_german();
 
-    // 3x2 Ship Build Grid packed 1:1 inside tex_909's 198x198 grey recessed frame (800..998, 377..575)
-    for (int i = 0; i < 6; ++i) {
-        const auto& sm = kShipyardShips[static_cast<std::size_t>(i)];
-        const int gx = 800 + dx + (i % 3) * 66;
-        const int gy = 377 + (i / 3) * 66;
-        if (sm.needs_large && !bi.is_large_shipyard) {
-            blit_tex(canvas, cache, kFenster, kTexShipyardLocked, gx, gy);
-            continue;
-        }
-        const bool researched = bi.shipyard_ship_researched[static_cast<std::size_t>(i)];
+    const std::size_t count = hud.allow_golondrina ? kShipyardShips.size() : 6u;
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto& sm = kShipyardShips[i];
+        const auto cell = shipyard_cell(i, hud.allow_golondrina);
+        const int gx = cell.x + dx;
+        const int gy = cell.y;
+        const bool locked = sm.needs_large && !bi.is_large_shipyard;
+        const bool researched = bi.shipyard_ship_researched[sm.research_slot];
         const bool cannon_ok = (staged_cannons <= sm.max_cannons);
-        const bool lit = !building_active && bi.is_own && researched && cannon_ok;
-        const int tid = kTexShipyardShip0 + sm.tex_offset;
-        if (lit) {
+        const bool lit = !locked && !building_active && bi.is_own && researched && cannon_ok;
+        const int tid = locked ? kTexShipyardLocked : kTexShipyardShip0 + sm.tex_offset;
+        if (cell.w < 66) {
+            if (sm.kind == sim::kGolondrinaKind) {
+                fill_rect_rgba(canvas, gx, gy, cell.w, 49, 55, 33, 25);
+                fill_rect_rgba(canvas, gx + 2, gy + 2, cell.w - 4, 45, 93, 34, 23);
+                blit_scaled(canvas, &golondrina_icon(), gx + 2, gy + 2, cell.w - 4, 45, !lit);
+            } else {
+                blit_tex_scaled(canvas, cache, kFenster, tid, gx, gy, cell.w, 49, !lit && !locked);
+            }
+            static constexpr const char* labels_en[] = {"Small", "Med.", "Large", "Fast"};
+            static constexpr const char* labels_de[] = {"Klein", "Mittel", "Gro\xC3\x9F", "Flink"};
+            const auto label = (de ? labels_de : labels_en)[i == 6u ? 3u : i];
+            fill_rect_rgba(canvas, gx, gy + 49, cell.w, 17, 30, 24, 18);
+            draw_ui_text_in_rect_rgba(canvas, cache, label, gx + 2, gy + 49, cell.w - 4, 15,
+                                      lit ? kGold : kMuted);
+        } else if (lit || locked) {
             blit_tex(canvas, cache, kFenster, tid, gx, gy);
         } else {
             blit_tex_dimmed(canvas, cache, kFenster, tid, gx, gy);
         }
-        if (!building_active && staged_kind == sm.kind) {
-            fill_rect_rgba(canvas, gx, gy, 66, 2, 242, 206, 92, 255);
-            fill_rect_rgba(canvas, gx, gy + 64, 66, 2, 242, 206, 92, 255);
+        if (!locked && !building_active && staged_kind == sm.kind) {
+            fill_rect_rgba(canvas, gx, gy, cell.w, 2, 242, 206, 92, 255);
+            fill_rect_rgba(canvas, gx, gy + 64, cell.w, 2, 242, 206, 92, 255);
             fill_rect_rgba(canvas, gx, gy, 2, 66, 242, 206, 92, 255);
-            fill_rect_rgba(canvas, gx + 64, gy, 2, 66, 242, 206, 92, 255);
+            fill_rect_rgba(canvas, gx + cell.w - 2, gy, 2, 66, 242, 206, 92, 255);
         }
     }
 
@@ -1997,15 +2042,14 @@ void draw_shipyard_panel(assets::Rgba& canvas, int dx, int ui_h, UiTexCache& cac
         const int bh = 65;
         fill_rect_rgba(canvas, bx, by, bw, bh, 30, 24, 18, 236);
         fill_rect_rgba(canvas, bx, by, bw, 1, 158, 128, 76, 255);
-        const std::uint32_t inspect_kind =
-            st.shipyard_hover_kind != 0u ? st.shipyard_hover_kind : staged_kind;
+        const bool hovering = st.shipyard_hover_kind != 0u &&
+                              (hud.allow_golondrina || st.shipyard_hover_kind != sim::kGolondrinaKind);
+        const std::uint32_t inspect_kind = hovering ? st.shipyard_hover_kind : staged_kind;
         if (const auto* ism = find_shipyard_ship(inspect_kind)) {
-            const int iidx = shipyard_ship_index(ism->kind);
             const bool locked_tier = ism->needs_large && !bi.is_large_shipyard;
-            const bool locked_res =
-                !locked_tier && iidx >= 0 && !bi.shipyard_ship_researched[static_cast<std::size_t>(iidx)];
+            const bool locked_res = !locked_tier && !bi.shipyard_ship_researched[ism->research_slot];
             const bool showing_active =
-                building_active && st.shipyard_hover_kind == 0u && ism->kind == bi.shipyard_build_kind;
+                building_active && !hovering && ism->kind == bi.shipyard_build_kind;
             if (showing_active) {
                 draw_ui_text_in_rect_rgba(
                     canvas, cache,
@@ -2065,7 +2109,9 @@ void draw_shipyard_panel(assets::Rgba& canvas, int dx, int ui_h, UiTexCache& cac
     // Authentic baked maroon Order + Connector + Cannon row of tex_909 (screen y=597..663)
     const int ox = 817 + dx;
     const int oy = 597;
-    if (const auto* active_sm = find_shipyard_ship(staged_kind)) {
+    if (staged_kind == sim::kGolondrinaKind) {
+        blit_ui_rgba_over(canvas, golondrina_icon(), ox + 4, oy + 4);
+    } else if (const auto* active_sm = find_shipyard_ship(staged_kind)) {
         blit_tex(canvas, cache, kFenster, kTexShipyardShip0 + active_sm->tex_offset, ox, oy);
     }
     if (building_active) {
@@ -2111,10 +2157,8 @@ void draw_shipyard_panel(assets::Rgba& canvas, int dx, int ui_h, UiTexCache& cac
     bool can_start_build = false;
     std::string missing_hint;
     if (!building_active && bi.is_own && staged_sm != nullptr) {
-        const int sidx = shipyard_ship_index(staged_sm->kind);
         const bool tier_ok = !staged_sm->needs_large || bi.is_large_shipyard;
-        const bool res_ok =
-            sidx >= 0 && bi.shipyard_ship_researched[static_cast<std::size_t>(sidx)];
+        const bool res_ok = bi.shipyard_ship_researched[staged_sm->research_slot];
         const bool afford = hud.gold >= staged_sm->gold && bi.shipyard_wood_t >= staged_sm->wood_t &&
                             bi.shipyard_cloth_t >= staged_sm->cloth_t &&
                             bi.shipyard_ropes_t >= staged_sm->ropes_t &&
@@ -2737,31 +2781,24 @@ HePanelAction click_he_selection_panel(const ui::GameHudView& game_hud, HeSelect
         if (!bi.is_own) {
             return out;
         }
-        if (sel_state.shipyard_id != bi.id) {
+        if (!valid_staging(game_hud, bi, sel_state)) {
             sel_state.shipyard_id = bi.id;
             sel_state.shipyard_staged_kind = 0u;
             sel_state.shipyard_staged_cannons = 0u;
         }
         const bool building_active = (bi.shipyard_build_kind != 0u);
-        // 3x2 Ship Build Grid clicks (packed inside tex_909's 198x198 frame: 800..998, 377..509)
         if (!building_active) {
-            for (int i = 0; i < 6; ++i) {
-                const int gx = 800 + (i % 3) * 66;
-                const int gy = 377 + (i / 3) * 66;
-                if (in_rect(rx, ry, gx, gy, 66, 66)) {
-                    const auto& sm = kShipyardShips[static_cast<std::size_t>(i)];
-                    if ((sm.needs_large && !bi.is_large_shipyard) ||
-                        !bi.shipyard_ship_researched[static_cast<std::size_t>(i)]) {
-                        return out;
-                    }
-                    sel_state.shipyard_staged_kind = sm.kind;
-                    if (sel_state.shipyard_staged_cannons > sm.max_cannons) {
-                        sel_state.shipyard_staged_cannons = sm.max_cannons;
-                    }
-                    out.kind = HePanelActionKind::ShipyardStageShip;
-                    out.u32_arg = sm.kind;
+            if (const auto* sm = shipyard_hit(game_hud.allow_golondrina, rx, ry)) {
+                if ((sm->needs_large && !bi.is_large_shipyard) ||
+                    !bi.shipyard_ship_researched[sm->research_slot]) {
                     return out;
                 }
+                sel_state.shipyard_staged_kind = sm->kind;
+                sel_state.shipyard_staged_cannons =
+                    std::min(sel_state.shipyard_staged_cannons, sm->max_cannons);
+                out.kind = HePanelActionKind::ShipyardStageShip;
+                out.u32_arg = sm->kind;
+                return out;
             }
             // Cannon + / - spinner clicks (WERFT_PFEILE beside right maroon box)
             const auto* staged_sm = find_shipyard_ship(sel_state.shipyard_staged_kind);
@@ -2790,10 +2827,8 @@ HePanelAction click_he_selection_panel(const ui::GameHudView& game_hud, HeSelect
             }
             // Build button (crossed hammer/chisel, 823, 684, 54x56)
             if (in_rect(rx, ry, 823, 684, 54, 56) && staged_sm != nullptr) {
-                const int sidx = shipyard_ship_index(staged_sm->kind);
                 const bool tier_ok = !staged_sm->needs_large || bi.is_large_shipyard;
-                const bool res_ok =
-                    sidx >= 0 && bi.shipyard_ship_researched[static_cast<std::size_t>(sidx)];
+                const bool res_ok = bi.shipyard_ship_researched[staged_sm->research_slot];
                 if (tier_ok && res_ok && sel_state.shipyard_staged_cannons <= staged_sm->max_cannons) {
                     out.kind = HePanelActionKind::ShipyardStartBuild;
                     out.city_ref = bi.city;
@@ -2937,14 +2972,8 @@ std::uint32_t hover_shipyard_grid_kind(const ui::GameHudView& game_hud, bool con
         ActivePanelMode::Shipyard) {
         return 0u;
     }
-    for (int i = 0; i < 6; ++i) {
-        const int gx = 800 + (i % 3) * 66;
-        const int gy = 377 + (i / 3) * 66;
-        if (in_rect(rx, ry, gx, gy, 66, 66)) {
-            return kShipyardShips[static_cast<std::size_t>(i)].kind;
-        }
-    }
-    return 0u;
+    const auto* sm = shipyard_hit(game_hud.allow_golondrina, rx, ry);
+    return sm != nullptr ? sm->kind : 0u;
 }
 
 std::optional<std::string>
@@ -3173,6 +3202,15 @@ hover_he_selection_panel(const ui::GameHudView& game_hud, const HeSelectionState
     }
     if (mode == ActivePanelMode::Shipyard && game_hud.selected_building) {
         const auto& bi = *game_hud.selected_building;
+        if (const auto* sm = shipyard_hit(game_hud.allow_golondrina, rx, ry);
+            sm != nullptr && sm->kind == sim::kGolondrinaKind) {
+            if (!bi.shipyard_ship_researched[sm->research_slot]) {
+                return de ? "Zuerst das mittlere Handelsschiff erforschen (U)"
+                          : "Research the Medium Trader first (U)";
+            }
+            return de ? "200 t, max. 2 Kanonen. Leer 75 % schneller als das gro\xC3\x9F""e Handelsschiff."
+                      : "200 t, up to 2 cannons. 75% faster than the Large Trader when empty.";
+        }
         // Top 4 material stock icons hover -> exact warehouse tons
         static constexpr const char* kMatNamesEn[4] = {"Wood", "Cloth", "Ropes", "Ship Cannons"};
         static constexpr const char* kMatNamesDe[4] = {"Holz", "Stoffe", "Seile", "Schiffskanonen"};
@@ -3190,7 +3228,7 @@ hover_he_selection_panel(const ui::GameHudView& game_hud, const HeSelectionState
             if (bi.shipyard_build_kind != 0u) {
                 return trs("Ship construction in progress");
             }
-            const bool same_sy = (sel_state.shipyard_id == bi.id);
+            const bool same_sy = valid_staging(game_hud, bi, sel_state);
             const auto* sm = same_sy ? find_shipyard_ship(sel_state.shipyard_staged_kind) : nullptr;
             if (sm != nullptr) {
                 std::string miss;

@@ -102,7 +102,9 @@ src/sim/include/anno/sim/ship.hpp:inline constexpr std::uint32_t kNavIdleSpeedQ3
 src/sim/include/anno/sim/ship.hpp:inline constexpr std::uint64_t kNavUnitQ32  # 1.0 tile as q32, a unit of the fixed-point format
 src/sim/include/anno/sim/ship.hpp:inline constexpr std::uint64_t kNavDiagStepQ32  # the diagonal step length 11863283 x 2^9 q32 (12.4), a derived constant of the arithmetic
 src/sim/include/anno/sim/ship.hpp:inline constexpr std::size_t kNavMaxNodes  # allocation bound for a corrupt save, with the stated path to derive it from NavRules once routes exist (comment at its definition)
-src/sim/include/anno/sim/types.hpp:inline constexpr std::uint32_t kMaxNavSpeedQ32  # arithmetic-safety domain of the speed fact (budget d x speed x V stays below 2^51), the same kind as kMaxHullHalf88
+src/sim/include/anno/sim/types.hpp:inline constexpr std::uint32_t kMaxNavSpeedQ32  # arithmetic-safety domain of the speed fact (budget d x speed x V stays below 2^52), the same kind as kMaxHullHalf88
+src/sim/include/anno/sim/types.hpp:inline constexpr std::uint32_t kGolondrinaKind = 1700u;  # stable optional ship id in saves and commands
+src/sim/src/types.cpp:constexpr std::uint32_t large_trader_speed_q32 = 206158432u;  # installed Large Trader HEAD speed in Q32, reference for La Golondrina
 src/sim/src/types.cpp:std::optional<std::uint32_t> q32_of_f32\(float value\)  # load-time conversion of an f32 file field to an integer fact (round to nearest even on the exact value); no float reaches state
 src/sim/include/anno/sim/ship.hpp:inline constexpr std::uint64_t kNavScale  # the integrator budget scale (one tick = 1/5 unit, V a percent: q32 x 500), a unit of the fixed-point format
 src/sim/src/ship_step.cpp:constexpr std::uint64_t kDiagNumerator  # the exact rational numerator of the original's f32 0x3F3504F3 (c = 11863283 / 2^24), a constant of the arithmetic (12.4)
@@ -177,7 +179,7 @@ src/sim/include/anno/sim/extension_context.hpp:static constexpr std::uint16_t ta
 src/sim/include/anno/sim/extension_context.hpp:static constexpr std::uint16_t tag = 3;  # state.md §9.8 permanent ai_rules tag
 src/sim/include/anno/sim/extension_context.hpp:static constexpr std::uint16_t tag = 4;  # state.md §9.8 permanent storage_rules (header) and whaling (islands) tags
 src/sim/include/anno/sim/extension_context.hpp:static constexpr std::uint16_t tag = 5;  # state.md §9.8 permanent siege_arsenal (islands) tag
-src/sim/include/anno/sim/extension_context.hpp:static constexpr std::uint16_t tag = 6;  # state.md §9.8 permanent wildlife (islands) tag
+src/sim/include/anno/sim/extension_context.hpp:static constexpr std::uint16_t tag = 6;  # state.md §9.8 permanent wildlife (islands) and Golondrina (header) tags
 src/sim/src/house_tick.cpp:kResearchStepTicks  # : research step every 250 ticks, a file fact
 src/sim/src/house_tick.cpp:kResearchDoneProgress  # : research done at 0xA00, a file fact
 src/sim/src/placement.cpp:kCoastalPlateau  # the dry-plateau height 48 of the island vertex grid, a file fact

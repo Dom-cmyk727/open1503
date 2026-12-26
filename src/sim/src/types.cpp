@@ -1307,6 +1307,23 @@ formats::Result<std::shared_ptr<const TypeRegistry>, std::string> TypeRegistry::
     r.figure_types_ = std::move(figures);
     r.type_slot_ = dense_slots(r.types_, [](const BuildingType& t) { return t.id.v; });
     r.figure_slot_ = dense_slots(r.figure_types_, [](const FigureType& t) { return t.id; });
+    // Keep the installed catalogue and its digest stable for existing saves. The optional
+    // hull is derived from the Medium Trader even when new orders are disabled, so ships
+    // already at sea and orders in progress retain their type after a settings change.
+    if (const auto* medium = r.find_figure_type(1505u);
+        medium && medium->nav && !r.find_figure_type(kGolondrinaKind)) {
+        auto& ship = r.golondrina_.emplace(*medium);
+        ship.id = kGolondrinaKind;
+        constexpr std::uint32_t large_trader_speed_q32 = 206158432u; // HEAD 0.048f
+        constexpr auto speed = (large_trader_speed_q32 / 4u) * 7u;
+        static_assert(speed < kMaxNavSpeedQ32);
+        ship.nav->speed_q32 = speed;
+        ship.speed_q24 = (speed + 640u) / 1280u; // five ticks per unit, Q32 to Q24
+        ship.capacity_88 = 50u * 256u;
+        ship.nav->max_hp = 7000;
+        ship.nav->hold_count_a = 4;
+        ship.nav->hold_count_b = 2;
+    }
     r.unit_import_ = std::move(unit_import);
     r.goods_ = std::move(goods_in);
     if (std::any_of(r.goods_.begin(), r.goods_.end(),
@@ -1334,6 +1351,8 @@ std::span<const TypeId> TypeRegistry::permission_types(std::uint32_t folk) const
 }
 
 const FigureType* TypeRegistry::find_figure_type(std::uint32_t id) const {
+    if (id == kGolondrinaKind && golondrina_)
+        return &*golondrina_;
     if (!figure_slot_.empty()) {
         const std::uint32_t s = id < figure_slot_.size() ? figure_slot_[id] : 0u;
         return s != 0u ? &figure_types_[s - 1u] : nullptr;

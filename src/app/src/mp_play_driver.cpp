@@ -88,6 +88,8 @@ std::string ship_display_name(std::uint32_t kind) {
         return de ? "Kleines Kriegsschiff" : "Small Warship";
     case 1505:
         return de ? "Mittleres Handelsschiff" : "Medium Trading Ship";
+    case sim::kGolondrinaKind:
+        return "La Golondrina";
     case 1506:
         return de ? "Mittleres Kriegsschiff" : "Medium Warship";
     case 1507:
@@ -414,6 +416,7 @@ sim::EndlessGenParams lobby_to_endless_params(const net::LobbyConfig& cfg,
     ep.ai_mode = cfg.ai_mode;
     ep.ai_subsidy = cfg.ai_subsidy;
     ep.any_side_road_access = cfg.any_side_road_access;
+    ep.allow_golondrina = cfg.allow_golondrina;
     ep.multiplayer = true;
 
     // Preserve strict 1:1 mapping seat_index -> PlayerId{seat_index + 1} across ALL max_players
@@ -598,6 +601,7 @@ GameSessionDriver::compute_match_digests(const net::LobbyConfig& cfg) const {
     fnv_mix(rules_h, cfg.ai_mode);
     fnv_mix(rules_h, cfg.ai_subsidy ? 1u : 0u);
     fnv_mix(rules_h, cfg.any_side_road_access ? 1u : 0u);
+    fnv_mix(rules_h, cfg.allow_golondrina ? 1u : 0u);
     fnv_mix(rules_h, cfg.sandbox_mode ? 1u : 0u);
     fnv_mix(rules_h, cfg.resources);
     fnv_mix(rules_h, static_cast<std::uint64_t>(cfg.starting_gold));
@@ -1223,7 +1227,8 @@ formats::Result<bool, std::string>
 GameSessionDriver::start_scenario(const std::filesystem::path& scenario_file, bool enhanced_rules,
                                   bool with_scene, bool multiplayer,
                                   std::uint32_t mp_human_seat_mask, std::uint8_t ai_mode,
-                                  bool ai_subsidy, bool any_side_road_access) {
+                                  bool ai_subsidy, bool any_side_road_access,
+                                  bool allow_golondrina) {
     with_scene_ = with_scene;
     enhanced_rules_ = enhanced_rules;
     sandbox_mode_ = false;
@@ -1245,6 +1250,7 @@ GameSessionDriver::start_scenario(const std::filesystem::path& scenario_file, bo
         opt.extensions.storage_rules.enabled = true;
     }
     opt.extensions.road_access_rules.any_side = any_side_road_access ? 1u : 0u;
+    opt.extensions.golondrina.enabled = allow_golondrina ? 1u : 0u;
     auto loaded = load_play(game_dir_, scenario_file, opt);
     if (!loaded) {
         return loaded.error();
@@ -1492,7 +1498,7 @@ GameSessionDriver::start_world_from_lobby(const net::LobbyConfig& cfg,
         }
         auto r = start_scenario(game_dir_ / cfg.scenario_rel, cfg.enhanced_rules, with_scene,
                                 /*multiplayer=*/true, human_mask, cfg.ai_mode, cfg.ai_subsidy,
-                                cfg.any_side_road_access);
+                                cfg.any_side_road_access, cfg.allow_golondrina);
         if (preserve_scene_policy) {
             with_scene_ = saved_with_scene;
         }
@@ -6179,6 +6185,7 @@ ui::GameHudView GameSessionDriver::build_game_hud_view(
     v.paused = mp_ ? mp_->is_paused() : sp_paused_;
     v.speed_percent = mp_ ? mp_->speed_percent() : sp_speed_;
     v.enhanced_rules = w.rules().forestry_claim_hygiene;
+    v.allow_golondrina = w.allow_golondrina();
 
     if (const auto* pl = w.players().find(local_player_); pl != nullptr) {
         v.gold = pl->money;
@@ -7717,6 +7724,7 @@ ui::GameHudView GameSessionDriver::build_game_hud_view(
                 switch (slot->kind) {
                 case 1501u: sh.upkeep = 25u; break;
                 case 1502u: case 1504u: sh.upkeep = 10u; break;
+                case sim::kGolondrinaKind:
                 case 1503u: case 1505u: case 1506u: case 1507u: sh.upkeep = 15u; break;
                 case 1508u: sh.upkeep = 12u; break;
                 default: sh.upkeep = 0u; break;

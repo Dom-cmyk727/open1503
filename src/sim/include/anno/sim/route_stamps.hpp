@@ -38,7 +38,7 @@ struct LocalShip {
     bool has_direction = true;
     /// The velocity of the current segment (`unit +0x20`): direction * speed * factor, in tiles per
     /// stepper unit (5 ticks) as 2^-32 tile, signed. 0 when the segment does not move (turn, idle,
-    /// stop). Bounded by the type speed (<= 2^28) because the factor is <= 100 percent, so the
+    /// stop). Bounded by the type speed (<= 2^29) because the factor is <= 100 percent, so the
     /// stamp arithmetic below cannot overflow.
     std::int32_t vel_x_q32 = 0, vel_z_q32 = 0;
 };

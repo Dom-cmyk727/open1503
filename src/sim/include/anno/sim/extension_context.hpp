@@ -180,6 +180,22 @@ struct RoadAccessRulesExtension {
         return payload.any_side <= 1 ? "" : "any_side must be 0 or 1";
     }
 };
+// Header tag 6. Only new La Golondrina orders need this switch. Off emits no bytes.
+struct GolondrinaRules {
+    std::uint8_t enabled = 0;
+    friend bool operator==(const GolondrinaRules&, const GolondrinaRules&) = default;
+};
+struct GolondrinaRulesExtension {
+    using Payload = GolondrinaRules;
+    static constexpr std::uint16_t tag = 6;
+    static constexpr const char* name = "golondrina";
+    static constexpr Payload default_value() { return {}; }
+    template <class Context> static auto& state(Context& context) { return context.golondrina; }
+    template <class A, class P> static void fields(A& a, P& payload) { a.u8(payload.enabled); }
+    static std::string validate(const Payload& payload) {
+        return payload.enabled <= 1 ? "" : "enabled must be 0 or 1";
+    }
+};
 // Players tag 1 (AI-STATE-1): the computer players' memory (ai_state.hpp). Empty by default and in
 // the "as in the original" AI mode, so it emits 0 bytes there.
 struct AiStateExtension {
@@ -434,6 +450,7 @@ struct ExtensionContext {
     CityTaxTable city_taxes;
     StorageRules storage_rules;
     RoadAccessRules road_access_rules;
+    GolondrinaRules golondrina;
     FreightReceipts freight_receipts;
     HuntingState hunting;
     WhalingState whaling;
@@ -444,7 +461,8 @@ struct ExtensionContext {
     friend bool operator==(const ExtensionContext&, const ExtensionContext&) = default;
     using Lists =
         std::tuple<ExtensionList<FisherRulesExtension, RoadRulesExtension, AiRulesExtension,
-                                 StorageRulesExtension, RoadAccessRulesExtension>,
+                                 StorageRulesExtension, RoadAccessRulesExtension,
+                                 GolondrinaRulesExtension>,
                    ExtensionList<>, ExtensionList<>, ExtensionList<>,
                    ExtensionList<AiStateExtension, AiProfilesExtension, FreightReceiptsExtension>,
                    ExtensionList<CityTaxesExtension, HuntingExtension, HuntOrdersExtension,

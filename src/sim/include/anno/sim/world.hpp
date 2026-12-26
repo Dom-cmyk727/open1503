@@ -315,6 +315,8 @@ class World {
     [[nodiscard]] bool any_side_road_access() const {
         return extensions_.road_access_rules.any_side != 0;
     }
+    /// Allow new La Golondrina orders. Existing builds and ships remain usable when disabled.
+    [[nodiscard]] bool allow_golondrina() const { return extensions_.golondrina.enabled != 0; }
     /// The computer players play "improved" (header extension ai_rules, mode 1).
     [[nodiscard]] bool ai_improved() const { return extensions_.ai_rules.mode == 1; }
     /// Whether the gold subsidy is active for computer players (header extension ai_rules).

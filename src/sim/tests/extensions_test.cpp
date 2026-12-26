@@ -42,6 +42,7 @@ struct TestContext {
     sim::AiRules ai_rules{};
     sim::StorageRules storage_rules{};
     sim::RoadAccessRules road_access_rules{};
+    sim::GolondrinaRules golondrina{};
     sim::AiStateTable ai_state{};
     sim::AiProfileTable ai_profiles{};
     sim::FreightReceipts freight_receipts{};
@@ -302,95 +303,36 @@ TEST_CASE("extensions schema: production lists are sorted unique and exclude the
     static_assert(!sim::valid_extension_list<false, TagOnly<2>, TagOnly<1>>());
     static_assert(!sim::valid_extension_list<false, TagOnly<0>>());
     static_assert(!sim::valid_extension_list<false, TagOnly<0xf000>>());
-    static_assert(sim::kKnownExtensions.size() == 16);
-    static_assert(sim::kKnownExtensions[1].tag == 2);
-    static_assert(sim::kKnownExtensions[1].name == "road_rules");
-    static_assert(sim::kKnownExtensions[2].tag == 3);
-    static_assert(sim::kKnownExtensions[2].name == "ai_rules");
-    static_assert(sim::kKnownExtensions[3].tag == 4);
-    static_assert(sim::kKnownExtensions[3].name == "storage_rules");
-    static_assert(sim::kKnownExtensions[4].tag == 5);
-    static_assert(sim::kKnownExtensions[4].name == "road_access_rules");
-    static_assert(sim::kKnownExtensions[5].tag == 1);
-    static_assert(sim::kKnownExtensions[5].name == "ai_state");
-    static_assert(sim::kKnownExtensions[6].tag == 2);
-    static_assert(sim::kKnownExtensions[6].name == "ai_profiles");
-    static_assert(sim::kKnownExtensions[7].tag == 3);
-    static_assert(sim::kKnownExtensions[7].name == "freight_receipts");
-    static_assert(sim::kKnownExtensions[8].tag == 1);
-    static_assert(sim::kKnownExtensions[8].name == "city_taxes");
-    static_assert(sim::kKnownExtensions[9].tag == 2);
-    static_assert(sim::kKnownExtensions[9].name == "hunting");
-    static_assert(sim::kKnownExtensions[10].tag == 3);
-    static_assert(sim::kKnownExtensions[10].name == "hunt_orders");
-    static_assert(sim::kKnownExtensions[11].section == sim::StateSection::Islands);
-    static_assert(sim::kKnownExtensions[11].tag == 4);
-    static_assert(sim::kKnownExtensions[11].name == "whaling");
-    static_assert(sim::kKnownExtensions[12].section == sim::StateSection::Islands);
-    static_assert(sim::kKnownExtensions[12].tag == 5);
-    static_assert(sim::kKnownExtensions[12].name == "siege_arsenal");
-    static_assert(sim::kKnownExtensions[13].section == sim::StateSection::Islands);
-    static_assert(sim::kKnownExtensions[13].tag == 6);
-    static_assert(sim::kKnownExtensions[13].name == "wildlife");
-    static_assert(sim::kKnownExtensions[14].section == sim::StateSection::Islands);
-    static_assert(sim::kKnownExtensions[14].tag == 7);
-    static_assert(sim::kKnownExtensions[14].name == "fires");
-    static_assert(sim::kKnownExtensions[15].section == sim::StateSection::Figures);
-    static_assert(sim::kKnownExtensions[15].tag == 1);
-    static_assert(sim::kKnownExtensions[15].name == "figure_names");
     static_assert(sim::valid_extension_list<true, SyntheticExtension>());
     static_assert(!sim::valid_extension_list<false, SyntheticExtension>());
     static_assert(!sim::valid_extension_list<true, SyntheticExtension, SyntheticExtension>());
+    using Section = sim::StateSection;
+    constexpr std::array<sim::ExtensionSchemaEntry, 17> expected{{
+        {Section::Header, 1, "fisher_rules"},
+        {Section::Header, 2, "road_rules"},
+        {Section::Header, 3, "ai_rules"},
+        {Section::Header, 4, "storage_rules"},
+        {Section::Header, 5, "road_access_rules"},
+        {Section::Header, 6, "golondrina"},
+        {Section::Players, 1, "ai_state"},
+        {Section::Players, 2, "ai_profiles"},
+        {Section::Players, 3, "freight_receipts"},
+        {Section::Islands, 1, "city_taxes"},
+        {Section::Islands, 2, "hunting"},
+        {Section::Islands, 3, "hunt_orders"},
+        {Section::Islands, 4, "whaling"},
+        {Section::Islands, 5, "siege_arsenal"},
+        {Section::Islands, 6, "wildlife"},
+        {Section::Islands, 7, "fires"},
+        {Section::Figures, 1, "figure_names"},
+    }};
+    static_assert(sim::kKnownExtensions == expected);
+    // TestContext replaces only the figure extension with its reserved synthetic tag.
     constexpr auto schema = sim::extension_schema<TestContext>();
-    static_assert(schema.size() == 16);
-    static_assert(schema[0].section == sim::StateSection::Header);
-    static_assert(schema[0].tag == 1);
-    static_assert(schema[0].name == "fisher_rules");
-    static_assert(schema[1].section == sim::StateSection::Header);
-    static_assert(schema[1].tag == 2);
-    static_assert(schema[1].name == "road_rules");
-    static_assert(schema[2].section == sim::StateSection::Header);
-    static_assert(schema[2].tag == 3);
-    static_assert(schema[2].name == "ai_rules");
-    static_assert(schema[3].section == sim::StateSection::Header);
-    static_assert(schema[3].tag == 4);
-    static_assert(schema[3].name == "storage_rules");
-    static_assert(schema[4].section == sim::StateSection::Header);
-    static_assert(schema[4].tag == 5);
-    static_assert(schema[4].name == "road_access_rules");
-    static_assert(schema[5].section == sim::StateSection::Players);
-    static_assert(schema[5].tag == 1);
-    static_assert(schema[5].name == "ai_state");
-    static_assert(schema[6].section == sim::StateSection::Players);
-    static_assert(schema[6].tag == 2);
-    static_assert(schema[6].name == "ai_profiles");
-    static_assert(schema[7].section == sim::StateSection::Players);
-    static_assert(schema[7].tag == 3);
-    static_assert(schema[7].name == "freight_receipts");
-    static_assert(schema[8].section == sim::StateSection::Islands);
-    static_assert(schema[8].tag == 1);
-    static_assert(schema[8].name == "city_taxes");
-    static_assert(schema[9].section == sim::StateSection::Islands);
-    static_assert(schema[9].tag == 2);
-    static_assert(schema[9].name == "hunting");
-    static_assert(schema[10].section == sim::StateSection::Islands);
-    static_assert(schema[10].tag == 3);
-    static_assert(schema[10].name == "hunt_orders");
-    static_assert(schema[11].section == sim::StateSection::Islands);
-    static_assert(schema[11].tag == 4);
-    static_assert(schema[11].name == "whaling");
-    static_assert(schema[12].section == sim::StateSection::Islands);
-    static_assert(schema[12].tag == 5);
-    static_assert(schema[12].name == "siege_arsenal");
-    static_assert(schema[13].section == sim::StateSection::Islands);
-    static_assert(schema[13].tag == 6);
-    static_assert(schema[13].name == "wildlife");
-    static_assert(schema[14].section == sim::StateSection::Islands);
-    static_assert(schema[14].tag == 7);
-    static_assert(schema[14].name == "fires");
-    static_assert(schema[15].section == sim::StateSection::Figures);
-    static_assert(schema[15].tag == 0xf001);
-    static_assert(schema[15].name == "synthetic_extension");
+    static_assert(schema.size() == expected.size());
+    static_assert(std::equal(schema.begin(), schema.end() - 1, expected.begin()));
+    static_assert(schema.back() == sim::ExtensionSchemaEntry{Section::Figures, 0xf001,
+                                                              "synthetic_extension"});
     CHECK(sim::kStateHashVersion == 139);
     // Header and islands are base 2 since ISLAND-CROPS-1 1b (world_state_test lists all ten).
     for (const auto& section : sim::kSectionVersions)

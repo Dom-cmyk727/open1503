@@ -70,7 +70,7 @@ std::vector<RouteStamp> local_ship_stamps(const ShipSpatialView& view, const Loc
             continue;
         }
         // (x + v.x * 25.0, z + v.z * 25.0) truncated toward zero (ftol), exactly, in 2^-32 tile
-        // units: x_q8 * 2^24 and v in 2^-32 tile are both exact, |px| < 2^55 + 25 * 2^28.
+        // units: x_q8 * 2^24 and v in 2^-32 tile are both exact, |px| < 2^55 + 25 * 2^29.
         const std::int64_t px = static_cast<std::int64_t>(s.x_q8) * 16777216 +
                                 static_cast<std::int64_t>(s.vel_x_q32) * 25;
         const std::int64_t pz = static_cast<std::int64_t>(s.z_q8) * 16777216 +

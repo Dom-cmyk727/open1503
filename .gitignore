@@ -22,6 +22,7 @@ test_videos/
 *.obj
 *.o
 *.bin
+!data/effects/golondrina.bin
 
 # Media & recordings
 *.mp4

@@ -63,6 +63,7 @@ struct EndlessGenParams {
     /// Optional QoL rule: roads touching ANY orthogonal side of a production/market building
     /// enable goods pickup and delivery (header tag 5 road_access_rules).
     bool any_side_road_access = false;
+    bool allow_golondrina = false;
 };
 
 struct GeneratedEndlessSpec {

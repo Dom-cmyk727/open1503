@@ -620,6 +620,61 @@ TEST_CASE("stepper: stop trims a moving chunk to the remainder past whole units,
     }
 }
 
+TEST_CASE("La Golondrina sails seven tiles per four of the fastest stock trader and keeps cargo penalties") {
+    sim::TypeRegistry::Builder builder;
+    sim::FigureType large{1503u, 0, 50u * 256u, 0, 0};
+    large.bewohntype = 113u;
+    large.nav = sim::NavFacts{206158432u, kTurn, 10000u, 8u, 3u, 0u, 1280u};
+    sim::FigureType medium{1505u, 0, 50u * 256u, 0, 0};
+    medium.bewohntype = 113u;
+    medium.nav = sim::NavFacts{180388624u, kTurn, 8000u, 6u, 2u, 0u, 1280u};
+    builder.walk_tables(sim::synthetic_walk_tables()).figure_type(large).figure_type(medium);
+    auto built = builder.build();
+    REQUIRE(built.ok());
+    const auto& types = *built.value();
+    const auto* stock = types.find_figure_type(1503u);
+    const auto* original = types.find_figure_type(1505u);
+    const auto* fast = types.find_figure_type(sim::kGolondrinaKind);
+    REQUIRE(stock != nullptr);
+    REQUIRE(original != nullptr);
+    REQUIRE(fast != nullptr);
+    REQUIRE(stock->nav == large.nav);
+    REQUIRE(original->nav == medium.nav);
+    REQUIRE(fast->nav.has_value());
+    CHECK(fast->nav->speed_q32 * 4u == stock->nav->speed_q32 * 7u);
+    CHECK(fast->nav->hold_count_a == 4u);
+    CHECK(fast->capacity_88 == 50u * 256u);
+
+    // Same open-water leg, full health, 5,000 ticks. Compare the internal distances
+    // before positions are rounded to the visible 1/256 tile grid.
+    const auto sail = [](const sim::FigureType& type, bool laden) {
+        const auto& facts = *type.nav;
+        Case c;
+        c.nodes = {sim::NavNode{sim::NavSegKind::Move, 4, 0, 128 * kUnit, facts.speed_q32}};
+        auto ship = committed_ship(c);
+        ship.kind = type.id;
+        ship.nav->health = facts.max_hp;
+        if (laden) {
+            for (sim::GoodsId i = 1; i <= facts.hold_count_a; ++i) {
+                ship.holds.push_back(sim::ShipHold{i, type.capacity_88});
+            }
+        }
+        const auto factor = sim::nav_speed_factor(facts, sim::NavRules{}, type.capacity_88,
+                                                  ship.holds, 1, ship.nav->health);
+        NoPlanner planner;
+        std::vector<sim::NavEvent> events;
+        for (std::uint16_t tick = 50; tick <= 5000; tick += 50) {
+            sim::nav_step(ship, {&facts, factor}, planner, tick, events);
+        }
+        CHECK(events.empty());
+        return ship.nav->pos_u[0];
+    };
+    const auto distance = sail(*fast, false);
+    CHECK(distance == 5000LL * fast->nav->speed_q32 * 100);
+    CHECK(distance * 4 == sail(*stock, false) * 7);
+    CHECK(sail(*fast, true) * 100 == distance * 89);
+}
+
 TEST_CASE("stepper: the speed factor follows the original formula with the stated clamps") {
     const sim::NavRules rules;
     const sim::NavFacts facts{kSpeed, kTurn, 6000, 4, 2, 0, 1280};

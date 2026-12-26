@@ -173,7 +173,7 @@ struct EntrancePoint {
 /// overflow the integrator's widths.
 struct NavFacts {
     /// HEAD f32 at byte 4 (type slot +0x60), tiles per stepper unit (1 unit = 5 ticks) in q32
-    /// (2^-32 tile). Domain: 0 < v < kMaxNavSpeedQ32 (2^28, about 0.0625 tile per unit).
+    /// (2^-32 tile). Domain: 0 < v < kMaxNavSpeedQ32 (2^29, 0.125 tile per unit).
     std::uint32_t speed_q32 = 0;
     /// HEAD f32 at byte 0 (type slot +0x64(0)): the length of one 1/16 turn phase in q32 at the
     /// turn speed 0.01. Domain: 0 < v < 2^32 (below one tile, so a turn segment never reaches the
@@ -193,9 +193,12 @@ struct NavFacts {
     friend constexpr bool operator==(const NavFacts&, const NavFacts&) = default;
 };
 
-/// The supported domain of NavFacts::speed_q32 (exclusive): 2^28 q32 = 1/16 tile per stepper unit.
-/// It keeps a visit's budget ticks * speed_q32 * 100 below 2^51.
-inline constexpr std::uint32_t kMaxNavSpeedQ32 = std::uint32_t{1} << 28;
+/// The supported domain of NavFacts::speed_q32 (exclusive): 2^29 q32 = 1/8 tile per stepper unit.
+/// It keeps a visit's budget ticks * speed_q32 * 100 below 2^52.
+inline constexpr std::uint32_t kMaxNavSpeedQ32 = std::uint32_t{1} << 29;
+
+/// Open1503's optional Spanish trade caravel, outside the installed figure catalogue.
+inline constexpr std::uint32_t kGolondrinaKind = 1700u;
 
 /// Empty when `n` lies in the supported domains (see NavFacts), else the first violation. Used by
 /// the original-file loader (a type outside the domains is not a navigating type) and by the
@@ -553,6 +556,7 @@ class TypeRegistry {
     std::vector<std::pair<std::uint32_t, std::vector<TypeId>>> permission_types_;
     std::vector<BuildingType> types_;                      // ascending id
     std::vector<FigureType> figure_types_;                 // ascending id
+    std::optional<FigureType> golondrina_;
     /// DERIVED in finish: id -> index + 1 into types_ / figure_types_ (0 = no such id), so
     /// find() is one load instead of a binary search over large records. Empty when the ids
     /// are too sparse for a dense table; find() then searches.

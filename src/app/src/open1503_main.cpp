@@ -2568,6 +2568,8 @@ int run_screenshot_suite(const fs::path& game_dir, const fs::path& out_dir) {
     capture("05_ingame_menu_graphics.png", anno::render::WaterStyle::Enhanced,
             anno::ui::InGameOverlay::InGameMenu, anno::ui::InGameMenuTab::GraphicsWater, false,
             false);
+    capture("05b_game_options.png", anno::render::WaterStyle::Enhanced,
+            anno::ui::InGameOverlay::InGameMenu, anno::ui::InGameMenuTab::Game);
     capture("06_diplomacy_overlay.png", anno::render::WaterStyle::Enhanced,
             anno::ui::InGameOverlay::DiplomacyPanel, anno::ui::InGameMenuTab::Game, false, false);
     // Sail the flagship toward the nearest island coast and found a real Kontor for shots 07..10!
@@ -3044,7 +3046,8 @@ int run_screenshot_suite(const fs::path& game_dir, const fs::path& out_dir) {
             const auto sc_v = driver.scene();
             auto render_z0_shot = [&](const char* fname, anno::sim::TileXY center,
                                       std::size_t grp, std::uint64_t tms,
-                                      auto&& decorate) {
+                                      auto&& decorate,
+                                      std::span<const anno::render::UnitSprite> units = {}) {
                 if (!sc_v) {
                     return;
                 }
@@ -3083,7 +3086,7 @@ int run_screenshot_suite(const fs::path& game_dir, const fs::path& out_dir) {
                 gf_v->set_water_highlights(whl_v);
                 gf_v->set_range_overlay(ro_v.active() ? &ro_v : nullptr);
                 (void)gf_v->render(*fr_v, sc_v, vw, grp, tms, anno::render::WaterStyle::Enhanced,
-                                   tv_v.get(), nullptr, gh_v, {}, &ov_v, false, 1, nullptr);
+                                   tv_v.get(), nullptr, gh_v, units, &ov_v, false, 1, nullptr);
                 gf_v->set_range_overlay(nullptr);
                 const auto px_v = gf_v->read_back(tx_v.get(), W, H, 4);
                 const auto e_v = anno::app::write_png(out_dir / fname, W, H, px_v);
@@ -3252,8 +3255,8 @@ int run_screenshot_suite(const fs::path& game_dir, const fs::path& out_dir) {
             if (lsy_pt) {
                 const auto lsy_id = driver.building_at_tile(*lsy_pt);
                 if (lsy_id) {
-                    render_z0_shot(
-                        "21_shipyard_cannon_filter_costs.png", *lsy_pt, 1, 1400,
+                    const auto show_yard = [&](const char* path, std::uint32_t kind, std::uint32_t guns) {
+                        render_z0_shot(path, *lsy_pt, 1, 1400,
                         [&](anno::assets::Rgba& ov_v, const anno::app::PointerFrame& pf_v,
                             std::vector<anno::render::SpriteDraw>& /*gh_v*/,
                             TerritoryMapCache& /*tm_v*/, anno::render::RangeOverlaySpec& /*ro_v*/,
@@ -3263,9 +3266,9 @@ int run_screenshot_suite(const fs::path& game_dir, const fs::path& out_dir) {
                                 static_cast<float>(lsy_pt->x), static_cast<float>(lsy_pt->y), 24.0f,
                                 16.0f, 0);
                             he_hud.sel_state.shipyard_id = *lsy_id;
-                            he_hud.sel_state.shipyard_staged_kind = 1506u; // Medium Warship
-                            he_hud.sel_state.shipyard_staged_cannons = 8u; // dims <8c hulls!
-                            he_hud.sel_state.shipyard_hover_kind = 1506u;
+                            he_hud.sel_state.shipyard_staged_kind = kind;
+                            he_hud.sel_state.shipyard_staged_cannons = guns;
+                            he_hud.sel_state.shipyard_hover_kind = kind;
                             if (he_hud.ok) {
                                 const auto* he_img = he_hud.compose(
                                     static_cast<int>(W), static_cast<int>(H), 1.0f, driver,
@@ -3284,6 +3287,12 @@ int run_screenshot_suite(const fs::path& game_dir, const fs::path& out_dir) {
                                     static_cast<int>(gv21.selected_building->footprint_h));
                             }
                         });
+                    };
+                    show_yard("21_shipyard_cannon_filter_costs.png", 1506u, 8u);
+                    if (driver.submit_command(anno::sim::make_set_golondrina_cmd(true))) {
+                        show_yard("21b_golondrina_order.png", anno::sim::kGolondrinaKind, 2u);
+                        driver.submit_command(anno::sim::make_set_golondrina_cmd(false));
+                    }
 
                     // Start real timed ship build (1506, 8 cannons) and advance ~18s (~60%)!
                     if (city_ref) {
@@ -3361,6 +3370,43 @@ int run_screenshot_suite(const fs::path& game_dir, const fs::path& out_dir) {
                                     static_cast<int>(gv23.selected_building->footprint_h));
                             }
                         });
+                }
+            }
+
+            // Exercise the optional hull in the same live sandbox, after the stock shipyard shots.
+            const auto yard = sy_pt ? driver.building_at_tile(*sy_pt) : std::nullopt;
+            if (city_ref && yard && driver.submit_command(anno::sim::make_set_golondrina_cmd(true)) &&
+                driver.submit_command(anno::sim::make_start_ship_build_cmd(
+                    {*city_ref, *yard, anno::sim::kGolondrinaKind, 2u}))) {
+                driver.submit_command(anno::sim::make_set_golondrina_cmd(false));
+                for (int step = 0; step < 32; ++step) {
+                    w->advance(1000);
+                }
+                for (const auto& vessel : driver.figure_snapshots()) {
+                    if (vessel.kind != anno::sim::kGolondrinaKind) {
+                        continue;
+                    }
+                    anno::sim::MoveCmd sail;
+                    sail.ship = vessel.id;
+                    const auto goal = driver.snap_ship_move_target(
+                        {vessel.pos.x / 256 - 12, vessel.pos.y / 256 + 12});
+                    sail.target_x_q8 = goal.x * 256 + 128;
+                    sail.target_y_q8 = goal.y * 256 + 128;
+                    driver.submit_command(sail);
+                    for (int step = 0; step < 12; ++step) {
+                        w->advance(50);
+                    }
+                    const auto live = driver.figure_snapshots();
+                    for (const auto& f : live) {
+                        if (f.id == sail.ship) {
+                            const auto sailing = figures.build_sprites(
+                                live, std::nullopt, driver.local_player(), sc_v.get(), 6000, w);
+                            render_z0_shot("23b_golondrina.png", {f.pos.x / 256, f.pos.y / 256},
+                                           0, 6000, noop_dec, sailing);
+                            break;
+                        }
+                    }
+                    break;
                 }
             }
         }
@@ -7873,7 +7919,8 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
             } else if (const auto* act_scen = std::get_if<anno::ui::ActStartScenario>(&act)) {
                 auto r = driver.start_scenario(act_scen->file, act_scen->enhanced_rules, true,
                                                false, 0u, act_scen->ai_mode, act_scen->ai_subsidy,
-                                               ui_state.graphics.any_side_road_access);
+                                               ui_state.graphics.any_side_road_access,
+                                               act_scen->allow_golondrina);
                 if (r) {
                     ui_state.screen = anno::ui::AppScreen::InGame;
                     ui_state.overlay = anno::ui::InGameOverlay::None;

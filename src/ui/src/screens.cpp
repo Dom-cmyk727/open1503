@@ -7,6 +7,7 @@
 #include <iomanip>
 #include <sstream>
 
+#include <anno/sim/types.hpp>
 #include <anno/ui/screens.hpp>
 #include <anno/ui/version.hpp>
 
@@ -379,6 +380,7 @@ void render_main_menu(UiCanvas& c, UiState& st, const GameHudView& game, const U
     by += 38;
     if (c.button(Rect{bx, by, bw, bh}, "New Endless Game (Enhanced)", in, menu_enabled,
                  theme::kAccentGreen)) {
+        st.endless_params.allow_golondrina = false;
         st.screen = AppScreen::SingleplayerSetup;
     }
     by += bh + gap;
@@ -389,6 +391,7 @@ void render_main_menu(UiCanvas& c, UiState& st, const GameHudView& game, const U
     }
     by += bh + gap;
     if (c.button(Rect{bx, by, bw, bh}, "Scenarios & Campaigns", in, menu_enabled)) {
+        st.scenario_allow_golondrina = false;
         st.screen = AppScreen::ScenarioBrowser;
     }
     by += bh + gap;
@@ -571,6 +574,9 @@ void render_sp_setup(UiCanvas& c, UiState& st, const GameHudView& game, const Ui
     c.checkbox(Rect{right_col_x, y, right_col_w, rh},
                is_german() ? "Sandbox-Modus (10M Gold + 5k)" : "Sandbox Mode (10M Gold + 5k)",
                ep.sandbox_mode, in);
+    y += step + 4;
+    c.checkbox(Rect{x, y, rw, rh}, "Allow La Golondrina construction", ep.allow_golondrina, in);
+    c.draw_text(x + 28, y + rh, tr("Fast, lightly armed trader for long routes."), theme::kInkMuted);
 
     const int fy = p.bottom() - 50;
     if (c.button(Rect{x, fy, 150, 36}, "< Back", in)) {
@@ -664,6 +670,8 @@ void render_scenario_browser(UiCanvas& c, UiState& st, const GameHudView& game, 
     if (c.button(Rect{p.x + 24, fy, 140, 36}, "< Back", in)) {
         st.screen = AppScreen::MainMenu;
     }
+    c.checkbox(Rect{p.x + 185, fy + 4, 280, 28}, "Allow La Golondrina",
+               st.scenario_allow_golondrina, in);
     const bool has_sel =
         st.scenario_selected >= 0 &&
         st.scenario_selected < static_cast<int>(st.scenarios.size());
@@ -671,7 +679,8 @@ void render_scenario_browser(UiCanvas& c, UiState& st, const GameHudView& game, 
                  theme::kAccentGreen)) {
         const auto& sc = st.scenarios[static_cast<std::size_t>(st.scenario_selected)];
         out.actions.push_back(ActStartScenario{sc.path, st.scenario_enhanced_rules,
-                                               st.scenario_ai_mode, st.scenario_ai_subsidy});
+                                               st.scenario_ai_mode, st.scenario_ai_subsidy,
+                                               st.scenario_allow_golondrina});
     }
 }
 
@@ -1209,7 +1218,8 @@ void render_mp_lobby(UiCanvas& c, UiState& st, const GameHudView& game, const Mp
     const int sw = right.w - 24;
     const int body_y0 = tab_y + 36;
     const int body_avail = std::max(210, right.bottom() - body_y0 - 8);
-    const int row_pitch = std::clamp(body_avail / 7, 30, 42);
+    const int row_pitch = st.mp_lobby_settings_tab == 0u ? std::clamp(body_avail / 7, 30, 42)
+                                                         : std::clamp(body_avail / 8, 24, 42);
     const int ctl_h = std::min(30, row_pitch - 6);
     const int ctl_w = std::min(206, sw / 2 + 12);
 
@@ -1354,7 +1364,7 @@ void render_mp_lobby(UiCanvas& c, UiState& st, const GameHudView& game, const Mp
             c.draw_text_centered(sbox, std::to_string(cfg.map_seed), theme::kInk);
         }
     } else {
-        // Tab 1: Rules & Gameplay (Pirates, Treasury, Ruleset, AI, AI Bonus, Any-Side Roads, JIP/Sandbox)
+        // Tab 1: Rules & Gameplay
         bool dec = false, inc = false;
         draw_setting_stepper(
             0, "Pirates",
@@ -1435,6 +1445,9 @@ void render_mp_lobby(UiCanvas& c, UiState& st, const GameHudView& game, const Mp
             cfg_changed = true;
         }
         if (draw_half_toggle(sx + left_hw + 8, right_hw, "Sandbox Mode", cfg.sandbox_mode)) {
+            cfg_changed = true;
+        }
+        if (draw_setting_toggle(7, "Allow La Golondrina", cfg.allow_golondrina, true)) {
             cfg_changed = true;
         }
     }
@@ -1685,6 +1698,15 @@ void render_ingame_menu(UiCanvas& c, UiState& st, const GameHudView& game, const
                 out.actions.push_back(ActSetSpeed{800});
             }
             y += 50;
+            bool allow_golondrina = game.allow_golondrina;
+            if (c.checkbox(Rect{bx, y, btn_w, 28}, "Allow La Golondrina construction",
+                           allow_golondrina, mp.active && !mp.is_host ? UiInput{} : in)) {
+                out.actions.push_back(ActSimCommand{sim::make_set_golondrina_cmd(allow_golondrina)});
+            }
+            if (mp.active && !mp.is_host) {
+                c.draw_text(bx + btn_w + 8, y + 7, tr("Host only"), theme::kInkMuted);
+            }
+            y += 42;
             if (c.button(Rect{bx, y, btn_w, 34}, "Return to Main Menu", in, true,
                          theme::kAccentAmber)) {
                 out.actions.push_back(ActReturnToMainMenu{});
@@ -2313,18 +2335,22 @@ void render_kontor_panel(UiCanvas& c, UiState& st, const GameHudView& game, cons
             bool need_large;
             std::size_t idx;
         };
-        static constexpr ShipBtn kShips[6] = {
+        static constexpr ShipBtn kShips[] = {
             {1502u, "Sm.Trade", "Kl.Handel", "1500g", false, 0},
             {1505u, "Md.Trade", "Mt.Handel", "2500g", false, 1},
             {1503u, "Lg.Trade", "Gr.Handel", "3500g", true, 2},
             {1504u, "Sm.War", "Kl.Krieg", "1500g", false, 3},
             {1506u, "Md.War", "Mt.Krieg", "2500g", false, 4},
             {1501u, "Lg.War", "Gr.Krieg", "4000g", true, 5},
+            {sim::kGolondrinaKind, "Golondrina", "Golondrina", "2500g", false, 1},
         };
         const bool de_sy = de;
         for (int row = 0; row < 2; ++row) {
-            for (int col = 0; col < 3; ++col) {
-                const auto& sb = kShips[row * 3 + col];
+            const bool expanded = row == 0 && game.allow_golondrina;
+            const int columns = expanded ? 4 : 3;
+            const int pitch = expanded ? 139 : 186;
+            for (int col = 0; col < columns; ++col) {
+                const auto& sb = kShips[col == 3 ? 6 : row * 3 + col];
                 const bool sy_ok = sb.need_large ? lg_sy : any_sy;
                 const bool res_ok = city.ship_research_ok[sb.idx];
                 const bool ok = sy_ok && res_ok;
@@ -2337,7 +2363,11 @@ void render_kontor_panel(UiCanvas& c, UiState& st, const GameHudView& game, cons
                 } else if (!res_ok) {
                     lbl = std::string(sn) + (de_sy ? " [Forsch]" : " [Tech]");
                 }
-                const Rect sbr{x + col * 186, y, 180, 20};
+                if (expanded && !ok) {
+                    // Locked buttons have a detailed tooltip. Keep the narrower labels legible.
+                    lbl = sn;
+                }
+                const Rect sbr{x + col * pitch, y, pitch - 6, 20};
                 if (c.button(sbr, lbl, in, ok, ok ? theme::kAccentBlue : theme::kButtonNorm)) {
                     out.actions.push_back(ActSimCommand{sim::make_build_ship_cmd({city.ref, sb.kind})});
                 }
@@ -2347,9 +2377,15 @@ void render_kontor_panel(UiCanvas& c, UiState& st, const GameHudView& game, cons
                                                   : "Gesperrt: Ben\xC3\xB6tigt eine Kleine oder Gro\xC3\x9F""e Werft.")
                                  : (sb.need_large ? "Locked: Requires a Large Shipyard on this island."
                                                   : "Locked: Requires a Small or Large Shipyard.");
+                } else if (sb.kind == sim::kGolondrinaKind && !res_ok) {
+                    stip = de_sy ? "Zuerst das mittlere Handelsschiff erforschen (U)"
+                                 : "Research the Medium Trader first (U)";
                 } else if (!res_ok) {
                     stip = de_sy ? "Gesperrt: Schiffsklasse erst in Schule/Hochschule (U) erforschen."
                                  : "Locked: Research this ship class in a School/University (U) first.";
+                } else if (sb.kind == sim::kGolondrinaKind) {
+                    stip = de_sy ? "La Golondrina (2500g, 25t Holz, 10t Stoffe, 7t Seile)"
+                                 : "La Golondrina (2500g, 25t Wood, 10t Cloth, 7t Ropes)";
                 } else {
                     stip = std::string(sn) + " (" + sb.price +
                            (de_sy ? " + Holz, Stoffe, Seile): Schiff in Auftrag geben."
@@ -3077,6 +3113,14 @@ void render_building_inspector(UiCanvas& c, UiState& st, const GameHudView& game
                 out.actions.push_back(ActSimCommand{sim::make_build_ship_cmd({b.city, 1501u})});
             }
             y += 28;
+            if (game.allow_golondrina) {
+                if (c.button(Rect{x, y, 436, 24}, "La Golondrina (2500g, 2c, R33)", in,
+                             b.shipyard_ship_researched[1], theme::kAccentBlue)) {
+                    out.actions.push_back(ActSimCommand{
+                        sim::make_build_ship_cmd({b.city, sim::kGolondrinaKind})});
+                }
+                y += 28;
+            }
             if (b.docked_damaged_ship.has_value()) {
                 char rep_lbl[48];
                 std::snprintf(rep_lbl, sizeof(rep_lbl), "Repair Docked Ship (%d%% HP)",
@@ -3086,7 +3130,10 @@ void render_building_inspector(UiCanvas& c, UiState& st, const GameHudView& game
                         ActSimCommand{sim::make_repair_ship_cmd({*b.docked_damaged_ship})});
                 }
             } else {
-                c.draw_text(x, y + 4, "New ships launch directly off this island's harbor.",
+                c.draw_text(x, y + 4, game.allow_golondrina
+                                          ? (is_german() ? "Stapellauf vor dem Hafen."
+                                                         : "New ships launch off this harbor.")
+                                          : "New ships launch directly off this island's harbor.",
                             theme::kInkMuted);
             }
         }

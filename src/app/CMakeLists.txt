@@ -1,7 +1,17 @@
 # anno1503: the application (for now the island viewer). anno_app_core holds
 # the window-independent parts (scene loading, PNG output) so tests can use
 # them; the window needs SDL3 (ANNO_BUILD_VIEWER).
+set(golondrina_art "${PROJECT_SOURCE_DIR}/data/effects/golondrina.bin")
+add_custom_command(
+  OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/golondrina.inc"
+  COMMAND "${CMAKE_COMMAND}" "-DINPUT=${golondrina_art}"
+          "-DOUTPUT=${CMAKE_CURRENT_BINARY_DIR}/golondrina.inc"
+          -P "${CMAKE_CURRENT_SOURCE_DIR}/embed_golondrina.cmake"
+  DEPENDS "${golondrina_art}" "${CMAKE_CURRENT_SOURCE_DIR}/embed_golondrina.cmake"
+  VERBATIM)
 add_library(anno_app_core
+  "${CMAKE_CURRENT_BINARY_DIR}/golondrina.inc"
+  src/golondrina.cpp
   src/balance_rows.cpp
   src/building_delta.cpp
   src/burning_building.cpp
@@ -59,7 +69,7 @@ add_library(anno_app_core
   src/visibility.cpp
   src/window_trace.cpp
 )
-target_include_directories(anno_app_core PUBLIC include)
+target_include_directories(anno_app_core PUBLIC include PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 # The play session is window-independent (tests, and --png at tick 0). The
 # window only reads the snapshot. Render is not given sim types; the bridge
 # is LinkTemplate and SceneBuilding in this library.
@@ -112,6 +122,7 @@ if(ANNO_BUILD_TESTS)
   add_executable(anno_app_tests tests/main.cpp tests/app_test.cpp tests/play_test.cpp
     tests/building_delta_test.cpp tests/building_mailbox_test.cpp tests/commands_file_test.cpp
     tests/burning_building_test.cpp tests/fallen_test.cpp tests/ragdoll_test.cpp
+    tests/golondrina_test.cpp
     tests/play_load_test.cpp tests/input_test.cpp tests/scene_probe_test.cpp
     tests/scene_picture_test.cpp tests/scene_backing_test.cpp
     tests/scene_picture_recovery_test.cpp tests/scene_picture_ownership_test.cpp

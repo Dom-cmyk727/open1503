@@ -313,6 +313,7 @@ std::uint32_t ship_reload_f0_tenths(std::uint32_t kind) {
     case 1502u: return 60u; // Small Trading Ship (6.0s, 0 cannons)
     case 1503u: return 80u; // Large Trading Ship (8.0s)
     case 1504u: return 75u; // Small Warship (7.5s)
+    case kGolondrinaKind:
     case 1505u: return 80u; // Medium Trading Ship (8.0s)
     case 1506u: return 72u; // Medium Warship (7.2s)
     case 1507u: return 80u; // Large Pirate Ship (8.0s)
@@ -336,6 +337,7 @@ ShipBuildSpec ship_build_spec(std::uint32_t kind) {
     // Exact FigurenHeader.dat build costs & requirements verified from HE.
     switch (kind) {
     case 1502u: return {1500, 15u, 8u, 5u, 0u, false, 0u, true};                     // Small Trader
+    case kGolondrinaKind:
     case 1505u: return {2500, 25u, 10u, 7u, kResearchMedTrader, false, 0u, true};    // Med Trader
     case 1503u: return {3500, 35u, 15u, 10u, kResearchLargeTrader, true, 0u, true};  // Large Trader
     case 1504u: return {1500, 15u, 8u, 5u, 0u, false, 2u, true};                     // Small Warship
@@ -4757,6 +4759,10 @@ struct EnhancedCommands {
             const CityRef cref{IslandId{formats::u32_le(bytes, 0)},
                                CityNo{formats::u32_le(bytes, 4)}};
             const std::uint32_t ship_kind = formats::u32_le(bytes, 8);
+            if (ship_kind == kGolondrinaKind && !w.allow_golondrina()) {
+                res.status = Reject::Unsupported;
+                return res;
+            }
             if (!cref.island.valid() || cref.island.v >= w.islands_.size() ||
                 !w.islands_[cref.island.v].has_value()) {
                 res.status = Reject::UnknownIsland;
@@ -4903,7 +4909,8 @@ struct EnhancedCommands {
             std::uint32_t ship_wood = spec.wood_t * kTon;
             std::uint32_t ship_cloth = spec.cloth_t * kTon;
             const auto trader = [](std::uint32_t kind) {
-                return kind == 1502u || kind == 1503u || kind == 1505u;
+                return kind == 1502u || kind == 1503u || kind == 1505u ||
+                       kind == kGolondrinaKind;
             };
             const bool improved_trader = !is_human && w.ai_improved() && trader(ship_kind);
             std::uint32_t ship_ropes = (is_human || improved_trader) ? spec.ropes_t * kTon : 0u;
@@ -4989,6 +4996,10 @@ struct EnhancedCommands {
             const BuildingId sy_id{static_cast<std::uint64_t>(formats::u32_le(bytes, 8)) |
                                    (static_cast<std::uint64_t>(formats::u32_le(bytes, 12)) << 32)};
             const std::uint32_t ship_kind = formats::u32_le(bytes, 16);
+            if (ship_kind == kGolondrinaKind && !w.allow_golondrina()) {
+                res.status = Reject::Unsupported;
+                return res;
+            }
             const std::uint32_t req_cannons = formats::u32_le(bytes, 20);
             if (!cref.island.valid() || cref.island.v >= w.islands_.size() ||
                 !w.islands_[cref.island.v].has_value()) {
@@ -5118,7 +5129,9 @@ struct EnhancedCommands {
             const std::uint32_t duration_ticks =
                 (ship_kind == 1502u || ship_kind == 1504u)
                     ? 10000u
-                    : ((ship_kind == 1505u || ship_kind == 1506u) ? 15000u : 20000u);
+                    : ((ship_kind == 1505u || ship_kind == 1506u || ship_kind == kGolondrinaKind)
+                           ? 15000u
+                           : 20000u);
             ShipyardBuildOrder ord;
             ord.shipyard = sy_id;
             ord.city = cref;
@@ -6167,7 +6180,7 @@ struct EnhancedCommands {
             return res;
         }
 
-        if (raw.type == kWireSetRoadAccess) {
+        if (raw.type == kWireSetRoadAccess || raw.type == kWireSetGolondrina) {
             if (bytes.size() != 1 || bytes[0] > 1u) {
                 res.status = Reject::BadValue;
                 return res;
@@ -6176,7 +6189,11 @@ struct EnhancedCommands {
                 res.status = Reject::UnknownIssuer;
                 return res;
             }
-            w.extensions_.road_access_rules.any_side = bytes[0];
+            if (raw.type == kWireSetGolondrina) {
+                w.extensions_.golondrina.enabled = bytes[0];
+            } else {
+                w.extensions_.road_access_rules.any_side = bytes[0];
+            }
             return res;
         }
 
@@ -7031,6 +7048,10 @@ struct EnhancedCommands {
             }
 
             if (kind == TraderActionPayload::Kind::SpawnShip) {
+                if (aux == kGolondrinaKind && !w.allow_golondrina()) {
+                    res.status = Reject::Unsupported;
+                    return res;
+                }
                 std::uint32_t ven_ships = 0u;
                 for (const auto& sl : w.figures_.list.slots) {
                     if (sl.has_value() && !sl->expiry_stamp.has_value() && !sl->parent.valid() &&
@@ -7934,6 +7955,7 @@ ShipCost ship_cost(std::uint32_t kind) {
         return {3500, 35u, 15u, 0u};
     case 1504u:
         return {1500, 15u, 8u, 2u};
+    case kGolondrinaKind:
     case 1505u:
         return {2500, 25u, 10u, 0u};
     case 1506u:
@@ -7950,6 +7972,9 @@ std::uint32_t ship_build_ticks(std::uint32_t kind) {
 }
 
 std::uint32_t ship_max_cannons(const TypeRegistry& types, std::uint32_t kind) {
+    if (kind == kGolondrinaKind) {
+        return 2u;
+    }
     if (const UnitImportFacts* uif = types.unit_import_facts(kind); uif != nullptr) {
         return uif->other_crew;
     }
@@ -8107,6 +8132,13 @@ Body make_set_road_access_cmd(bool any_side) {
     LegacyRawCmd raw;
     raw.type = kWireSetRoadAccess;
     raw.payload.push_back(any_side ? 1u : 0u);
+    return raw;
+}
+
+Body make_set_golondrina_cmd(bool enabled) {
+    LegacyRawCmd raw;
+    raw.type = kWireSetGolondrina;
+    raw.payload.push_back(enabled ? 1u : 0u);
     return raw;
 }
 

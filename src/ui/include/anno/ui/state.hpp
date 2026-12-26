@@ -599,6 +599,7 @@ struct GameHudView {
     bool enhanced_water_active = true;
     bool enhanced_rules = true;
     bool free_build = false;
+    bool allow_golondrina = false;
 
     std::vector<CityHudInfo> own_cities;
     std::vector<std::pair<sim::BuildingId, std::string>> trade_partner_ports;
@@ -653,6 +654,7 @@ struct ActStartScenario {
     bool enhanced_rules = true;
     std::uint8_t ai_mode = 1;
     bool ai_subsidy = false;
+    bool allow_golondrina = false;
 };
 struct ActLoadSave {
     std::filesystem::path file;
@@ -798,6 +800,7 @@ struct UiState {
     bool scenario_enhanced_rules = true;
     std::uint8_t scenario_ai_mode = 1;
     bool scenario_ai_subsidy = false;
+    bool scenario_allow_golondrina = false;
 
     // Save / Load fields
     std::vector<SaveSlotInfo> saves;

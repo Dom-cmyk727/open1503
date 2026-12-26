@@ -9,6 +9,7 @@
 #include <utility>
 
 #include <anno/app/figure_layer.hpp>
+#include <anno/app/golondrina.hpp>
 #include <anno/app/loader.hpp>
 #include <anno/app/ship_layer.hpp>
 #include <anno/app/view_rotate.hpp>
@@ -1008,6 +1009,9 @@ std::optional<FigureLayer::Key> FigureLayer::canonical_key(std::uint32_t kind, F
         return std::nullopt;
     }
     const std::uint8_t col_in = static_cast<std::uint8_t>(colour % kExtPlayerPalette.size());
+    if (kind == sim::kGolondrinaKind) {
+        return Key{kind, action == FigureAction::Walk ? 4u << 2u : 0u, col_in};
+    }
     const std::uint64_t memo_k = (static_cast<std::uint64_t>(kind) << 16u) |
                                  (static_cast<std::uint64_t>(static_cast<std::uint8_t>(action))
                                   << 10u) |
@@ -1559,6 +1563,13 @@ FigureLayer::decode_anim(const Key& key, const assets::unit::VolumeReader& read)
     const auto [kind, act_tag, col_key] = key;
     const std::uint16_t want_code = static_cast<std::uint16_t>(act_tag >> 2u);
     const std::uint8_t lift_mode = static_cast<std::uint8_t>(act_tag & 3u);
+    if (kind == sim::kGolondrinaKind) {
+        AnimSet anim;
+        anim.facings = 16;
+        anim.frames = golondrina_facings(want_code == 4u,
+                                         kExtPlayerPalette[col_key % kExtPlayerPalette.size()]);
+        return anim;
+    }
     if (kind == 0u || kind > 0xFFFEu || !header_) {
         return std::nullopt;
     }
@@ -4093,11 +4104,28 @@ FigureLayer::build_sprites(const std::vector<LiveFigureSnapshot>& figs,
                 {-1.35f, 0.82f, 840u},
                 {-1.35f, -0.82f, 980u},
             }};
-            for (const auto& tap : kWakeTaps) {
+            // The fast caravel's stern gallery overhangs the waterline. Carry a finer,
+            // longer trail aft so the foam clears the gallery at oblique headings.
+            static constexpr std::array<WakeTap, 14> kCaravelWake = {{
+                {1.15f, 0.32f, 0u},    {1.15f, -0.32f, 160u},
+                {0.35f, 0.51f, 280u},  {0.35f, -0.51f, 420u},
+                {-0.55f, 0.59f, 560u}, {-0.55f, -0.59f, 700u},
+                {-1.85f, 0.69f, 840u}, {-1.85f, -0.69f, 980u},
+                {-2.25f, 0.77f, 1120u}, {-2.25f, -0.77f, 1260u},
+                {-2.65f, 0.85f, 1400u}, {-2.65f, -0.85f, 1540u},
+                {-3.05f, 0.93f, 1680u}, {-3.05f, -0.93f, 1820u},
+            }};
+            const bool caravel = f.kind == sim::kGolondrinaKind;
+            const auto taps = caravel ? std::span<const WakeTap>{kCaravelWake}
+                                      : std::span<const WakeTap>{kWakeTaps};
+            for (const auto& tap : taps) {
                 const std::uint32_t step_w =
                     static_cast<std::uint32_t>((now_ms + f.id.v * 97u + tap.phase_ms) / 140u) %
                     static_cast<std::uint32_t>(wake_foams_.size());
                 render::UnitSprite wsp = wake_foams_[step_w];
+                if (caravel) {
+                    wsp.opacity = std::clamp(0.95f + 0.26f * tap.along, 0.12f, 0.45f);
+                }
                 wsp.x = x + fwd_x * tap.along + side_x * tap.across;
                 wsp.y = y + fwd_y * tap.along + side_y * tap.across;
                 wsp.z = std::nullopt;

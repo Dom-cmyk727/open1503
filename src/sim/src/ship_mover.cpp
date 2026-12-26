@@ -264,7 +264,7 @@ std::array<std::int32_t, 2> ShipMover::stamp_velocity_q32(const NavSegment& seg)
         return {0, 0};
     }
     // unit (2^-24) * speed (2^-32 tile per stepper unit) * factor / 100 / 2^24: the product is
-    // < 2^24 * 2^28 * 100 < 2^59, a truncation toward zero loses < 2^-32 tile (x 25 in the stamp).
+    // < 2^24 * 2^29 * 100 < 2^60, a truncation toward zero loses < 2^-32 tile (x 25 in the stamp).
     const std::int64_t unit = (seg.dir8 & 1U) != 0 ? 11863283 : (std::int64_t{1} << 24);
     const std::int64_t mag = unit * static_cast<std::int64_t>(seg.speed_q32) *
                              static_cast<std::int64_t>(seg.factor_percent) / (100 * 16777216);
