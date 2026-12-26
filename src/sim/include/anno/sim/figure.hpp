@@ -389,10 +389,39 @@ struct FigureRegistry {
     /// parent) by 16 x 16-tile registry cell, key {cell z, cell x} (the order of the original's
     /// scan: z rows outer, x columns inner), the ids of a cell ascending.
     std::map<std::pair<std::int32_t, std::int32_t>, std::set<FigureId>> ship_cells;
+    /// DERIVED, never saved or hashed: all non-parented figures by 16 x 16-tile cell (ascending by
+    /// id), enabling O(visible) frustum snapshots without scanning the full registry.
+    std::map<std::pair<std::int32_t, std::int32_t>, std::vector<FigureId>> figure_cells;
+    /// DERIVED, never saved or hashed: live non-parented land combat & scout units (hp > 0,
+    /// job 0x3b/0x3c) by 16 x 16-tile cell (ascending by id), eliminating O(N^2) targeting scans.
+    std::map<std::pair<std::int32_t, std::int32_t>, std::vector<FigureId>> combat_cells;
+    /// DERIVED, never saved or hashed: live (non-expired) figures grouped by home BuildingId
+    /// (ascending by id), eliminating O(N) workshop carrier priority scans.
+    std::map<BuildingId, std::vector<FigureId>> by_home;
+    /// DERIVED, never saved or hashed: live (non-expired) residents grouped by resident->target
+    /// BuildingId (ascending by id), eliminating O(N^2) stall sidewalk crowding scans.
+    std::map<BuildingId, std::vector<FigureId>> by_resident_target;
+};
+
+/// Compact snapshot of a Figure's derived-index coordinates taken before an in-place mutation so
+/// sync_figure_index() can update only the buckets that actually changed in O(1).
+struct FigureIndexKey {
+    std::pair<std::int32_t, std::int32_t> cell{0, 0};
+    BuildingId home;
+    BuildingId resident_target;
+    bool in_cells = false;
+    bool in_ships = false;
+    bool in_combat = false;
+    friend constexpr bool operator==(const FigureIndexKey&, const FigureIndexKey&) = default;
 };
 
 /// The 16 x 16-tile cell index of a Q24.8 coordinate (negative = cell 0, the original's clip).
 [[nodiscard]] std::int32_t figure_cell_of(std::int32_t q8);
+
+/// Captures a figure's current derived-index keys before in-place mutation.
+[[nodiscard]] FigureIndexKey capture_figure_index_key(const Figure& f);
+/// Updates derived spatial & reverse indexes if any indexed attribute changed since `before`.
+void sync_figure_index(FigureRegistry& registry, const Figure& f, const FigureIndexKey& before);
 
 /// Keeps the derived indexes in step with a mutation made through `Figure&` (the registry cannot
 /// see in-place edits). `note_ticket` after a ticket was assigned, consumed or cleared;

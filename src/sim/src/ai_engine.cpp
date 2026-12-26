@@ -131,33 +131,49 @@ void run_ai_pass(AiTraceSink* trace, const TickContext& tc, const SerialWorld& s
 
     // 1. Patrolling scouts (kJobScoutPatrol) discover ore deposits near them every 5 s. The seam
     // (enhanced_ai_pass) runs the same check within the same radius every 250 ticks.
-    if (crossed_period(tc.tick, prev_stamp, kScoutOrePeriodTicks)) {
-        for (const auto& fslot : sw.figures().list.slots) {
-            if (!fslot.has_value() || fslot->expiry_stamp.has_value() || fslot->parent.valid() ||
-                fslot->job != kJobScoutPatrol) {
-                continue;
-            }
-            const std::int32_t sx = fslot->pos.x >> 8;
-            const std::int32_t sy = fslot->pos.y >> 8;
-            for (std::uint32_t i = 0; i < tc.islands.count(); ++i) {
-                const Island* isl = sw.island(IslandId{i});
-                if (isl == nullptr || !isl->tiles.contains(sx, sy)) {
+    if (crossed_period(tc.tick, prev_stamp, kScoutOrePeriodTicks) &&
+        !sw.figures().combat_cells.empty()) {
+        std::vector<std::pair<Slot, const Figure*>> scouts;
+        for (const auto& [ck, ids] : sw.figures().combat_cells) {
+            for (const FigureId fid : ids) {
+                const auto sit = sw.figures().by_id.find(fid);
+                if (sit == sw.figures().by_id.end()) {
                     continue;
                 }
-                for (const OreObject& ore : isl->ore_objects) {
-                    if (std::binary_search(ore.discovered.begin(), ore.discovered.end(),
-                                           fslot->owner)) {
-                        continue;
-                    }
-                    const std::int32_t dx = ore.x - sx;
-                    const std::int32_t dy = ore.y - sy;
-                    if (dx * dx + dy * dy <= kScoutOreRadius * kScoutOreRadius) {
-                        out.push_back(
-                            Command{fslot->owner, make_prospect_ore_cmd({isl->index, sx, sy})});
-                        break;
+                const Slot sl = sit->second;
+                if (sl < sw.figures().list.slots.size() && sw.figures().list.slots[sl].has_value()) {
+                    const Figure& f = *sw.figures().list.slots[sl];
+                    if (!f.expiry_stamp.has_value() && !f.parent.valid() &&
+                        f.job == kJobScoutPatrol) {
+                        scouts.emplace_back(sl, &f);
                     }
                 }
-                break;
+            }
+        }
+        std::sort(scouts.begin(), scouts.end(),
+                  [](const auto& a, const auto& b) { return a.first < b.first; });
+        for (const auto& [sl, fslot] : scouts) {
+            const std::int32_t sx = fslot->pos.x >> 8;
+            const std::int32_t sy = fslot->pos.y >> 8;
+            const auto iid = tc.islands.island_at(sx, sy);
+            if (!iid) {
+                continue;
+            }
+            const Island* isl = sw.island(*iid);
+            if (isl == nullptr) {
+                continue;
+            }
+            for (const OreObject& ore : isl->ore_objects) {
+                if (std::binary_search(ore.discovered.begin(), ore.discovered.end(), fslot->owner)) {
+                    continue;
+                }
+                const std::int32_t dx = ore.x - sx;
+                const std::int32_t dy = ore.y - sy;
+                if (dx * dx + dy * dy <= kScoutOreRadius * kScoutOreRadius) {
+                    out.push_back(
+                        Command{fslot->owner, make_prospect_ore_cmd({isl->index, sx, sy})});
+                    break;
+                }
             }
         }
     }
@@ -169,6 +185,12 @@ void run_ai_pass(AiTraceSink* trace, const TickContext& tc, const SerialWorld& s
                               static_cast<std::int32_t>(tc.settings.world_height),
                               ship_route_terrain_options(tc.rules.forestry_claim_hygiene));
 
+    struct DuePlayer {
+        const Player* pl = nullptr;
+        bool is_pirate = false;
+        bool is_venetian = false;
+    };
+    std::vector<DuePlayer> due_players;
     const std::uint32_t max_slots = tc.cfg.player_slots;
     for (std::uint32_t pslot = 0u; pslot < max_slots; ++pslot) {
         const Player* pl = sw.players().find(PlayerId{pslot});
@@ -186,14 +208,18 @@ void run_ai_pass(AiTraceSink* trace, const TickContext& tc, const SerialWorld& s
         if ((cycle % kAiTurnPasses) != (pslot % kAiTurnPasses)) {
             continue;
         }
+        due_players.push_back(DuePlayer{pl, is_pirate, is_venetian});
+    }
 
-        if (is_pirate) {
-            run_pirate_ai(tc, sw, wts, *pl, out, trace);
-            continue;
+    auto plan_one_player = [&](const DuePlayer& dp, std::vector<Command>& dst_out) {
+        const Player* pl = dp.pl;
+        if (dp.is_pirate) {
+            run_pirate_ai(tc, sw, wts, *pl, dst_out, trace);
+            return;
         }
-        if (is_venetian) {
-            run_free_trader_ai(tc, sw, wts, *pl, out, trace);
-            continue;
+        if (dp.is_venetian) {
+            run_free_trader_ai(tc, sw, wts, *pl, dst_out, trace);
+            return;
         }
 
         // Full Computer Rival (CFullCompPlayer)
@@ -275,7 +301,7 @@ void run_ai_pass(AiTraceSink* trace, const TickContext& tc, const SerialWorld& s
 
         // The improved mode's memory for this turn (ai_memory.cpp); inactive as in the original.
         // Saved at the end of the turn, after the turn's other commands.
-        AiMemoryTurn memory(tc, *pl, out);
+        AiMemoryTurn memory(tc, *pl, dst_out);
         if (memory.active()) {
             // The budget of expensive plans (AI-FIN-2), from the player's own accounts.
             std::vector<const CityAccounts*> accounts;
@@ -303,10 +329,10 @@ void run_ai_pass(AiTraceSink* trace, const TickContext& tc, const SerialWorld& s
             prepare_colony_projects(cities, tc, sw, *pl, memory);
         }
         const bool fleet_spent = fleet_due &&
-            run_ai_fleet_and_colonies(tc, sw, wts, *pl, prof, cities, memory, out, trace);
+            run_ai_fleet_and_colonies(tc, sw, wts, *pl, prof, cities, memory, dst_out, trace);
 
         if (cities.empty()) {
-            continue;
+            return;
         }
 
         // Emergency firebreak (0 gold, never starved by fleet/recruit turns or colony rotation):
@@ -342,7 +368,7 @@ void run_ai_pass(AiTraceSink* trace, const TickContext& tc, const SerialWorld& s
                             slot->type.v == kTypeMarketMid || brigade_covers(*slot)) {
                             continue;
                         }
-                        out.push_back(
+                        dst_out.push_back(
                             Command{pl->index, DemolishCmd{cc.ref, {{slot->x, slot->y}}}});
                         emit_trace(trace, tc.tick, pl->index, cc.ref, "firebreak_demolish",
                                    slot->type.v, slot->x, slot->y, "stop_fire_spread");
@@ -356,7 +382,7 @@ void run_ai_pass(AiTraceSink* trace, const TickContext& tc, const SerialWorld& s
         // share a turn when both fit the budget/reservations, Phase A.7).
         const std::int64_t research_gold =
             (!fleet_spent && memory.due(AiDomain::Research, tc.tick, true))
-                ? run_ai_research(tc, *pl, cities, memory, out, trace)
+                ? run_ai_research(tc, *pl, cities, memory, dst_out, trace)
                 : 0;
         if (research_gold > 0 && memory.active()) {
             memory.spend(research_gold);
@@ -391,10 +417,11 @@ void run_ai_pass(AiTraceSink* trace, const TickContext& tc, const SerialWorld& s
                     memory.begin_city(cities[idx], tc, trace);
                     // Maintenance first, one island row a turn (AI-ECO-6); it costs nothing, so
                     // the build turn still follows.
-                    (void)run_ai_maintenance(cities[idx], tc, *pl, memory.state().turns, out,
+                    (void)run_ai_maintenance(cities[idx], tc, *pl, memory.state().turns, dst_out,
                                              trace);
                 }
-                return run_city_build_waterfall(tc, sw, *pl, prof, cities[idx], cities, out, trace);
+                return run_city_build_waterfall(tc, sw, *pl, prof, cities[idx], cities, dst_out,
+                                                trace);
             };
             if (!run_one_city(city_pick) && tc.ai_improved && cities.size() > 1u) {
                 (void)run_one_city(alt_city);
@@ -408,15 +435,15 @@ void run_ai_pass(AiTraceSink* trace, const TickContext& tc, const SerialWorld& s
                 cities[city_pick].memory = &memory;
             }
             const bool slot_changed =
-                run_ai_trade_lists(tc, *pl, prof, cities[city_pick], out, trace);
+                run_ai_trade_lists(tc, *pl, prof, cities[city_pick], dst_out, trace);
             // The improved mode's finances on the same period (AI-FIN).
             if (memory.active()) {
-                run_ai_taxes(tc, *pl, cities, memory, out, trace);
-                run_ai_debt(tc, sw, *pl, prof, cities, memory, out, trace);
+                run_ai_taxes(tc, *pl, cities, memory, dst_out, trace);
+                run_ai_debt(tc, sw, *pl, prof, cities, memory, dst_out, trace);
                 // Skip trade-buffer linking on the exact turn run_ai_trade_lists rewrote a slot so
                 // SetTradeFlag never races a stale trade_lists entry (0x7c BadValue).
                 if (!slot_changed) {
-                    run_ai_trade_buffers(tc, *pl, cities[city_pick], memory, out, trace);
+                    run_ai_trade_buffers(tc, *pl, cities[city_pick], memory, dst_out, trace);
                 }
             }
         }
@@ -424,7 +451,26 @@ void run_ai_pass(AiTraceSink* trace, const TickContext& tc, const SerialWorld& s
         // Phase 5: diplomacy, every 120 s (kDiplomacyTurns turns).
         if (memory.due(AiDomain::Diplomacy, tc.tick,
                        ((cycle / kAiTurnPasses) % kDiplomacyTurns) == 0u)) {
-            run_ai_diplomacy(tc, sw, *pl, prof, cities, memory, out, trace);
+            run_ai_diplomacy(tc, sw, *pl, prof, cities, memory, dst_out, trace);
+        }
+    };
+
+    // Pure read-only planning across due AI players: run concurrently on tc.executor when
+    // multiple players share a cycle (e.g. rival + pirate/trader, or >8-player worlds), then
+    // merge emitted commands strictly in ascending player-slot order.
+    if (tc.executor != nullptr && trace == nullptr && due_players.size() > 1u) {
+        std::vector<std::vector<Command>> per_out(due_players.size());
+        parallel_for(*tc.executor, due_players.size(), [&](std::uint64_t k) {
+            const std::size_t idx = static_cast<std::size_t>(k);
+            plan_one_player(due_players[idx], per_out[idx]);
+        });
+        for (auto& cmds : per_out) {
+            out.insert(out.end(), std::make_move_iterator(cmds.begin()),
+                       std::make_move_iterator(cmds.end()));
+        }
+    } else {
+        for (const DuePlayer& dp : due_players) {
+            plan_one_player(dp, out);
         }
     }
 }

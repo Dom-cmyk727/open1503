@@ -6,7 +6,9 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
+#include <exception>
 #include <filesystem>
 #include <functional>
 #include <future>
@@ -16,6 +18,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <anno/app/balance_rows.hpp>
@@ -419,7 +422,16 @@ class GameSessionDriver {
         return sp_speed_ >= 400u ? 5u : sp_speed_ >= 200u ? 10u : 20u;
     }
     void settle_steps(std::string& out_notice); ///< tells the rest of the game what they did
-    std::future<void> steps_;                   ///< step_ahead()'s work
+    void step_worker_loop();
+    // Persistent sim step worker (replaces per-frame std::async future allocations).
+    std::mutex step_mu_;
+    std::condition_variable step_wake_;
+    std::condition_variable step_done_cv_;
+    std::thread step_worker_;
+    std::uint64_t step_until_ms_ = 0;
+    bool step_busy_ = false;
+    bool step_stop_ = false;
+    std::exception_ptr step_err_;
     std::string step_notice_;
     bool stepped_ = false, turn_done_ = false; ///< since the last settle_steps()
     [[nodiscard]] sim::PlayerId player_for_seat(std::uint8_t seat) const;

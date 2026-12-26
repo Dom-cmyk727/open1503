@@ -497,17 +497,25 @@ fn noise3(x: f32, y: f32, z: f32) -> f32 {
     let i = vec3<i32>(f);
     let t = vec3<f32>(x, y, z) - f;
     let u = t * t * (3.0 - 2.0 * t);
-    let c000 = hash3(i.x, i.y, i.z);
-    let c100 = hash3(i.x + 1, i.y, i.z);
-    let c010 = hash3(i.x, i.y + 1, i.z);
-    let c110 = hash3(i.x + 1, i.y + 1, i.z);
-    let c001 = hash3(i.x, i.y, i.z + 1);
-    let c101 = hash3(i.x + 1, i.y, i.z + 1);
-    let c011 = hash3(i.x, i.y + 1, i.z + 1);
-    let c111 = hash3(i.x + 1, i.y + 1, i.z + 1);
-    let p0 = mix(mix(c000, c100, u.x), mix(c010, c110, u.x), u.y);
-    let p1 = mix(mix(c001, c101, u.x), mix(c011, c111, u.x), u.y);
-    return mix(p0, p1, u.z);
+    // Bit-exact vectorized 2-pass vec4<u32> lattice hash (replaces 8 scalar hash3 chains).
+    let ix0 = bitcast<u32>(i.x) * 0x8DA6B343u;
+    let ix1 = bitcast<u32>(i.x + 1) * 0x8DA6B343u;
+    let iy0 = bitcast<u32>(i.y) * 0xD8163841u;
+    let iy1 = bitcast<u32>(i.y + 1) * 0xD8163841u;
+    let iz0 = bitcast<u32>(i.z) * 0xCB1AB31Fu;
+    let iz1 = bitcast<u32>(i.z + 1) * 0xCB1AB31Fu;
+    let xy = vec4<u32>(ix0 ^ iy0, ix1 ^ iy0, ix0 ^ iy1, ix1 ^ iy1);
+    var h0 = xy ^ vec4<u32>(iz0);
+    h0 = (h0 ^ (h0 >> vec4<u32>(13u))) * 0x5BD1E995u;
+    h0 = (h0 ^ (h0 >> vec4<u32>(15u))) & vec4<u32>(0x00FFFFFFu);
+    var h1 = xy ^ vec4<u32>(iz1);
+    h1 = (h1 ^ (h1 >> vec4<u32>(13u))) * 0x5BD1E995u;
+    h1 = (h1 ^ (h1 >> vec4<u32>(15u))) & vec4<u32>(0x00FFFFFFu);
+    let c0 = vec4<f32>(h0) * (1.0 / 16777216.0);
+    let c1 = vec4<f32>(h1) * (1.0 / 16777216.0);
+    let r0 = mix(c0.xz, c0.yw, u.x);
+    let r1 = mix(c1.xz, c1.yw, u.x);
+    return mix(mix(r0.x, r0.y, u.y), mix(r1.x, r1.y, u.y), u.z);
 }
 
 // 0 below a, 1 above b, smooth in between (also for a > b).

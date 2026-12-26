@@ -49,8 +49,12 @@ formats::Result<World, std::string> StateIO::load(std::span<const std::uint8_t> 
                                                   Seams seams) {
     ExtensionContext extensions;
     auto result = load_with_extensions(bytes, std::move(types), std::move(seams), extensions);
-    if (result.ok())
+    if (result.ok()) {
         result.value().extensions_ = std::move(extensions);
+        result.value().island_grid_.rebuild(result.value().islands_,
+                                            result.value().settings_.world_width,
+                                            result.value().settings_.world_height);
+    }
     return result;
 }
 

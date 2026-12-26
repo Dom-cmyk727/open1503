@@ -48,13 +48,23 @@ const std::shared_ptr<const RngTable>& original_table() {
 }
 
 /// The one body behind both World::island_at overloads: the island whose rectangle holds
-/// the world tile, or nullptr. `Islands` deduces to the const or the non-const island
-/// vector, so the const and the mutable lookup share this scan. The table is scanned (a
-/// derived grid is a later optimisation, §4.14): the cost is the island count, never the
-/// building or player count.
+/// the world tile, or nullptr. Uses `grid` in O(1) when populated, falling back to a scan
+/// only for multi-island boundary cells (0xFFFE) or worlds whose grid was not built yet.
 template <class Islands>
-auto island_at_impl(Islands& islands, std::int32_t x, std::int32_t y)
+auto island_at_impl(Islands& islands, const IslandGrid& grid, std::int32_t x, std::int32_t y)
     -> decltype(&*islands.front()) {
+    if (grid.matches(islands)) {
+        const std::uint16_t c = grid.cell_at(x, y);
+        if (c == 0xFFFFu) {
+            return nullptr;
+        }
+        if (c < 0xFFFEu) {
+            if (c < islands.size() && islands[c].has_value() && islands[c]->tiles.contains(x, y)) {
+                return &*islands[c];
+            }
+            return nullptr;
+        }
+    }
     for (auto& is : islands) {
         if (is.has_value() && is->tiles.contains(x, y)) {
             return &*is;
@@ -170,11 +180,11 @@ World::World(std::uint32_t seed)
 }
 
 const Island* World::island_at(std::int32_t x, std::int32_t y) const {
-    return island_at_impl(islands_, x, y);
+    return island_at_impl(islands_, island_grid_, x, y);
 }
 
 Island* World::island_at(std::int32_t x, std::int32_t y) {
-    return island_at_impl(islands_, x, y);
+    return island_at_impl(islands_, island_grid_, x, y);
 }
 
 void World::prepare_hash(const Executor& ex) {

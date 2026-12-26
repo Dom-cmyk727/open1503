@@ -387,7 +387,7 @@ TEST_CASE("field count canary per struct") {
     CHECK(sim::field_count<sim::GoodsSetting>() == 2);
     CHECK(sim::field_count<sim::BuildGoods>() == 2);
     CHECK(sim::field_count<sim::TradeEntry>() == 3);
-    CHECK(sim::field_count<sim::IslandIndexCache>() == 3); // derived, no field list (+ building_revision, F3)
+    CHECK(sim::field_count<sim::IslandIndexCache>() == 4); // derived, no field list (+ building_revision, auras)
     CHECK(sim::field_count<sim::Island>() == 21); // cache* (claims: stream 126), crops (base 2)
     CHECK(sim::field_count<sim::PlacementRecord>() == 6);
     // (* = derived, not in the stream). Every Payload alternative has a stream tag.

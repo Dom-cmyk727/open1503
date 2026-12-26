@@ -382,6 +382,54 @@ struct GpuFrame::Impl {
     PipelineLayout scale_pl;
     RenderPipeline scale_pipe;
     Buffer scale_uniform;
+    struct CachedScaleBind {
+        WGPUBuffer uniform = nullptr;
+        WGPUTextureView scene = nullptr;
+        BindGroup bind;
+    } scale_bind_cache;
+    struct FrameBindKey {
+        WGPUBuffer frame_u = nullptr;
+        WGPUTextureView under = nullptr;
+        WGPUTextureView sprite = nullptr;
+        WGPUTextureView filled = nullptr;
+        WGPUTextureView terrain = nullptr;
+        WGPUTextureView fluid_state = nullptr;
+        WGPUTextureView fluid_depth = nullptr;
+        WGPUBuffer river_u = nullptr;
+        WGPUBuffer dyn_buf = nullptr;
+        WGPUTextureView obj_depth = nullptr;
+        bool operator==(const FrameBindKey&) const = default;
+    };
+    struct CachedFrameBind {
+        FrameBindKey key{};
+        BindGroup bind;
+    };
+    // Slot 0 = pass1 (under == nullptr), slot 1 = pass2 (under != nullptr): zero per-frame
+    // wgpuDeviceCreateBindGroup churn when targets/seas/fluid stay unchanged.
+    std::array<CachedFrameBind, 2> frame_bind_cache;
+    struct PatchFrameBindKey {
+        WGPUBuffer frame_u = nullptr;
+        WGPUTextureView under = nullptr;
+        WGPUTextureView sprite = nullptr;
+        WGPUBuffer river_u = nullptr;
+        WGPUBuffer dyn_buf = nullptr;
+        bool operator==(const PatchFrameBindKey&) const = default;
+    };
+    struct CachedPatchFrameBind {
+        PatchFrameBindKey key{};
+        BindGroup bind;
+    } patch_frame_bind_cache;
+    struct FrameDraw {
+        WGPUBindGroup bind;
+        std::uint32_t piece_offset;
+        std::uint32_t flags;
+        bool fading = false;
+    };
+    std::vector<FrameDraw> frame_draws_scratch;
+    std::vector<std::uint8_t> frame_pieces_scratch;
+    std::vector<WGPUBindGroup> patch_chunks_scratch;
+    std::vector<std::uint8_t> last_pieces_uploaded;
+    std::vector<std::uint8_t> last_river_bytes;
     /// The UI overlay pass (ADR 0004 R1, gpu.wgsl's own comment above ui_overlay_fs): its own
     /// pipeline (reusing scale_vs) and the texture the caller's RGBA image is uploaded into every
     /// call that has one. Created lazily, at the caller's own fixed size (never resized smaller -
@@ -1270,7 +1318,10 @@ struct GpuFrame::Impl {
             desc.entries = entries.data();
             piece_bind = BindGroup(wgpuDeviceCreateBindGroup(dev(), &desc));
         }
-        wgpuQueueWriteBuffer(queue(), piece_buffer.get(), 0, pieces.data(), pieces.size());
+        if (grown || pieces != last_pieces_uploaded) {
+            wgpuQueueWriteBuffer(queue(), piece_buffer.get(), 0, pieces.data(), pieces.size());
+            last_pieces_uploaded = pieces;
+        }
         return grown;
     }
 
@@ -5099,48 +5150,86 @@ struct GpuFrame::Impl {
         return sea;
     }
 
-    BindGroup frame_bind(WGPUTextureView under, WGPUTextureView terrain,
-                         WGPUTextureView obj_depth = nullptr) const {
+    WGPUBindGroup frame_bind_cached(WGPUTextureView under, WGPUTextureView terrain,
+                                    WGPUTextureView obj_depth = nullptr) {
         const Sea* s = current_sea();
+        const WGPUTextureView u_view = under != nullptr ? under : dummy_color.second.get();
         const WGPUTextureView sprite = s != nullptr ? s->sprite_v.get() : dummy_array.second.get();
         const WGPUTextureView filled = s != nullptr ? s->filled_v.get() : dummy_array.second.get();
-        const std::array entries = {
-            buffer_entry(0, frame_uniform.get(), kFrameUniformBytes),
-            view_entry(1, under != nullptr ? under : dummy_color.second.get()),
-            view_entry(2, sprite),
-            view_entry(3, filled),
-            view_entry(4, terrain != nullptr ? terrain : dummy_terrain.second.get()),
-            view_entry(5, fluid ? fluid->state_view() : dummy_fluid.second.get()),
-            view_entry(6, fluid ? fluid->depth_view() : dummy_depth.second.get()),
-            buffer_entry(kRiverParamsBinding, river_uniform.get(), kRiverParamsBytes),
-            buffer_entry(9, use_dynamics ? dynamics->buffer() : dry_river.get(), WGPU_WHOLE_SIZE),
-            view_entry(kObjDepthViewBinding,
-                       obj_depth != nullptr ? obj_depth : dummy_obj_depth.second.get()),
-        };
-        WGPUBindGroupDescriptor desc = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
-        desc.label = sv("frame");
-        desc.layout = frame_layout.get();
-        desc.entryCount = entries.size();
-        desc.entries = entries.data();
-        return BindGroup(wgpuDeviceCreateBindGroup(dev(), &desc));
+        const WGPUTextureView t_view = terrain != nullptr ? terrain : dummy_terrain.second.get();
+        const WGPUTextureView f_state = fluid ? fluid->state_view() : dummy_fluid.second.get();
+        const WGPUTextureView f_depth = fluid ? fluid->depth_view() : dummy_depth.second.get();
+        const WGPUBuffer dyn_buf = use_dynamics ? dynamics->buffer() : dry_river.get();
+        const WGPUTextureView od_view =
+            obj_depth != nullptr ? obj_depth : dummy_obj_depth.second.get();
+        const FrameBindKey key{frame_uniform.get(), u_view, sprite, filled, t_view,
+                               f_state, f_depth, river_uniform.get(), dyn_buf, od_view};
+        auto& slot = frame_bind_cache[under != nullptr ? 1u : 0u];
+        if (!slot.bind || !(slot.key == key)) {
+            const std::array entries = {
+                buffer_entry(0, key.frame_u, kFrameUniformBytes),
+                view_entry(1, key.under),
+                view_entry(2, key.sprite),
+                view_entry(3, key.filled),
+                view_entry(4, key.terrain),
+                view_entry(5, key.fluid_state),
+                view_entry(6, key.fluid_depth),
+                buffer_entry(kRiverParamsBinding, key.river_u, kRiverParamsBytes),
+                buffer_entry(9, key.dyn_buf, WGPU_WHOLE_SIZE),
+                view_entry(kObjDepthViewBinding, key.obj_depth),
+            };
+            WGPUBindGroupDescriptor desc = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+            desc.label = sv("frame");
+            desc.layout = frame_layout.get();
+            desc.entryCount = entries.size();
+            desc.entries = entries.data();
+            slot.bind = BindGroup(wgpuDeviceCreateBindGroup(dev(), &desc));
+            slot.key = key;
+        }
+        return slot.bind.get();
     }
 
-    BindGroup patch_frame_bind() const {
+    WGPUBindGroup patch_frame_bind_cached() {
         const Sea* s = current_sea();
+        const WGPUTextureView u_view = under_v ? under_v.get() : dummy_color.second.get();
         const WGPUTextureView sprite = s != nullptr ? s->sprite_v.get() : dummy_array.second.get();
-        const std::array entries = {
-            buffer_entry(0, frame_uniform.get(), kFrameUniformBytes),
-            view_entry(1, under_v ? under_v.get() : dummy_color.second.get()),
-            view_entry(2, sprite),
-            buffer_entry(kRiverParamsBinding, river_uniform.get(), kRiverParamsBytes),
-            buffer_entry(9, use_dynamics ? dynamics->buffer() : dry_river.get(), WGPU_WHOLE_SIZE),
-        };
-        WGPUBindGroupDescriptor desc = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
-        desc.label = sv("patch-frame");
-        desc.layout = patch_frame_layout.get();
-        desc.entryCount = entries.size();
-        desc.entries = entries.data();
-        return BindGroup(wgpuDeviceCreateBindGroup(dev(), &desc));
+        const WGPUBuffer dyn_buf = use_dynamics ? dynamics->buffer() : dry_river.get();
+        const PatchFrameBindKey key{frame_uniform.get(), u_view, sprite, river_uniform.get(),
+                                    dyn_buf};
+        if (!patch_frame_bind_cache.bind || !(patch_frame_bind_cache.key == key)) {
+            const std::array entries = {
+                buffer_entry(0, key.frame_u, kFrameUniformBytes),
+                view_entry(1, key.under),
+                view_entry(2, key.sprite),
+                buffer_entry(kRiverParamsBinding, key.river_u, kRiverParamsBytes),
+                buffer_entry(9, key.dyn_buf, WGPU_WHOLE_SIZE),
+            };
+            WGPUBindGroupDescriptor desc = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+            desc.label = sv("patch-frame");
+            desc.layout = patch_frame_layout.get();
+            desc.entryCount = entries.size();
+            desc.entries = entries.data();
+            patch_frame_bind_cache.bind = BindGroup(wgpuDeviceCreateBindGroup(dev(), &desc));
+            patch_frame_bind_cache.key = key;
+        }
+        return patch_frame_bind_cache.bind.get();
+    }
+
+    WGPUBindGroup scale_bind_cached() {
+        if (!scale_bind_cache.bind || scale_bind_cache.uniform != scale_uniform.get() ||
+            scale_bind_cache.scene != scene_v.get()) {
+            const std::array entries = {buffer_entry(0, scale_uniform.get(), kScaleBytes),
+                                        view_entry(1, scene_v.get())};
+            WGPUBindGroupDescriptor bd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+            bd.label = sv("scale");
+            bd.layout = scale_layout.get();
+            bd.entryCount = entries.size();
+            bd.entries = entries.data();
+            scale_bind_cache.bind = BindGroup(wgpuDeviceCreateBindGroup(dev(), &bd));
+            scale_bind_cache.uniform = scale_uniform.get();
+            scale_bind_cache.scene = scene_v.get();
+        }
+        return scale_bind_cache.bind.get();
     }
 
     void ensure_patch_gpu(const ObjectsPatch& patch) {
@@ -6392,8 +6481,11 @@ GpuStats GpuFrame::render(FrameRenderer& frames, const Scene& scene, Rect view, 
         RiverParams rp = scene.river_cfg.params();
         rp.quality = m.quality;
         const auto river_bytes = river_params_bytes(rp, scene.river_cfg.min_valid, falls, m.outlets);
-        wgpuQueueWriteBuffer(m.queue(), m.river_uniform.get(), 0, river_bytes.data(),
-                             river_bytes.size());
+        if (river_bytes != m.last_river_bytes) {
+            wgpuQueueWriteBuffer(m.queue(), m.river_uniform.get(), 0, river_bytes.data(),
+                                 river_bytes.size());
+            m.last_river_bytes = river_bytes;
+        }
     }
     stats.river_quality = m.quality;
     for (const auto& [cx, cy] : visible) {
@@ -6402,23 +6494,20 @@ GpuStats GpuFrame::render(FrameRenderer& frames, const Scene& scene, Rect view, 
             ++stats.river_chunks;
         }
     }
-    const BindGroup pass1 = m.frame_bind(nullptr, nullptr, nullptr);
-    const BindGroup pass2 = m.frame_bind(m.under_v.get(), m.terrain_v.get(), m.obj_depth_v.get());
+    const WGPUBindGroup pass1 = m.frame_bind_cached(nullptr, nullptr, nullptr);
+    const WGPUBindGroup pass2 =
+        m.frame_bind_cached(m.under_v.get(), m.terrain_v.get(), m.obj_depth_v.get());
     const Px water = scene.textures.water();
     const WGPUColor clear = {water[0] / 255.0, water[1] / 255.0, water[2] / 255.0, 1.0};
     stats.uniforms_ms = lap();
     // What to draw per chunk pass: every visible chunk (a stand-in chunk that is
     // not on the GPU yet draws open sea), then the parts of the other zoom
     // groups' chunks that stand in for the ones that are not (kind 1 pieces).
-    struct Draw {
-        WGPUBindGroup bind;
-        std::uint32_t piece_offset;
-        std::uint32_t flags;
-        /// A chunk fading in: the blending variants of the ground and sea pipelines.
-        bool fading = false;
-    };
-    std::vector<Draw> draws;
-    std::vector<std::uint8_t> pieces(kPieceStride, 0);
+    using Draw = Impl::FrameDraw;
+    auto& draws = m.frame_draws_scratch;
+    draws.clear();
+    auto& pieces = m.frame_pieces_scratch;
+    pieces.assign(kPieceStride, 0);
     // Chunks that replaced their stand-in or the open sea dissolve in: how
     // transparent each still is (0.5 of the way, smoothstep). They are drawn
     // after the stand-in (or the open sea) they replace, with that opacity.
@@ -6595,6 +6684,8 @@ GpuStats GpuFrame::render(FrameRenderer& frames, const Scene& scene, Rect view, 
     auto draw_chunks = [&](WGPURenderPassEncoder p, std::uint32_t any_plane,
                            WGPURenderPipeline fade = nullptr) {
         bool fading = false;
+        WGPUBindGroup last_chunk_bg = nullptr;
+        std::uint32_t last_piece_off = std::numeric_limits<std::uint32_t>::max();
         for (const Draw& d : draws) {
             // Mirror the fragment shaders' unconditional discard tests. The
             // sea pass alone has useful work for a zero-plane placeholder.
@@ -6605,11 +6696,18 @@ GpuStats GpuFrame::render(FrameRenderer& frames, const Scene& scene, Rect view, 
                 wgpuRenderPassEncoderSetPipeline(p, fade);
                 fading = true;
             }
-            wgpuRenderPassEncoderSetBindGroup(p, 1, d.bind, 0, nullptr);
-            wgpuRenderPassEncoderSetBindGroup(p, 2, m.piece_bind.get(), 1, &d.piece_offset);
+            if (d.bind != last_chunk_bg) {
+                wgpuRenderPassEncoderSetBindGroup(p, 1, d.bind, 0, nullptr);
+                last_chunk_bg = d.bind;
+                ++bind_group_sets;
+            }
+            if (d.piece_offset != last_piece_off) {
+                wgpuRenderPassEncoderSetBindGroup(p, 2, m.piece_bind.get(), 1, &d.piece_offset);
+                last_piece_off = d.piece_offset;
+                ++bind_group_sets;
+            }
             wgpuRenderPassEncoderDraw(p, 6, 1, 0, 0);
             ++draw_calls;
-            bind_group_sets += 2;
         }
     };
     // A timed pass writes its ticks (GpuLimits::gpu_timing) and is marked as recorded.
@@ -6640,13 +6738,13 @@ GpuStats GpuFrame::render(FrameRenderer& frames, const Scene& scene, Rect view, 
         wgpuRenderPassEncoderSetViewport(p, 0.0F, 0.0F, static_cast<float>(w),
                                          static_cast<float>(h), 0.0F, 1.0F);
         wgpuRenderPassEncoderSetScissorRect(p, 0, 0, w, h);
-        wgpuRenderPassEncoderSetBindGroup(p, 0, pass1.get(), 0, nullptr);
+        wgpuRenderPassEncoderSetBindGroup(p, 0, pass1, 0, nullptr);
         wgpuRenderPassEncoderSetPipeline(p, m.terrain_pipe.get());
         draw_chunks(p, 8u | kChunkFlagObjDepth);
         if (patch != nullptr && m.patch_has_obj_depth && m.patch_depth_bind) {
-            const BindGroup patch_frame0 = m.patch_frame_bind();
+            const WGPUBindGroup patch_frame0 = m.patch_frame_bind_cached();
             wgpuRenderPassEncoderSetPipeline(p, m.patch_depth_pipe.get());
-            wgpuRenderPassEncoderSetBindGroup(p, 0, patch_frame0.get(), 0, nullptr);
+            wgpuRenderPassEncoderSetBindGroup(p, 0, patch_frame0, 0, nullptr);
             wgpuRenderPassEncoderSetBindGroup(p, 1, m.empty_bind.get(), 0, nullptr);
             wgpuRenderPassEncoderSetBindGroup(p, 2, m.patch_depth_bind.get(), 0, nullptr);
             wgpuRenderPassEncoderDraw(p, 6, 1, 0, 0);
@@ -6661,7 +6759,7 @@ GpuStats GpuFrame::render(FrameRenderer& frames, const Scene& scene, Rect view, 
         wgpuRenderPassEncoderSetViewport(p, 0.0F, 0.0F, static_cast<float>(w),
                                          static_cast<float>(h), 0.0F, 1.0F);
         wgpuRenderPassEncoderSetScissorRect(p, 0, 0, w, h);
-        wgpuRenderPassEncoderSetBindGroup(p, 0, pass1.get(), 0, nullptr);
+        wgpuRenderPassEncoderSetBindGroup(p, 0, pass1, 0, nullptr);
         wgpuRenderPassEncoderSetPipeline(p, m.ground_pipe.get());
         draw_chunks(p, 1u, m.ground_fade_pipe.get());
         if (m.instances && atlas != nullptr && n_below > 0) {
@@ -6685,7 +6783,7 @@ GpuStats GpuFrame::render(FrameRenderer& frames, const Scene& scene, Rect view, 
             wgpuRenderPassEncoderSetViewport(p, 0.0F, 0.0F, static_cast<float>(w),
                                              static_cast<float>(h), 0.0F, 1.0F);
             wgpuRenderPassEncoderSetScissorRect(p, 0, 0, w, h);
-            wgpuRenderPassEncoderSetBindGroup(p, 0, pass2.get(), 0, nullptr);
+            wgpuRenderPassEncoderSetBindGroup(p, 0, pass2, 0, nullptr);
         };
         setup();
         wgpuRenderPassEncoderSetPipeline(p, m.sea_pipe.get());
@@ -6737,8 +6835,9 @@ GpuStats GpuFrame::render(FrameRenderer& frames, const Scene& scene, Rect view, 
         }
         wgpuRenderPassEncoderSetPipeline(p, m.objects_pipe.get());
         draw_chunks(p, 2u);
-        BindGroup patch_frame;
-        std::vector<WGPUBindGroup> patch_chunks;
+        WGPUBindGroup patch_frame = nullptr;
+        auto& patch_chunks = m.patch_chunks_scratch;
+        patch_chunks.clear();
         if (patch != nullptr) {
             for (const auto& [cx, cy] : visible) {
                 if (!chunk_rect(cx, cy).intersect(patch->rect)) {
@@ -6750,9 +6849,9 @@ GpuStats GpuFrame::render(FrameRenderer& frames, const Scene& scene, Rect view, 
                 }
             }
             if (!patch_chunks.empty()) {
-                patch_frame = m.patch_frame_bind();
+                patch_frame = m.patch_frame_bind_cached();
                 wgpuRenderPassEncoderSetPipeline(p, m.patch_objects_pipe.get());
-                wgpuRenderPassEncoderSetBindGroup(p, 0, patch_frame.get(), 0, nullptr);
+                wgpuRenderPassEncoderSetBindGroup(p, 0, patch_frame, 0, nullptr);
                 wgpuRenderPassEncoderSetBindGroup(p, 2, m.patch_bind.get(), 0, nullptr);
                 for (WGPUBindGroup cb_bg : patch_chunks) {
                     wgpuRenderPassEncoderSetBindGroup(p, 1, cb_bg, 0, nullptr);
@@ -6762,7 +6861,7 @@ GpuStats GpuFrame::render(FrameRenderer& frames, const Scene& scene, Rect view, 
                 }
                 bind_group_sets += 2;
                 // Restore frame pass2 bind group 0 for subsequent passes.
-                wgpuRenderPassEncoderSetBindGroup(p, 0, pass2.get(), 0, nullptr);
+                wgpuRenderPassEncoderSetBindGroup(p, 0, pass2, 0, nullptr);
             }
         }
         if (m.limits.submerged_over_objects) {
@@ -6775,7 +6874,7 @@ GpuStats GpuFrame::render(FrameRenderer& frames, const Scene& scene, Rect view, 
             draw_chunks(p, kChunkFlagSubmerged);
             if (!patch_chunks.empty() && m.patch_has_submerged) {
                 wgpuRenderPassEncoderSetPipeline(p, m.patch_submerged_pipe.get());
-                wgpuRenderPassEncoderSetBindGroup(p, 0, patch_frame.get(), 0, nullptr);
+                wgpuRenderPassEncoderSetBindGroup(p, 0, patch_frame, 0, nullptr);
                 wgpuRenderPassEncoderSetBindGroup(p, 2, m.patch_bind.get(), 0, nullptr);
                 for (WGPUBindGroup cb_bg : patch_chunks) {
                     wgpuRenderPassEncoderSetBindGroup(p, 1, cb_bg, 0, nullptr);
@@ -6784,7 +6883,7 @@ GpuStats GpuFrame::render(FrameRenderer& frames, const Scene& scene, Rect view, 
                     bind_group_sets += 1;
                 }
                 bind_group_sets += 2;
-                wgpuRenderPassEncoderSetBindGroup(p, 0, pass2.get(), 0, nullptr);
+                wgpuRenderPassEncoderSetBindGroup(p, 0, pass2, 0, nullptr);
             }
         }
         // Pass 2c: Pixel-exact Range Veil + analytic cyan range border + yellow selected footprint,
@@ -6855,20 +6954,13 @@ GpuStats GpuFrame::render(FrameRenderer& frames, const Scene& scene, Rect view, 
                          kMaxBoxTaps));
         u.f32(resample->sharpen);
         wgpuQueueWriteBuffer(m.queue(), m.scale_uniform.get(), 0, u.b.data(), u.b.size());
-        const std::array entries = {buffer_entry(0, m.scale_uniform.get(), kScaleBytes),
-                                    view_entry(1, m.scene_v.get())};
-        WGPUBindGroupDescriptor bd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
-        bd.label = sv("scale");
-        bd.layout = m.scale_layout.get();
-        bd.entryCount = entries.size();
-        bd.entries = entries.data();
-        const BindGroup scale_bind(wgpuDeviceCreateBindGroup(m.dev(), &bd));
+        const WGPUBindGroup scale_bind = m.scale_bind_cached();
         WGPURenderPassEncoder p = begin(enc.get(), target, clear, stamp(TimedPass::Resample));
         wgpuRenderPassEncoderSetPipeline(p, m.scale_pipe.get());
         wgpuRenderPassEncoderSetBindGroup(p, 0, m.empty_bind.get(), 0, nullptr);
         wgpuRenderPassEncoderSetBindGroup(p, 1, m.empty_bind.get(), 0, nullptr);
         wgpuRenderPassEncoderSetBindGroup(p, 2, m.empty_bind.get(), 0, nullptr);
-        wgpuRenderPassEncoderSetBindGroup(p, 3, scale_bind.get(), 0, nullptr);
+        wgpuRenderPassEncoderSetBindGroup(p, 3, scale_bind, 0, nullptr);
         wgpuRenderPassEncoderDraw(p, 3, 1, 0, 0);
         ++draw_calls;
         bind_group_sets += 4;
@@ -7624,7 +7716,7 @@ std::vector<RiverCost> GpuFrame::measure_river_cost(std::size_t repeats,
     }
     m.ensure_under(kSide, kSide);
     const auto target = offscreen_target(kSide, kSide);
-    const BindGroup frame_bind = m.frame_bind(m.under_v.get(), m.terrain_v.get());
+    const WGPUBindGroup frame_bind = m.frame_bind_cached(m.under_v.get(), m.terrain_v.get());
     const bool stamps = m.ensure_timestamps();
     FrameUniform fu;
     fu.view = {0, 0, static_cast<int>(kSide), static_cast<int>(kSide)};
@@ -7658,7 +7750,7 @@ std::vector<RiverCost> GpuFrame::measure_river_cost(std::size_t repeats,
         }
         WGPURenderPassEncoder p = begin(enc.get(), target.second.get(), clear,
                                         stamps ? m.ts_writes(TimedPass::Sea) : nullptr);
-        wgpuRenderPassEncoderSetBindGroup(p, 0, frame_bind.get(), 0, nullptr);
+        wgpuRenderPassEncoderSetBindGroup(p, 0, frame_bind, 0, nullptr);
         const std::uint32_t whole = 0;
         wgpuRenderPassEncoderSetBindGroup(p, 2, m.piece_bind.get(), 1, &whole);
         wgpuRenderPassEncoderSetPipeline(p, m.sea_pipe.get());
@@ -7892,7 +7984,7 @@ GpuFrame::draw_direct_objects_test(const Scene& scene, const ChunkInstanceBucket
     }
     const auto target = offscreen_target(w, h);
     m.write_frame_uniform(view, group, 0, WaterStyle::Original, scene, false, false, nullptr, 0);
-    const BindGroup frame_bind = m.frame_bind(nullptr, nullptr);
+    const WGPUBindGroup frame_bind = m.frame_bind_cached(nullptr, nullptr);
     const depth::Params dparams = depth::params(group, scene.lift);
     // render() sets this itself (gpu.cpp, GpuFrame::render) and clears it when the frame ends;
     // this test entry is the only other caller of draw_direct_objects, so it must do the same -
@@ -7904,7 +7996,7 @@ GpuFrame::draw_direct_objects_test(const Scene& scene, const ChunkInstanceBucket
     wgpuRenderPassEncoderSetViewport(p, 0.0F, 0.0F, static_cast<float>(w), static_cast<float>(h),
                                      0.0F, 1.0F);
     wgpuRenderPassEncoderSetScissorRect(p, 0, 0, w, h);
-    wgpuRenderPassEncoderSetBindGroup(p, 0, frame_bind.get(), 0, nullptr);
+    wgpuRenderPassEncoderSetBindGroup(p, 0, frame_bind, 0, nullptr);
     m.draw_direct_objects(p, scene, buckets, visible_chunks, track, depth_test, dparams, view, w, h,
                           max_upload_bytes, scissor_chunks);
     wgpuRenderPassEncoderEnd(p);

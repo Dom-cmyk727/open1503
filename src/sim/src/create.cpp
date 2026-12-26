@@ -12,6 +12,7 @@
 #include <anno/sim/house_transition.hpp>
 #include <anno/sim/market_storage.hpp>
 #include <anno/sim/mine_source.hpp>
+#include <anno/sim/site_checks.hpp>
 #include <anno/sim/walk_cells.hpp>
 
 namespace anno::sim {
@@ -587,6 +588,7 @@ void rebuild_island_index(Island& island, const SimConfig& cfg, const TypeRegist
         island.cities[c]->index.service_counters = std::move(counters.service);
         island.cities[c]->index.house_counts = std::move(counters.houses);
     }
+    site::sync_island_auras(island, types);
 }
 
 std::string island_index_problem(const Island& island, const SimConfig& cfg,

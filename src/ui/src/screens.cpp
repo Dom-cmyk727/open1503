@@ -1689,7 +1689,7 @@ void render_ingame_menu(UiCanvas& c, UiState& st, const GameHudView& game, const
                          game.speed_percent == 200 ? theme::kAccentBlue : theme::kButtonNorm)) {
                 out.actions.push_back(ActSetSpeed{200});
             }
-            if (c.button(Rect{sx0 + 352, y, 92, 28}, "400% (F7)", in, can_speed && !mp.active,
+            if (c.button(Rect{sx0 + 352, y, 92, 28}, "400% (F7)", in, can_speed,
                          game.speed_percent == 400 ? theme::kAccentBlue : theme::kButtonNorm)) {
                 out.actions.push_back(ActSetSpeed{400});
             }
@@ -5635,7 +5635,8 @@ void render_ingame_hud(UiCanvas& c, UiState& st, const GameHudView& game, const 
     }
 
     if (mp.active) {
-        const Rect mp_pill{st.use_he_hud ? 12 : (bar.right() + 8), 8, 162, 28};
+        const Rect mp_pill{st.use_he_hud ? 12 : (bar.right() + 8), 8, mp.speed_governed ? 226 : 162,
+                           28};
         c.draw_timber_bar(mp_pill);
         const char* status = "OK";
         Color scol = theme::kAccentGreen;
@@ -5648,10 +5649,18 @@ void render_ingame_hud(UiCanvas& c, UiState& st, const GameHudView& game, const 
         } else if (mp.phase == net::SessionPhase::CatchingUp) {
             status = "JOIN";
             scol = theme::kAccentAmber;
+        } else if (mp.speed_governed) {
+            scol = theme::kAccentAmber;
         }
-        char mtxt[64];
-        std::snprintf(mtxt, sizeof(mtxt), "MP %s T%llu", status,
-                      static_cast<unsigned long long>(mp.current_turn));
+        char mtxt[96];
+        if (mp.speed_governed) {
+            std::snprintf(mtxt, sizeof(mtxt), "MP %s %u%%/%u%% T%llu", status,
+                          mp.effective_speed_percent, mp.speed_percent,
+                          static_cast<unsigned long long>(mp.current_turn));
+        } else {
+            std::snprintf(mtxt, sizeof(mtxt), "MP %s T%llu", status,
+                          static_cast<unsigned long long>(mp.current_turn));
+        }
         c.draw_text_centered(mp_pill, mtxt, scol, 1, true);
     }
 

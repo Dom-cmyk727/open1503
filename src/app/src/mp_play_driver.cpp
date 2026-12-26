@@ -1119,8 +1119,8 @@ void GameSessionDriver::check_scene_dirty() {
     if (!with_scene_ || !picture_) {
         return;
     }
-    // Periodic equivalence cross-check every 256 calls (F3) catches any unexpected non-indexed change.
-    const bool periodic_verify = (++scene_dirty_checks_ & 255u) == 0u;
+    // Periodic equivalence cross-check every 2048 calls (F3) catches any unexpected non-indexed change.
+    const bool periodic_verify = (++scene_dirty_checks_ & 2047u) == 0u;
     std::vector<BuildingDelta> b_deltas;
     std::vector<SceneBuilding> cur_b;
     if (buildings_changed || owners_changed || periodic_verify) {
@@ -1608,6 +1608,14 @@ GameSessionDriver::start_world_from_lobby(const net::LobbyConfig& cfg,
 
 GameSessionDriver::~GameSessionDriver() {
     join_steps();
+    if (step_worker_.joinable()) {
+        {
+            std::lock_guard<std::mutex> lk(step_mu_);
+            step_stop_ = true;
+        }
+        step_wake_.notify_one();
+        step_worker_.join();
+    }
     islands_stop_ = true;
     if (islands_job_.valid()) {
         islands_job_.wait();
@@ -2053,7 +2061,7 @@ void GameSessionDriver::step_mp(std::uint64_t now_ms) {
     const auto adv0 = PumpClock::now();
     const int before = pump_times_.advances;
     const bool fast_catchup = (mp_->phase() == net::SessionPhase::CatchingUp);
-    int substep_budget = fast_catchup ? 200 : 12;
+    int substep_budget = fast_catchup ? 200 : 24;
     const double max_pump_ms = fast_catchup ? 16.0 : 10.0;
 
     auto begin_next_turn = [&]() -> bool {
@@ -2107,7 +2115,8 @@ void GameSessionDriver::step_mp(std::uint64_t now_ms) {
             return true;
         }
         const std::uint32_t substeps = std::max<std::uint32_t>(1u, (turn->step_ms + 19u) / 20u);
-        const std::uint32_t period = std::max<std::uint32_t>(5u, 100u / substeps);
+        const std::uint32_t turn_win = std::max<std::uint32_t>(20u, turn->turn_interval_ms);
+        const std::uint32_t period = std::max<std::uint32_t>(5u, turn_win / substeps);
         mp_active_turn_ = ActiveMpTurn{turn->turn, turn->step_ms, mp_clock_.begin(now_ms, period)};
         return true;
     };
@@ -2152,6 +2161,7 @@ void GameSessionDriver::step_mp(std::uint64_t now_ms) {
         ++pump_times_.advances;
         const double took =
             std::chrono::duration<double, std::milli>(PumpClock::now() - a0).count();
+        mp_->report_local_advance_ms(took);
         if (took > pump_times_.advance_max_ms) {
             pump_times_.advance_max_ms = took;
             for (std::size_t k = 0; k < pump_times_.slowest_phases.size(); ++k) {
@@ -2244,6 +2254,32 @@ void GameSessionDriver::step_sp(std::uint64_t now_ms) {
     }
 }
 
+void GameSessionDriver::step_worker_loop() {
+    std::unique_lock<std::mutex> lk(step_mu_);
+    for (;;) {
+        step_wake_.wait(lk, [&] { return step_stop_ || step_busy_; });
+        if (step_stop_ && !step_busy_) {
+            return;
+        }
+        const std::uint64_t until_ms = step_until_ms_;
+        lk.unlock();
+        std::exception_ptr err;
+        try {
+            if (mp_) {
+                step_mp(until_ms);
+            } else {
+                step_sp(until_ms);
+            }
+        } catch (...) {
+            err = std::current_exception();
+        }
+        lk.lock();
+        step_err_ = err;
+        step_busy_ = false;
+        step_done_cv_.notify_all();
+    }
+}
+
 void GameSessionDriver::step_ahead(std::uint64_t until_ms) {
     if (!world_ || !sim_fault_.empty()) {
         return;
@@ -2257,14 +2293,32 @@ void GameSessionDriver::step_ahead(std::uint64_t until_ms) {
                until_ms < sp_last_turn_ms_ + sp_period_ms()) {
         return;
     }
-    steps_ = std::async(std::launch::async, [this, until_ms] {
-        mp_ ? step_mp(until_ms) : step_sp(until_ms);
-    });
+    std::unique_lock<std::mutex> lk(step_mu_);
+    if (step_busy_) {
+        step_done_cv_.wait(lk, [&] { return !step_busy_; });
+    }
+    if (!step_worker_.joinable()) {
+        step_stop_ = false;
+        step_worker_ = std::thread([this] { step_worker_loop(); });
+    }
+    step_until_ms_ = until_ms;
+    step_err_ = nullptr;
+    step_busy_ = true;
+    lk.unlock();
+    step_wake_.notify_one();
 }
 
 void GameSessionDriver::join_steps() {
-    if (steps_.valid()) {
-        steps_.get();
+    std::exception_ptr err;
+    {
+        std::unique_lock<std::mutex> lk(step_mu_);
+        if (step_busy_) {
+            step_done_cv_.wait(lk, [&] { return !step_busy_; });
+        }
+        err = std::exchange(step_err_, nullptr);
+    }
+    if (err) {
+        std::rethrow_exception(err);
     }
 }
 
@@ -8261,6 +8315,8 @@ ui::MpHudView GameSessionDriver::build_mp_hud_view() const {
     v.host_migrations = mp_->host_migrations();
     v.paused = mp_->is_paused();
     v.speed_percent = mp_->speed_percent();
+    v.effective_speed_percent = mp_->effective_speed_percent();
+    v.speed_governed = mp_->speed_governed();
     v.last_error = mp_->last_error();
     v.config = mp_->config();
     v.seats = mp_->seats();
@@ -8424,11 +8480,19 @@ GameSessionDriver::run_mp_udp_self_test(const std::filesystem::path& game_dir) {
         return {false, "player treasury mismatch after 5-player tribute commands!"};
     }
 
-    // Unpause, verify continuous 5-player lockstep + zero resyncs
+    // Unpause, switch to 400% (4x) speed over real UDP (50ms LAN turn cadence + slowest-peer
+    // governor), verify continuous 5-player 4x lockstep + zero resyncs before graphical JIP.
     drivers[0]->set_paused(false);
-    pump_all(600);
+    drivers[0]->set_speed(400);
+    pump_all(1200);
+    for (std::size_t i = 0; i < kPeers; ++i) {
+        if (drivers[i]->speed_percent() != 400u) {
+            return {false, "peer #" + std::to_string(i) + " did not reach 400% MP speed (got " +
+                               std::to_string(drivers[i]->speed_percent()) + ")"};
+        }
+    }
     if (drivers[0]->mp_session()->resync_count() != 0u) {
-        return {false, "unexpected desync/resync during clean 5-player LAN lockstep"};
+        return {false, "unexpected desync/resync during clean 5-player 4x LAN lockstep"};
     }
 
     // Fresh graphical late join (N1 + N2 + F4): join a moving match with with_scene=true and verify

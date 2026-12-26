@@ -196,6 +196,7 @@ class HashArchive : public detail::Writer<HashArchive> {
     /// derived digests instead of bulk data in hierarchical mode (the tile layer's
     /// chunk digests, state_fields.hpp) feed the data itself in raw mode.
     [[nodiscard]] bool raw() const { return raw_; }
+    [[nodiscard]] bool has_tree() const { return tree_ != nullptr; }
     [[nodiscard]] const Executor* executor() const { return executor_; }
 
     /// The digest of the root scope; fills the tree (root named "world") when
@@ -275,7 +276,7 @@ class CountArchive : public detail::Writer<CountArchive> {
 template <class A, class F>
 void scope_table(A& a, ScopeName name, std::size_t n, std::size_t block, const F& f) {
     if constexpr (std::is_same_v<A, HashArchive>) {
-        if (a.executor() != nullptr) {
+        if (a.executor() != nullptr && !a.has_tree() && !a.raw() && n > 1u) {
             std::vector<std::uint64_t> digests(n);
             parallel_for(*a.executor(), (n + block - 1) / block, [&](std::uint64_t job) {
                 const std::size_t first = static_cast<std::size_t>(job) * block;

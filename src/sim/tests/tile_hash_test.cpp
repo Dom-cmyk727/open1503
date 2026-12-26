@@ -913,3 +913,44 @@ TEST_CASE("tiles scope reads back and refuses what it cannot size") {
         CHECK(back.tiles.width() == 0);
     }
 }
+
+TEST_CASE("Phase 4: parallel island sweeps and Merkle hashing match serial bit-for-bit") {
+    sim::ScenarioSpec spec = sim::synthetic::empty_scenario();
+    for (std::uint32_t k = 0; k < 6u; ++k) {
+        sim::ScenarioSpec::IslandSpec is =
+            sim::synthetic::plain_island(k, static_cast<std::int32_t>(10 + k * 70), 10, 48, 48);
+        is.owner_runs = {{1u + (k % 3u), 48u * 48u}};
+        for (std::uint32_t i = 0; i < 48u * 48u; i += 11u) {
+            is.objects.push_back({i, 1000u + (i + k) % 17u, static_cast<std::uint8_t>(i & 7u)});
+        }
+        spec.islands.push_back(is);
+    }
+    island_test::add_owner_cities(spec);
+
+    sim::World w_serial = island_test::make_world(spec);
+    sim::World w_parallel = island_test::make_world(spec);
+
+    ThreadExecutor mt_ex(4U);
+    sim::HostHooks serial_hooks;
+    serial_hooks.executor = &sim::serial_executor();
+    sim::HostHooks parallel_hooks;
+    parallel_hooks.executor = &mt_ex;
+
+    w_serial.set_host_hooks(&serial_hooks);
+    w_parallel.set_host_hooks(&parallel_hooks);
+
+    for (int step = 0; step < 60; ++step) {
+        w_serial.advance(20u);
+        w_parallel.advance(20u);
+        if ((step % 15) == 14) {
+            const std::uint64_t hs = w_serial.state_hash();
+            const std::uint64_t hp_serial_hash = w_parallel.state_hash();
+            const std::uint64_t hp_mt_hash = w_parallel.state_hash(mt_ex);
+            CHECK(hp_serial_hash == hs);
+            CHECK(hp_mt_hash == hs);
+        }
+    }
+    CHECK(mt_ex.calls() > 0u);
+    CHECK(w_serial.check_invariants().empty());
+    CHECK(w_parallel.check_invariants().empty());
+}

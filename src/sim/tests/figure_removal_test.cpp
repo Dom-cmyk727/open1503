@@ -350,7 +350,8 @@ TEST_CASE("the interim return goes on expiry") {
     // taken until phase C, figure_expiry_ticks later. The registry's deferred list and
     // phase D are gone: they never held a figure (OQ-131).
     static_assert(sim::field_count<sim::FigureRegistry>() ==
-                  7); // list, stamp, expiry, by_id, children, tickets, ship_cells
+                  11); // list, stamp, expiry, by_id, children, tickets, ship_cells, figure_cells,
+                       // combat_cells, by_home, by_resident_target
     const syn::SyntheticTypes t = types();
     sim::Rules rules;
     rules.interim_figure_return_ticks = 1000;

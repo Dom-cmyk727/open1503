@@ -410,6 +410,8 @@ struct MpHudView {
     std::uint32_t host_migrations = 0;
     bool paused = false;
     std::uint32_t speed_percent = 100;
+    std::uint32_t effective_speed_percent = 100;
+    bool speed_governed = false;
     std::string local_endpoint_text;
     std::string last_error;
     net::LobbyConfig config;

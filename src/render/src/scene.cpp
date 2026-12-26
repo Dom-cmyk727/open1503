@@ -274,6 +274,25 @@ struct Scene::WaterSlot {
 /// river configuration check, the decoded sprites and the frame table's storage lives in the
 /// scene's assets (see SceneAssets). Destroying the last generation stops the flow builders.
 struct Scene::SceneCaches {
+    struct AnlagenMetaEntry {
+        std::uint8_t is_water = 0;
+        std::uint8_t fp_w = 1;
+        std::uint8_t fp_h = 1;
+        std::uint8_t is_animated = 0;
+        std::uint8_t is_river_obstacle = 0;
+        std::uint16_t wplane_count = 0;
+        std::uint32_t wplane_offset = 0;
+    };
+    struct AnlagenMetaCache {
+        std::vector<AnlagenMetaEntry> entries; // size 4096 when populated
+        std::vector<formats::objectpos::WPlaneQuad> wplane_quads;
+    };
+    AnlagenMetaCache anlagen_meta;
+    void build_anlagen_meta(const formats::anlagen::AnlagenFile& anlagen);
+    static std::shared_ptr<const IslandLists>
+    build_lists(const insel::Island& i, const formats::anlagen::AnlagenFile& anlagen,
+                const AnlagenMetaCache* prebuilt, PayloadKind kind);
+
     std::array<SeaSlot, kGroups> seas;
     // Sprite bounds relative to the projected footprint centre. At most 4096 types per
     // group (12-bit island records), shared across all islands, rotations and generations.
@@ -463,9 +482,74 @@ std::shared_ptr<const Buffers> accounted_buffers(Buffers buffers, PayloadKind ki
     return std::shared_ptr<const Buffers>(held, &held->value);
 }
 
+namespace {
+
+void painter_sort_fast(std::vector<Prepared>& list) {
+    auto painter_less = [](const Prepared& a, const Prepared& b) {
+        const std::uint32_t ka =
+            std::uint32_t{a.first.x} + a.second.first + a.first.y + a.second.second;
+        const std::uint32_t kb =
+            std::uint32_t{b.first.x} + b.second.first + b.first.y + b.second.second;
+        return ka != kb ? ka < kb : a.first.x < b.first.x;
+    };
+    const std::size_t n = list.size();
+    if (n < 256u) {
+        std::stable_sort(list.begin(), list.end(), painter_less);
+        return;
+    }
+    std::uint32_t max_x = 0u;
+    std::uint32_t max_k = 0u;
+    for (const Prepared& p : list) {
+        const std::uint32_t x = p.first.x;
+        const std::uint32_t k = x + p.second.first + p.first.y + p.second.second;
+        if (x > max_x) {
+            max_x = x;
+        }
+        if (k > max_k) {
+            max_k = k;
+        }
+    }
+    // 2-pass stable LSD counting sort on (x), then (k = x + fp_w + y + fp_h):
+    // O(N) with zero comparisons, 100% bit-identical to std::stable_sort(..., painter_less).
+    if (max_x >= 4096u || max_k >= 8192u) {
+        std::stable_sort(list.begin(), list.end(), painter_less);
+        return;
+    }
+    std::vector<std::uint32_t> counts(std::max(max_x, max_k) + 2u, 0u);
+    std::vector<Prepared> scratch(n);
+    // Pass 1: stable count-sort by first.x
+    for (const Prepared& p : list) {
+        ++counts[std::size_t{p.first.x} + 1u];
+    }
+    for (std::size_t i = 1u; i <= max_x; ++i) {
+        counts[i] += counts[i - 1u];
+    }
+    for (const Prepared& p : list) {
+        scratch[counts[p.first.x]++] = p;
+    }
+    // Pass 2: stable count-sort by painter_key k
+    std::fill_n(counts.begin(), static_cast<std::size_t>(max_k) + 2u, 0u);
+    for (const Prepared& p : scratch) {
+        const std::uint32_t k =
+            std::uint32_t{p.first.x} + p.second.first + p.first.y + p.second.second;
+        ++counts[std::size_t{k} + 1u];
+    }
+    for (std::size_t i = 1u; i <= max_k; ++i) {
+        counts[i] += counts[i - 1u];
+    }
+    for (const Prepared& p : scratch) {
+        const std::uint32_t k =
+            std::uint32_t{p.first.x} + p.second.first + p.first.y + p.second.second;
+        list[counts[k]++] = p;
+    }
+}
+
+} // namespace
+
 std::shared_ptr<const IslandLists>
-Scene::build_island_lists(const insel::Island& i, const formats::anlagen::AnlagenFile& anlagen,
-                          PayloadKind kind) {
+Scene::SceneCaches::build_lists(const insel::Island& i,
+                                const formats::anlagen::AnlagenFile& anlagen,
+                                const AnlagenMetaCache* prebuilt, PayloadKind kind) {
     auto held = std::make_shared<Held<IslandLists>>();
     IslandLists& d = held->value;
     auto in = [](const auto& ids, const insel::PlacedObject& o) {
@@ -473,7 +557,12 @@ Scene::build_island_lists(const insel::Island& i, const formats::anlagen::Anlage
     };
     // Single-pass parse + dedup + 12-bit flat Anlagen cache: replaces 3x prepare_objects (3x
     // std::set builds) and 90k+ hash/entry lookups per Huge island with one contiguous pass.
+    std::size_t est_objs = 0u;
+    for (const auto& rec : i.records) {
+        est_objs += rec.payload.size() / 6u;
+    }
     std::vector<insel::PlacedObject> objs;
+    objs.reserve(est_objs);
     for (const auto r : kObjectRecords) {
         if (auto list = i.objects(r)) {
             objs.insert(objs.end(), list.value().begin(), list.value().end());
@@ -482,6 +571,7 @@ Scene::build_island_lists(const insel::Island& i, const formats::anlagen::Anlage
     std::sort(objs.begin(), objs.end());
     objs.erase(std::unique(objs.begin(), objs.end()), objs.end());
 
+    const bool use_prebuilt = (prebuilt != nullptr && prebuilt->entries.size() == 4096u);
     struct AnlageMeta {
         std::uint8_t resolved = 0; // 0 = unseen, 1 = cached
         std::uint8_t is_water = 0;
@@ -492,7 +582,10 @@ Scene::build_island_lists(const insel::Island& i, const formats::anlagen::Anlage
         std::uint16_t wplane_count = 0;
         std::uint32_t wplane_offset = 0;
     };
-    std::vector<AnlageMeta> meta_lut(4096);
+    std::vector<AnlageMeta> meta_lut;
+    if (!use_prebuilt) {
+        meta_lut.resize(4096u);
+    }
     constexpr std::size_t kMaxSetSlots = 4;
     auto resolve_meta = [&](std::uint32_t aid) -> AnlageMeta& {
         AnlageMeta& m = meta_lut[aid];
@@ -527,11 +620,18 @@ Scene::build_island_lists(const insel::Island& i, const formats::anlagen::Anlage
     for (const auto& o : objs) {
         bool water = false;
         std::uint8_t fpw = 1u, fph = 1u;
-        if (o.anlage < meta_lut.size()) {
-            const AnlageMeta& m = resolve_meta(o.anlage);
-            water = (m.is_water != 0u);
-            fpw = m.fp_w;
-            fph = m.fp_h;
+        if (o.anlage < 4096u) {
+            if (use_prebuilt) {
+                const auto& m = prebuilt->entries[o.anlage];
+                water = (m.is_water != 0u);
+                fpw = m.fp_w;
+                fph = m.fp_h;
+            } else {
+                const AnlageMeta& m = resolve_meta(o.anlage);
+                water = (m.is_water != 0u);
+                fpw = m.fp_w;
+                fph = m.fp_h;
+            }
         } else {
             if (const formats::figuren::Entry* e = anlagen.entry(o.anlage);
                 e != nullptr && !e->gfx.empty()) {
@@ -552,16 +652,9 @@ Scene::build_island_lists(const insel::Island& i, const formats::anlagen::Anlage
             d.above.push_back(pr);
         }
     }
-    auto painter_less = [](const Prepared& a, const Prepared& b) {
-        const std::uint32_t ka =
-            std::uint32_t{a.first.x} + a.second.first + a.first.y + a.second.second;
-        const std::uint32_t kb =
-            std::uint32_t{b.first.x} + b.second.first + b.first.y + b.second.second;
-        return ka != kb ? ka < kb : a.first.x < b.first.x;
-    };
-    std::stable_sort(d.below.begin(), d.below.end(), painter_less);
-    std::stable_sort(d.above.begin(), d.above.end(), painter_less);
-    std::stable_sort(d.other.begin(), d.other.end(), painter_less);
+    painter_sort_fast(d.below);
+    painter_sort_fast(d.above);
+    painter_sort_fast(d.other);
 
     // Enhanced water: river pieces become the river surface
     // (sea::IslandWater); waterfalls and mouths give it their shape
@@ -594,15 +687,23 @@ Scene::build_island_lists(const insel::Island& i, const formats::anlagen::Anlage
                 if (id >= contact.size()) {
                     continue;
                 }
-                if (contact[id] == 0) {
-                    contact[id] = river::is_obstacle_anlage(anlagen, id) ? 2 : 1;
-                }
-                if (contact[id] == 2) {
-                    d.river_obstacles.push_back(p);
+                if (use_prebuilt) {
+                    if (prebuilt->entries[id].is_river_obstacle != 0u) {
+                        d.river_obstacles.push_back(p);
+                    }
+                } else {
+                    if (contact[id] == 0) {
+                        contact[id] = river::is_obstacle_anlage(anlagen, id) ? 2 : 1;
+                    }
+                    if (contact[id] == 2) {
+                        d.river_obstacles.push_back(p);
+                    }
                 }
             }
         }
     }
+    std::array<std::uint32_t, 4096> prebuilt_wp_local{};
+    std::array<std::uint8_t, 4096> prebuilt_wp_copied{};
     auto record_deck = [&](const Prepared& p) {
         const std::uint32_t aid = p.first.anlage;
         const std::uint8_t rot = p.first.rotation & 3U;
@@ -610,27 +711,43 @@ Scene::build_island_lists(const insel::Island& i, const formats::anlagen::Anlage
         const std::uint8_t h0 = (rot & 1U) != 0U ? p.second.first : p.second.second;
         std::uint32_t wp_off = 0u;
         std::uint16_t wp_cnt = 0u;
-        if (aid < meta_lut.size()) {
-            AnlageMeta& m = meta_lut[aid];
-            if (m.wplane_seen == 0u) {
-                m.wplane_seen = 1u;
-                if (const formats::figuren::Entry* entry = anlagen.entry(aid); entry != nullptr) {
-                    if (const auto rec = entry->record("OBJECTPOS"); rec.has_value()) {
-                        if (const auto parsed = formats::objectpos::ObjectPos::parse(*rec);
-                            parsed.ok()) {
-                            const auto quads = parsed.value().wplanes();
-                            if (!quads.empty()) {
-                                m.wplane_offset = static_cast<std::uint32_t>(d.wplane_quads.size());
-                                m.wplane_count = static_cast<std::uint16_t>(quads.size());
-                                d.wplane_quads.insert(d.wplane_quads.end(), quads.begin(),
-                                                      quads.end());
+        if (aid < 4096u) {
+            if (use_prebuilt) {
+                const auto& m = prebuilt->entries[aid];
+                if (m.wplane_count > 0u) {
+                    if (prebuilt_wp_copied[aid] == 0u) {
+                        prebuilt_wp_copied[aid] = 1u;
+                        prebuilt_wp_local[aid] = static_cast<std::uint32_t>(d.wplane_quads.size());
+                        const auto first = prebuilt->wplane_quads.begin() + m.wplane_offset;
+                        d.wplane_quads.insert(d.wplane_quads.end(), first, first + m.wplane_count);
+                    }
+                    wp_off = prebuilt_wp_local[aid];
+                    wp_cnt = m.wplane_count;
+                }
+            } else {
+                AnlageMeta& m = meta_lut[aid];
+                if (m.wplane_seen == 0u) {
+                    m.wplane_seen = 1u;
+                    if (const formats::figuren::Entry* entry = anlagen.entry(aid);
+                        entry != nullptr) {
+                        if (const auto rec = entry->record("OBJECTPOS"); rec.has_value()) {
+                            if (const auto parsed = formats::objectpos::ObjectPos::parse(*rec);
+                                parsed.ok()) {
+                                const auto quads = parsed.value().wplanes();
+                                if (!quads.empty()) {
+                                    m.wplane_offset =
+                                        static_cast<std::uint32_t>(d.wplane_quads.size());
+                                    m.wplane_count = static_cast<std::uint16_t>(quads.size());
+                                    d.wplane_quads.insert(d.wplane_quads.end(), quads.begin(),
+                                                          quads.end());
+                                }
                             }
                         }
                     }
                 }
+                wp_off = m.wplane_offset;
+                wp_cnt = m.wplane_count;
             }
-            wp_off = m.wplane_offset;
-            wp_cnt = m.wplane_count;
         }
         if (wp_cnt > 0u) {
             d.walkable_decks.push_back(WalkableDeck{
@@ -651,8 +768,10 @@ Scene::build_island_lists(const insel::Island& i, const formats::anlagen::Anlage
     for (std::size_t idx = 0; idx < d.other.size(); ++idx) {
         record_deck(d.other[idx]);
         const std::uint32_t id = d.other[idx].first.anlage;
-        if (id < meta_lut.size()) {
-            if (meta_lut[id].is_animated != 0u) {
+        if (id < 4096u) {
+            const std::uint8_t anim =
+                use_prebuilt ? prebuilt->entries[id].is_animated : meta_lut[id].is_animated;
+            if (anim != 0u) {
                 d.animated_other_indices.push_back(idx);
             }
         } else if (const formats::figuren::Entry* entry = anlagen.entry(id);
@@ -712,6 +831,59 @@ Scene::build_island_lists(const insel::Island& i, const formats::anlagen::Anlage
     }
     held->token.reset(kind, lists_bytes(d));
     return std::shared_ptr<const IslandLists>(held, &d);
+}
+
+void Scene::SceneCaches::build_anlagen_meta(const formats::anlagen::AnlagenFile& anlagen) {
+    anlagen_meta.entries.assign(4096u, AnlagenMetaEntry{});
+    anlagen_meta.wplane_quads.clear();
+    constexpr std::size_t kMaxSetSlots = 4;
+    for (const auto& entry : anlagen.entries) {
+        const std::uint32_t aid = entry.id;
+        if (aid >= 4096u || anlagen.entry(aid) != &entry) {
+            continue;
+        }
+        AnlagenMetaEntry& m = anlagen_meta.entries[aid];
+        if (!entry.gfx.empty()) {
+            const auto& prefix = entry.gfx.front().prefix;
+            m.is_water = (prefix.size() > 2 && prefix[2] == kKindWater) ? 1u : 0u;
+            const bool is_water_piece = (aid >= 2701u && aid <= 2709u);
+            const std::size_t set_count =
+                is_water_piece ? 1u : std::min<std::size_t>(entry.gfx.size(), kMaxSetSlots);
+            for (std::size_t si = 0; si < set_count; ++si) {
+                if (sprite_set_animated(entry.gfx[si])) {
+                    m.is_animated = 1u;
+                    break;
+                }
+            }
+        }
+        if (const auto head = entry.record("HEAD"); head && head->size() >= 2) {
+            m.fp_w = (*head)[0];
+            m.fp_h = (*head)[1];
+        }
+        m.is_river_obstacle = river::is_obstacle_anlage(anlagen, aid) ? 1u : 0u;
+        if (const auto rec = entry.record("OBJECTPOS"); rec.has_value()) {
+            if (const auto parsed = formats::objectpos::ObjectPos::parse(*rec); parsed.ok()) {
+                const auto quads = parsed.value().wplanes();
+                if (!quads.empty()) {
+                    m.wplane_offset = static_cast<std::uint32_t>(anlagen_meta.wplane_quads.size());
+                    m.wplane_count = static_cast<std::uint16_t>(quads.size());
+                    anlagen_meta.wplane_quads.insert(anlagen_meta.wplane_quads.end(),
+                                                     quads.begin(), quads.end());
+                }
+            }
+        }
+    }
+}
+
+std::shared_ptr<const IslandLists>
+Scene::build_island_lists(const insel::Island& i, const formats::anlagen::AnlagenFile& anlagen,
+                          PayloadKind kind) {
+    return SceneCaches::build_lists(i, anlagen, nullptr, kind);
+}
+
+std::shared_ptr<const IslandLists>
+Scene::build_island_lists_cached(const insel::Island& i, PayloadKind kind) const {
+    return SceneCaches::build_lists(i, anlagen, caches_ ? &caches_->anlagen_meta : nullptr, kind);
 }
 
 std::shared_ptr<Scene> Scene::create(std::string name, std::vector<insel::Island> islands,
@@ -958,6 +1130,7 @@ Scene::Scene(std::string name_, std::vector<insel::Island> islands_,
       depth_index_(std::make_shared<DepthIndex>(islands)),
       derived_seas_(std::make_shared<std::deque<SeaSlot>>()) {
     caches_->build_reaches(anlagen, lift);
+    caches_->build_anlagen_meta(anlagen);
     if (const auto c = sea_floor_colour(islands, assets_->textures)) {
         assets_->textures.set_water(*c);
     }
@@ -970,7 +1143,7 @@ Scene::Scene(std::string name_, std::vector<insel::Island> islands_,
     }
     for (const auto& i : islands) {
         IslandData d;
-        d.lists = build_island_lists(i, anlagen, PayloadKind::Baseline);
+        d.lists = build_island_lists_cached(i, PayloadKind::Baseline);
         d.grids = ground_grids(i);
         d.water = std::make_shared<WaterSlot>();
         d.flow = std::make_shared<FlowSlot>();
@@ -1004,7 +1177,7 @@ Scene::Scene(const Scene& cache_source, std::string name_, std::vector<insel::Is
     objects_.reserve(islands.size());
     for (const auto& i : islands) {
         IslandData d;
-        d.lists = build_island_lists(i, anlagen, PayloadKind::Baseline);
+        d.lists = build_island_lists_cached(i, PayloadKind::Baseline);
         d.grids = ground_grids(i);
         d.water = std::make_shared<WaterSlot>();
         d.flow = std::make_shared<FlowSlot>();

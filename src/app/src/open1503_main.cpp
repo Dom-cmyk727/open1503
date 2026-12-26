@@ -5846,6 +5846,28 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
     std::uint64_t last_plank_click_ms = 0;
     bool last_plank_is_ship = false;
     std::uint64_t last_plank_id = 0;
+    struct HudViewCache {
+        bool valid = false;
+        std::uint64_t built_ms = 0;
+        const anno::sim::World* world = nullptr;
+        std::uint64_t own_commands = 0;
+        std::uint64_t scene_gen = 0;
+        std::optional<anno::sim::FigureId> selected_ship;
+        std::optional<anno::sim::BuildingId> selected_building;
+        std::optional<anno::sim::FigureId> selected_unit;
+        std::optional<anno::sim::TypeId> armed_build;
+        bool demolish_armed = false;
+        std::uint8_t cam_rot = 0;
+        std::size_t selected_city_idx = 0;
+        bool stats_open = false;
+        int stats_city_filter = -1;
+        std::uint32_t stats_horizon = 0;
+        bool paused = false;
+        std::uint32_t speed = 0;
+        bool gpu_active = false;
+        bool enhanced_water = false;
+        anno::ui::GameHudView view;
+    } hud_cache;
 
     while (running) {
         perf.begin_frame();
@@ -7076,20 +7098,11 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                         }
                     } else if (k == SDLK_F7 && !ev.key.repeat) {
                         const bool de = anno::ui::is_german();
-                        if (driver.is_multiplayer()) {
-                            if (!driver.mp_session()->is_host()) {
-                                ui_state.push_toast(
-                                    de ? "Nur der Host kann das Tempo im Mehrspieler \xC3\xA4ndern"
-                                       : "Only the host can change speed in multiplayer",
-                                    now_ms, true);
-                            } else {
-                                driver.set_speed(200);
-                                ui_state.push_toast(
-                                    de ? "Spieltempo: 200% (Mehrspieler max. 2x)"
-                                       : "Game speed: 200% (multiplayer max is 2x)",
-                                    now_ms, true);
-                                he_hud.mark_dirty();
-                            }
+                        if (driver.is_multiplayer() && !driver.mp_session()->is_host()) {
+                            ui_state.push_toast(
+                                de ? "Nur der Host kann das Tempo im Mehrspieler \xC3\xA4ndern"
+                                   : "Only the host can change speed in multiplayer",
+                                now_ms, true);
                         } else {
                             driver.set_speed(400);
                             ui_state.push_toast(de ? "Spieltempo: 400% (4x)" : "Game speed: 400% (4x)",
@@ -7694,16 +7707,66 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
         const std::optional<anno::sim::FigureId> primary_selected_unit =
             !selected_units.empty() ? std::optional<anno::sim::FigureId>{selected_units.front()}
                                     : std::nullopt;
-        auto game_hud = driver.build_game_hud_view(
-            selected_ship, cam_rot, fps_smooth, use_gpu,
-            ui_state.graphics.water_style == anno::render::WaterStyle::Enhanced, selected_building,
-            armed_build_type, demolish_armed, static_cast<float>(cam_tx_d),
-            static_cast<float>(cam_ty_d), view_tw, view_th, ui_state.selected_city_idx,
-            ui_state.overlay == anno::ui::InGameOverlay::StatisticsPanel,
-            ui_state.stats_city_filter, ui_state.stats_horizon_minutes(), primary_selected_unit);
+        const bool hud_enhanced_water =
+            ui_state.graphics.water_style == anno::render::WaterStyle::Enhanced;
+        const bool hud_stats_open =
+            ui_state.overlay == anno::ui::InGameOverlay::StatisticsPanel;
+        const std::uint32_t hud_stats_horizon = ui_state.stats_horizon_minutes();
+        const std::uint64_t cur_own_cmds = driver.own_commands_done();
+        const std::uint64_t cur_scene_gen = driver.scene_generation();
+        const bool cur_paused = driver.is_paused();
+        const std::uint32_t cur_speed = driver.speed_percent();
+        const bool hud_need_rebuild =
+            !hud_cache.valid || now_ms >= hud_cache.built_ms + 100u ||
+            hud_cache.world != driver.world() || hud_cache.own_commands != cur_own_cmds ||
+            hud_cache.scene_gen != cur_scene_gen ||
+            hud_cache.selected_ship != selected_ship ||
+            hud_cache.selected_building != selected_building ||
+            hud_cache.selected_unit != primary_selected_unit ||
+            hud_cache.armed_build != armed_build_type ||
+            hud_cache.demolish_armed != demolish_armed || hud_cache.cam_rot != cam_rot ||
+            hud_cache.selected_city_idx != ui_state.selected_city_idx ||
+            hud_cache.stats_open != hud_stats_open ||
+            hud_cache.stats_city_filter != ui_state.stats_city_filter ||
+            hud_cache.stats_horizon != hud_stats_horizon || hud_cache.paused != cur_paused ||
+            hud_cache.speed != cur_speed || hud_cache.gpu_active != use_gpu ||
+            hud_cache.enhanced_water != hud_enhanced_water || he_hud.dirty;
+        if (hud_need_rebuild) {
+            hud_cache.view = driver.build_game_hud_view(
+                selected_ship, cam_rot, fps_smooth, use_gpu, hud_enhanced_water,
+                selected_building, armed_build_type, demolish_armed, static_cast<float>(cam_tx_d),
+                static_cast<float>(cam_ty_d), view_tw, view_th, ui_state.selected_city_idx,
+                hud_stats_open, ui_state.stats_city_filter, hud_stats_horizon,
+                primary_selected_unit);
+            hud_cache.valid = true;
+            hud_cache.built_ms = now_ms;
+            hud_cache.world = driver.world();
+            hud_cache.own_commands = cur_own_cmds;
+            hud_cache.scene_gen = cur_scene_gen;
+            hud_cache.selected_ship = selected_ship;
+            hud_cache.selected_building = selected_building;
+            hud_cache.selected_unit = primary_selected_unit;
+            hud_cache.armed_build = armed_build_type;
+            hud_cache.demolish_armed = demolish_armed;
+            hud_cache.cam_rot = cam_rot;
+            hud_cache.selected_city_idx = ui_state.selected_city_idx;
+            hud_cache.stats_open = hud_stats_open;
+            hud_cache.stats_city_filter = ui_state.stats_city_filter;
+            hud_cache.stats_horizon = hud_stats_horizon;
+            hud_cache.paused = cur_paused;
+            hud_cache.speed = cur_speed;
+            hud_cache.gpu_active = use_gpu;
+            hud_cache.enhanced_water = hud_enhanced_water;
+        } else {
+            hud_cache.view.fps = fps_smooth;
+            hud_cache.view.minimap.cam_tx = static_cast<float>(cam_tx_d);
+            hud_cache.view.minimap.cam_ty = static_cast<float>(cam_ty_d);
+            hud_cache.view.minimap.view_tiles_w = view_tw;
+            hud_cache.view.minimap.view_tiles_h = view_th;
+        }
+        auto& game_hud = hud_cache.view;
         game_hud.fps_low = fps_low;
-        if (std::exchange(own_commands_seen, driver.own_commands_done()) !=
-            driver.own_commands_done()) {
+        if (std::exchange(own_commands_seen, cur_own_cmds) != cur_own_cmds) {
             he_hud.mark_dirty(); // show what the player just did at once
         }
         if (game_hud.selected_ship) {
@@ -11598,17 +11661,23 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                 static std::uint64_t cached_sv_sim_gen = ~std::uint64_t{0};
                 static std::uint64_t cached_sv_bldg_gen = ~std::uint64_t{0};
                 static std::uint64_t cached_sv_tile_gen = ~std::uint64_t{0};
+                static std::uint64_t cached_sv_cmd_gen = ~std::uint64_t{0};
                 static std::uint64_t cached_sv_bucket = ~std::uint64_t{0};
                 const std::uint64_t sv_sim = driver.sim_step_generation();
                 const std::uint64_t sv_bldg = driver.building_generation();
                 const std::uint64_t sv_tile = driver.tile_mutation_generation();
+                const std::uint64_t sv_cmd = driver.own_commands_done();
                 const std::uint64_t sv_bucket = now_ms / 150u;
-                if (sv_bldg != cached_sv_bldg_gen || sv_tile != cached_sv_tile_gen ||
-                    (sv_sim != cached_sv_sim_gen && sv_bucket != cached_sv_bucket)) {
+                // Only bypass the 150 ms cache immediately for building changes or local
+                // commands (road placement/demolition), never for routine crop/tree growth.
+                if (sv_bldg != cached_sv_bldg_gen || sv_cmd != cached_sv_cmd_gen ||
+                    ((sv_sim != cached_sv_sim_gen || sv_tile != cached_sv_tile_gen) &&
+                     sv_bucket != cached_sv_bucket)) {
                     cached_status_views = driver.status_icon_views();
                     cached_sv_sim_gen = sv_sim;
                     cached_sv_bldg_gen = sv_bldg;
                     cached_sv_tile_gen = sv_tile;
+                    cached_sv_cmd_gen = sv_cmd;
                     cached_sv_bucket = sv_bucket;
                 }
                 auto views = cached_status_views;

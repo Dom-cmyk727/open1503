@@ -55,16 +55,19 @@ void house_tick(const TickContext& ctx, Island& island, City& city, Building& b,
 /// (also on the skip path of the stage loop), the stage bits and the player-mask rule. Does
 /// nothing with Rules::house_updates off.
 /// `island` only names the city in the diagnostic records (PopulationStats); it changes nothing.
-void stage_pass(const TickContext& ctx, City& city, Effects& fx, IslandId island = IslandId{});
+void stage_pass(const TickContext& ctx, City& city, Effects& fx, IslandId island = IslandId{},
+                const Island* island_ptr = nullptr);
 
 /// : computes the city's Knowledge (Wissen) cap in Q8.8 from its
 /// unlocked BGruppen stage table (`StageRecord::wissen`) plus the Library +10% ceil-to-5 bonus.
 [[nodiscard]] std::uint32_t compute_city_knowledge_cap_q8(const TypeRegistry& types,
-                                                          const City& city);
+                                                          const City& city,
+                                                          const Island* island = nullptr);
 
 /// : keeps `knowledge_cap_q8` in sync and advances any
 /// active research on `city` (+0x100 every 250 ticks up to 0xA00 = 5.0 game seconds).
-void tick_city_research(const TickContext& ctx, City& city, Effects& fx);
+void tick_city_research(const TickContext& ctx, City& city, Effects& fx,
+                        const Island* island_ptr = nullptr);
 
 /// Empty when the registry fits the live House update (P-2, section 12): the House class gate
 /// period is in 1..65535, every house group has a need, group 0 sets NoDowngrade, and every House

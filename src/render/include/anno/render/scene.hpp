@@ -518,6 +518,11 @@ class Scene : public std::enable_shared_from_this<Scene> {
     build_island_lists(const formats::insel::Island& island,
                        const formats::anlagen::AnlagenFile& anlagen,
                        PayloadKind kind = PayloadKind::Incremental);
+    /// Faster instance variant using the precomputed Anlagen metadata cache on SceneCaches
+    /// (bit-identical output to build_island_lists, safe on any thread).
+    [[nodiscard]] std::shared_ptr<const IslandLists>
+    build_island_lists_cached(const formats::insel::Island& island,
+                              PayloadKind kind = PayloadKind::Incremental) const;
     /// The lists of island `index` in this generation.
     [[nodiscard]] const IslandLists& island_lists(std::size_t index) const {
         return *objects_[index].lists;

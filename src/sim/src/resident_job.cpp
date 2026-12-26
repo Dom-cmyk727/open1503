@@ -527,18 +527,25 @@ struct Body {
             return;
         }
         std::vector<std::uint32_t> occ(slots.size(), 0u);
-        for (const auto& fslot : world.figures().list.slots) {
-            if (!fslot.has_value() || fslot->id == fig.id || !fslot->resident.has_value() ||
-                fslot->expiry_stamp.has_value() || fslot->resident->target != r.target) {
-                continue;
-            }
-            const FixedPos dest = !fslot->resident->route.empty() ? fslot->resident->route.back()
-                                                                  : fslot->pos;
-            for (std::size_t si = 0; si < slots.size(); ++si) {
-                const std::int64_t dx = std::int64_t{dest.x} - slots[si].pos.x;
-                const std::int64_t dy = std::int64_t{dest.y} - slots[si].pos.y;
-                if (dx * dx + dy * dy <= 48LL * 48LL) {
-                    ++occ[si];
+        if (const auto tit = world.figures().by_resident_target.find(r.target);
+            tit != world.figures().by_resident_target.end()) {
+            for (const FigureId fid : tit->second) {
+                if (fid == fig.id) {
+                    continue;
+                }
+                const Figure* f = find_figure(world.figures(), fid);
+                if (f == nullptr || !f->resident.has_value() || f->expiry_stamp.has_value() ||
+                    f->resident->target != r.target) {
+                    continue;
+                }
+                const FixedPos dest =
+                    !f->resident->route.empty() ? f->resident->route.back() : f->pos;
+                for (std::size_t si = 0; si < slots.size(); ++si) {
+                    const std::int64_t dx = std::int64_t{dest.x} - slots[si].pos.x;
+                    const std::int64_t dy = std::int64_t{dest.y} - slots[si].pos.y;
+                    if (dx * dx + dy * dy <= 48LL * 48LL) {
+                        ++occ[si];
+                    }
                 }
             }
         }

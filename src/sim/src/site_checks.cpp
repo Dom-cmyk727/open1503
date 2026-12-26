@@ -244,7 +244,135 @@ bool mountain_helper_accepts(std::uint32_t w, std::uint32_t h,
     return true;
 }
 
+void sync_island_auras(Island& is, const TypeRegistry& types) {
+    IslandAuraCache& a = is.cache.auras;
+    const std::uint32_t w = is.tiles.width();
+    const std::uint32_t h = is.tiles.height();
+    if (a.valid && a.revision == is.cache.building_revision && a.w == w && a.h == h) {
+        return;
+    }
+    a.valid = true;
+    a.revision = is.cache.building_revision;
+    a.w = w;
+    a.h = h;
+    a.has_wells = false;
+    a.has_pastures = false;
+    a.towers.clear();
+    a.city_libraries.assign(is.cities.size(), 0u);
+
+    struct Circle {
+        std::int64_t cx = 0;
+        std::int64_t cy = 0;
+        std::int64_t rad = 0;
+        std::uint8_t bit = 0;
+    };
+    std::vector<Circle> circles;
+
+    for (std::size_t ci = 0; ci < is.cities.size(); ++ci) {
+        const auto& city = is.cities[ci];
+        if (!city.has_value()) {
+            continue;
+        }
+        for (std::size_t li = 0; li < city->index.lists.size(); ++li) {
+            const auto& list = city->index.lists[li];
+            for (std::size_t si = 0; si < list.slots.size(); ++si) {
+                const auto& slot = list.slots[si];
+                if (!slot.has_value()) {
+                    continue;
+                }
+                const BuildingType* bt = types.find(slot->type);
+                if (bt == nullptr) {
+                    continue;
+                }
+                if (bt->cls == RuntimeClass::Tower || bt->cls == RuntimeClass::CannonTower ||
+                    bt->id.v == 2229u || bt->id.v == 2230u || bt->id.v == 2246u) {
+                    a.towers.push_back(BuildingKey{CityRef{is.index, city->number},
+                                                   static_cast<ListId>(li),
+                                                   static_cast<Slot>(si)});
+                }
+                if (bt->prodtype == 78u ||
+                    (!bt->output_goods.empty() && bt->output_goods[0] == 0x56u)) {
+                    ++a.city_libraries[ci];
+                }
+                if (bt->prodtype == 65u) {
+                    std::int64_t rad = std::max<std::int64_t>(bt->action_radius, 8);
+                    if (bt->research_id == 52u) {
+                        rad = std::max<std::int64_t>(rad, 12);
+                    }
+                    const auto [fw, fh] = footprint(*bt, slot->rotation);
+                    const std::int64_t cx =
+                        static_cast<std::int64_t>(slot->x) + static_cast<std::int64_t>(fw / 2u);
+                    const std::int64_t cy =
+                        static_cast<std::int64_t>(slot->y) + static_cast<std::int64_t>(fh / 2u);
+                    circles.push_back(Circle{cx, cy, rad, std::uint8_t{1u}});
+                    a.has_wells = true;
+                }
+                if (bt->action_radius > 0u) {
+                    bool needs_grass = false;
+                    for (const GoodsId ig : bt->input_goods) {
+                        if (ig == 69u) {
+                            needs_grass = true;
+                            break;
+                        }
+                    }
+                    if (needs_grass) {
+                        const auto [fw, fh] = footprint(*bt, slot->rotation);
+                        const std::int64_t cx = static_cast<std::int64_t>(slot->x) +
+                                                static_cast<std::int64_t>(fw / 2u);
+                        const std::int64_t cy = static_cast<std::int64_t>(slot->y) +
+                                                static_cast<std::int64_t>(fh / 2u);
+                        const std::int64_t rad = static_cast<std::int64_t>(bt->action_radius) + 1;
+                        circles.push_back(Circle{cx, cy, rad, std::uint8_t{2u}});
+                        a.has_pastures = true;
+                    }
+                }
+            }
+        }
+    }
+
+    if (circles.empty() || w == 0u || h == 0u) {
+        a.mask.clear();
+        return;
+    }
+    const std::size_t total = static_cast<std::size_t>(w) * h;
+    a.mask.assign(total, std::uint8_t{0u});
+    const std::int64_t x0 = is.tiles.x0();
+    const std::int64_t y0 = is.tiles.y0();
+    for (const Circle& c : circles) {
+        const std::int64_t r2 = c.rad * c.rad;
+        const std::int64_t ly0 = std::max<std::int64_t>(0, c.cy - c.rad - y0);
+        const std::int64_t ly1 =
+            std::min<std::int64_t>(static_cast<std::int64_t>(h) - 1, c.cy + c.rad - y0);
+        const std::int64_t lx0 = std::max<std::int64_t>(0, c.cx - c.rad - x0);
+        const std::int64_t lx1 =
+            std::min<std::int64_t>(static_cast<std::int64_t>(w) - 1, c.cx + c.rad - x0);
+        for (std::int64_t ly = ly0; ly <= ly1; ++ly) {
+            const std::int64_t dy = (y0 + ly) - c.cy;
+            const std::int64_t dy2 = dy * dy;
+            const std::size_t row = static_cast<std::size_t>(ly) * w;
+            for (std::int64_t lx = lx0; lx <= lx1; ++lx) {
+                const std::int64_t dx = (x0 + lx) - c.cx;
+                if (dx * dx + dy2 <= r2) {
+                    a.mask[row + static_cast<std::size_t>(lx)] |= c.bit;
+                }
+            }
+        }
+    }
+}
+
 bool well_irrigated(const Island& is, const TypeRegistry& types, std::int64_t x, std::int64_t y) {
+    const IslandAuraCache& a = is.cache.auras;
+    const std::int64_t lx = x - is.tiles.x0();
+    const std::int64_t ly = y - is.tiles.y0();
+    if (a.valid && a.revision == is.cache.building_revision && a.w == is.tiles.width() &&
+        a.h == is.tiles.height() && lx >= 0 && ly >= 0 && lx < static_cast<std::int64_t>(a.w) &&
+        ly < static_cast<std::int64_t>(a.h)) {
+        if (!a.has_wells) {
+            return false;
+        }
+        return (a.mask[static_cast<std::size_t>(ly) * a.w + static_cast<std::size_t>(lx)] & 1u) !=
+               0u;
+    }
     for (const auto& city : is.cities) {
         if (!city.has_value()) {
             continue;
