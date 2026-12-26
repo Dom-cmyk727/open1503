@@ -1226,7 +1226,6 @@ struct TerritoryMapCache {
     std::uint32_t local_player = 0;
     std::uint8_t cam_rot = 0;
     int world_w = 0, world_h = 0;
-    bool include_water = true;
     bool valid = false;
 
     void invalidate_world() {
@@ -1236,21 +1235,18 @@ struct TerritoryMapCache {
     }
 
     void ensure(const anno::app::TerritoryView& tv, const anno::sim::World* world,
-                std::uint32_t player, int ww, int wh, std::uint8_t rot, std::uint64_t wgen,
-                bool with_water = true) {
+                std::uint32_t player, int ww, int wh, std::uint8_t rot, std::uint64_t wgen) {
         if (valid && world_gen == wgen && territory_ver == tv.version && local_player == player &&
-            world_w == ww && world_h == wh && cam_rot == rot && include_water == with_water) {
+            world_w == ww && world_h == wh && cam_rot == rot) {
             return;
         }
-        tiles =
-            anno::app::build_territory_tile_map(tv, world, player, ww, wh, rot, w, h, with_water);
+        tiles = anno::app::build_territory_tile_map(tv, world, player, ww, wh, rot, w, h);
         world_gen = wgen;
         territory_ver = tv.version;
         local_player = player;
         world_w = ww;
         world_h = wh;
         cam_rot = rot;
-        include_water = with_water;
         valid = true;
         ++rev;
     }
@@ -2154,8 +2150,9 @@ struct HeHudShell {
             }
             if (show_fps && game_hud != nullptr && game_hud->fps > 0.0) {
                 char fbuf[32];
-                std::snprintf(fbuf, sizeof(fbuf), "%.0f FPS", game_hud->fps);
-                draw_pill(anno::ui::Rect{pill_x, 8, 76, 26}, fbuf,
+                std::snprintf(fbuf, sizeof(fbuf), "%.0f FPS, low %.0f", game_hud->fps,
+                              game_hud->fps_low);
+                draw_pill(anno::ui::Rect{pill_x, 8, 136, 26}, fbuf,
                           anno::ui::Color{38, 30, 20, 215});
             }
         }
@@ -5500,9 +5497,13 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
         cfg.host_name = ui_state.mp_player_name;
         cfg.max_players = static_cast<std::uint8_t>(opt.players);
         cfg.map_seed = opt.seed;
+        cfg.map_size = static_cast<std::uint8_t>(opt.map_size);
+        cfg.island_size = static_cast<std::uint8_t>(opt.island_size);
         cfg.ai_mode = opt.ai_mode;
         cfg.ai_subsidy = opt.ai_subsidy;
-        if (auto r = driver.host_multiplayer(opt.port, ui_state.mp_player_name, cfg); r.ok()) {
+        if (auto r = driver.host_multiplayer(opt.port, ui_state.mp_player_name, cfg,
+                                             /*advertise_lan=*/!opt.perf_bench_out);
+            r.ok()) {
             ui_state.screen = anno::ui::AppScreen::MultiplayerLobby;
         } else {
             ui_state.push_toast("Host failed: " + r.error(), now_ms_fn(), true);
@@ -5550,6 +5551,11 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
     };
     bool left_down = false;
     double fps_smooth = 60.0;
+    double fps_low = 60.0;
+    int fps_frames = 0;
+    double fps_span_s = 0.0;
+    double fps_longest_s = 0.0;
+    std::uint64_t own_commands_seen = 0;
     auto prev_frame_tp = Clock::now();
     std::uint64_t last_commit_bldg_gen = 0;
     anno::render::RiverClock river_clock;
@@ -5985,6 +5991,28 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
     std::uint64_t last_plank_click_ms = 0;
     bool last_plank_is_ship = false;
     std::uint64_t last_plank_id = 0;
+    struct HudViewCache {
+        bool valid = false;
+        std::uint64_t built_ms = 0;
+        const anno::sim::World* world = nullptr;
+        std::uint64_t own_commands = 0;
+        std::uint64_t scene_gen = 0;
+        std::optional<anno::sim::FigureId> selected_ship;
+        std::optional<anno::sim::BuildingId> selected_building;
+        std::optional<anno::sim::FigureId> selected_unit;
+        std::optional<anno::sim::TypeId> armed_build;
+        bool demolish_armed = false;
+        std::uint8_t cam_rot = 0;
+        std::size_t selected_city_idx = 0;
+        bool stats_open = false;
+        int stats_city_filter = -1;
+        std::uint32_t stats_horizon = 0;
+        bool paused = false;
+        std::uint32_t speed = 0;
+        bool gpu_active = false;
+        bool enhanced_water = false;
+        anno::ui::GameHudView view;
+    } hud_cache;
 
     while (running) {
         perf.begin_frame();
@@ -6143,6 +6171,12 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                              static_cast<unsigned long long>(wait_ms), block_reason, busy_r,
                              rot_pending_islands[dst_r].size());
             }
+        }
+        // --perf-bench --host: a multiplayer game takes other paths than a single one (turns, chat).
+        if (bench.active && ui_state.screen == anno::ui::AppScreen::MultiplayerLobby &&
+            driver.mp_session() != nullptr &&
+            driver.mp_session()->phase() == anno::net::SessionPhase::Lobby) {
+            (void)driver.mp_session()->start_game();
         }
         if (bench.active && ui_state.screen == anno::ui::AppScreen::InGame && frames) {
             const double dt = std::min(0.1, perf.last_frame_ms / 1000.0);
@@ -6445,8 +6479,17 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
             river_clock.advance(now_ms, ui_state.graphics.river_gain * water_speed);
         // Cap GPU shallow-water PDE rate at 2x (0x paused) so fixed dt stays CFL-safe with low cost.
         const auto fluid_ms = fluid_clock.advance(now_ms, std::min(water_speed, 2.0f));
-        const double fps_alpha = 1.0 - std::exp(-dt_s / 0.12);
-        fps_smooth += (1.0 / std::max(dt_s, 1e-5) - fps_smooth) * fps_alpha;
+        // Frames per second of real time, and the rate of the longest frame: an average alone looks
+        // good while the picture stutters.
+        ++fps_frames;
+        fps_span_s += raw_dt_s;
+        fps_longest_s = std::max(fps_longest_s, raw_dt_s);
+        if (fps_span_s >= 0.5) {
+            fps_smooth = fps_frames / fps_span_s;
+            fps_low = 1.0 / fps_longest_s;
+            fps_frames = 0;
+            fps_span_s = fps_longest_s = 0.0;
+        }
         (void)ghost_blink.advance(dt_ms);
 
         if (!opt.headless) {
@@ -7338,20 +7381,11 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                         }
                     } else if (k == SDLK_F7 && !ev.key.repeat) {
                         const bool de = anno::ui::is_german();
-                        if (driver.is_multiplayer()) {
-                            if (!driver.mp_session()->is_host()) {
-                                ui_state.push_toast(
-                                    de ? "Nur der Host kann das Tempo im Mehrspieler \xC3\xA4ndern"
-                                       : "Only the host can change speed in multiplayer",
-                                    now_ms, true);
-                            } else {
-                                driver.set_speed(200);
-                                ui_state.push_toast(
-                                    de ? "Spieltempo: 200% (Mehrspieler max. 2x)"
-                                       : "Game speed: 200% (multiplayer max is 2x)",
-                                    now_ms, true);
-                                he_hud.mark_dirty();
-                            }
+                        if (driver.is_multiplayer() && !driver.mp_session()->is_host()) {
+                            ui_state.push_toast(
+                                de ? "Nur der Host kann das Tempo im Mehrspieler \xC3\xA4ndern"
+                                   : "Only the host can change speed in multiplayer",
+                                now_ms, true);
                         } else {
                             driver.set_speed(400);
                             ui_state.push_toast(de ? "Spieltempo: 400% (4x)" : "Game speed: 400% (4x)",
@@ -7956,17 +7990,78 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
         const std::optional<anno::sim::FigureId> primary_selected_unit =
             !selected_units.empty() ? std::optional<anno::sim::FigureId>{selected_units.front()}
                                     : std::nullopt;
-        auto game_hud = driver.build_game_hud_view(
-            selected_ship, cam_rot, fps_smooth, use_gpu,
-            ui_state.graphics.water_style == anno::render::WaterStyle::Enhanced, selected_building,
-            armed_build_type, demolish_armed, static_cast<float>(cam_tx_d),
-            static_cast<float>(cam_ty_d), view_tw, view_th, ui_state.selected_city_idx,
-            ui_state.overlay == anno::ui::InGameOverlay::StatisticsPanel,
-            ui_state.stats_city_filter, ui_state.stats_horizon_minutes(), primary_selected_unit);
+        const bool hud_enhanced_water =
+            ui_state.graphics.water_style == anno::render::WaterStyle::Enhanced;
+        const bool hud_stats_open =
+            ui_state.overlay == anno::ui::InGameOverlay::StatisticsPanel;
+        const std::uint32_t hud_stats_horizon = ui_state.stats_horizon_minutes();
+        const std::uint64_t cur_own_cmds = driver.own_commands_done();
+        const std::uint64_t cur_scene_gen = driver.scene_generation();
+        const bool cur_paused = driver.is_paused();
+        const std::uint32_t cur_speed = driver.speed_percent();
+        const bool hud_need_rebuild =
+            !hud_cache.valid || now_ms >= hud_cache.built_ms + 100u ||
+            hud_cache.world != driver.world() || hud_cache.own_commands != cur_own_cmds ||
+            hud_cache.scene_gen != cur_scene_gen ||
+            hud_cache.selected_ship != selected_ship ||
+            hud_cache.selected_building != selected_building ||
+            hud_cache.selected_unit != primary_selected_unit ||
+            hud_cache.armed_build != armed_build_type ||
+            hud_cache.demolish_armed != demolish_armed || hud_cache.cam_rot != cam_rot ||
+            hud_cache.selected_city_idx != ui_state.selected_city_idx ||
+            hud_cache.stats_open != hud_stats_open ||
+            hud_cache.stats_city_filter != ui_state.stats_city_filter ||
+            hud_cache.stats_horizon != hud_stats_horizon || hud_cache.paused != cur_paused ||
+            hud_cache.speed != cur_speed || hud_cache.gpu_active != use_gpu ||
+            hud_cache.enhanced_water != hud_enhanced_water || he_hud.dirty;
+        if (hud_need_rebuild) {
+            hud_cache.view = driver.build_game_hud_view(
+                selected_ship, cam_rot, fps_smooth, use_gpu, hud_enhanced_water,
+                selected_building, armed_build_type, demolish_armed, static_cast<float>(cam_tx_d),
+                static_cast<float>(cam_ty_d), view_tw, view_th, ui_state.selected_city_idx,
+                hud_stats_open, ui_state.stats_city_filter, hud_stats_horizon,
+                primary_selected_unit);
+            hud_cache.valid = true;
+            hud_cache.built_ms = now_ms;
+            hud_cache.world = driver.world();
+            hud_cache.own_commands = cur_own_cmds;
+            hud_cache.scene_gen = cur_scene_gen;
+            hud_cache.selected_ship = selected_ship;
+            hud_cache.selected_building = selected_building;
+            hud_cache.selected_unit = primary_selected_unit;
+            hud_cache.armed_build = armed_build_type;
+            hud_cache.demolish_armed = demolish_armed;
+            hud_cache.cam_rot = cam_rot;
+            hud_cache.selected_city_idx = ui_state.selected_city_idx;
+            hud_cache.stats_open = hud_stats_open;
+            hud_cache.stats_city_filter = ui_state.stats_city_filter;
+            hud_cache.stats_horizon = hud_stats_horizon;
+            hud_cache.paused = cur_paused;
+            hud_cache.speed = cur_speed;
+            hud_cache.gpu_active = use_gpu;
+            hud_cache.enhanced_water = hud_enhanced_water;
+        } else {
+            hud_cache.view.fps = fps_smooth;
+            hud_cache.view.minimap.cam_tx = static_cast<float>(cam_tx_d);
+            hud_cache.view.minimap.cam_ty = static_cast<float>(cam_ty_d);
+            hud_cache.view.minimap.view_tiles_w = view_tw;
+            hud_cache.view.minimap.view_tiles_h = view_th;
+        }
+        auto& game_hud = hud_cache.view;
+        game_hud.fps_low = fps_low;
+        if (std::exchange(own_commands_seen, cur_own_cmds) != cur_own_cmds) {
+            he_hud.mark_dirty(); // show what the player just did at once
+        }
         if (game_hud.selected_ship) {
             game_hud.selected_ship->group_size = fleet().size();
         }
-        const auto mp_hud = driver.build_mp_hud_view();
+        auto mp_hud = driver.build_mp_hud_view();
+        if (ui_state.screen == anno::ui::AppScreen::InGame && !ui_state.in_game_chat_open) {
+            // Read messages leave the picture: while the box is there, every frame costs twice.
+            std::erase_if(mp_hud.chat_log, [&](const anno::net::ChatMessage& m) {
+                return now_ms > m.timestamp_ms + 15000u;
+            });
+        }
         // S-09 / Review #6: Keep trade price input from outliving its owning sidebar tab, and
         // close KontorPanel when unrelated map selection changes (or the bound city disappears),
         // while allowing deliberate city-switcher navigation inside the ledger.
@@ -8312,7 +8407,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
             const bool playing = ui_state.screen == anno::ui::AppScreen::InGame &&
                                  !is_modal_overlay(ui_state.overlay) && !driver.is_paused() && !typing;
             const bool tool = armed_build_type || demolish_armed || founding_armed_ship;
-            // Pause and speed also while paused; in multiplayer they are the host's, up to 2x.
+            // Pause and speed also while paused; in multiplayer they are the host's, up to 4x.
             const bool timing = ui_state.screen == anno::ui::AppScreen::InGame &&
                                 !is_modal_overlay(ui_state.overlay) && !typing &&
                                 (!driver.is_multiplayer() || driver.mp_session()->is_host());
@@ -8321,7 +8416,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                               : percent_now >= 400u ? 2
                               : percent_now >= 200u ? 1
                                                     : 0;
-            const int faster = speed >= (driver.is_multiplayer() ? 1 : 3) ? 0 : speed + 1;
+            const int faster = speed >= (driver.is_multiplayer() ? 2 : 3) ? 0 : speed + 1;
             const int time_buttons =
                 !timing ? 0
                         : 128 | (driver.is_paused() ? 256 : 0) | (speed << 9) | (faster << 11);
@@ -11070,17 +11165,14 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                                             }
                                                             const auto vg_rd =
                                                                 anno::sim::VertexGrid::of(*isl_rd);
-                                                            if (!ui_state.graphics.show_road_markers) {
+                                                            if (!ui_state.graphics.show_road_markers ||
+                                                                w_rd->any_side_road_access()) {
                                                                 continue;
                                                             }
                                                             const auto doors_rd =
-                                                                w_rd->any_side_road_access()
-                                                                    ? anno::sim::collect_any_side_door_tiles(
-                                                                          *bbt, bsl->x, bsl->y,
-                                                                          bsl->rotation)
-                                                                    : anno::sim::collect_door_tiles(
-                                                                          *bbt, bsl->x, bsl->y,
-                                                                          bsl->rotation);
+                                                                anno::sim::collect_door_tiles(
+                                                                    *bbt, bsl->x, bsl->y,
+                                                                    bsl->rotation);
                                                             for (const auto& dt : doors_rd) {
                                                                 const auto ti =
                                                                     isl_rd->tile_index(dt.x, dt.y);
@@ -11251,19 +11343,17 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                     // ONLY for buildings that actually use Market/Kontor Layer-3
                                     // carts (never Tavern/School/Chapel/Quarry/Shipyard/House),
                                     // depth-tested on terrain in GPU Pass 2c with cached BFS reach.
+                                    // With roads allowed on any side there is no cell to point out.
                                     if (ui_state.graphics.show_road_markers &&
                                         gs != anno::app::GhostState::Refused && rbt != nullptr &&
                                         anno::app::building_uses_market_cart_road(*rbt) &&
                                         driver.world() != nullptr &&
+                                        !driver.world()->any_side_road_access() &&
                                         driver.world()->rules().forestry_claim_hygiene) {
                                         const auto* w_d = driver.world();
                                         const auto* isl_d = w_d->island_at(rec.x, rec.y);
-                                        const auto doors =
-                                            w_d->any_side_road_access()
-                                                ? anno::sim::collect_any_side_door_tiles(
-                                                      *rbt, rec.x, rec.y, rec.rotation)
-                                                : anno::sim::collect_door_tiles(
-                                                      *rbt, rec.x, rec.y, rec.rotation);
+                                        const auto doors = anno::sim::collect_door_tiles(
+                                            *rbt, rec.x, rec.y, rec.rotation);
                                         if (!doors.empty() && isl_d != nullptr) {
                                             bool has_mkt = false;
                                             const std::vector<std::uint8_t>* cart_reach_ptr = nullptr;
@@ -11439,34 +11529,13 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                 // (rebuilt only on territory/rotation/world change -> zero cost during pan).
                 if (range_overlay.dim_mode ==
                     anno::render::RangeOverlaySpec::DimMode::Territory) {
-                    bool territory_needs_water =
-                        founding_armed_ship.has_value() || demolish_armed;
-                    if (!territory_needs_water && armed_build_type.has_value() &&
-                        driver.registry()) {
-                        if (const auto* abt = driver.registry()->find(*armed_build_type)) {
-                            // Coastal/water buildings (class 0x2000 + piers/whalers/shipyards/markets)
-                            // keep sea lit; land roads (0x1000/0x4000) & mines (0x3000) stay land-only.
-                            territory_needs_water =
-                                ((abt->flags_word & 0x7000u) == 0x2000u) ||
-                                anno::sim::is_road_pier(*abt) ||
-                                abt->cls == anno::sim::RuntimeClass::Whaler ||
-                                abt->cls == anno::sim::RuntimeClass::Shipyard ||
-                                abt->prodtype == 35u || armed_build_type->v == 2509u ||
-                                armed_build_type->v == 2529u;
-                        }
-                    } else if (!territory_needs_water && !armed_build_type.has_value() &&
-                               game_hud.selected_building &&
-                               game_hud.selected_building->is_market_or_kontor) {
-                        territory_needs_water = true;
-                    }
                     territory_map_cache.ensure(driver.territory_view(), driver.world(),
                                                driver.local_player().v, world_w, world_h, cam_rot,
-                                               driver.scene_generation(), territory_needs_water);
+                                               driver.scene_generation());
                     range_overlay.territory_tiles = territory_map_cache.tiles.data();
                     range_overlay.territory_w = territory_map_cache.w;
                     range_overlay.territory_h = territory_map_cache.h;
                     range_overlay.territory_rev = territory_map_cache.rev;
-                    range_overlay.land_only_veil = !territory_needs_water;
                 }
                 // Update live hovered/pressed state for the ADDON_FELDERBAUEN (sheaf) auto-plant button.
                 {
@@ -11964,17 +12033,23 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                 static std::uint64_t cached_sv_sim_gen = ~std::uint64_t{0};
                 static std::uint64_t cached_sv_bldg_gen = ~std::uint64_t{0};
                 static std::uint64_t cached_sv_tile_gen = ~std::uint64_t{0};
+                static std::uint64_t cached_sv_cmd_gen = ~std::uint64_t{0};
                 static std::uint64_t cached_sv_bucket = ~std::uint64_t{0};
                 const std::uint64_t sv_sim = driver.sim_step_generation();
                 const std::uint64_t sv_bldg = driver.building_generation();
                 const std::uint64_t sv_tile = driver.tile_mutation_generation();
+                const std::uint64_t sv_cmd = driver.own_commands_done();
                 const std::uint64_t sv_bucket = now_ms / 150u;
-                if (sv_bldg != cached_sv_bldg_gen || sv_tile != cached_sv_tile_gen ||
-                    (sv_sim != cached_sv_sim_gen && sv_bucket != cached_sv_bucket)) {
+                // Only bypass the 150 ms cache immediately for building changes or local
+                // commands (road placement/demolition), never for routine crop/tree growth.
+                if (sv_bldg != cached_sv_bldg_gen || sv_cmd != cached_sv_cmd_gen ||
+                    ((sv_sim != cached_sv_sim_gen || sv_tile != cached_sv_tile_gen) &&
+                     sv_bucket != cached_sv_bucket)) {
                     cached_status_views = driver.status_icon_views();
                     cached_sv_sim_gen = sv_sim;
                     cached_sv_bldg_gen = sv_bldg;
                     cached_sv_tile_gen = sv_tile;
+                    cached_sv_cmd_gen = sv_cmd;
                     cached_sv_bucket = sv_bucket;
                 }
                 auto views = cached_status_views;

@@ -661,6 +661,7 @@ FigureLayer::snapshot_world(const sim::World& world,
     std::vector<LiveFigureSnapshot> out;
     const auto& types = world.types();
     const auto& players = world.players();
+    const auto& reg = world.figures();
     const auto is_kept = [&](sim::FigureId id) -> bool {
         for (const sim::FigureId k : keep_ids) {
             if (k == id) {
@@ -669,25 +670,21 @@ FigureLayer::snapshot_world(const sim::World& world,
         }
         return false;
     };
-    for (const auto& slot : world.figures().list.slots) {
-        if (!slot.has_value()) {
-            continue;
-        }
-        const sim::Figure& f = *slot;
-        if (world_box) {
+    const std::uint16_t world_t = static_cast<std::uint16_t>(world.clock().tick());
+    auto emit_figure = [&](const sim::Figure& f, bool force_keep) {
+        if (world_box && !force_keep) {
             const double tx = static_cast<double>(f.pos.x) / 256.0;
             const double ty = static_cast<double>(f.pos.y) / 256.0;
             if ((tx < (*world_box)[0] || ty < (*world_box)[1] || tx > (*world_box)[2] ||
                  ty > (*world_box)[3]) &&
                 !is_kept(f.id)) {
-                continue;
+                return;
             }
         }
-        const std::uint16_t world_t = static_cast<std::uint16_t>(world.clock().tick());
         const auto action =
             figure_visible_action(f, &world.extension_rules().wildlife, world_t);
         if (!action.has_value()) {
-            continue;
+            return;
         }
         // Residents disappear through their own door as soon as they cross the footprint, and also
         // stay hidden inside enterable public buildings (Wirtshaus, Kapelle, Schule, Arzt, etc.)
@@ -698,7 +695,7 @@ FigureLayer::snapshot_world(const sim::World& world,
                 const auto* target = world.find_building(f.resident->target);
                 const auto* tt = target ? types.find(target->type) : nullptr;
                 if (tt != nullptr && sim::is_enterable_service_building(tt->cls)) {
-                    continue;
+                    return;
                 }
             }
             if (f.resident->step == sim::ResidentStep::ToHome ||
@@ -708,7 +705,7 @@ FigureLayer::snapshot_world(const sim::World& world,
                 const auto* home = world.find_building(f.home);
                 const auto* type = home ? types.find(home->type) : nullptr;
                 if (type && sim::tile_in_footprint(*home, *type, tx, ty)) {
-                    continue;
+                    return;
                 }
                 // Only hide a resident inside an enterable service building (e.g. Wirtshaus) when
                 // that specific building is their destination OR when stepping out of an enterable
@@ -718,7 +715,7 @@ FigureLayer::snapshot_world(const sim::World& world,
                     const auto* tt = tgt ? types.find(tgt->type) : nullptr;
                     if (tt != nullptr && sim::is_enterable_service_building(tt->cls) &&
                         sim::tile_in_footprint(*tgt, *tt, tx, ty)) {
-                        continue;
+                        return;
                     }
                 } else if (f.resident->step == sim::ResidentStep::ToHome) {
                     if (const auto* r_isl = world.island_at(tx, ty); r_isl != nullptr) {
@@ -726,7 +723,7 @@ FigureLayer::snapshot_world(const sim::World& world,
                         const std::uint32_t oid = ti != sim::kNoSlot ? r_isl->tiles.object(ti) : 0u;
                         const auto* obt = oid != 0u ? types.find(sim::TypeId{oid}) : nullptr;
                         if (obt != nullptr && sim::is_enterable_service_building(obt->cls)) {
-                            continue;
+                            return;
                         }
                     }
                 }
@@ -777,6 +774,53 @@ FigureLayer::snapshot_world(const sim::World& world,
             s.max_hp = std::max(base_max, s.hp);
         }
         out.push_back(s);
+    };
+
+    // O(visible) spatial frustum path using FigureRegistry::figure_cells (16x16-tile cells).
+    if (world_box && !reg.figure_cells.empty()) {
+        const std::int32_t cx0 =
+            std::max<std::int32_t>(0, static_cast<std::int32_t>(std::floor((*world_box)[0])) >> 4);
+        const std::int32_t cz0 =
+            std::max<std::int32_t>(0, static_cast<std::int32_t>(std::floor((*world_box)[1])) >> 4);
+        const std::int32_t cx1 =
+            std::max<std::int32_t>(0, static_cast<std::int32_t>(std::ceil((*world_box)[2])) >> 4);
+        const std::int32_t cz1 =
+            std::max<std::int32_t>(0, static_cast<std::int32_t>(std::ceil((*world_box)[3])) >> 4);
+        std::vector<sim::FigureId> emitted_kept;
+        emitted_kept.reserve(keep_ids.size());
+        for (std::int32_t cz = cz0; cz <= cz1; ++cz) {
+            for (std::int32_t cx = cx0; cx <= cx1; ++cx) {
+                const auto cit = reg.figure_cells.find({cz, cx});
+                if (cit == reg.figure_cells.end()) {
+                    continue;
+                }
+                for (const sim::FigureId fid : cit->second) {
+                    if (const sim::Figure* f = sim::find_figure(reg, fid); f != nullptr) {
+                        const bool kept = !keep_ids.empty() && is_kept(fid);
+                        if (kept) {
+                            emitted_kept.push_back(fid);
+                        }
+                        emit_figure(*f, kept);
+                    }
+                }
+            }
+        }
+        for (const sim::FigureId kid : keep_ids) {
+            if (std::find(emitted_kept.begin(), emitted_kept.end(), kid) != emitted_kept.end()) {
+                continue;
+            }
+            if (const sim::Figure* f = sim::find_figure(reg, kid); f != nullptr) {
+                emit_figure(*f, true);
+            }
+        }
+        return out;
+    }
+
+    for (const auto& slot : reg.list.slots) {
+        if (!slot.has_value()) {
+            continue;
+        }
+        emit_figure(*slot, false);
     }
     return out;
 }

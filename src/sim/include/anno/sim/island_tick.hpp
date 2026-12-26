@@ -33,6 +33,17 @@ namespace anno::sim {
 /// sweep stamp becomes the 16-bit tick.
 void island_tick(const TickContext& ctx, Island& island, Effects& fx);
 
+/// Deterministic parallelizable pre-pass of `island_tick`: aura sync, growth sweep, and
+/// (when using the pure enhanced wildlife sweep or no fauna seam) fauna sweep into `fx`.
+/// Never calls `ctx.draw`, never touches `ctx.serial`, and never reads other islands.
+/// Returns true if the fauna sweep ran in this pre-pass.
+bool island_tick_parallel_pre(const TickContext& ctx, Island& island, Effects& fx);
+
+/// Serial post-pass of `island_tick` run in ascending island index order after
+/// `island_tick_parallel_pre`: optional custom fauna seam, object manager, city ring,
+/// 300 s event, drought tick, and sweep stamp update.
+void island_tick_serial_post(const TickContext& ctx, Island& island, Effects& fx, bool did_fauna);
+
 /// The growth visit of one chunk, the chunk whose top-left tile is
 /// (x, y) in island tiles: every in-bounds tile of the chunk, row-major (the edge
 /// chunks of an island whose width or height is not a multiple of chunk_edge are

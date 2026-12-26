@@ -2,6 +2,7 @@
 #include <array>
 #include <cstdio>
 #include <iostream>
+#include <memory>
 #include <random>
 #include <string>
 #include <vector>
@@ -22,6 +23,7 @@
 #include <anno/sim_load/world_gen_load.hpp>
 #include <anno/test/game_dir.hpp>
 
+#include "island_helpers.hpp"
 #include "world_access.hpp"
 
 using namespace anno::sim;
@@ -1054,6 +1056,33 @@ TEST_CASE("he_audit: wildlife strictly avoids town roads and settled building bl
     CHECK(w.check_invariants().empty());
 }
 
+TEST_CASE("state hash: the same value on several threads as on one") {
+    const auto dir = anno::test::game_dir();
+    if (!dir) {
+        return;
+    }
+    EndlessGenParams ep;
+    ep.seed = 7;
+    ep.player_count = 2;
+    ep.human_count = 1;
+    ep.map_size = GenMapSize::Small;
+    auto made = anno::sim_load::create_endless_world(*dir, ep);
+    REQUIRE(made.ok());
+    World& w = made.value().world;
+    const island_test::ThreadExecutor pool(4u);
+    for (int second = 0; second < 5; ++second) {
+        w.advance(1000u);
+        const std::uint64_t threads = w.state_hash(pool);
+        CHECK(threads == w.state_hash());
+    }
+    // A save with animals in it (its length fields are counted, not written twice) loads again.
+    const auto bytes = w.save();
+    auto loaded = World::load(bytes, std::make_shared<const TypeRegistry>(w.types()),
+                              enhanced_seams(w.config()));
+    REQUIRE_MESSAGE(loaded.ok(), loaded.error());
+    CHECK(loaded.value().save() == bytes);
+}
+
 TEST_CASE("wildlife index: every answer equals the direct one, also after the ground changes") {
     const auto dir = anno::test::game_dir();
     if (!dir) {
@@ -1091,6 +1120,10 @@ TEST_CASE("wildlife index: every answer equals the direct one, also after the gr
                 }
             }
         }
+        for (const auto& f : w.figures().list.slots) {
+            wrong += f && index.figure_of(w.figures(), f->id) != &*f;
+        }
+        wrong += index.figure_of(w.figures(), FigureId{0xFFFFFFFFu}) != nullptr;
         CHECK(wrong == 0u);
     };
     compare(0);

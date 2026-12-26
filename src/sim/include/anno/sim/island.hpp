@@ -418,6 +418,52 @@ struct DroughtStrip {
     bool expanding = true;
 };
 
+/// DERIVED, never saved or hashed: generational A* scratch + 64-entry deterministic route cache
+/// for land unit pathfinding on this island, invalidated automatically when tiles or buildings change.
+struct LandRouteEntry {
+    std::int32_t sx = 0;
+    std::int32_t sy = 0;
+    std::int32_t gx = 0;
+    std::int32_t gy = 0;
+    std::uint32_t valid_gen = 0;
+    std::vector<TileXY> waypoints;
+};
+
+struct LandPathCache {
+    std::uint64_t terrain_stamp = 0;
+    std::uint32_t grid_w = 0;
+    std::uint32_t grid_h = 0;
+    std::uint32_t search_gen = 0;
+    std::uint32_t route_gen = 0;
+    std::vector<std::uint32_t> g_score;
+    std::vector<std::uint32_t> parent;
+    std::vector<std::uint32_t> visited_gen;
+    std::vector<std::uint32_t> closed_gen;
+    std::vector<std::int8_t> walk_kind; // -1 unknown, 0 blocked, 1 open, 2 road
+    std::vector<LandRouteEntry> routes; // 64-entry direct-mapped cache
+};
+
+/// DERIVED, never saved or hashed: per-tile well irrigation & pasture graze masks, per-city
+/// library counts, defensive-tower keys, and land pathfinding cache, rebuilt lazily whenever
+/// IslandIndexCache::building_revision advances.
+struct IslandAuraCache {
+    bool valid = false;
+    std::uint64_t revision = 0;
+    std::uint32_t w = 0;
+    std::uint32_t h = 0;
+    bool has_wells = false;
+    bool has_pastures = false;
+    /// Per-tile bitmask (empty when !has_wells && !has_pastures):
+    /// bit 0 (1u) = well_irrigated, bit 1 (2u) = pasture_graze.
+    std::vector<std::uint8_t> mask;
+    /// Defensive tower building keys on this island (city, list, slot), in city/list/slot order.
+    std::vector<BuildingKey> towers;
+    /// Library count per city slot on this island (O(1) knowledge cap computation).
+    std::vector<std::uint32_t> city_libraries;
+    /// Derived generational land A* scratch + route memoization cache.
+    mutable LandPathCache land_paths;
+};
+
 /// DERIVED, never saved or hashed: rebuilt by
 /// rebuild_island_index (create.hpp) on load, kept up to date by
 /// create_building / remove_building, compared with a recomputation by
@@ -434,6 +480,8 @@ struct IslandIndexCache {
     /// Non-serialized, non-hashed monotonic counter bumped on every building create, remove,
     /// house type transition, or index rebuild so presentation diffs skip clean islands (F3).
     std::uint64_t building_revision = 0;
+    /// Derived per-tile well/pasture aura bitmask and defensive tower index.
+    IslandAuraCache auras;
 };
 
 /// One ore object of an island (the figure of an OCCUR `ENTRY2`, 24 bytes: dword0 type id in bits
@@ -555,6 +603,63 @@ struct Island {
     /// The island's rectangle in world tiles.
     [[nodiscard]] TileRect rect() const {
         return TileRect{tiles.x0(), tiles.y0(), tiles.width(), tiles.height()};
+    }
+};
+
+/// DERIVED, never saved or hashed: 16x16-tile coarse world grid for O(1) island_at().
+/// Cell values: 0xFFFF = open sea (no island), 0xFFFE = multiple overlapping island bounding
+/// boxes (fallback to linear scan), otherwise the unique island slot index.
+struct IslandGrid {
+    std::uint32_t cols = 0;
+    std::uint32_t rows = 0;
+    std::uint32_t island_count = 0;
+    bool first_present = false;
+    std::int32_t first_x0 = 0;
+    std::int32_t first_y0 = 0;
+    std::uint32_t first_w = 0;
+    std::uint32_t first_h = 0;
+    std::vector<std::uint16_t> cells;
+
+    void clear() {
+        cols = 0;
+        rows = 0;
+        island_count = 0;
+        first_present = false;
+        first_x0 = 0;
+        first_y0 = 0;
+        first_w = 0;
+        first_h = 0;
+        cells.clear();
+    }
+    void rebuild(const std::vector<std::optional<Island>>& islands, std::uint32_t world_w,
+                 std::uint32_t world_h);
+    [[nodiscard]] bool matches(const std::vector<std::optional<Island>>& islands) const {
+        if (cols == 0u || islands.size() != island_count) {
+            return false;
+        }
+        if (island_count == 0u) {
+            return true;
+        }
+        const bool p0 = islands[0].has_value();
+        if (p0 != first_present) {
+            return false;
+        }
+        if (!p0) {
+            return true;
+        }
+        const TileRect r0 = islands[0]->rect();
+        return r0.x0 == first_x0 && r0.y0 == first_y0 && r0.w == first_w && r0.h == first_h;
+    }
+    [[nodiscard]] std::uint16_t cell_at(std::int32_t x, std::int32_t y) const {
+        if (cols == 0u || rows == 0u || x < 0 || y < 0) {
+            return 0xFFFFu;
+        }
+        const std::uint32_t cx = static_cast<std::uint32_t>(x) >> 4;
+        const std::uint32_t cy = static_cast<std::uint32_t>(y) >> 4;
+        if (cx >= cols || cy >= rows) {
+            return 0xFFFFu;
+        }
+        return cells[static_cast<std::size_t>(cy) * cols + cx];
     }
 };
 

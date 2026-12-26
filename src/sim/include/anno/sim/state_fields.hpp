@@ -1026,10 +1026,9 @@ template <class A, class V> void cities_io(A& a, V& cities, const CityStream& ct
                     [&] { ar::opt(a, cities.back(), [&](auto& c) { fields(a, c, ctx); }); });
         }
     } else {
-        for (std::size_t i = 0; i < cities.size(); ++i) {
-            a.scope("city", static_cast<std::uint32_t>(i),
-                    [&] { ar::opt(a, cities[i], [&](auto& c) { fields(a, c, ctx); }); });
-        }
+        scope_table(a, "city", cities.size(), 1, [&](auto& b, std::size_t i) {
+            ar::opt(b, cities[i], [&](auto& c) { fields(b, c, ctx); });
+        });
     }
 }
 
@@ -1132,10 +1131,9 @@ void islands_io(A& a, V& islands, const SimConfig& cfg, const CityStream& ctx) {
                     [&] { ar::opt(a, islands.back(), [&](auto& is) { fields(a, is, ctx); }); });
         }
     } else {
-        for (std::size_t i = 0; i < islands.size(); ++i) {
-            a.scope("island", static_cast<std::uint32_t>(i),
-                    [&] { ar::opt(a, islands[i], [&](auto& is) { fields(a, is, ctx); }); });
-        }
+        scope_table(a, "island", islands.size(), 1, [&](auto& b, std::size_t i) {
+            ar::opt(b, islands[i], [&](auto& is) { fields(b, is, ctx); });
+        });
     }
 }
 
@@ -1417,16 +1415,15 @@ template <class A, Same<SlotList<Figure>> S> void fields(A& a, S& s) {
                     [&] { ar::opt(a, s.slots.back(), [&](auto& f) { fields(a, f); }); });
         }
     } else {
-        for (std::size_t i = 0; i < s.slots.size(); ++i) {
-            a.scope("figure", static_cast<std::uint32_t>(i),
-                    [&] { ar::opt(a, s.slots[i], [&](auto& f) { fields(a, f); }); });
-        }
+        scope_table(a, "figure", s.slots.size(), 128, [&](auto& b, std::size_t i) {
+            ar::opt(b, s.slots[i], [&](auto& f) { fields(b, f); });
+        });
     }
 }
 
-// `by_id`, `children`, `tickets` and `ship_cells` are derived (rebuilt after a read) and are not
-// in the stream.
-static_assert(field_count<FigureRegistry>() == 7,
+// `by_id`, `children`, `tickets`, `ship_cells`, `figure_cells`, `combat_cells`, `by_home` and
+// `by_resident_target` are derived (rebuilt after a read) and are not in the stream.
+static_assert(field_count<FigureRegistry>() == 11,
               "a FigureRegistry member needs a line in fields(FigureRegistry) or a derived note");
 
 template <class A, Same<FigureRegistry> S> void fields(A& a, S& s) {

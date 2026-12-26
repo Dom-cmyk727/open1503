@@ -819,7 +819,8 @@ std::vector<SceneTileObject> GameSessionDriver::collect_fast_tile_objects() {
     return out;
 }
 
-std::vector<TileObjectDelta> GameSessionDriver::tile_object_deltas() {
+std::vector<TileObjectDelta>
+GameSessionDriver::tile_object_deltas(const std::vector<bool>& look) {
     std::vector<SceneTileObject> removed;
     std::vector<SceneTileObject> added;
     std::vector<SceneTileObject> fresh;
@@ -842,7 +843,7 @@ std::vector<TileObjectDelta> GameSessionDriver::tile_object_deltas() {
             ts.chunks.resize(static_cast<std::size_t>(islands[i]->tiles.chunk_count()));
         }
         const sim::TileLayer& tiles = islands[i]->tiles;
-        if (tiles.writes() == ts.seen) {
+        if (!look[i] || tiles.writes() == ts.seen) {
             continue; // no tile of this island was written since the last look
         }
         for (std::uint64_t c = 0; c < tiles.chunk_count(); ++c) {
@@ -883,16 +884,22 @@ bool GameSessionDriver::verify_tile_scan() const {
     std::vector<SceneTileObject> full;
     std::vector<SceneTileObject> kept;
     const auto& islands = world_->islands();
+    const auto waits = [&](std::size_t i) {
+        return i < islands.size() && islands[i] && i < tile_scan_.size() &&
+               islands[i]->tiles.writes() != tile_scan_[i].seen;
+    };
     for (std::size_t i = 0; i < islands.size(); ++i) {
-        if (islands[i] && islands[i]->tiles.width() != 0u) {
+        if (islands[i] && islands[i]->tiles.width() != 0u && !waits(i)) {
             for (std::uint64_t c = 0; c < islands[i]->tiles.chunk_count(); ++c) {
                 scan_tile_chunk(i, c, full);
             }
         }
     }
-    for (const auto& ts : tile_scan_) {
-        for (const auto& ch : ts.chunks) {
-            kept.insert(kept.end(), ch.begin(), ch.end());
+    for (std::size_t i = 0; i < tile_scan_.size(); ++i) {
+        for (const auto& ch : tile_scan_[i].chunks) {
+            if (!waits(i)) {
+                kept.insert(kept.end(), ch.begin(), ch.end());
+            }
         }
     }
     sort_tile_objects(full);
@@ -1073,6 +1080,7 @@ void GameSessionDriver::check_scene_dirty() {
     if (buildings_changed) {
         seen_building_rev_.assign(islands.size(), 0u);
     }
+    std::vector<bool> look(islands.size(), owners_changed || buildings_changed);
     std::uint64_t disc_hash = 14695981039346656037ULL;
     for (std::size_t i = 0; i < islands.size(); ++i) {
         const std::uint64_t ow = islands[i].has_value() ? islands[i]->tiles.owner_writes() : 0u;
@@ -1097,11 +1105,11 @@ void GameSessionDriver::check_scene_dirty() {
         }
         if (seen_owner_writes_[i] != ow) {
             seen_owner_writes_[i] = ow;
-            owners_changed = true;
+            owners_changed = look[i] = true;
         }
         if (seen_building_rev_[i] != br) {
             seen_building_rev_[i] = br;
-            buildings_changed = true;
+            buildings_changed = look[i] = true;
         }
     }
     if (owners_changed || disc_hash != seen_discovery_hash_) {
@@ -1111,8 +1119,8 @@ void GameSessionDriver::check_scene_dirty() {
     if (!with_scene_ || !picture_) {
         return;
     }
-    // Periodic equivalence cross-check every 256 calls (F3) catches any unexpected non-indexed change.
-    const bool periodic_verify = (++scene_dirty_checks_ & 255u) == 0u;
+    // Periodic equivalence cross-check every 2048 calls (F3) catches any unexpected non-indexed change.
+    const bool periodic_verify = (++scene_dirty_checks_ & 2047u) == 0u;
     std::vector<BuildingDelta> b_deltas;
     std::vector<SceneBuilding> cur_b;
     if (buildings_changed || owners_changed || periodic_verify) {
@@ -1120,7 +1128,24 @@ void GameSessionDriver::check_scene_dirty() {
         sort_buildings(cur_b);
         b_deltas = diff_sorted_buildings(prev_buildings_, cur_b);
     }
-    auto t_deltas = tile_object_deltas();
+    // Plants grow somewhere in every step, and each change copies its island's plant list: growth
+    // shows on one island after the other, everything that is built or ordered at once.
+    if (std::exchange(applied_commands_, false)) {
+        look.assign(look.size(), true);
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (!look.empty() && now - growth_shown_at_ >= std::chrono::milliseconds(50)) {
+        growth_shown_at_ = now;
+        for (std::size_t n = 0; n < look.size(); ++n) {
+            const std::size_t i = growth_next_++ % look.size();
+            if (islands[i] && i < tile_scan_.size() &&
+                islands[i]->tiles.writes() != tile_scan_[i].seen) {
+                look[i] = true;
+                break;
+            }
+        }
+    }
+    std::vector<TileObjectDelta> t_deltas = tile_object_deltas(look);
     if (b_deltas.empty() && t_deltas.empty()) {
         return;
     }
@@ -1595,6 +1620,14 @@ GameSessionDriver::start_world_from_lobby(const net::LobbyConfig& cfg,
 
 GameSessionDriver::~GameSessionDriver() {
     join_steps();
+    if (step_worker_.joinable()) {
+        {
+            std::lock_guard<std::mutex> lk(step_mu_);
+            step_stop_ = true;
+        }
+        step_wake_.notify_one();
+        step_worker_.join();
+    }
     islands_stop_ = true;
     if (islands_job_.valid()) {
         islands_job_.wait();
@@ -1656,8 +1689,7 @@ void GameSessionDriver::flush_active_mp_turn() {
     mp_active_turn_.reset();
     std::optional<std::uint64_t> hash;
     if (mp_->needs_hash_for_turn(done_turn)) {
-        world_->prepare_hash(sim_pool_);
-        hash = world_->state_hash();
+        hash = world_->state_hash(sim_pool_);
     }
     mp_->report_turn_executed(done_turn, hash);
 }
@@ -1830,7 +1862,7 @@ void GameSessionDriver::drain_client_staged_snapshot(std::string& out_notice, bo
         }
 
         mp_active_turn_.reset();
-        mp_substep_last_ms_ = 0;
+        mp_clock_ = {};
         pending_auto_plants_.clear();
         sim_fault_.clear();
         major_change = true;
@@ -2008,7 +2040,7 @@ GameSessionDriver::join_multiplayer(const std::string& host_ip, std::uint16_t po
 void GameSessionDriver::leave_multiplayer() {
     cancel_async_snapshot();
     mp_active_turn_.reset();
-    mp_substep_last_ms_ = 0;
+    mp_clock_ = {};
     if (mp_) {
         mp_->disconnect();
         mp_.reset();
@@ -2024,7 +2056,7 @@ void GameSessionDriver::leave_multiplayer() {
 void GameSessionDriver::stop_world() {
     cancel_async_snapshot();
     mp_active_turn_.reset();
-    mp_substep_last_ms_ = 0;
+    mp_clock_ = {};
     seat_to_player_.clear();
     reset_world_caches();
     world_.reset();
@@ -2034,7 +2066,6 @@ void GameSessionDriver::stop_world() {
     mp_world_started_ = false;
     sandbox_mode_ = false;
     sp_last_turn_ms_ = 0;
-    mp_last_turn_ms_ = 0;
 }
 
 void GameSessionDriver::step_mp(std::uint64_t now_ms) {
@@ -2042,7 +2073,7 @@ void GameSessionDriver::step_mp(std::uint64_t now_ms) {
     const auto adv0 = PumpClock::now();
     const int before = pump_times_.advances;
     const bool fast_catchup = (mp_->phase() == net::SessionPhase::CatchingUp);
-    int substep_budget = fast_catchup ? 200 : 12;
+    int substep_budget = fast_catchup ? 200 : 24;
     const double max_pump_ms = fast_catchup ? 16.0 : 10.0;
 
     auto begin_next_turn = [&]() -> bool {
@@ -2080,6 +2111,8 @@ void GameSessionDriver::step_mp(std::uint64_t now_ms) {
             }
             const bool is_found = std::holds_alternative<sim::FoundCmd>(cmd.body);
             const auto res = world_->apply(cmd);
+            applied_commands_ = true;
+            own_commands_done_ += cmd.issuer == local_player_ ? 1u : 0u;
             if (sandbox_mode_ && is_found && res.status == sim::Reject::None) {
                 sim::sandbox_grant_resources(*world_, cmd.issuer, 10000000, 5000u, false);
             }
@@ -2087,19 +2120,16 @@ void GameSessionDriver::step_mp(std::uint64_t now_ms) {
         if (turn->paused || turn->step_ms == 0u) {
             std::optional<std::uint64_t> hash;
             if (mp_->needs_hash_for_turn(turn->turn)) {
-                world_->prepare_hash(sim_pool_);
-                hash = world_->state_hash();
+                hash = world_->state_hash(sim_pool_);
             }
             mp_->report_turn_executed(turn->turn, hash);
             stepped_ = true;
             return true;
         }
         const std::uint32_t substeps = std::max<std::uint32_t>(1u, (turn->step_ms + 19u) / 20u);
-        const std::uint32_t period = std::max<std::uint32_t>(5u, 100u / substeps);
-        mp_active_turn_ = ActiveMpTurn{turn->turn, turn->step_ms, period};
-        if (mp_substep_last_ms_ == 0u || now_ms > mp_substep_last_ms_ + 200u) {
-            mp_substep_last_ms_ = (now_ms >= period) ? (now_ms - period) : 0u;
-        }
+        const std::uint32_t turn_win = std::max<std::uint32_t>(20u, turn->turn_interval_ms);
+        const std::uint32_t period = std::max<std::uint32_t>(5u, turn_win / substeps);
+        mp_active_turn_ = ActiveMpTurn{turn->turn, turn->step_ms, mp_clock_.begin(now_ms, period)};
         return true;
     };
 
@@ -2112,6 +2142,7 @@ void GameSessionDriver::step_mp(std::uint64_t now_ms) {
         }
         if (!mp_active_turn_) {
             if (!begin_next_turn()) {
+                mp_clock_.missing(now_ms);
                 break;
             }
             if (!mp_active_turn_) {
@@ -2122,13 +2153,15 @@ void GameSessionDriver::step_mp(std::uint64_t now_ms) {
             (mp_->current_turn() > mp_active_turn_->turn)
                 ? (mp_->current_turn() - mp_active_turn_->turn)
                 : 0u;
+        if (backlog >= 1u) {
+            mp_clock_.ready(now_ms);
+        }
         const std::uint32_t base_period = mp_active_turn_->substep_period_ms;
         const std::uint32_t effective_period =
             (fast_catchup || backlog >= 3u)
                 ? 0u
-                : (backlog >= 1u ? std::max<std::uint32_t>(1u, base_period / 2u)
-                                 : base_period);
-        if (effective_period > 0u && now_ms < mp_substep_last_ms_ + effective_period) {
+                : (backlog == 2u ? std::max<std::uint32_t>(1u, base_period / 2u) : base_period);
+        if (effective_period > 0u && !mp_clock_.due(now_ms, effective_period)) {
             break;
         }
         const std::uint32_t sub = std::min<std::uint32_t>(mp_active_turn_->remaining_ms, 20u);
@@ -2140,6 +2173,7 @@ void GameSessionDriver::step_mp(std::uint64_t now_ms) {
         ++pump_times_.advances;
         const double took =
             std::chrono::duration<double, std::milli>(PumpClock::now() - a0).count();
+        mp_->report_local_advance_ms(took);
         if (took > pump_times_.advance_max_ms) {
             pump_times_.advance_max_ms = took;
             for (std::size_t k = 0; k < pump_times_.slowest_phases.size(); ++k) {
@@ -2151,9 +2185,7 @@ void GameSessionDriver::step_mp(std::uint64_t now_ms) {
         }
         mp_active_turn_->remaining_ms -= sub;
         ++sim_step_gen_;
-        mp_substep_last_ms_ =
-            (effective_period == 0u) ? now_ms : (mp_substep_last_ms_ + effective_period);
-        mp_last_turn_ms_ = now_ms;
+        mp_clock_.stepped(now_ms, effective_period);
         last_step_real_ms_ = (effective_period > 0u) ? effective_period : base_period;
         stepped_ = true;
         --substep_budget;
@@ -2163,8 +2195,7 @@ void GameSessionDriver::step_mp(std::uint64_t now_ms) {
             mp_active_turn_.reset();
             std::optional<std::uint64_t> hash;
             if (mp_->needs_hash_for_turn(done_turn)) {
-                world_->prepare_hash(sim_pool_);
-                hash = world_->state_hash();
+                hash = world_->state_hash(sim_pool_);
             }
             mp_->report_turn_executed(done_turn, hash);
             turn_done_ = true;
@@ -2235,28 +2266,71 @@ void GameSessionDriver::step_sp(std::uint64_t now_ms) {
     }
 }
 
+void GameSessionDriver::step_worker_loop() {
+    std::unique_lock<std::mutex> lk(step_mu_);
+    for (;;) {
+        step_wake_.wait(lk, [&] { return step_stop_ || step_busy_; });
+        if (step_stop_ && !step_busy_) {
+            return;
+        }
+        const std::uint64_t until_ms = step_until_ms_;
+        lk.unlock();
+        std::exception_ptr err;
+        try {
+            if (mp_) {
+                step_mp(until_ms);
+            } else {
+                step_sp(until_ms);
+            }
+        } catch (...) {
+            err = std::current_exception();
+        }
+        lk.lock();
+        step_err_ = err;
+        step_busy_ = false;
+        step_done_cv_.notify_all();
+    }
+}
+
 void GameSessionDriver::step_ahead(std::uint64_t until_ms) {
     if (!world_ || !sim_fault_.empty()) {
         return;
     }
     if (mp_) {
-        const bool due = !mp_active_turn_ || until_ms >= mp_substep_last_ms_ +
-                                                             mp_active_turn_->substep_period_ms;
-        if (!due || client_snap_busy_ || pending_lobby_start_cfg_) {
+        const std::uint32_t period = mp_active_turn_ ? mp_active_turn_->substep_period_ms : 1u;
+        if (!mp_clock_.due(until_ms, period) || client_snap_busy_ || pending_lobby_start_cfg_) {
             return;
         }
     } else if (is_paused() || sp_menu_paused_ || sp_last_turn_ms_ == 0 ||
                until_ms < sp_last_turn_ms_ + sp_period_ms()) {
         return;
     }
-    steps_ = std::async(std::launch::async, [this, until_ms] {
-        mp_ ? step_mp(until_ms) : step_sp(until_ms);
-    });
+    std::unique_lock<std::mutex> lk(step_mu_);
+    if (step_busy_) {
+        step_done_cv_.wait(lk, [&] { return !step_busy_; });
+    }
+    if (!step_worker_.joinable()) {
+        step_stop_ = false;
+        step_worker_ = std::thread([this] { step_worker_loop(); });
+    }
+    step_until_ms_ = until_ms;
+    step_err_ = nullptr;
+    step_busy_ = true;
+    lk.unlock();
+    step_wake_.notify_one();
 }
 
 void GameSessionDriver::join_steps() {
-    if (steps_.valid()) {
-        steps_.get();
+    std::exception_ptr err;
+    {
+        std::unique_lock<std::mutex> lk(step_mu_);
+        if (step_busy_) {
+            step_done_cv_.wait(lk, [&] { return !step_busy_; });
+        }
+        err = std::exchange(step_err_, nullptr);
+    }
+    if (err) {
+        std::rethrow_exception(err);
     }
 }
 
@@ -2336,7 +2410,7 @@ float GameSessionDriver::sim_interp_alpha(std::uint64_t now_ms) const {
     if (!world_ || is_paused() || (!mp_ && sp_menu_paused_) || last_step_real_ms_ == 0u) {
         return 1.0f;
     }
-    const std::uint64_t last_ms = mp_ ? mp_last_turn_ms_ : sp_last_turn_ms_;
+    const std::uint64_t last_ms = mp_ ? mp_clock_.last_ms() : sp_last_turn_ms_;
     if (last_ms == 0u || now_ms <= last_ms) {
         return 0.0f;
     }
@@ -2385,6 +2459,8 @@ bool GameSessionDriver::submit_command(sim::Body body) {
     } else if (world_) {
         const bool is_found = std::holds_alternative<sim::FoundCmd>(body);
         const auto res = world_->apply(sim::Command{local_player_, std::move(body)});
+        applied_commands_ = true;
+        ++own_commands_done_;
         if (res.status == sim::Reject::None) {
             ++stats_cmd_gen_;
         }
@@ -2420,6 +2496,7 @@ bool GameSessionDriver::fast_forward(std::uint64_t game_ms) {
         }
     }
     ++sim_step_gen_;
+    applied_commands_ = true; // a jump in time shows everything at once
     check_scene_dirty();
     return true;
 }
@@ -4254,11 +4331,14 @@ GameSessionDriver::plan_auto_plant_fields(sim::BuildingId building_id) const {
             plan.pending_command = true;
             continue;
         }
-        if (isl->tiles.claimed(ti) || isl->claims.find(t) != isl->claims.end()) {
+        const std::uint32_t oid = isl->tiles.object(ti);
+        // An animal heading for a meadow cell does not keep it from being planted: placing the
+        // plant releases the cell, as it does when the player plants it by hand.
+        const bool meadow = oid == 0u || w.types().crop_info(sim::TypeId{oid}).is_grass;
+        if (!meadow && (isl->tiles.claimed(ti) || isl->claims.find(t) != isl->claims.end())) {
             ++plan.claimed;
             continue;
         }
-        const std::uint32_t oid = isl->tiles.object(ti);
         if (oid != 0u) {
             const sim::CropInfo ci = w.types().crop_info(sim::TypeId{oid});
             if (ci.is_crop_family) {
@@ -8247,12 +8327,21 @@ ui::MpHudView GameSessionDriver::build_mp_hud_view() const {
     v.host_migrations = mp_->host_migrations();
     v.paused = mp_->is_paused();
     v.speed_percent = mp_->speed_percent();
+    v.effective_speed_percent = mp_->effective_speed_percent();
+    v.speed_governed = mp_->speed_governed();
     v.last_error = mp_->last_error();
     v.config = mp_->config();
     v.seats = mp_->seats();
     v.chat_log.assign(mp_->chat_log().begin(), mp_->chat_log().end());
 
-    const auto ips = net::UdpTransport::local_ipv4_addresses();
+    // Asking the system for the addresses takes 0.5 ms: not every frame, and not during a game.
+    const auto now = std::chrono::steady_clock::now();
+    if (own_ips_at_ == std::chrono::steady_clock::time_point{} ||
+        (v.phase != net::SessionPhase::Playing && now - own_ips_at_ > std::chrono::seconds(5))) {
+        own_ips_at_ = now;
+        own_ips_ = net::UdpTransport::local_ipv4_addresses();
+    }
+    const auto& ips = own_ips_;
     // Prefer real LAN IPv4 addresses (192.168.*, 10.*) over WSL/Hyper-V/Docker virtual ranges (172.*)
     std::string best_ip;
     for (const auto& ip : ips) {
@@ -8403,11 +8492,19 @@ GameSessionDriver::run_mp_udp_self_test(const std::filesystem::path& game_dir) {
         return {false, "player treasury mismatch after 5-player tribute commands!"};
     }
 
-    // Unpause, verify continuous 5-player lockstep + zero resyncs
+    // Unpause, switch to 400% (4x) speed over real UDP (50ms LAN turn cadence + slowest-peer
+    // governor), verify continuous 5-player 4x lockstep + zero resyncs before graphical JIP.
     drivers[0]->set_paused(false);
-    pump_all(600);
+    drivers[0]->set_speed(400);
+    pump_all(1200);
+    for (std::size_t i = 0; i < kPeers; ++i) {
+        if (drivers[i]->speed_percent() != 400u) {
+            return {false, "peer #" + std::to_string(i) + " did not reach 400% MP speed (got " +
+                               std::to_string(drivers[i]->speed_percent()) + ")"};
+        }
+    }
     if (drivers[0]->mp_session()->resync_count() != 0u) {
-        return {false, "unexpected desync/resync during clean 5-player LAN lockstep"};
+        return {false, "unexpected desync/resync during clean 5-player 4x LAN lockstep"};
     }
 
     // Fresh graphical late join (N1 + N2 + F4): join a moving match with with_scene=true and verify

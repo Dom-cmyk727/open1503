@@ -7582,7 +7582,7 @@ TEST_CASE("feedback_bundle_fixes: houses-only fires, brigade radius 40, pasture 
         std::size_t flat_unfertile = 0;
         bool checked_huge_prairie = false;
         for (const auto& io : w.islands()) {
-            if (!io || !io->terrain) continue;
+            if (!io || !io->terrain || io->climate == 0u) continue; // nothing grows on polar ground
             const std::size_t n = io->terrain->height.size();
             for (std::size_t i = 0; i < n; ++i) {
                 if (io->terrain->height[i] == 48u) {

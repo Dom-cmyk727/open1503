@@ -321,11 +321,16 @@ std::uint64_t TileLayer::chunk_digest(std::uint64_t chunk) {
 }
 
 void TileLayer::refresh(const Executor& ex) {
-    parallel_for(ex, chunk_count(), [this](std::uint64_t chunk) {
-        const auto k = static_cast<std::size_t>(chunk);
-        if (dirty_[k] != 0) {
-            digest_[k] = chunk_digest_uncached(chunk);
-            dirty_[k] = 0;
+    // Most chunks are clean: a job is a block of them, or handing out the jobs is the main cost.
+    constexpr std::uint64_t kBlock = 32;
+    parallel_for(ex, (chunk_count() + kBlock - 1) / kBlock, [this](std::uint64_t job) {
+        const std::uint64_t end = std::min<std::uint64_t>(chunk_count(), (job + 1) * kBlock);
+        for (std::uint64_t chunk = job * kBlock; chunk < end; ++chunk) {
+            const auto k = static_cast<std::size_t>(chunk);
+            if (dirty_[k] != 0) {
+                digest_[k] = chunk_digest_uncached(chunk);
+                dirty_[k] = 0;
+            }
         }
     });
 }
@@ -927,6 +932,80 @@ const Building* City::building_at(const Island& island, const ListLayout& layout
 void City::rect_query(const Island& island, const ListLayout& layout, const TileRect& rect,
                       std::uint32_t list_mask, std::vector<BuildingId>& out) const {
     island.rect_query(layout, number, rect, list_mask, out);
+}
+
+void IslandGrid::rebuild(const std::vector<std::optional<Island>>& islands, std::uint32_t world_w,
+                         std::uint32_t world_h) {
+    clear();
+    if (islands.empty()) {
+        return;
+    }
+    std::uint64_t bound_w = world_w;
+    std::uint64_t bound_h = world_h;
+    for (const auto& opt : islands) {
+        if (!opt.has_value()) {
+            continue;
+        }
+        const TileRect tr = opt->rect();
+        if (tr.x0 < 0 || tr.y0 < 0) {
+            return; // negative-origin synthetic test island: fall back to linear scan
+        }
+        bound_w = std::max<std::uint64_t>(bound_w, static_cast<std::uint64_t>(tr.x0) + tr.w);
+        bound_h = std::max<std::uint64_t>(bound_h, static_cast<std::uint64_t>(tr.y0) + tr.h);
+    }
+    if (bound_w == 0u || bound_h == 0u) {
+        return;
+    }
+    // Cap grid dimensions to sane bounds (e.g. 65536x65536 world -> 4096x4096 grid)
+    const std::uint64_t c = (bound_w + 15u) >> 4;
+    const std::uint64_t r = (bound_h + 15u) >> 4;
+    if (c == 0u || r == 0u || c * r > 16777216u) {
+        return;
+    }
+    cols = static_cast<std::uint32_t>(c);
+    rows = static_cast<std::uint32_t>(r);
+    island_count = static_cast<std::uint32_t>(islands.size());
+    first_present = islands[0].has_value();
+    if (first_present) {
+        const TileRect r0 = islands[0]->rect();
+        first_x0 = r0.x0;
+        first_y0 = r0.y0;
+        first_w = r0.w;
+        first_h = r0.h;
+    }
+    cells.assign(static_cast<std::size_t>(cols) * rows, std::uint16_t{0xFFFFu});
+    for (std::size_t i = 0; i < islands.size(); ++i) {
+        if (!islands[i].has_value() || i >= 0xFFFEu) {
+            continue;
+        }
+        const TileRect tr = islands[i]->rect();
+        if (tr.w == 0u || tr.h == 0u) {
+            continue;
+        }
+        const std::int64_t x0 = tr.x0;
+        const std::int64_t y0 = tr.y0;
+        const std::int64_t x1 = std::int64_t{tr.x0} + static_cast<std::int64_t>(tr.w);
+        const std::int64_t y1 = std::int64_t{tr.y0} + static_cast<std::int64_t>(tr.h);
+        if (x0 >= x1 || y0 >= y1) {
+            continue;
+        }
+        const std::uint32_t cx0 = static_cast<std::uint32_t>(x0) >> 4;
+        const std::uint32_t cy0 = static_cast<std::uint32_t>(y0) >> 4;
+        const std::uint32_t cx1 = static_cast<std::uint32_t>(x1 - 1) >> 4;
+        const std::uint32_t cy1 = static_cast<std::uint32_t>(y1 - 1) >> 4;
+        const auto idx_val = static_cast<std::uint16_t>(i);
+        for (std::uint32_t cy = cy0; cy <= cy1 && cy < rows; ++cy) {
+            const std::size_t row_off = static_cast<std::size_t>(cy) * cols;
+            for (std::uint32_t cx = cx0; cx <= cx1 && cx < cols; ++cx) {
+                std::uint16_t& cell = cells[row_off + cx];
+                if (cell == 0xFFFFu) {
+                    cell = idx_val;
+                } else if (cell != idx_val) {
+                    cell = 0xFFFEu;
+                }
+            }
+        }
+    }
 }
 
 } // namespace anno::sim

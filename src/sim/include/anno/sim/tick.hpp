@@ -138,7 +138,9 @@ class PlayersView {
 class IslandsView {
   public:
     IslandsView() = default;
-    explicit IslandsView(const std::vector<std::optional<Island>>& islands) : islands_(&islands) {}
+    explicit IslandsView(const std::vector<std::optional<Island>>& islands,
+                         const IslandGrid* grid = nullptr)
+        : islands_(&islands), grid_(grid) {}
 
     /// The length of the island table (null slots included).
     [[nodiscard]] std::uint32_t count() const {
@@ -156,12 +158,24 @@ class IslandsView {
         const Island* is = find(id);
         return is != nullptr ? is->climate : 0;
     }
-    /// The island whose rectangle holds the world tile (x, y). The rectangles are
-    /// disjoint, so there is at most one; the lookup scans the table (a derived
-    /// grid over the rectangles is an optimisation, D: world +0x130).
+    /// The island whose rectangle holds the world tile (x, y). O(1) via IslandGrid when built,
+    /// falling back to a table scan only for rare multi-island boundary cells or unbuilt views.
     [[nodiscard]] std::optional<IslandId> island_at(std::int32_t x, std::int32_t y) const {
         if (islands_ == nullptr) {
             return std::nullopt;
+        }
+        if (grid_ != nullptr && grid_->matches(*islands_)) {
+            const std::uint16_t c = grid_->cell_at(x, y);
+            if (c == 0xFFFFu) {
+                return std::nullopt;
+            }
+            if (c < 0xFFFEu) {
+                if (c < islands_->size() && (*islands_)[c].has_value() &&
+                    (*islands_)[c]->tiles.contains(x, y)) {
+                    return IslandId{static_cast<std::uint32_t>(c)};
+                }
+                return std::nullopt;
+            }
         }
         for (std::size_t i = 0; i < islands_->size(); ++i) {
             const std::optional<Island>& is = (*islands_)[i];
@@ -181,6 +195,7 @@ class IslandsView {
         return &*(*islands_)[id.v];
     }
     const std::vector<std::optional<Island>>* islands_ = nullptr;
+    const IslandGrid* grid_ = nullptr;
 };
 
 /// What every call of an advance can read. `tick` is the 64-bit world tick, `t`

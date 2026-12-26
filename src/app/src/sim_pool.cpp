@@ -2,6 +2,16 @@
 
 namespace anno::app {
 
+namespace {
+thread_local bool s_in_sim_pool = false;
+
+struct SimPoolScope {
+    bool prev;
+    SimPoolScope() : prev(s_in_sim_pool) { s_in_sim_pool = true; }
+    ~SimPoolScope() { s_in_sim_pool = prev; }
+};
+} // namespace
+
 SimPool::SimPool(std::size_t threads) {
     for (std::size_t i = 0; i < threads; ++i) {
         threads_.emplace_back([this] { work(); });
@@ -36,12 +46,13 @@ void SimPool::drain(std::unique_lock<std::mutex>& lock) const {
 }
 
 void SimPool::run(std::uint64_t n, Body body, void* ctx) const {
-    if (threads_.empty() || n < 2) {
+    if (threads_.empty() || n < 2 || s_in_sim_pool) {
         for (std::uint64_t i = 0; i < n; ++i) {
             body(ctx, i);
         }
         return;
     }
+    const SimPoolScope scope;
     std::unique_lock lock(mutex_);
     n_ = n;
     next_ = 0;
@@ -55,6 +66,7 @@ void SimPool::run(std::uint64_t n, Body body, void* ctx) const {
 }
 
 void SimPool::work() {
+    const SimPoolScope scope;
     std::unique_lock lock(mutex_);
     std::uint64_t seen = 0;
     for (;;) {

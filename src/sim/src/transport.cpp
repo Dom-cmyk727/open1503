@@ -420,11 +420,15 @@ std::int32_t workshop_priority(const SerialWorld& world, const Building& worksho
     const std::size_t store = type.input_goods.size() > 1 && g == type.input_goods[1] ? 1 : 0;
     std::int64_t sum = store < in_store->size() ? std::int64_t{(*in_store)[store]} : 0;
     // The carriers of the workshop (its slots +0x28 / +0x2c: the figures that still hold
-    // its counter) whose cargo is g: reserved (cargo +0x18) and carried (+8).
-    for (const auto& slot : world.figures().list.slots) {
-        if (slot && slot->home == workshop.id && slot->home_counter == 0 &&
-            !slot->expiry_stamp.has_value() && slot->cargo_goods == g) {
-            sum += std::int64_t{slot->transport.reserved_88} + slot->cargo_88;
+    // its counter) whose cargo is g: reserved (cargo +0x18) and carried (+8). O(1) via by_home.
+    if (const auto hit = world.figures().by_home.find(workshop.id);
+        hit != world.figures().by_home.end()) {
+        for (const FigureId fid : hit->second) {
+            const Figure* f = find_figure(world.figures(), fid);
+            if (f != nullptr && f->home == workshop.id && f->home_counter == 0 &&
+                !f->expiry_stamp.has_value() && f->cargo_goods == g) {
+                sum += std::int64_t{f->transport.reserved_88} + f->cargo_88;
+            }
         }
     }
     // / type +0xe4(i) (the input per step, +0x202 + 2i); a need of 0 would divide by

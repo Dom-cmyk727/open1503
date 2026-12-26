@@ -196,6 +196,11 @@ inline std::vector<std::int8_t> coast_distance(const std::vector<u8>& land, i32 
     return out;
 }
 
+/// The highest top of a hill that is no mountain: in the originals, only higher ones carry rocks.
+constexpr u8 hill_top(u8 climate) {
+    return climate == 1 || climate == 2 ? 112 : 80;
+}
+
 /// Building land on which nothing grows.
 constexpr bool barren_ground(i32 height, u8 fertility) {
     return height == 48 && (fertility & 15) < 5;
@@ -385,7 +390,9 @@ inline Source make_source(const LoadedScpTemplate& t, bool half_turn, bool narro
                     }
                 }
         }
-        if (!inland || area < 20)
+        const bool low_hill =
+            std::none_of(comp.begin(), comp.end(), [&](i32 c) { return H[z(c)] > hill_top(t.climate); });
+        if (!inland || area < 20 || low_hill)
             continue;
         Massif m;
         m.area = area;
@@ -571,6 +578,7 @@ struct Placement {
 
 constexpr i32 kR = 15, kWin = 2 * kR + 1; ///< a piece fits into kWin x kWin cells
 constexpr i32 kStride = kWin + 2;         ///< the window with a rim of one cell
+constexpr i32 kInland = 6, kSeaBed = 20;  ///< cells from the shore; ground below this is sea
 
 /// Minimum cut on the window's grid (Dinic). A node on the source's side stays OLD, the others turn
 /// NEW. The smallest source side is the same whichever way the flow was found.
@@ -908,6 +916,8 @@ class Canvas {
         i32 e = 7 * std::abs(f.coast - g.coast);
         if (g.coast < -2)
             return e / 2;
+        if (g.coast > kInland && l->h < kSeaBed)
+            e += 600; // a piece of a shore, which would leave a puddle of sea in the land
         e += stray(f, g) + 7 * std::abs(f.mtn - g.mtn) + 9 * std::abs(i32(f.river) - i32(g.river));
         if (g.coast >= 3)
             e += growth(f, g);
@@ -1319,6 +1329,17 @@ class Canvas {
         for (const auto& [cost, spot] : best) {
             const i32 w = lib.src[z(spot[0])]->w;
             cut({spot[0], cx - spot[1] % w, cy - spot[1] / w}, std::numeric_limits<i64>::min());
+            // The mouth of an original river belongs at the coast: no sea in the middle of the land.
+            i32 inland_sea = 0;
+            for (i32 j = 0; j < kWin; ++j)
+                for (i32 i = 0; i < kWin; ++i) {
+                    const i32 x = cx - kR + i, y = cy - kR + j;
+                    inland_sea += move_.take[z(j * kWin + i)] && x >= 0 && y >= 0 && x < W &&
+                                  y < W && guide[z(y * W + x)].coast > kInland &&
+                                  height(move_.p, x, y) < kSeaBed;
+                }
+            if (inland_sea > 0)
+                continue;
             // what the water would look like
             const auto deep = [&](i32 c) {
                 const i32 x = c % W, y = c / W, i = x - cx + kR, j = y - cy + kR;

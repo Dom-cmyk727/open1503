@@ -95,9 +95,9 @@ TEST_CASE("MpSession gameplay revision rejects old builds in lobby, JIP and endp
     MpSession client(net.create_endpoint());
     ContentIdentity current;
     current.rules_digest = kGameplayRevision;
-    CHECK(kGameplayRevision == 0x1503A00Eu);
+    CHECK(kGameplayRevision == 0x1503A010u);
     ContentIdentity old = current;
-    old.rules_digest = 0x1503E00Du; // one firefighter, village Kontors at lakes
+    old.rules_digest = 0x1503E00Eu; // islands with small hills, more wildlife on large ones
     host.set_content_identity(current);
     LobbyConfig cfg;
     cfg.max_players = 3;
@@ -1835,4 +1835,83 @@ TEST_CASE("MpSession migrated lagging host rejects delayed pre-repair hashes but
         CHECK(p->world.turn == host.world.turn);
         CHECK(p->world.state_hash() == host.world.state_hash());
     }
+}
+
+TEST_CASE("MpSession: 4x speed with 50ms LAN turn cadence and adaptive slowest-peer CPU governor") {
+    SimNetwork net(0x40040040ULL);
+    net.set_conditions(SimNetConditions{10, 2, 0, 0, 0}); // 20ms RTT LAN
+    SessionTuning tuning;
+    tuning.turn_interval_ms = 100;
+    tuning.hash_every_turns = 10;
+    tuning.ping_interval_ms = 200;
+    tuning.adaptive_speed_governor = true;
+    tuning.fast_lan_turns_at_4x = true;
+
+    PeerNode host{std::make_unique<MpSession>(net.create_endpoint(), tuning), {}, false};
+    PeerNode peer{std::make_unique<MpSession>(net.create_endpoint(), tuning), {}, false};
+    LobbyConfig cfg;
+    cfg.max_players = 2;
+    REQUIRE(host.session->host(0, cfg, "Host", false).ok());
+    REQUIRE(peer.session->join(host.session->local_endpoint(), "Peer").ok());
+    std::uint64_t now = 1000;
+    auto step = [&](std::uint64_t ms) {
+        for (std::uint64_t t = 0; t < ms; t += 25) {
+            now += 25;
+            net.advance_to(now);
+            host.pump(now);
+            peer.pump(now);
+        }
+    };
+    step(400);
+    peer.session->set_local_ready(true);
+    step(200);
+    REQUIRE(host.session->start_game().ok());
+    step(600);
+
+    // 1. Host switches to 400% (4x) on low-RTT LAN -> 50ms turns, 200ms step_ms (= 4.0x exact).
+    host.session->report_local_advance_ms(1.2);
+    peer.session->report_local_advance_ms(1.5);
+    host.session->request_speed(400);
+    step(1000);
+    CHECK(host.session->speed_percent() == 400u);
+    CHECK(peer.session->speed_percent() == 400u);
+    CHECK(host.session->effective_speed_percent() == 400u);
+    CHECK(peer.session->effective_speed_percent() == 400u);
+    CHECK_FALSE(host.session->speed_governed());
+    CHECK(host.session->resync_count() == 0u);
+
+    // 2. Peer CPU gets overloaded (6.0ms per 20ms advance): governor smoothly paces step_ms down
+    //    without freezing or desyncing the session!
+    for (int i = 0; i < 16; ++i) {
+        peer.session->report_local_advance_ms(6.0);
+    }
+    step(1200);
+    CHECK(host.session->speed_percent() == 400u);
+    CHECK(host.session->effective_speed_percent() < 400u);
+    CHECK(host.session->effective_speed_percent() >= 100u);
+    CHECK(host.session->speed_governed());
+    CHECK(host.session->resync_count() == 0u);
+
+    // 3. Peer load recovers (1.0ms per advance): governor smoothly ramps back up to full 400%!
+    for (int i = 0; i < 32; ++i) {
+        peer.session->report_local_advance_ms(1.0);
+    }
+    step(4000);
+    CHECK(host.session->effective_speed_percent() == 400u);
+    CHECK_FALSE(host.session->speed_governed());
+    CHECK(host.session->resync_count() == 0u);
+
+    // Pause briefly so in-flight turn bundles settle on both peers, then prove exact lockstep equality.
+    host.session->request_pause(true);
+    step(300);
+    // Drain any in-flight turn on peer without emitting new non-paused turns.
+    while (peer.world.turn < host.world.turn) {
+        now += 25;
+        net.advance_to(now);
+        peer.pump(now);
+    }
+    CHECK(peer.world.turn == host.world.turn);
+    CHECK(peer.world.state_hash() == host.world.state_hash());
+    CHECK(host.session->resync_count() == 0u);
+    CHECK(peer.session->resync_count() == 0u);
 }

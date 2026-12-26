@@ -35,6 +35,7 @@
 #include <variant>
 #include <vector>
 
+#include <anno/sim/executor.hpp>
 #include <anno/sim/hash.hpp>
 #include <anno/sim/hash_tree.hpp>
 
@@ -146,12 +147,15 @@ struct HashOptions {
     /// children,....
     std::uint32_t depth = 0;
     bool raw = false;
+    /// Runs the scopes of the long tables (scope_table); not together with tree or raw.
+    const Executor* executor = nullptr;
 };
 
 class HashArchive : public detail::Writer<HashArchive> {
   public:
     HashArchive() : HashArchive(HashOptions{}) {}
-    explicit HashArchive(HashOptions o) : tree_(o.tree), depth_(o.depth), raw_(o.raw) {
+    explicit HashArchive(HashOptions o)
+        : tree_(o.tree), depth_(o.depth), raw_(o.raw), executor_(o.executor) {
         // Scope nesting of the world stream is a handful deep: no allocation
         // after this in the hot path.
         stack_.reserve(32);
@@ -192,6 +196,8 @@ class HashArchive : public detail::Writer<HashArchive> {
     /// derived digests instead of bulk data in hierarchical mode (the tile layer's
     /// chunk digests, state_fields.hpp) feed the data itself in raw mode.
     [[nodiscard]] bool raw() const { return raw_; }
+    [[nodiscard]] bool has_tree() const { return tree_ != nullptr; }
+    [[nodiscard]] const Executor* executor() const { return executor_; }
 
     /// The digest of the root scope; fills the tree (root named "world") when
     /// one was requested. Call after every scope is closed. It does not
@@ -249,7 +255,47 @@ class HashArchive : public detail::Writer<HashArchive> {
     HashTree* tree_;
     std::uint32_t depth_;
     bool raw_;
+    const Executor* executor_;
 };
+
+/// The length of the stream WriteArchive would append, without writing it.
+class CountArchive : public detail::Writer<CountArchive> {
+  public:
+    void emit(Prim /*kind*/, std::uint64_t /*v*/, std::uint32_t width) { size_ += width; }
+    void emit_bytes(Prim /*kind*/, std::span<const std::uint8_t> b) { size_ += b.size(); }
+    template <class F> void scope(ScopeName /*name*/, std::uint32_t /*index*/, F&& f) { f(); }
+    template <class F> void scope(ScopeName /*name*/, F&& f) { f(); }
+    [[nodiscard]] std::size_t size() const { return size_; }
+
+  private:
+    std::size_t size_ = 0;
+};
+
+/// `n` scopes called `name`, scope `i` filled by `f(archive, i)`. A HashArchive with an executor
+/// calculates their digests there, `block` scopes a job, and adds them in order: the same hash.
+template <class A, class F>
+void scope_table(A& a, ScopeName name, std::size_t n, std::size_t block, const F& f) {
+    if constexpr (std::is_same_v<A, HashArchive>) {
+        if (a.executor() != nullptr && !a.has_tree() && !a.raw() && n > 1u) {
+            std::vector<std::uint64_t> digests(n);
+            parallel_for(*a.executor(), (n + block - 1) / block, [&](std::uint64_t job) {
+                const std::size_t first = static_cast<std::size_t>(job) * block;
+                for (std::size_t i = first; i < std::min(n, first + block); ++i) {
+                    HashArchive one;
+                    f(one, i);
+                    digests[i] = one.finish();
+                }
+            });
+            for (const std::uint64_t digest : digests) {
+                a.u64(digest);
+            }
+            return;
+        }
+    }
+    for (std::size_t i = 0; i < n; ++i) {
+        a.scope(name, static_cast<std::uint32_t>(i), [&] { f(a, i); });
+    }
+}
 
 /// Appends the little-endian stream (the save body).
 class WriteArchive : public detail::Writer<WriteArchive> {

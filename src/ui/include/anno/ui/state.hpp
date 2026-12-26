@@ -413,6 +413,8 @@ struct MpHudView {
     std::uint32_t host_migrations = 0;
     bool paused = false;
     std::uint32_t speed_percent = 100;
+    std::uint32_t effective_speed_percent = 100;
+    bool speed_governed = false;
     std::string local_endpoint_text;
     std::string last_error;
     net::LobbyConfig config;
@@ -600,6 +602,7 @@ struct GameHudView {
     std::uint32_t local_player = 1;
     std::uint8_t camera_rotation = 0; // 0..3 (90 deg steps)
     double fps = 0.0;
+    double fps_low = 0.0; // of the longest frame in the last half second
     bool gpu_active = false;
     bool enhanced_water_active = true;
     bool enhanced_rules = true;

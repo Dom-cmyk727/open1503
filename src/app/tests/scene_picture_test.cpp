@@ -618,8 +618,27 @@ TEST_CASE("scene picture: island tile lists agree with ordered deltas across res
     auto reset = std::make_shared<BuildingBatch>();
     reset->resync = true;
     reset->full_tile_objects = {c, b};
+    // Long ascending runs over both islands, as growing plants give them: duplicates, changes at
+    // either end of a list, and removals of objects that are not there.
+    auto grown = std::make_shared<BuildingBatch>();
+    auto ripe = std::make_shared<BuildingBatch>();
+    for (const std::uint32_t island : {a.island, b.island}) {
+        for (std::uint32_t k = 0; k < 300u; ++k) {
+            const SceneTileObject plant{island, 2400u + k, static_cast<std::uint16_t>(k % 7u), 3u};
+            grown->tile_deltas.push_back({Kind::Added, plant});
+            if (k % 3u != 1u) {
+                ripe->tile_deltas.push_back({Kind::Removed, plant});
+            }
+        }
+    }
+    for (const std::uint32_t island : {a.island, b.island}) {
+        for (std::uint32_t k = 0; k < 300u; k += 2u) {
+            ripe->tile_deltas.push_back({Kind::Added, {island, 2300u + 2u * k, 5u, 3u}});
+        }
+        ripe->tile_deltas.push_back({Kind::Removed, {island, 1u, 5u, 3u}});
+    }
     for (const auto& batches : std::vector<std::vector<std::shared_ptr<const BuildingBatch>>>{
-             {edits}, {edits, reset, edits}, {reset}}) {
+             {edits}, {grown}, {ripe, grown}, {edits, reset, edits}, {grown, ripe}, {reset}}) {
         (void)anno::app::apply_tile_object_batches(reference, batches);
         picture.apply(batches);
         CHECK(picture.tile_objects() == reference);

@@ -30,7 +30,7 @@ inline constexpr std::size_t kMaxTurnBundleBytes = 480u * 1024u;
 
 // Bump when deterministic gameplay changes, even if packet and save formats stay compatible.
 // The game driver checks this on join (including JIP) and in the Turn-0 rules digest.
-inline constexpr std::uint64_t kGameplayRevision = 0x1503A00Eu; // 0x1503E00E and the doorsteps of hunters
+inline constexpr std::uint64_t kGameplayRevision = 0x1503A010u; // 0x1503E010 and the doorsteps of hunters
 
 /// Edition-neutral simulation identity checked during handshake (ADR 0005 / ADR 0006).
 struct ContentIdentity {
@@ -111,6 +111,8 @@ struct SeatEvent {
 struct AuthoritativeTurn {
     std::uint64_t turn = 0;
     std::uint32_t step_ms = 10;
+    std::uint32_t turn_interval_ms = 100;
+    std::uint32_t target_speed_percent = 0;
     bool paused = false;
     std::vector<sim::TurnEntry> entries;
     std::vector<std::uint32_t> entry_client_seqs; // parallel to entries (0 for host/unspecified)
@@ -155,6 +157,8 @@ struct SessionTuning {
     std::uint64_t max_table_stall_ms = 500;  // cap whole-table stall before letting healthy peers run
     std::uint32_t max_turns_per_tick = 4;    // cap catch-up burst after host stall/alt-tab
     bool adaptive_command_delay = true;      // monotonic RTT-based delay (command_delay..6 turns)
+    bool adaptive_speed_governor = true;     // smoothly pace step_ms when a peer CPU nears budget
+    bool fast_lan_turns_at_4x = true;        // use 50ms turn cadence at 4x when all peers RTT < 60ms
     std::uint64_t recovery_timeout_ms = 60000;
     std::uint8_t max_recovery_retries = 3;
     std::uint64_t hash_stale_ms = 15000;     // mark peer unverified when hash reports go stale
@@ -221,7 +225,9 @@ class MpSession {
     /// or over wire bundle budget).
     bool submit_command(sim::Body body);
     void request_pause(bool paused);         // host only (or forwarded to host)
-    void request_speed(std::uint32_t pct);   // 50, 100, 200 (400 refused in MP)
+    void request_speed(std::uint32_t pct);   // 50, 100, 200, 400
+    /// Reports wall-clock duration (ms) of one 20ms sim advance for the adaptive speed governor.
+    void report_local_advance_ms(double advance_ms);
 
     /// Hands a completed snapshot (decompressed) to the application for staging.
     /// Does NOT advance executed_turn_/ready_turns_; caller MUST call `commit_snapshot()` or
@@ -300,6 +306,10 @@ class MpSession {
     [[nodiscard]] bool commands_pending() const;
     [[nodiscard]] bool is_paused() const { return paused_; }
     [[nodiscard]] std::uint32_t speed_percent() const { return speed_percent_; }
+    [[nodiscard]] std::uint32_t effective_speed_percent() const { return effective_speed_percent_; }
+    [[nodiscard]] bool speed_governed() const {
+        return effective_speed_percent_ > 0u && effective_speed_percent_ + 15u < speed_percent_;
+    }
     [[nodiscard]] const LobbyConfig& config() const { return config_; }
     [[nodiscard]] const std::vector<LobbySeat>& seats() const { return seats_; }
     [[nodiscard]] const std::deque<ChatMessage>& chat_log() const { return chat_log_; }
@@ -322,6 +332,7 @@ class MpSession {
         std::uint64_t last_rx_ms = 0;
         std::uint64_t last_ping_sent_ms = 0;
         std::uint32_t rtt_ms = 50;
+        std::uint16_t advance_ema_0p1ms = 0; // moving avg of 20ms sim advance in 0.1ms units
         std::uint32_t last_client_cmd_seq = 0;
         std::uint64_t last_executed_turn = 0;
         std::uint64_t last_verified_turn = 0;
@@ -497,6 +508,11 @@ class MpSession {
     std::uint64_t connect_start_ms_ = 0;
     bool paused_ = false;
     std::uint32_t speed_percent_ = 100;
+    std::uint32_t effective_speed_percent_ = 100;
+    std::uint32_t active_turn_interval_ms_ = 100;
+    std::uint32_t governed_step_ms_ = 0;
+    std::uint32_t governor_ramp_counter_ = 0;
+    std::uint16_t local_advance_ema_0p1ms_ = 0;
 
     // Pending scheduled entries on host (turn -> entries / seat events)
     std::uint64_t last_scheduled_turn_ = 0;

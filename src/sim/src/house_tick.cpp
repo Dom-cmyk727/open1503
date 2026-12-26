@@ -289,7 +289,8 @@ void house_tick(const TickContext& ctx, Island& island, City& city, Building& b,
     record(*ps, ps->transitions, std::move(tr));
 }
 
-void stage_pass(const TickContext& ctx, City& city, Effects& fx, IslandId island) {
+void stage_pass(const TickContext& ctx, City& city, Effects& fx, IslandId island,
+                const Island* island_ptr) {
     if (!ctx.rules.house_updates) {
         return;
     }
@@ -370,11 +371,12 @@ void stage_pass(const TickContext& ctx, City& city, Effects& fx, IslandId island
         }
     }
     if (ctx.rules.forestry_claim_hygiene) {
-        city.knowledge_cap_q8 = compute_city_knowledge_cap_q8(ctx.types, city);
+        city.knowledge_cap_q8 = compute_city_knowledge_cap_q8(ctx.types, city, island_ptr);
     }
 }
 
-std::uint32_t compute_city_knowledge_cap_q8(const TypeRegistry& types, const City& city) {
+std::uint32_t compute_city_knowledge_cap_q8(const TypeRegistry& types, const City& city,
+                                            const Island* island) {
     // 0 / (City::update_knowledge_cap): max
     // StageRecord::wissen for all unlocked stage bits in city.stage_mask, compounded +10% rounded
     // up to a multiple of 5 for each Library in the city (no break after the first).
@@ -389,6 +391,19 @@ std::uint32_t compute_city_knowledge_cap_q8(const TypeRegistry& types, const Cit
         return 0;
     }
     const std::uint64_t cap_limit = std::numeric_limits<std::uint32_t>::max() >> 8;
+    if (island != nullptr && island->cache.auras.valid &&
+        island->cache.auras.revision == island->cache.building_revision &&
+        city.number.v < island->cache.auras.city_libraries.size()) {
+        const std::uint32_t libs = island->cache.auras.city_libraries[city.number.v];
+        for (std::uint32_t li = 0u; li < libs; ++li) {
+            cap = ((cap + (cap * 10u) / 100u + 4u) / 5u) * 5u;
+            if (cap > cap_limit) {
+                cap = cap_limit;
+                break;
+            }
+        }
+        return static_cast<std::uint32_t>(cap << 8);
+    }
     for (const BuildingList& list : city.index.lists) {
         for (const auto& slot : list.slots) {
             if (!slot.has_value()) {
@@ -412,10 +427,11 @@ std::uint32_t compute_city_knowledge_cap_q8(const TypeRegistry& types, const Cit
     return static_cast<std::uint32_t>(cap << 8);
 }
 
-void tick_city_research(const TickContext& ctx, City& city, Effects& fx) {
+void tick_city_research(const TickContext& ctx, City& city, Effects& fx,
+                        const Island* island_ptr) {
     // Keep cap in sync when stage_mask was granted directly; HE does not immediately truncate
     // stored Knowledge when cap drops (clamping occurs on the next AddKnowledge).
-    city.knowledge_cap_q8 = compute_city_knowledge_cap_q8(ctx.types, city);
+    city.knowledge_cap_q8 = compute_city_knowledge_cap_q8(ctx.types, city, island_ptr);
     if (city.active_research_id == 0 || !has_serial(ctx)) {
         return;
     }

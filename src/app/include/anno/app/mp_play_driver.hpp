@@ -6,7 +6,9 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
+#include <exception>
 #include <filesystem>
 #include <functional>
 #include <future>
@@ -16,6 +18,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <anno/app/balance_rows.hpp>
@@ -32,6 +35,7 @@
 #include <anno/app/status_icons.hpp>
 #include <anno/app/territory_view.hpp>
 #include <anno/app/ui_mock.hpp>
+#include <anno/app/turn_clock.hpp>
 #include <anno/formats/game_source.hpp>
 #include <anno/formats/result.hpp>
 #include <anno/net/lan_discovery.hpp>
@@ -162,6 +166,8 @@ class GameSessionDriver {
     [[nodiscard]] std::shared_ptr<const render::Scene> scene() const {
         return picture_ ? picture_->scene() : scene_;
     }
+    /// Grows with every order of the local player that took effect.
+    [[nodiscard]] std::uint64_t own_commands_done() const { return own_commands_done_; }
     [[nodiscard]] std::uint64_t scene_generation() const { return scene_gen_; }
     /// Monotonic signature that changes only on world reload or real building add/remove/upgrade
     /// (never on crop growth, tree regrowth, or road-only tile ticks).
@@ -197,7 +203,8 @@ class GameSessionDriver {
     /// Commits finished per-island ScenePicture builds (invalidating `frames_rot0` when non-null)
     /// and returns the indices of islands committed in this call.
     std::vector<std::size_t> commit_scene_updates_islands(render::FrameRenderer* frames_rot0);
-    /// Test check: the incremental tile-object record equals a full scan of every tile.
+    /// Test check: the incremental tile-object record equals a full scan of every tile, on the
+    /// islands whose newest growth has had its turn (check_scene_dirty).
     [[nodiscard]] bool verify_tile_scan() const;
     /// Test hook: whether the territory view, refreshed with the owner arrays it reuses, equals one
     /// built from nothing.
@@ -415,7 +422,16 @@ class GameSessionDriver {
         return sp_speed_ >= 400u ? 5u : sp_speed_ >= 200u ? 10u : 20u;
     }
     void settle_steps(std::string& out_notice); ///< tells the rest of the game what they did
-    std::future<void> steps_;                   ///< step_ahead()'s work
+    void step_worker_loop();
+    // Persistent sim step worker (replaces per-frame std::async future allocations).
+    std::mutex step_mu_;
+    std::condition_variable step_wake_;
+    std::condition_variable step_done_cv_;
+    std::thread step_worker_;
+    std::uint64_t step_until_ms_ = 0;
+    bool step_busy_ = false;
+    bool step_stop_ = false;
+    std::exception_ptr step_err_;
     std::string step_notice_;
     bool stepped_ = false, turn_done_ = false; ///< since the last settle_steps()
     [[nodiscard]] sim::PlayerId player_for_seat(std::uint8_t seat) const;
@@ -426,7 +442,8 @@ class GameSessionDriver {
     [[nodiscard]] std::vector<SceneTileObject> collect_fast_tile_objects();
     /// The tile objects added and removed since the last call: re-reads only the chunks the sim
     /// wrote since (TileLayer::chunk_stamp), not every tile of the world.
-    [[nodiscard]] std::vector<TileObjectDelta> tile_object_deltas();
+    /// What changed on the islands marked in `look`; the others keep their changes for later.
+    [[nodiscard]] std::vector<TileObjectDelta> tile_object_deltas(const std::vector<bool>& look);
     void scan_tile_chunk(std::size_t island, std::uint64_t chunk,
                          std::vector<SceneTileObject>& out) const;
     void rebuild_fast_type_masks();
@@ -511,7 +528,6 @@ class GameSessionDriver {
     bool sp_menu_paused_ = false;
     std::uint32_t sp_speed_ = 100;
     std::uint64_t sp_last_turn_ms_ = 0;
-    std::uint64_t mp_last_turn_ms_ = 0;
     std::uint32_t last_step_real_ms_ = 20u;
     PumpTimes pump_times_, last_pump_times_;
     std::uint64_t sim_step_gen_ = 0;
@@ -572,7 +588,13 @@ class GameSessionDriver {
         std::uint32_t substep_period_ms = 20u;
     };
     std::optional<ActiveMpTurn> mp_active_turn_;
-    std::uint64_t mp_substep_last_ms_ = 0;
+    TurnClock mp_clock_;
+    std::uint64_t own_commands_done_ = 0;
+    bool applied_commands_ = false; // since the scene last looked at the plants and roads
+    std::chrono::steady_clock::time_point growth_shown_at_{};
+    std::size_t growth_next_ = 0; // the island whose plants are looked at next
+    mutable std::vector<std::string> own_ips_; // for the lobby
+    mutable std::chrono::steady_clock::time_point own_ips_at_{};
 
     // Off-thread snapshot compression for non-blocking host JIP / auto-resync (F4: shared blob)
     struct PendingAsyncSnapReq {

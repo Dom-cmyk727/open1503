@@ -19,14 +19,19 @@ constexpr std::size_t kMaxCh0ReassembledBytes = 512u * 1024u;
 constexpr std::uint16_t kMaxCh0Fragments = 512u;
 constexpr std::uint64_t kConnectTimeoutMs = 10000u;
 
-std::uint32_t speed_for_mp_step_ms(std::uint32_t step_ms) {
-    if (step_ms <= 50u) {
+std::uint32_t speed_for_mp_step_ms(std::uint32_t step_ms, std::uint32_t turn_interval_ms = 100u) {
+    const std::uint32_t iv = std::max<std::uint32_t>(1u, turn_interval_ms);
+    const std::uint32_t pct = (step_ms * 100u + iv / 2u) / iv;
+    if (pct <= 60u) {
         return 50u;
     }
-    if (step_ms >= 200u) {
+    if (pct <= 140u) {
+        return 100u;
+    }
+    if (pct <= 280u) {
         return 200u;
     }
-    return 100u;
+    return 400u;
 }
 
 bool colour_taken_by_occupied(const std::vector<LobbySeat>& seats, std::uint8_t col,
@@ -68,16 +73,20 @@ std::uint64_t random_token64() {
     return v != 0 ? v : 0x1503CAFEBEEF0001ULL;
 }
 
-std::uint32_t mp_step_ms_for_speed(std::uint32_t pct) {
-    // Turn interval is 100ms real time -> 100ms game time at 100% = true 1.0x real-time parity
-    // with Singleplayer (executed in deterministic 20ms substeps by GameSessionDriver).
-    if (pct <= 50) {
-        return 50;
+std::uint32_t mp_step_ms_for_speed(std::uint32_t pct, std::uint32_t turn_interval_ms = 100u) {
+    // True real-time parity with Singleplayer (executed in deterministic 20ms substeps;
+    // at 50% with 100ms turns: 50ms = 20+20+10; at 400% with 50ms LAN turns: 200ms = 10x20ms;
+    // at 400% with 100ms turns: 400ms = 20x20ms).
+    std::uint32_t norm = 100u;
+    if (pct <= 50u) {
+        norm = 50u;
+    } else if (pct >= 400u) {
+        norm = 400u;
+    } else if (pct >= 200u) {
+        norm = 200u;
     }
-    if (pct >= 200) {
-        return 200;
-    }
-    return 100;
+    const std::uint32_t raw = (norm * std::max<std::uint32_t>(20u, turn_interval_ms)) / 100u;
+    return std::max<std::uint32_t>(10u, raw);
 }
 
 } // namespace
@@ -170,6 +179,11 @@ MpSession::host(std::uint16_t port, const LobbyConfig& config, std::string playe
     next_ready_turn_ = 1;
     paused_ = false;
     speed_percent_ = 100;
+    effective_speed_percent_ = 100;
+    active_turn_interval_ms_ = static_cast<std::uint32_t>(std::max<std::uint64_t>(20u, tuning_.turn_interval_ms));
+    governed_step_ms_ = 0;
+    governor_ramp_counter_ = 0;
+    local_advance_ema_0p1ms_ = 0;
 
     seats_.clear();
     seats_.resize(config_.max_players);
@@ -302,6 +316,11 @@ void MpSession::disconnect() {
     local_auth_token_ = 0;
     session_secret_ = 0;
     last_scheduled_turn_ = 0;
+    effective_speed_percent_ = 100;
+    active_turn_interval_ms_ = 100;
+    governed_step_ms_ = 0;
+    governor_ramp_counter_ = 0;
+    local_advance_ema_0p1ms_ = 0;
     phase_ = SessionPhase::Idle;
     is_host_ = false;
 }
@@ -325,7 +344,8 @@ std::uint64_t MpSession::effective_command_delay() const {
             max_rtt = std::max(max_rtt, peer.rtt_ms);
         }
     }
-    const std::uint64_t rtt_turns = (static_cast<std::uint64_t>(max_rtt) + 49u) / 100u + 1u;
+    const std::uint64_t iv = std::max<std::uint64_t>(20u, active_turn_interval_ms_);
+    const std::uint64_t rtt_turns = (static_cast<std::uint64_t>(max_rtt) + iv / 2u) / iv + 1u;
     return std::clamp<std::uint64_t>(rtt_turns, std::max<std::uint64_t>(1u, tuning_.command_delay_turns),
                                      6u);
 }
@@ -760,15 +780,31 @@ void MpSession::tick(std::uint64_t now_ms) {
                 if (table_should_pause) {
                     last_turn_emit_ms_ = now_ms;
                 } else {
+                    std::uint64_t turn_iv = std::max<std::uint64_t>(20u, tuning_.turn_interval_ms);
+                    if (tuning_.fast_lan_turns_at_4x && turn_iv == 100u && speed_percent_ >= 400u) {
+                        bool all_low_rtt = true;
+                        for (const auto& [pid, peer] : peers_) {
+                            if (!peer.dropped && !peer.catching_up && peer.rtt_ms >= 60u) {
+                                all_low_rtt = false;
+                                break;
+                            }
+                        }
+                        if (all_low_rtt) {
+                            turn_iv = 50u;
+                        }
+                    }
+                    if (active_turn_interval_ms_ != static_cast<std::uint32_t>(turn_iv)) {
+                        active_turn_interval_ms_ = static_cast<std::uint32_t>(turn_iv);
+                        governed_step_ms_ = 0u;
+                    }
                     std::uint32_t emitted = 0;
                     const std::uint32_t cap = std::max<std::uint32_t>(1u, tuning_.max_turns_per_tick);
-                    while (now_ms >= last_turn_emit_ms_ + tuning_.turn_interval_ms &&
-                           emitted < cap) {
-                        last_turn_emit_ms_ += tuning_.turn_interval_ms;
+                    while (now_ms >= last_turn_emit_ms_ + turn_iv && emitted < cap) {
+                        last_turn_emit_ms_ += turn_iv;
                         host_emit_turn(now_ms);
                         ++emitted;
                     }
-                    if (emitted >= cap && now_ms >= last_turn_emit_ms_ + tuning_.turn_interval_ms) {
+                    if (emitted >= cap && now_ms >= last_turn_emit_ms_ + turn_iv) {
                         // Drop excess wall-clock debt after a long host alt-tab/sleep instead of
                         // flooding 50 turns at once.
                         last_turn_emit_ms_ = now_ms;
@@ -1235,6 +1271,7 @@ void MpSession::handle_packet(const Endpoint& from, const Packet& pkt, std::uint
                 WireWriter w;
                 w.u64(ts);
                 w.u64(executed_turn_);
+                w.u16(local_advance_ema_0p1ms_);
                 send_raw(from, Channel::Telemetry, MsgType::Pong, 0, 0, 0, w.data());
             }
         } else if (h.msg_type == MsgType::Pong) {
@@ -1256,6 +1293,12 @@ void MpSession::handle_packet(const Endpoint& from, const Packet& pkt, std::uint
                         if (current_turn_ <= peer->last_executed_turn + tuning_.max_client_lag_turns) {
                             peer->lag_since_ms = 0;
                         }
+                    }
+                }
+                if (r.remaining() >= 2) {
+                    const std::uint16_t ema = r.u16();
+                    if (r.ok()) {
+                        peer->advance_ema_0p1ms = ema;
                     }
                 }
             }
@@ -1549,7 +1592,12 @@ void MpSession::handle_ch0_message(PeerState* peer, const Endpoint& /*from*/, Ms
                 current_turn_ = t;
             }
             paused_ = tb->paused;
-            speed_percent_ = speed_for_mp_step_ms(tb->step_ms);
+            const std::uint32_t iv = std::max<std::uint32_t>(20u, tb->turn_interval_ms);
+            active_turn_interval_ms_ = iv;
+            speed_percent_ = tb->target_speed_percent != 0u
+                                 ? tb->target_speed_percent
+                                 : speed_for_mp_step_ms(tb->step_ms, iv);
+            effective_speed_percent_ = (tb->step_ms * 100u) / iv;
             // Record in client's rolling turn history for host migration and long snapshot suffix!
             turn_history_[t] = *tb;
             const std::size_t keep =
@@ -1930,8 +1978,57 @@ void MpSession::host_emit_turn(std::uint64_t /*now_ms*/) {
     const std::uint64_t t = ++current_turn_;
     AuthoritativeTurn tb;
     tb.turn = t;
-    tb.step_ms = mp_step_ms_for_speed(speed_percent_);
+    const std::uint32_t iv = std::max<std::uint32_t>(20u, active_turn_interval_ms_);
+    const std::uint32_t raw_step_ms = mp_step_ms_for_speed(speed_percent_, iv);
+    std::uint32_t chosen_step_ms = raw_step_ms;
+    if (tuning_.adaptive_speed_governor && speed_percent_ >= 200u) {
+        std::uint16_t worst_0p1ms = local_advance_ema_0p1ms_;
+        std::uint64_t worst_lag = 0u;
+        for (const auto& [pid, peer] : peers_) {
+            if (!peer.dropped && !peer.catching_up && !peer.needs_resync) {
+                worst_0p1ms = std::max(worst_0p1ms, peer.advance_ema_0p1ms);
+                if (t > peer.last_executed_turn) {
+                    worst_lag = std::max(worst_lag, t - peer.last_executed_turn);
+                }
+            }
+        }
+        if (worst_0p1ms > 0u) {
+            // Keep slowest peer <= 80% of turn wall time (in 0.1ms units), quantised to 20ms steps.
+            const std::uint32_t budget_0p1ms = iv * 8u;
+            std::uint32_t max_substeps =
+                std::max<std::uint32_t>(1u, budget_0p1ms / std::uint32_t{worst_0p1ms});
+            if (worst_lag > 4u && max_substeps > 1u) {
+                --max_substeps;
+            }
+            const std::uint32_t floor_step = std::min<std::uint32_t>(raw_step_ms, iv);
+            const std::uint32_t target =
+                std::clamp<std::uint32_t>(max_substeps * 20u, floor_step, raw_step_ms);
+            if (governed_step_ms_ == 0u || governed_step_ms_ > raw_step_ms) {
+                governed_step_ms_ = target;
+                governor_ramp_counter_ = 0u;
+            } else if (target < governed_step_ms_) {
+                // Drop immediately on CPU overload so no peer enters a lag-stall spiral.
+                governed_step_ms_ = target;
+                governor_ramp_counter_ = 0u;
+            } else if (target > governed_step_ms_) {
+                // Hysteresis ramp-up: +20ms every 5 turns once headroom returns.
+                if (++governor_ramp_counter_ >= 5u) {
+                    governed_step_ms_ = std::min<std::uint32_t>(target, governed_step_ms_ + 20u);
+                    governor_ramp_counter_ = 0u;
+                }
+            }
+            chosen_step_ms = governed_step_ms_;
+        } else {
+            governed_step_ms_ = raw_step_ms;
+        }
+    } else {
+        governed_step_ms_ = 0u;
+    }
+    tb.step_ms = chosen_step_ms;
+    tb.turn_interval_ms = iv;
+    tb.target_speed_percent = speed_percent_;
     tb.paused = paused_;
+    effective_speed_percent_ = (tb.step_ms * 100u) / iv;
 
     // N5: enforce shared limits (kMaxTurnSeatEvents, kMaxTurnEntries, kMaxTurnBundleBytes) BEFORE
     // committing the turn, deterministically spilling excess entries/events to turn t + 1 with
@@ -2872,15 +2969,33 @@ void MpSession::request_speed(std::uint32_t pct) {
     if (!is_host_) {
         return;
     }
-    // 400% refused in multiplayer (deterministic lockstep pacing)
-    if (pct <= 50) {
-        speed_percent_ = 50;
-    } else if (pct >= 200) {
-        speed_percent_ = 200;
+    if (pct <= 50u) {
+        speed_percent_ = 50u;
+    } else if (pct >= 400u) {
+        speed_percent_ = 400u;
+    } else if (pct >= 200u) {
+        speed_percent_ = 200u;
     } else {
-        speed_percent_ = 100;
+        speed_percent_ = 100u;
     }
+    governed_step_ms_ = 0u;
+    governor_ramp_counter_ = 0u;
+    effective_speed_percent_ = speed_percent_;
     (void)submit_command(sim::SetSpeedCmd{speed_percent_});
+}
+
+void MpSession::report_local_advance_ms(double advance_ms) {
+    if (advance_ms < 0.0) {
+        return;
+    }
+    const double clamped = std::min(advance_ms, 500.0);
+    const auto sample = static_cast<std::uint16_t>(std::max<int>(1, static_cast<int>(clamped * 10.0 + 0.5)));
+    if (local_advance_ema_0p1ms_ == 0u) {
+        local_advance_ema_0p1ms_ = sample;
+    } else {
+        local_advance_ema_0p1ms_ = static_cast<std::uint16_t>(
+            (std::uint32_t{local_advance_ema_0p1ms_} * 7u + sample) / 8u);
+    }
 }
 
 void MpSession::send_snapshot_ack(std::uint32_t snap_id, std::uint32_t recovery_gen,
@@ -3484,6 +3599,9 @@ std::vector<std::uint8_t> MpSession::encode_turn_bundle(const AuthoritativeTurn&
         w.u32(receipt.seq);
         w.u32(receipt.peer_id);
     }
+    // Adaptive MP turn pacing metadata (turn_interval_ms, target_speed_percent).
+    w.u16(static_cast<std::uint16_t>(std::clamp<std::uint32_t>(t.turn_interval_ms, 20u, 1000u)));
+    w.u16(static_cast<std::uint16_t>(std::min<std::uint32_t>(t.target_speed_percent, 1000u)));
     return w.take();
 }
 
@@ -3524,7 +3642,8 @@ std::optional<AuthoritativeTurn> MpSession::decode_turn_bundle(std::span<const s
     if (!r.ok()) {
         return std::nullopt;
     }
-    if (r.remaining() != t.entries.size() * 8u) {
+    const std::size_t expected_base = t.entries.size() * 8u;
+    if (r.remaining() != expected_base && r.remaining() != expected_base + 4u) {
         return std::nullopt;
     }
     t.entry_client_seqs.reserve(t.entries.size());
@@ -3532,6 +3651,18 @@ std::optional<AuthoritativeTurn> MpSession::decode_turn_bundle(std::span<const s
     for (std::size_t i = 0; i < t.entries.size(); ++i) {
         t.entry_client_seqs.push_back(r.u32());
         t.entry_client_peer_ids.push_back(r.u32());
+    }
+    if (r.remaining() == 4u) {
+        const std::uint16_t iv = r.u16();
+        const std::uint16_t tgt = r.u16();
+        if (!r.ok()) {
+            return std::nullopt;
+        }
+        t.turn_interval_ms = iv >= 20u ? iv : 100u;
+        t.target_speed_percent = tgt;
+    } else {
+        t.turn_interval_ms = 100u;
+        t.target_speed_percent = 0u;
     }
     return t;
 }

@@ -214,3 +214,5 @@ src/sim/include/anno/sim/extension_context.hpp:constexpr std::uint16_t tag = 7; 
 src/sim/src/ai_pirate.cpp:kPirate(?:Scan|Plunder)Radius\b  # how far a pirate ship looks and plunders, a tuning of its behaviour
 src/sim/src/ai_pirate.cpp:kPursuit(?:ActiveBit|SecMask)\b  # packed fields of a pursuit, not limits
 src/sim/src/enhanced_gameplay.cpp:kMaxWarehouseCap\b  # upper end of the warehouse upgrades of the enhanced rules, not an original count
+src/sim/src/island.cpp:constexpr std::uint64_t kBlock = 32;  # digest chunks per job of an Executor, not a game count
+src/sim/include/anno/sim/wildlife_index.hpp:std::size_t last_agent_ = 0;  # where the last lookup ended, never saved or hashed

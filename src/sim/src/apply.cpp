@@ -103,12 +103,14 @@ std::optional<bool> switch_line(Payload& payload, std::size_t index, bool on) {
     return std::visit(Switch{index, on}, payload);
 }
 
-Reject set_speed(const SimConfig& cfg, WorldSettings& settings, const Command& c,
-                 const SetSpeedCmd& s) {
+Reject set_speed(const SimConfig& cfg, const Rules& rules, WorldSettings& settings,
+                 const Command& c, const SetSpeedCmd& s) {
     if (c.issuer != cfg.host_player) {
         return Reject::NotHost;
     }
-    if (!is_original_speed(s.percent, cfg.multiplayer)) {
+    const bool allow_enhanced_mp_4x =
+        cfg.multiplayer && rules.forestry_claim_hygiene && s.percent == 400u;
+    if (!allow_enhanced_mp_4x && !is_original_speed(s.percent, cfg.multiplayer)) {
         return Reject::BadSpeed;
     }
     settings.speed_percent = s.percent;
@@ -1961,7 +1963,7 @@ ApplyResult Commands::apply(World& w, const Command& command, const InAdvance* i
     if (w.players_.find(command.issuer) == nullptr) {
         result.status = Reject::UnknownIssuer;
     } else if (const auto* speed = std::get_if<SetSpeedCmd>(&command.body)) {
-        result.status = set_speed(w.config_, w.settings_, command, *speed);
+        result.status = set_speed(w.config_, w.rules_, w.settings_, command, *speed);
     } else if (const auto* line = std::get_if<SetProductionLineCmd>(&command.body)) {
         result.status = set_production_line(w, w.config_, *w.types_, w.extensions_.hunting,
                                             command, *line);

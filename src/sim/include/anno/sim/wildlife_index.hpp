@@ -8,6 +8,7 @@
 #include <memory>
 #include <vector>
 
+#include <anno/sim/figure.hpp>
 #include <anno/sim/island.hpp>
 #include <anno/sim/wildlife.hpp>
 
@@ -32,6 +33,34 @@ class WildlifeIndex {
     /// Whether a resting place on the tile is too close to houses, roads, rivers or cliffs.
     [[nodiscard]] bool near_civilization(const Island& isl, const TypeRegistry& types,
                                          const SimConfig& cfg, std::int32_t wx, std::int32_t wy);
+
+    /// ws.find_agent(figure). The figure phase visits the animals nearly in their agents' order, so
+    /// the one after the last answer is tried first.
+    [[nodiscard]] const WildlifeAgent* agent_of(const WildlifeState& ws, FigureId figure) {
+        if (++last_agent_ >= ws.agents.size() || ws.agents[last_agent_].figure != figure) {
+            const WildlifeAgent* found = ws.find_agent(figure);
+            if (found == nullptr) {
+                return nullptr;
+            }
+            last_agent_ = static_cast<std::size_t>(found - ws.agents.data());
+        }
+        return &ws.agents[last_agent_];
+    }
+
+    /// find_figure(figures, figure), without the search when the figure was asked for before.
+    [[nodiscard]] const Figure* figure_of(const FigureRegistry& figures, FigureId figure) {
+        slot_of_.resize(std::size_t{1} << 16, 0u);
+        Slot& slot = slot_of_[figure.v % slot_of_.size()];
+        const auto& slots = figures.list.slots;
+        if (slot < slots.size() && slots[slot].has_value() && slots[slot]->id == figure) {
+            return &*slots[slot];
+        }
+        const Figure* found = find_figure(figures, figure);
+        if (found != nullptr) {
+            slot = figures.by_id.at(figure);
+        }
+        return found;
+    }
 
     /// Calls fn(agent) for every agent of the island whose home lies within `reach` tiles of
     /// (x, y) in both axes, until fn returns true; returns whether it did. The order is the grid's,
@@ -94,6 +123,8 @@ class WildlifeIndex {
     // The agents the herds were built from. Figure ids only grow and a home never moves, so an
     // added agent changes the last id and a removed one changes the count.
     std::size_t herd_agents_ = 0;
+    std::size_t last_agent_ = 0;
+    std::vector<Slot> slot_of_; // by the low bits of the figure id
     FigureId herd_last_;
 };
 

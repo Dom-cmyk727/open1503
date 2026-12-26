@@ -633,6 +633,7 @@ formats::Result<World, std::string> World::create(const ScenarioSpec& spec,
     for (std::size_t i = 0; i < spec.islands.size(); ++i) {
         w.islands_[spec.islands[i].slot.v] = std::move(built[i]);
     }
+    w.island_grid_.rebuild(w.islands_, w.settings_.world_width, w.settings_.world_height);
 
     // 5. The structural facts (§9.6) hold for what was built: the whole of
     // check_invariants (players, islands, cities and buildings, footprints, the

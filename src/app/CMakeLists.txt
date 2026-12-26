@@ -134,7 +134,7 @@ if(ANNO_BUILD_TESTS)
     tests/scene_picture_recovery_test.cpp tests/scene_picture_ownership_test.cpp
     tests/scene_picture_publish_test.cpp tests/sea_fight_test.cpp tests/ship_battle_test.cpp
     tests/play_follow_test.cpp
-    tests/credit_test.cpp tests/picture_check_test.cpp tests/legal_workload_test.cpp
+    tests/credit_test.cpp tests/turn_clock_test.cpp tests/picture_check_test.cpp tests/legal_workload_test.cpp
     tests/picture_trace_test.cpp tests/window_trace_test.cpp tests/command_outcome_test.cpp
     tests/visibility_test.cpp tests/dev_occupancy_test.cpp tests/dev_visibility_test.cpp
     tests/opening_ui_test.cpp tests/opening_test.cpp tests/ship_motion_test.cpp

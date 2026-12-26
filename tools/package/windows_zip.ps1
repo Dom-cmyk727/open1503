@@ -107,7 +107,7 @@ Controls
 - K (C) / T / U / L                    : Kontor / Trade Routes / Research / Chronicle
 - F11 / F2 (Tab) / F1 (Shift+F1)       : Diplomacy / Statistics / Hotkeys (FPS overlay)
 - F3                                   : Toggle Enhanced Water vs Original Water
-- P / F5 / F6 / F7 / F8                : Pause / 1x / 2x / 4x / 8x speed (MP max 2x)
+- P / F5 / F6 / F7 / F8                : Pause / 1x / 2x / 4x / 8x speed (MP max 4x)
 - F10 / F9 / Enter / Esc               : Quick Save / Quick Load / MP Chat / Menu
 
 Early Alpha Disclaimer

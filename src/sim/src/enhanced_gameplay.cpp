@@ -434,6 +434,61 @@ bool has_any_land_war_enemy(const PlayerTable& players, PlayerId owner) {
     return false;
 }
 
+/// Deterministically visits every live non-parented land combat/scout unit in the 16-tile
+/// `combat_cells` neighborhood within `range_tiles` of `center`, ordered by registry slot index
+/// so distance tie-breaking is bit-identical to scanning `figures().list.slots`.
+template <class Fn>
+void for_each_nearby_combat_unit(const FigureRegistry& reg, FixedPos center,
+                                 std::int32_t range_tiles, Fn&& fn) {
+    if (reg.combat_cells.empty()) {
+        return;
+    }
+    const std::int32_t span = (std::max<std::int32_t>(0, range_tiles) + 15) / 16 + 1;
+    const std::int32_t cx0 = figure_cell_of(center.x);
+    const std::int32_t cz0 = figure_cell_of(center.y);
+    std::vector<std::pair<Slot, const Figure*>> hits;
+    for (std::int32_t dz = -span; dz <= span; ++dz) {
+        const std::int32_t cz = cz0 + dz;
+        if (cz < 0) {
+            continue;
+        }
+        for (std::int32_t dx = -span; dx <= span; ++dx) {
+            const std::int32_t cx = cx0 + dx;
+            if (cx < 0) {
+                continue;
+            }
+            const auto cit = reg.combat_cells.find({cz, cx});
+            if (cit == reg.combat_cells.end()) {
+                continue;
+            }
+            for (const FigureId fid : cit->second) {
+                const auto sit = reg.by_id.find(fid);
+                if (sit == reg.by_id.end()) {
+                    continue;
+                }
+                const Slot slot = sit->second;
+                if (slot >= reg.list.slots.size() || !reg.list.slots[slot].has_value()) {
+                    continue;
+                }
+                const Figure& f = *reg.list.slots[slot];
+                if (!f.nav.has_value() && !f.parent.valid() && !f.expiry_stamp.has_value() &&
+                    f.hp > 0u && (f.job == kJobSoldierPatrol || f.job == kJobScoutPatrol)) {
+                    hits.emplace_back(slot, &f);
+                }
+            }
+        }
+    }
+    if (hits.size() > 1u) {
+        std::sort(hits.begin(), hits.end(),
+                  [](const auto& a, const auto& b) { return a.first < b.first; });
+    }
+    for (const auto& [slot, f] : hits) {
+        if (!fn(*f)) {
+            return;
+        }
+    }
+}
+
 /// Deterministically visits every live navigating ship in the 3x3 16-tile `ship_cells`
 /// neighborhood around `center` (O(1) spatial query instead of O(F) full-registry scan).
 template <class Fn>
@@ -1291,10 +1346,102 @@ std::vector<FixedPos> find_land_unit_path(const Island& isl, const TypeRegistry&
         std::clamp(tile_of_q8(start_pos.y), r.y0, r.y0 + static_cast<std::int32_t>(r.h) - 1);
     std::int32_t gx = std::clamp(req_gx, r.x0, r.x0 + static_cast<std::int32_t>(r.w) - 1);
     std::int32_t gy = std::clamp(req_gy, r.y0, r.y0 + static_cast<std::int32_t>(r.h) - 1);
+    const std::int32_t clamped_gx = gx;
+    const std::int32_t clamped_gy = gy;
 
+    // Derived generational scratch + 64-entry deterministic route cache (zero per-call 640 KB
+    // heap allocations; invalidated immediately on any tile/road/building write).
+    LandPathCache& lp = isl.cache.auras.land_paths;
+    const std::size_t w = r.w;
+    const std::size_t h = r.h;
+    const std::size_t total = w * h;
+    const std::uint64_t terrain_stamp =
+        (isl.tiles.writes() + 1u) ^ (isl.cache.building_revision * 0x9E3779B97F4A7C15ULL) ^
+        (static_cast<std::uint64_t>(types.types().size()) << 48);
+    if (lp.grid_w != r.w || lp.grid_h != r.h) {
+        lp.grid_w = r.w;
+        lp.grid_h = r.h;
+        lp.terrain_stamp = 0u;
+        lp.search_gen = 0u;
+        lp.route_gen = 0u;
+        lp.g_score.assign(total, 0u);
+        lp.parent.assign(total, 0u);
+        lp.visited_gen.assign(total, 0u);
+        lp.closed_gen.assign(total, 0u);
+        lp.walk_kind.assign(total, -1);
+        lp.routes.assign(64u, LandRouteEntry{});
+    }
+    if (lp.terrain_stamp != terrain_stamp) {
+        lp.terrain_stamp = terrain_stamp;
+        std::fill(lp.walk_kind.begin(), lp.walk_kind.end(), std::int8_t{-1});
+        if (++lp.route_gen == 0u) {
+            lp.route_gen = 1u;
+            for (auto& re : lp.routes) {
+                re.valid_gen = 0u;
+            }
+        }
+    }
+    if (lp.routes.size() < 64u) {
+        lp.routes.assign(64u, LandRouteEntry{});
+    }
+    const std::uint32_t route_hash =
+        (static_cast<std::uint32_t>(sx) * 73856093u) ^
+        (static_cast<std::uint32_t>(sy) * 19349663u) ^
+        (static_cast<std::uint32_t>(clamped_gx) * 83492791u) ^
+        (static_cast<std::uint32_t>(clamped_gy) * 2654435761u);
+    LandRouteEntry& rslot = lp.routes[route_hash & 63u];
+    if (rslot.valid_gen == lp.route_gen && rslot.sx == sx && rslot.sy == sy &&
+        rslot.gx == clamped_gx && rslot.gy == clamped_gy) {
+        if (rslot.waypoints.empty()) {
+            return {};
+        }
+        std::vector<FixedPos> out;
+        out.reserve(rslot.waypoints.size() + 1u);
+        out.push_back(start_pos);
+        for (const TileXY& wp : rslot.waypoints) {
+            out.push_back(FixedPos{wp.x * 256 + 128, wp.y * 256 + 128});
+        }
+        return out;
+    }
+
+    auto to_idx = [&](std::int32_t wx, std::int32_t wy) -> std::size_t {
+        return static_cast<std::size_t>(wy - r.y0) * w + static_cast<std::size_t>(wx - r.x0);
+    };
+    auto raw_cell_kind = [&](std::int32_t wx, std::int32_t wy) -> std::int8_t {
+        if (wx < r.x0 || wy < r.y0 || wx >= r.x0 + static_cast<std::int32_t>(w) ||
+            wy >= r.y0 + static_cast<std::int32_t>(h)) {
+            return 0;
+        }
+        const std::size_t idx = to_idx(wx, wy);
+        if (lp.walk_kind[idx] != -1) {
+            return lp.walk_kind[idx];
+        }
+        if (!tile_walkable_land(isl, types, cfg, wx, wy, /*avoid_roads=*/false,
+                                /*strict_inland=*/false)) {
+            lp.walk_kind[idx] = 0;
+            return 0;
+        }
+        const Slot ti = isl.tile_index(wx, wy);
+        const std::uint32_t oid = ti != kNoSlot ? isl.tiles.object(ti) : 0u;
+        const BuildingType* bt = oid != 0u ? types.find(TypeId{oid}) : nullptr;
+        const bool is_road =
+            (ti != kNoSlot && isl.tiles.walk_code(ti) == 0u) ||
+            (bt != nullptr &&
+             (bt->walk_class == 1u || (bt->flags_word & kRoadFlag) != 0u || bt->prodtype == 198u));
+        lp.walk_kind[idx] = is_road ? 2 : 1;
+        return lp.walk_kind[idx];
+    };
     auto walkable = [&](std::int32_t wx, std::int32_t wy) -> bool {
-        return tile_walkable_land(isl, types, cfg, wx, wy, /*avoid_roads=*/false,
-                                  /*strict_inland=*/false);
+        return raw_cell_kind(wx, wy) != 0;
+    };
+
+    auto store_route = [&](const std::vector<TileXY>& wps) {
+        rslot.sx = sx;
+        rslot.sy = sy;
+        rslot.gx = clamped_gx;
+        rslot.gy = clamped_gy;
+        rslot.valid_gen = lp.route_gen;
+        rslot.waypoints = wps;
     };
 
     // If the clicked target is on water, a steep ore peak, or a building, snap to the nearest
@@ -1328,6 +1475,7 @@ std::vector<FixedPos> find_land_unit_path(const Island& isl, const TypeRegistry&
             }
         }
         if (!best) {
+            store_route({});
             return {};
         }
         gx = best->x;
@@ -1335,50 +1483,30 @@ std::vector<FixedPos> find_land_unit_path(const Island& isl, const TypeRegistry&
     }
 
     if (sx == gx && sy == gy) {
+        const std::vector<TileXY> wps = {TileXY{gx, gy}};
+        store_route(wps);
         return {start_pos, FixedPos{gx * 256 + 128, gy * 256 + 128}};
     }
 
-    const std::size_t w = r.w;
-    const std::size_t h = r.h;
-    const std::size_t total = w * h;
-    auto to_idx = [&](std::int32_t wx, std::int32_t wy) -> std::size_t {
-        return static_cast<std::size_t>(wy - r.y0) * w + static_cast<std::size_t>(wx - r.x0);
-    };
     const std::size_t start_idx = to_idx(sx, sy);
     const std::size_t goal_idx = to_idx(gx, gy);
 
     const std::uint32_t kInf = 0x3FFFFFFFu;
-    std::vector<std::uint32_t> g_score(total, kInf);
-    std::vector<std::uint32_t> parent(total, kInf);
-    std::vector<std::uint8_t> closed(total, 0u);
-    std::vector<std::int8_t> walk_cache(total, -1); // -1 unknown, 0 blocked, 1 open, 2 road
-
+    if (++lp.search_gen == 0u) {
+        lp.search_gen = 1u;
+        std::fill(lp.visited_gen.begin(), lp.visited_gen.end(), 0u);
+        std::fill(lp.closed_gen.begin(), lp.closed_gen.end(), 0u);
+    }
+    const std::uint32_t gen = lp.search_gen;
     auto cell_kind = [&](std::int32_t wx, std::int32_t wy) -> std::int8_t {
         if (wx < r.x0 || wy < r.y0 || wx >= r.x0 + static_cast<std::int32_t>(w) ||
             wy >= r.y0 + static_cast<std::int32_t>(h)) {
             return 0;
         }
-        const std::size_t idx = to_idx(wx, wy);
-        if (walk_cache[idx] != -1) {
-            return walk_cache[idx];
-        }
-        if (idx == start_idx) {
-            walk_cache[idx] = 1;
+        if (to_idx(wx, wy) == start_idx) {
             return 1;
         }
-        if (!walkable(wx, wy)) {
-            walk_cache[idx] = 0;
-            return 0;
-        }
-        const Slot ti = isl.tile_index(wx, wy);
-        const std::uint32_t oid = ti != kNoSlot ? isl.tiles.object(ti) : 0u;
-        const BuildingType* bt = oid != 0u ? types.find(TypeId{oid}) : nullptr;
-        const bool is_road =
-            (ti != kNoSlot && isl.tiles.walk_code(ti) == 0u) ||
-            (bt != nullptr &&
-             (bt->walk_class == 1u || (bt->flags_word & kRoadFlag) != 0u || bt->prodtype == 198u));
-        walk_cache[idx] = is_road ? 2 : 1;
-        return walk_cache[idx];
+        return raw_cell_kind(wx, wy);
     };
 
     auto heuristic = [&](std::int32_t wx, std::int32_t wy) -> std::uint32_t {
@@ -1396,7 +1524,9 @@ std::vector<FixedPos> find_land_unit_path(const Island& isl, const TypeRegistry&
         }
     };
     std::priority_queue<Node, std::vector<Node>, std::greater<Node>> open;
-    g_score[start_idx] = 0u;
+    lp.visited_gen[start_idx] = gen;
+    lp.g_score[start_idx] = 0u;
+    lp.parent[start_idx] = kInf;
     open.push(Node{heuristic(sx, sy), static_cast<std::uint32_t>(start_idx)});
 
     static constexpr std::array<std::pair<std::int32_t, std::int32_t>, 8> kDirs = {{
@@ -1411,10 +1541,10 @@ std::vector<FixedPos> find_land_unit_path(const Island& isl, const TypeRegistry&
     while (!open.empty() && pops < kMaxPops) {
         const Node cur = open.top();
         open.pop();
-        if (closed[cur.idx] != 0u) {
+        if (lp.closed_gen[cur.idx] == gen) {
             continue;
         }
-        closed[cur.idx] = 1u;
+        lp.closed_gen[cur.idx] = gen;
         ++pops;
 
         const std::int32_t cx = r.x0 + static_cast<std::int32_t>(cur.idx % w);
@@ -1429,7 +1559,7 @@ std::vector<FixedPos> find_land_unit_path(const Island& isl, const TypeRegistry&
             break;
         }
 
-        const std::uint32_t cur_g = g_score[cur.idx];
+        const std::uint32_t cur_g = lp.g_score[cur.idx];
         for (const auto& [ddx, ddy] : kDirs) {
             const std::int32_t nx = cx + ddx;
             const std::int32_t ny = cy + ddy;
@@ -1442,35 +1572,41 @@ std::vector<FixedPos> find_land_unit_path(const Island& isl, const TypeRegistry&
                 continue; // prevent corner-cutting across steep cliffs or buildings
             }
             const std::size_t nidx = to_idx(nx, ny);
-            if (closed[nidx] != 0u) {
+            if (lp.closed_gen[nidx] == gen) {
                 continue;
             }
             const std::uint32_t step = (nk == 2) ? (diag ? 14u : 10u) : (diag ? 28u : 20u);
             const std::uint32_t ng = cur_g + step;
-            if (ng < g_score[nidx]) {
-                g_score[nidx] = ng;
-                parent[nidx] = cur.idx;
+            const std::uint32_t old_g = (lp.visited_gen[nidx] == gen) ? lp.g_score[nidx] : kInf;
+            if (ng < old_g) {
+                lp.visited_gen[nidx] = gen;
+                lp.g_score[nidx] = ng;
+                lp.parent[nidx] = cur.idx;
                 open.push(Node{ng + heuristic(nx, ny), static_cast<std::uint32_t>(nidx)});
             }
         }
     }
 
     if (best_idx == start_idx) {
+        store_route({});
         return {};
     }
     std::vector<TileXY> rev;
-    for (std::size_t cur = best_idx; cur != start_idx && cur < total; cur = parent[cur]) {
+    for (std::size_t cur = best_idx; cur != start_idx && cur < total; cur = lp.parent[cur]) {
         rev.push_back(TileXY{r.x0 + static_cast<std::int32_t>(cur % w),
                              r.y0 + static_cast<std::int32_t>(cur / w)});
-        if (parent[cur] == kInf) {
+        if (lp.parent[cur] == kInf) {
             break;
         }
     }
     std::reverse(rev.begin(), rev.end());
     if (rev.empty()) {
+        store_route({});
         return {};
     }
     // Compress collinear tiles so routes stay short while following every corner cleanly.
+    std::vector<TileXY> wps;
+    wps.reserve(rev.size());
     std::vector<FixedPos> out;
     out.reserve(rev.size() + 1);
     out.push_back(start_pos);
@@ -1483,11 +1619,13 @@ std::vector<FixedPos> find_land_unit_path(const Island& isl, const TypeRegistry&
         const bool turn =
             last || ((rev[i + 1].x - rev[i].x) != dx0 || (rev[i + 1].y - rev[i].y) != dy0);
         if (turn) {
+            wps.push_back(rev[i]);
             out.push_back(FixedPos{rev[i].x * 256 + 128, rev[i].y * 256 + 128});
         }
         prev_x = rev[i].x;
         prev_y = rev[i].y;
     }
+    store_route(wps);
     return out;
 }
 
@@ -2504,36 +2642,39 @@ void enhanced_figure_tick(void* /*ctx*/, const TickContext& tc, SerialWorld& sw,
                     bool patient_urgent = false;
                     std::uint32_t best_ratio = 101u;
                     std::int64_t best_pd2 = mrange_sq + 1LL;
-                    for (const auto& slot : sw.figures().list.slots) {
-                        if (!slot.has_value() || slot->id == fig.id || slot->owner != fig.owner ||
-                            slot->nav.has_value() || slot->parent.valid() ||
-                            slot->expiry_stamp.has_value() || slot->hp == 0u) {
-                            continue;
-                        }
-                        if (slot->job != kJobSoldierPatrol && slot->job != kJobScoutPatrol) {
-                            continue;
-                        }
-                        const std::uint32_t smax = compute_land_unit_max_hp(slot->kind, my_pl);
-                        if (slot->hp >= smax) {
-                            continue;
-                        }
-                        const std::int64_t mdx = static_cast<std::int64_t>(slot->pos.x) - fig.pos.x;
-                        const std::int64_t mdy = static_cast<std::int64_t>(slot->pos.y) - fig.pos.y;
-                        const std::int64_t md2 = mdx * mdx + mdy * mdy;
-                        if (md2 > mrange_sq) {
-                            continue;
-                        }
-                        const std::uint32_t ratio = (slot->hp * 100u) / std::max<std::uint32_t>(1u, smax);
-                        const bool urgent = (ratio < 60u);
-                        if (patient == nullptr || (urgent && !patient_urgent) ||
-                            (urgent == patient_urgent &&
-                             (ratio < best_ratio || (ratio == best_ratio && md2 < best_pd2)))) {
-                            patient = &*slot;
-                            patient_urgent = urgent;
-                            best_ratio = ratio;
-                            best_pd2 = md2;
-                        }
-                    }
+                    const std::int32_t medic_range_tiles =
+                        static_cast<std::int32_t>((my_stats.range_q8 + 255) / 256);
+                    for_each_nearby_combat_unit(
+                        sw.figures(), fig.pos, medic_range_tiles, [&](const Figure& cand) {
+                            if (cand.id == fig.id || cand.owner != fig.owner) {
+                                return true;
+                            }
+                            const std::uint32_t smax = compute_land_unit_max_hp(cand.kind, my_pl);
+                            if (cand.hp >= smax) {
+                                return true;
+                            }
+                            const std::int64_t mdx =
+                                static_cast<std::int64_t>(cand.pos.x) - fig.pos.x;
+                            const std::int64_t mdy =
+                                static_cast<std::int64_t>(cand.pos.y) - fig.pos.y;
+                            const std::int64_t md2 = mdx * mdx + mdy * mdy;
+                            if (md2 > mrange_sq) {
+                                return true;
+                            }
+                            const std::uint32_t ratio =
+                                (cand.hp * 100u) / std::max<std::uint32_t>(1u, smax);
+                            const bool urgent = (ratio < 60u);
+                            if (patient == nullptr || (urgent && !patient_urgent) ||
+                                (urgent == patient_urgent &&
+                                 (ratio < best_ratio ||
+                                  (ratio == best_ratio && md2 < best_pd2)))) {
+                                patient = &cand;
+                                patient_urgent = urgent;
+                                best_ratio = ratio;
+                                best_pd2 = md2;
+                            }
+                            return true;
+                        });
                     if (patient != nullptr) {
                         const std::uint32_t pmax = compute_land_unit_max_hp(patient->kind, my_pl);
                         std::uint32_t heal = std::max<std::uint32_t>(1u, pmax / 16u);
@@ -2572,50 +2713,50 @@ void enhanced_figure_tick(void* /*ctx*/, const TickContext& tc, SerialWorld& sw,
                     const Figure* target_unit = nullptr;
                     std::int64_t target_unit_d2 = eff_range_sq + 1LL;
                     if (my_stats.dmg > 0u) {
-                        for (const auto& slot : sw.figures().list.slots) {
-                            if (!slot.has_value() || slot->id == fig.id || slot->nav.has_value() ||
-                                slot->parent.valid() || slot->expiry_stamp.has_value() ||
-                                slot->hp == 0u) {
-                                continue;
-                            }
-                            if (slot->job != kJobSoldierPatrol && slot->job != kJobScoutPatrol) {
-                                continue;
-                            }
-                            if (!players_at_war(sw.players(), fig.owner, slot->owner)) {
-                                continue;
-                            }
-                            const std::int64_t dx = static_cast<std::int64_t>(slot->pos.x) - fig.pos.x;
-                            const std::int64_t dy = static_cast<std::int64_t>(slot->pos.y) - fig.pos.y;
-                            if (dx < -aggro_range_q8 || dx > aggro_range_q8 ||
-                                dy < -aggro_range_q8 || dy > aggro_range_q8) {
-                                continue;
-                            }
-                            const std::int64_t d2 = dx * dx + dy * dy;
-                            if (d2 <= aggro_range_sq && d2 < chase_d2) {
-                                chase_d2 = d2;
-                                chase_enemy = &*slot;
-                            }
-                            if (d2 > eff_range_sq || d2 < min_range_sq || d2 >= target_unit_d2) {
-                                continue;
-                            }
-                            if (my_stats.ranged) {
-                                const Island* tisl = island_containing_pos(tc, sw, slot->pos);
-                                const std::int32_t th =
-                                    (tisl != nullptr ? terrain_height_at_tile(
-                                                           *tisl, tile_of_q8(slot->pos.x),
-                                                           tile_of_q8(slot->pos.y))
-                                                     : 48) +
-                                    8;
-                                if (!check_cannon_los_sw(tc, sw, fig.pos, my_h, slot->pos, th,
-                                                         arc_peak, BuildingId{},
-                                                         TileXY{INT32_MIN, INT32_MIN})
-                                         .clear) {
-                                    continue;
+                        const std::int32_t scan_tiles =
+                            static_cast<std::int32_t>((aggro_range_q8 + 255LL) / 256LL);
+                        for_each_nearby_combat_unit(
+                            sw.figures(), fig.pos, scan_tiles, [&](const Figure& cand) {
+                                if (cand.id == fig.id ||
+                                    !players_at_war(sw.players(), fig.owner, cand.owner)) {
+                                    return true;
                                 }
-                            }
-                            target_unit_d2 = d2;
-                            target_unit = &*slot;
-                        }
+                                const std::int64_t dx =
+                                    static_cast<std::int64_t>(cand.pos.x) - fig.pos.x;
+                                const std::int64_t dy =
+                                    static_cast<std::int64_t>(cand.pos.y) - fig.pos.y;
+                                if (dx < -aggro_range_q8 || dx > aggro_range_q8 ||
+                                    dy < -aggro_range_q8 || dy > aggro_range_q8) {
+                                    return true;
+                                }
+                                const std::int64_t d2 = dx * dx + dy * dy;
+                                if (d2 <= aggro_range_sq && d2 < chase_d2) {
+                                    chase_d2 = d2;
+                                    chase_enemy = &cand;
+                                }
+                                if (d2 > eff_range_sq || d2 < min_range_sq ||
+                                    d2 >= target_unit_d2) {
+                                    return true;
+                                }
+                                if (my_stats.ranged) {
+                                    const Island* tisl = island_containing_pos(tc, sw, cand.pos);
+                                    const std::int32_t th =
+                                        (tisl != nullptr ? terrain_height_at_tile(
+                                                               *tisl, tile_of_q8(cand.pos.x),
+                                                               tile_of_q8(cand.pos.y))
+                                                         : 48) +
+                                        8;
+                                    if (!check_cannon_los_sw(tc, sw, fig.pos, my_h, cand.pos, th,
+                                                             arc_peak, BuildingId{},
+                                                             TileXY{INT32_MIN, INT32_MIN})
+                                             .clear) {
+                                        return true;
+                                    }
+                                }
+                                target_unit_d2 = d2;
+                                target_unit = &cand;
+                                return true;
+                            });
                     }
 
                     const CombatVfxKind weapon = !my_stats.ranged   ? CombatVfxKind::KilledByBlade
@@ -2653,30 +2794,30 @@ void enhanced_figure_tick(void* /*ctx*/, const TickContext& tc, SerialWorld& sw,
                             if (my_stats.splash_radius_q8 > 0) {
                                 const std::int64_t srad = my_stats.splash_radius_q8;
                                 const std::int64_t srad_sq = srad * srad;
-                                for (const auto& sp : sw.figures().list.slots) {
-                                    if (!sp.has_value() || sp->id == target_unit->id ||
-                                        sp->id == fig.id || sp->nav.has_value() ||
-                                        sp->parent.valid() || sp->expiry_stamp.has_value() ||
-                                        sp->hp == 0u) {
-                                        continue;
-                                    }
-                                    if ((sp->job != kJobSoldierPatrol &&
-                                         sp->job != kJobScoutPatrol) ||
-                                        !players_at_war(sw.players(), fig.owner, sp->owner)) {
-                                        continue;
-                                    }
-                                    const std::int64_t sdx =
-                                        static_cast<std::int64_t>(sp->pos.x) - target_unit->pos.x;
-                                    const std::int64_t sdy =
-                                        static_cast<std::int64_t>(sp->pos.y) - target_unit->pos.y;
-                                    const std::int64_t sd2 = sdx * sdx + sdy * sdy;
-                                    if (sd2 <= srad_sq) {
-                                        const std::uint32_t sdmg = apply_splash_falloff(
-                                            my_stats.dmg, det_isqrt64(sd2),
-                                            my_stats.splash_radius_q8);
-                                        apply_land_hit(*sp, sdmg);
-                                    }
-                                }
+                                const std::int32_t srad_tiles =
+                                    static_cast<std::int32_t>((srad + 255LL) / 256LL);
+                                for_each_nearby_combat_unit(
+                                    sw.figures(), target_unit->pos, srad_tiles,
+                                    [&](const Figure& sp) {
+                                        if (sp.id == target_unit->id || sp.id == fig.id ||
+                                            !players_at_war(sw.players(), fig.owner, sp.owner)) {
+                                            return true;
+                                        }
+                                        const std::int64_t sdx =
+                                            static_cast<std::int64_t>(sp.pos.x) -
+                                            target_unit->pos.x;
+                                        const std::int64_t sdy =
+                                            static_cast<std::int64_t>(sp.pos.y) -
+                                            target_unit->pos.y;
+                                        const std::int64_t sd2 = sdx * sdx + sdy * sdy;
+                                        if (sd2 <= srad_sq) {
+                                            const std::uint32_t sdmg = apply_splash_falloff(
+                                                my_stats.dmg, det_isqrt64(sd2),
+                                                my_stats.splash_radius_q8);
+                                            apply_land_hit(sp, sdmg);
+                                        }
+                                        return true;
+                                    });
                             }
                             if (my_stats.ranged) {
                                 SimEvent vev;
@@ -3478,10 +3619,16 @@ void check_player_defeat_now(const TickContext& tc, SerialWorld& sw, Player& pla
         }
     }
     bool has_ship = false;
-    for (const auto& slot : sw.figures().list.slots) {
-        if (slot.has_value() && !slot->expiry_stamp.has_value() && slot->owner == player.index &&
-            slot->nav.has_value()) {
-            has_ship = true;
+    for (const auto& [ck, sids] : sw.figures().ship_cells) {
+        for (const FigureId sid : sids) {
+            const Figure* sf = find_figure(sw.figures(), sid);
+            if (sf != nullptr && !sf->expiry_stamp.has_value() && sf->owner == player.index &&
+                sf->nav.has_value()) {
+                has_ship = true;
+                break;
+            }
+        }
+        if (has_ship) {
             break;
         }
     }
@@ -3515,195 +3662,192 @@ void enhanced_wildlife_player_pass(void* /*ctx*/, const TickContext& tc, SerialW
     // Defensive Towers (2229 Cannon Tower, 2230 Guard Tower, 2246 Watchtower): fire at ONE
     // hostile land unit or ship per authentic reload cooldown with 3D LOS and splash damage.
     if (has_any_land_war_enemy(sw.players(), player.index)) {
+        auto visit_tower = [&](const Island& isl, const Building& b) {
+            const BuildingType* bt = tc.types.find(b.type);
+            if (bt == nullptr || !is_defensive_tower_type(*bt)) {
+                return;
+            }
+            const bool is_cannon =
+                (b.type.v == kTypeCannonTower || bt->cls == RuntimeClass::CannonTower);
+            const std::uint32_t cooldown = is_cannon ? 1162u : 700u;
+            const auto* tin = std::get_if<Inert>(&b.payload);
+            const std::uint16_t tlast = tin != nullptr ? tin->last : 0u;
+            const std::uint16_t elapsed =
+                static_cast<std::uint16_t>(static_cast<std::uint16_t>(tc.t) - tlast);
+            if (elapsed < cooldown) {
+                return;
+            }
+            const std::int32_t trange = is_cannon ? 11 : 9;
+            const std::int64_t trange_q8 = static_cast<std::int64_t>(trange) * 256LL;
+            const std::int64_t trange_sq = trange_q8 * trange_q8;
+            const auto [fw, fh] = footprint(*bt, b.rotation);
+            const FixedPos tpos{b.x * 256 + static_cast<std::int32_t>(fw) * 128,
+                                b.y * 256 + static_cast<std::int32_t>(fh) * 128};
+            const std::int32_t tower_h =
+                terrain_height_at_tile(isl, b.x, b.y) +
+                static_cast<std::int32_t>(std::max<std::uint32_t>(
+                    48u, building_object_height_q4(*bt)));
+            const std::int32_t arc_peak = is_cannon ? 12 : 32;
+
+            const Figure* best_target = nullptr;
+            bool best_is_ship = false;
+            std::int64_t best_d2 = trange_sq + 1LL;
+
+            // Scan hostile land units in range via O(1) spatial combat_cells.
+            for_each_nearby_combat_unit(sw.figures(), tpos, trange, [&](const Figure& cand) {
+                if (!players_at_war(sw.players(), player.index, cand.owner)) {
+                    return true;
+                }
+                const std::int64_t dx = static_cast<std::int64_t>(cand.pos.x) - tpos.x;
+                const std::int64_t dy = static_cast<std::int64_t>(cand.pos.y) - tpos.y;
+                if (dx < -trange_q8 || dx > trange_q8 || dy < -trange_q8 || dy > trange_q8) {
+                    return true;
+                }
+                const std::int64_t d2 = dx * dx + dy * dy;
+                if (d2 > trange_sq || d2 >= best_d2) {
+                    return true;
+                }
+                const Island* uisl = island_containing_pos(tc, sw, cand.pos);
+                const std::int32_t uh =
+                    (uisl != nullptr ? terrain_height_at_tile(*uisl, tile_of_q8(cand.pos.x),
+                                                              tile_of_q8(cand.pos.y))
+                                     : 48) +
+                    8;
+                if (!check_cannon_los_sw(tc, sw, tpos, tower_h, cand.pos, uh, arc_peak, b.id,
+                                         TileXY{INT32_MIN, INT32_MIN})
+                         .clear) {
+                    return true;
+                }
+                best_d2 = d2;
+                best_target = &cand;
+                best_is_ship = false;
+                return true;
+            });
+
+            // Scan hostile ships in range.
+            for_each_nearby_ship(sw.figures(), tpos, [&](const Figure& sh) {
+                if (!players_at_war(sw.players(), player.index, sh.owner)) {
+                    return true;
+                }
+                const std::int64_t dx = static_cast<std::int64_t>(sh.pos.x) - tpos.x;
+                const std::int64_t dy = static_cast<std::int64_t>(sh.pos.y) - tpos.y;
+                const std::int64_t d2 = dx * dx + dy * dy;
+                if (d2 > trange_sq || d2 >= best_d2) {
+                    return true;
+                }
+                if (!check_cannon_los_sw(tc, sw, tpos, tower_h, sh.pos, kShipDeckHeight, arc_peak,
+                                         b.id, TileXY{INT32_MIN, INT32_MIN})
+                         .clear) {
+                    return true;
+                }
+                best_d2 = d2;
+                best_target = &sh;
+                best_is_ship = true;
+                return true;
+            });
+
+            if (best_target == nullptr) {
+                return;
+            }
+            sw.fx.combat_effects.push_back(CombatEffect{
+                CombatEffect::Kind::StampBuilding, FigureId{}, b.id, player.index,
+                static_cast<std::uint32_t>(static_cast<std::uint16_t>(tc.t))});
+            if (best_is_ship) {
+                const auto* sft = tc.types.find_figure_type(best_target->kind);
+                const std::uint32_t smax =
+                    (sft != nullptr && sft->nav.has_value() && sft->nav->max_hp > 0u)
+                        ? sft->nav->max_hp
+                        : 1000u;
+                std::uint32_t tdmg = is_cannon ? 1000u : 250u;
+                if (smax < 1000u) {
+                    tdmg = std::max<std::uint32_t>(1u, (tdmg * smax) / 10000u);
+                }
+                if (const Player* def_pl = sw.players().find(best_target->owner);
+                    def_pl != nullptr && def_pl->research.researched(kResearchReinforcedHull)) {
+                    tdmg = std::max<std::uint32_t>(1u, (tdmg * 96u) / 128u);
+                }
+                sw.fx.combat_effects.push_back(CombatEffect{
+                    CombatEffect::Kind::DamageShip, best_target->id, b.id, player.index, tdmg});
+            } else {
+                const std::uint32_t base_dmg =
+                    is_cannon
+                        ? 1000u
+                        : (player.research.researched(kResearchHardenedArrowheads)
+                               ? ((70u * 140u) / 128u)
+                               : 70u);
+                auto hit_unit = [&](const Figure& v, std::uint32_t raw) {
+                    if (raw == 0u) return;
+                    const Player* vpl = sw.players().find(v.owner);
+                    const std::uint32_t d = apply_land_armor_mitigation(raw, v.kind, vpl);
+                    sw.fx.combat_effects.push_back(CombatEffect{
+                        CombatEffect::Kind::DamageFigure, v.id, b.id, player.index, d,
+                        CombatVfxEvent{is_cannon ? CombatVfxKind::KilledByCannon
+                                                 : CombatVfxKind::KilledByArrow,
+                                       tpos, best_target->pos, 0u, 1u, v.id, FigureId{}}});
+                };
+                hit_unit(*best_target, base_dmg);
+                if (is_cannon) {
+                    const std::int32_t tower_splash_q8 = 384; // 1.5 tiles
+                    const std::int64_t tower_splash_sq =
+                        static_cast<std::int64_t>(tower_splash_q8) * tower_splash_q8;
+                    for_each_nearby_combat_unit(
+                        sw.figures(), best_target->pos, 2, [&](const Figure& sp) {
+                            if (sp.id == best_target->id ||
+                                !players_at_war(sw.players(), player.index, sp.owner)) {
+                                return true;
+                            }
+                            const std::int64_t sdx =
+                                static_cast<std::int64_t>(sp.pos.x) - best_target->pos.x;
+                            const std::int64_t sdy =
+                                static_cast<std::int64_t>(sp.pos.y) - best_target->pos.y;
+                            const std::int64_t sd2 = sdx * sdx + sdy * sdy;
+                            if (sd2 <= tower_splash_sq) {
+                                hit_unit(sp, apply_splash_falloff(base_dmg, det_isqrt64(sd2),
+                                                                  tower_splash_q8));
+                            }
+                            return true;
+                        });
+                }
+            }
+            SimEvent tev;
+            tev.kind = SimEventKind::CombatVfx;
+            tev.tick = tc.tick;
+            tev.player = player.index;
+            tev.building = b.id;
+            tev.combat_vfx = CombatVfxEvent{
+                (is_cannon || best_is_ship) ? CombatVfxKind::TowerCannon
+                                            : CombatVfxKind::HunterArrow,
+                tpos, best_target->pos, 0u, static_cast<std::uint8_t>(is_cannon ? 2u : 1u)};
+            sw.fx.ui.push_back(tev);
+        };
         for (std::uint32_t i = 0; i < tc.islands.count(); ++i) {
             const Island* isl = sw.island(IslandId{i});
             if (isl == nullptr) {
                 continue;
             }
-            for (const auto& city : isl->cities) {
-                if (!city.has_value() || city->owner != player.index) {
-                    continue;
+            const IslandAuraCache& a = isl->cache.auras;
+            if (a.valid && a.revision == isl->cache.building_revision) {
+                for (const BuildingKey& bk : a.towers) {
+                    const City* c = isl->city(bk.city.city);
+                    if (c == nullptr || c->owner != player.index ||
+                        bk.list >= c->index.lists.size() ||
+                        bk.slot >= c->index.lists[bk.list].slots.size() ||
+                        !c->index.lists[bk.list].slots[bk.slot].has_value()) {
+                        continue;
+                    }
+                    visit_tower(*isl, *c->index.lists[bk.list].slots[bk.slot]);
                 }
-                for (const auto& list : city->index.lists) {
-                    for (const auto& bs : list.slots) {
-                        if (!bs.has_value()) {
-                            continue;
-                        }
-                        const BuildingType* bt = tc.types.find(bs->type);
-                        if (bt == nullptr || !is_defensive_tower_type(*bt)) {
-                            continue;
-                        }
-                        const bool is_cannon =
-                            (bs->type.v == kTypeCannonTower || bt->cls == RuntimeClass::CannonTower);
-                        const std::uint32_t cooldown = is_cannon ? 1162u : 700u;
-                        const auto* tin = std::get_if<Inert>(&bs->payload);
-                        const std::uint16_t tlast = tin != nullptr ? tin->last : 0u;
-                        const std::uint16_t elapsed =
-                            static_cast<std::uint16_t>(static_cast<std::uint16_t>(tc.t) - tlast);
-                        if (elapsed < cooldown) {
-                            continue;
-                        }
-                        const std::int32_t trange = is_cannon ? 11 : 9;
-                        const std::int64_t trange_q8 = static_cast<std::int64_t>(trange) * 256LL;
-                        const std::int64_t trange_sq = trange_q8 * trange_q8;
-                        const auto [fw, fh] = footprint(*bt, bs->rotation);
-                        const FixedPos tpos{bs->x * 256 + static_cast<std::int32_t>(fw) * 128,
-                                            bs->y * 256 + static_cast<std::int32_t>(fh) * 128};
-                        const std::int32_t tower_h =
-                            terrain_height_at_tile(*isl, bs->x, bs->y) +
-                            static_cast<std::int32_t>(std::max<std::uint32_t>(
-                                48u, building_object_height_q4(*bt)));
-                        const std::int32_t arc_peak = is_cannon ? 12 : 32;
-
-                        const Figure* best_target = nullptr;
-                        bool best_is_ship = false;
-                        std::int64_t best_d2 = trange_sq + 1LL;
-
-                        // Scan hostile land units in range.
-                        for (const auto& fslot : sw.figures().list.slots) {
-                            if (!fslot.has_value() || fslot->nav.has_value() ||
-                                fslot->parent.valid() || fslot->expiry_stamp.has_value() ||
-                                fslot->hp == 0u) {
-                                continue;
-                            }
-                            if ((fslot->job != kJobSoldierPatrol &&
-                                 fslot->job != kJobScoutPatrol) ||
-                                !players_at_war(sw.players(), player.index, fslot->owner)) {
-                                continue;
-                            }
-                            const std::int64_t dx =
-                                static_cast<std::int64_t>(fslot->pos.x) - tpos.x;
-                            const std::int64_t dy =
-                                static_cast<std::int64_t>(fslot->pos.y) - tpos.y;
-                            if (dx < -trange_q8 || dx > trange_q8 || dy < -trange_q8 ||
-                                dy > trange_q8) {
-                                continue;
-                            }
-                            const std::int64_t d2 = dx * dx + dy * dy;
-                            if (d2 > trange_sq || d2 >= best_d2) {
-                                continue;
-                            }
-                            const Island* uisl = island_containing_pos(tc, sw, fslot->pos);
-                            const std::int32_t uh =
-                                (uisl != nullptr ? terrain_height_at_tile(
-                                                       *uisl, tile_of_q8(fslot->pos.x),
-                                                       tile_of_q8(fslot->pos.y))
-                                                 : 48) +
-                                8;
-                            if (!check_cannon_los_sw(tc, sw, tpos, tower_h, fslot->pos, uh,
-                                                     arc_peak, bs->id, TileXY{INT32_MIN, INT32_MIN})
-                                     .clear) {
-                                continue;
-                            }
-                            best_d2 = d2;
-                            best_target = &*fslot;
-                            best_is_ship = false;
-                        }
-
-                        // Scan hostile ships in range.
-                        for_each_nearby_ship(sw.figures(), tpos, [&](const Figure& sh) {
-                            if (!players_at_war(sw.players(), player.index, sh.owner)) {
-                                return true;
-                            }
-                            const std::int64_t dx = static_cast<std::int64_t>(sh.pos.x) - tpos.x;
-                            const std::int64_t dy = static_cast<std::int64_t>(sh.pos.y) - tpos.y;
-                            const std::int64_t d2 = dx * dx + dy * dy;
-                            if (d2 > trange_sq || d2 >= best_d2) {
-                                return true;
-                            }
-                            if (!check_cannon_los_sw(tc, sw, tpos, tower_h, sh.pos, kShipDeckHeight,
-                                                     arc_peak, bs->id, TileXY{INT32_MIN, INT32_MIN})
-                                     .clear) {
-                                return true;
-                            }
-                            best_d2 = d2;
-                            best_target = &sh;
-                            best_is_ship = true;
-                            return true;
-                        });
-
-                        if (best_target == nullptr) {
-                            continue;
-                        }
-                        sw.fx.combat_effects.push_back(CombatEffect{
-                            CombatEffect::Kind::StampBuilding, FigureId{}, bs->id, player.index,
-                            static_cast<std::uint32_t>(static_cast<std::uint16_t>(tc.t))});
-                        if (best_is_ship) {
-                            const auto* sft = tc.types.find_figure_type(best_target->kind);
-                            const std::uint32_t smax =
-                                (sft != nullptr && sft->nav.has_value() && sft->nav->max_hp > 0u)
-                                    ? sft->nav->max_hp
-                                    : 1000u;
-                            std::uint32_t tdmg = is_cannon ? 1000u : 250u;
-                            if (smax < 1000u) {
-                                tdmg = std::max<std::uint32_t>(1u, (tdmg * smax) / 10000u);
-                            }
-                            if (const Player* def_pl = sw.players().find(best_target->owner);
-                                def_pl != nullptr &&
-                                def_pl->research.researched(kResearchReinforcedHull)) {
-                                tdmg = std::max<std::uint32_t>(1u, (tdmg * 96u) / 128u);
-                            }
-                            sw.fx.combat_effects.push_back(CombatEffect{
-                                CombatEffect::Kind::DamageShip, best_target->id, bs->id,
-                                player.index, tdmg});
-                        } else {
-                            const std::uint32_t base_dmg =
-                                is_cannon
-                                    ? 1000u
-                                    : (player.research.researched(kResearchHardenedArrowheads)
-                                           ? ((70u * 140u) / 128u)
-                                           : 70u);
-                            auto hit_unit = [&](const Figure& v, std::uint32_t raw) {
-                                if (raw == 0u) return;
-                                const Player* vpl = sw.players().find(v.owner);
-                                const std::uint32_t d = apply_land_armor_mitigation(raw, v.kind, vpl);
-                                sw.fx.combat_effects.push_back(CombatEffect{
-                                    CombatEffect::Kind::DamageFigure, v.id, bs->id, player.index, d,
-                                    CombatVfxEvent{is_cannon ? CombatVfxKind::KilledByCannon
-                                                             : CombatVfxKind::KilledByArrow,
-                                                   tpos, best_target->pos, 0u, 1u, v.id,
-                                                   FigureId{}}});
-                            };
-                            hit_unit(*best_target, base_dmg);
-                            if (is_cannon) {
-                                const std::int32_t tower_splash_q8 = 384; // 1.5 tiles
-                                const std::int64_t tower_splash_sq =
-                                    static_cast<std::int64_t>(tower_splash_q8) * tower_splash_q8;
-                                for (const auto& sp : sw.figures().list.slots) {
-                                    if (!sp.has_value() || sp->id == best_target->id ||
-                                        sp->nav.has_value() || sp->parent.valid() ||
-                                        sp->expiry_stamp.has_value() || sp->hp == 0u) {
-                                        continue;
-                                    }
-                                    if ((sp->job != kJobSoldierPatrol &&
-                                         sp->job != kJobScoutPatrol) ||
-                                        !players_at_war(sw.players(), player.index, sp->owner)) {
-                                        continue;
-                                    }
-                                    const std::int64_t sdx =
-                                        static_cast<std::int64_t>(sp->pos.x) - best_target->pos.x;
-                                    const std::int64_t sdy =
-                                        static_cast<std::int64_t>(sp->pos.y) - best_target->pos.y;
-                                    const std::int64_t sd2 = sdx * sdx + sdy * sdy;
-                                    if (sd2 <= tower_splash_sq) {
-                                        hit_unit(*sp, apply_splash_falloff(base_dmg,
-                                                                           det_isqrt64(sd2),
-                                                                           tower_splash_q8));
-                                    }
-                                }
+            } else {
+                for (const auto& city : isl->cities) {
+                    if (!city.has_value() || city->owner != player.index) {
+                        continue;
+                    }
+                    for (const auto& list : city->index.lists) {
+                        for (const auto& bs : list.slots) {
+                            if (bs.has_value()) {
+                                visit_tower(*isl, *bs);
                             }
                         }
-                        SimEvent tev;
-                        tev.kind = SimEventKind::CombatVfx;
-                        tev.tick = tc.tick;
-                        tev.player = player.index;
-                        tev.building = bs->id;
-                        tev.combat_vfx = CombatVfxEvent{
-                            (is_cannon || best_is_ship) ? CombatVfxKind::TowerCannon
-                                                        : CombatVfxKind::HunterArrow,
-                            tpos, best_target->pos, 0u,
-                            static_cast<std::uint8_t>(is_cannon ? 2u : 1u)};
-                        sw.fx.ui.push_back(tev);
                     }
                 }
             }
@@ -3994,15 +4138,28 @@ void enhanced_ai_pass(void* ctx, const TickContext& tc, const SerialWorld& sw,
         }
     }
     // 1. Disembarked Scouts (717 / kJobScoutPatrol) automatically discover mountain ores within
-    //    radius 8 tiles ( flags=7, radius=8).
-    if ((tc.tick % 100u) == 0u) {
-        for (const auto& fslot : sw.figures().list.slots) {
-            if (!fslot || fslot->parent.valid() || fslot->expiry_stamp.has_value()) {
-                continue;
+    //    radius 8 tiles (flags=7, radius=8). O(scouts) via combat_cells.
+    if ((tc.tick % 100u) == 0u && !sw.figures().combat_cells.empty()) {
+        std::vector<std::pair<Slot, const Figure*>> scouts;
+        for (const auto& [ck, ids] : sw.figures().combat_cells) {
+            for (const FigureId fid : ids) {
+                const auto sit = sw.figures().by_id.find(fid);
+                if (sit == sw.figures().by_id.end()) {
+                    continue;
+                }
+                const Slot sl = sit->second;
+                if (sl < sw.figures().list.slots.size() && sw.figures().list.slots[sl].has_value()) {
+                    const Figure& f = *sw.figures().list.slots[sl];
+                    if (!f.parent.valid() && !f.expiry_stamp.has_value() &&
+                        (f.kind == 717u || f.job == kJobScoutPatrol)) {
+                        scouts.emplace_back(sl, &f);
+                    }
+                }
             }
-            if (fslot->kind != 717u && fslot->job != kJobScoutPatrol) {
-                continue;
-            }
+        }
+        std::sort(scouts.begin(), scouts.end(),
+                  [](const auto& a, const auto& b) { return a.first < b.first; });
+        for (const auto& [sl, fslot] : scouts) {
             const Island* isl = island_containing_pos(tc, sw, fslot->pos);
             if (isl == nullptr || isl->ore_objects.empty()) {
                 continue;
@@ -4030,16 +4187,43 @@ void enhanced_ai_pass(void* ctx, const TickContext& tc, const SerialWorld& sw,
     }
     // 2. Ships and disembarked Scouts discover islands within radius 14 tiles
     //    (reveals crop fertilities & cities, never unprospected mountain ores).
+    //    O(ships + scouts) via ship_cells + combat_cells.
     if ((tc.tick % 500u) == 0u) {
-        for (const auto& fslot : sw.figures().list.slots) {
-            if (!fslot || fslot->parent.valid() || fslot->expiry_stamp.has_value()) {
-                continue;
+        std::vector<std::pair<Slot, const Figure*>> discoverers;
+        for (const auto& [ck, ids] : sw.figures().ship_cells) {
+            for (const FigureId fid : ids) {
+                const auto sit = sw.figures().by_id.find(fid);
+                if (sit == sw.figures().by_id.end()) {
+                    continue;
+                }
+                const Slot sl = sit->second;
+                if (sl < sw.figures().list.slots.size() && sw.figures().list.slots[sl].has_value()) {
+                    const Figure& f = *sw.figures().list.slots[sl];
+                    if (!f.parent.valid() && !f.expiry_stamp.has_value() && f.nav.has_value()) {
+                        discoverers.emplace_back(sl, &f);
+                    }
+                }
             }
-            const bool is_discoverer =
-                fslot->nav.has_value() || fslot->kind == 717u || fslot->job == kJobScoutPatrol;
-            if (!is_discoverer) {
-                continue;
+        }
+        for (const auto& [ck, ids] : sw.figures().combat_cells) {
+            for (const FigureId fid : ids) {
+                const auto sit = sw.figures().by_id.find(fid);
+                if (sit == sw.figures().by_id.end()) {
+                    continue;
+                }
+                const Slot sl = sit->second;
+                if (sl < sw.figures().list.slots.size() && sw.figures().list.slots[sl].has_value()) {
+                    const Figure& f = *sw.figures().list.slots[sl];
+                    if (!f.parent.valid() && !f.expiry_stamp.has_value() &&
+                        (f.kind == 717u || f.job == kJobScoutPatrol)) {
+                        discoverers.emplace_back(sl, &f);
+                    }
+                }
             }
+        }
+        std::sort(discoverers.begin(), discoverers.end(),
+                  [](const auto& a, const auto& b) { return a.first < b.first; });
+        for (const auto& [sl, fslot] : discoverers) {
             const std::int32_t sx = tile_of_q8(fslot->pos.x);
             const std::int32_t sy = tile_of_q8(fslot->pos.y);
             for (std::uint32_t i = 0; i < tc.islands.count(); ++i) {
@@ -4068,15 +4252,29 @@ void enhanced_ai_pass(void* ctx, const TickContext& tc, const SerialWorld& sw,
     }
     // 3. Automatic Ship-vs-Building coastal bombardment (every 500 ticks = 1.0s) +
     //    close-in bridge for frozen ai_engine.cpp warships stalled between 8..11 tiles.
-    if ((tc.tick % 500u) == 0u) {
+    if ((tc.tick % 500u) == 0u && !sw.figures().ship_cells.empty()) {
         const std::int64_t range_sq =
             (static_cast<std::int64_t>(kShipCannonRangeTiles) * 256LL) *
             (static_cast<std::int64_t>(kShipCannonRangeTiles) * 256LL);
-        for (const auto& fslot : sw.figures().list.slots) {
-            if (!fslot || !fslot->nav.has_value() || fslot->parent.valid() ||
-                fslot->expiry_stamp.has_value()) {
-                continue;
+        std::vector<std::pair<Slot, const Figure*>> live_ships;
+        for (const auto& [ck, ids] : sw.figures().ship_cells) {
+            for (const FigureId fid : ids) {
+                const auto sit = sw.figures().by_id.find(fid);
+                if (sit == sw.figures().by_id.end()) {
+                    continue;
+                }
+                const Slot sl = sit->second;
+                if (sl < sw.figures().list.slots.size() && sw.figures().list.slots[sl].has_value()) {
+                    const Figure& f = *sw.figures().list.slots[sl];
+                    if (f.nav.has_value() && !f.parent.valid() && !f.expiry_stamp.has_value()) {
+                        live_ships.emplace_back(sl, &f);
+                    }
+                }
             }
+        }
+        std::sort(live_ships.begin(), live_ships.end(),
+                  [](const auto& a, const auto& b) { return a.first < b.first; });
+        for (const auto& [sl, fslot] : live_ships) {
             const std::uint32_t mounted =
                 std::min(fslot->cargo_88, ship_max_cannons(tc.types, fslot->kind));
             if (mounted == 0u) {

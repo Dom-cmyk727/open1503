@@ -123,6 +123,10 @@ enum class Compat : std::uint8_t {
 [[nodiscard]] Compat overlap_with_existing(const BuildingType& placed,
                                            const BuildingType& existing);
 
+/// Rebuilds `is.cache.auras` (well irrigation, pasture graze masks, defensive tower list) when
+/// `building_revision` has advanced. O(1) no-op when already current.
+void sync_island_auras(Island& is, const TypeRegistry& types);
+
 /// Returns true when world tile (x, y) lies inside the irrigation radius of any Well / Deep Well
 /// (PRODTYPE 65 BRUNNEN) on island `is`.
 [[nodiscard]] bool well_irrigated(const Island& is, const TypeRegistry& types, std::int64_t x,

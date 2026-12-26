@@ -75,13 +75,13 @@ void extension_fields(A& a, std::string_view name, Context& context) {
         List::visit([&]<class E> {
             if (extension_is_default<E>(context))
                 return;
-            WriteArchive measure;
+            CountArchive measure;
             E::fields(measure, E::state(context));
             // The writer, like the base field writers, requires valid state.
             // Context validation rejects oversized payloads before save is called.
-            assert(measure.data().size() <= std::numeric_limits<std::uint32_t>::max());
+            assert(measure.size() <= std::numeric_limits<std::uint32_t>::max());
             a.u16(E::tag);
-            a.u32(static_cast<std::uint32_t>(measure.data().size()));
+            a.u32(static_cast<std::uint32_t>(measure.size()));
             a.scope(ScopeName{E::name}, [&] { E::fields(a, E::state(context)); });
         });
         static_cast<void>(where);
@@ -104,9 +104,9 @@ void validate_section_extensions(const Context& context, std::string& problem) {
                 problem = E::validate_context(context);
         }
         if (problem.empty() && !extension_is_default<E>(context)) {
-            WriteArchive measure;
+            CountArchive measure;
             E::fields(measure, E::state(context));
-            if (measure.data().size() > std::numeric_limits<std::uint32_t>::max())
+            if (measure.size() > std::numeric_limits<std::uint32_t>::max())
                 problem = "payload exceeds u32 length";
         }
         if (!problem.empty())
