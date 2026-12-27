@@ -72,6 +72,8 @@ elseif(WIN32)
     d3dcompiler ws2_32 userenv ntdll bcrypt opengl32 propsys runtimeobject)
 elseif(ANDROID)
   target_link_libraries(wgpu::native INTERFACE android log dl m)
+  # src/render/src/vulkan_android.cpp: a driver bug between wgpu and Vulkan.
+  target_link_options(wgpu::native INTERFACE -Wl,--wrap=dlsym)
 else()
   target_link_libraries(wgpu::native INTERFACE dl pthread m)
 endif()

@@ -85,6 +85,9 @@ if(ANNO_HAVE_WGPU)
     ${_gen}/fluid_wgsl.cpp
     ${_gen}/atlas_upload_wgsl.cpp
   )
+  if(ANDROID)
+    target_sources(anno_render_gpu PRIVATE src/vulkan_android.cpp)
+  endif()
   target_include_directories(anno_render_gpu PUBLIC include)
   target_link_libraries(anno_render_gpu PUBLIC anno_render wgpu::native)
   target_compile_features(anno_render_gpu PUBLIC cxx_std_20)
