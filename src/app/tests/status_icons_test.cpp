@@ -1053,3 +1053,32 @@ TEST_CASE("any_side_road_access: closed back-wall road connects and clears NoRoa
     }
     CHECK(saw_ws);
 }
+
+TEST_CASE("the original's names come in German from an English game too (game files)") {
+    const auto dir = anno::test::game_dir();
+    if (!dir) {
+        MESSAGE("skipping: ANNO1503_GAME_DIR not set");
+        return;
+    }
+    std::optional<anno::formats::GameSource> source;
+    if (auto opened = anno::formats::GameSource::open(*dir); opened.ok()) {
+        source = std::move(opened).value();
+    }
+    const auto en = app::original_building_names(app::original_texte(source, *dir, false));
+    const auto texte = app::original_texte(source, *dir, true);
+    const auto de = app::original_building_names(texte);
+    REQUIRE(en.size() > 100);
+    REQUIRE(de.size() == en.size());
+    CHECK(texte.german);
+    if (!texte.translate) {
+        return; // a German game: its own names
+    }
+    CHECK(en.at(805) == "Hunting Lodge");
+    CHECK(de.at(805) == "Jagdh\xFCtte");
+    CHECK(de.at(1301) == "Markthaus I");
+    std::size_t same = 0;
+    for (const auto& [id, name] : en) {
+        same += de.at(id) == name && name != "Theater" && name != "Obelisk" ? 1 : 0;
+    }
+    CHECK(same == 0);
+}

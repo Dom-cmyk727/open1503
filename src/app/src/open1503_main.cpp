@@ -3841,7 +3841,23 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
     SDL_Texture* sdl_tex = nullptr;
     int tex_w = 0, tex_h = 0;
 
-    anno::app::GameSessionDriver driver(game_dir, anno::app::prepared_saves_dir());
+    // The language chosen in the options, before anything opens the game's files: they follow
+    // OPEN1503_LANG. --lang and the variable itself come first; the automated modes ignore it.
+    const auto profile_dir = anno::app::prepared_saves_dir();
+    if (const char* env_l = std::getenv("OPEN1503_LANG");
+        (env_l == nullptr || *env_l == '\0') && !opt.interactive_smoke_dir &&
+        !opt.screenshot_suite_dir && !opt.perf_bench_out && !opt.mp_self_test) {
+        if (const auto chosen = anno::app::load_profile_value(profile_dir, "language")) {
+            const bool de =
+                anno::ui::parse_language_code(*chosen) == anno::ui::UiLanguage::German;
+#ifdef _WIN32
+            _putenv_s("OPEN1503_LANG", de ? "Ger" : "Eng");
+#else
+            setenv("OPEN1503_LANG", de ? "Ger" : "Eng", 1);
+#endif
+        }
+    }
+    anno::app::GameSessionDriver driver(game_dir, profile_dir);
     anno::app::FigureLayer figures(game_dir);
     // Option B: interactive render & picking never block on foreground volume reads or joins.
     figures.set_async_only(true);
@@ -4003,6 +4019,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                                            opened_game_source->texte_path());
     }
     anno::ui::set_active_language(ui_state.language);
+    const anno::ui::UiLanguage language_at_start = ui_state.language;
 
 #ifdef ANNO_VIEWER_GPU
     std::unique_ptr<WindowGpu> gpu =
@@ -7818,7 +7835,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                 const std::string msg =
                     err.empty() ? "Disconnected from multiplayer session" : ("MP: " + err);
                 std::erase_if(ui_state.toasts, [](const anno::ui::ToastNotice& t) {
-                    return t.text == "Multiplayer match started!";
+                    return t.text == anno::ui::tr("Multiplayer match started!");
                 });
                 if (ui_state.screen == anno::ui::AppScreen::MultiplayerLobby ||
                     ui_state.screen == anno::ui::AppScreen::MultiplayerHome) {
@@ -8570,6 +8587,14 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
             }
         }
 #endif
+        if (static anno::ui::UiLanguage language_shown = language_at_start;
+            ui_state.language != language_shown) { // the button in the options
+            language_shown = ui_state.language;
+            (void)anno::app::save_profile_value(
+                driver.saves_dir(), "language",
+                language_shown == anno::ui::UiLanguage::German ? "de" : "en");
+            he_hud.mark_dirty();
+        }
         if (ui_res.stats_jump_tile.has_value()) {
             center_camera_on_tile(ui_res.stats_jump_tile->x, ui_res.stats_jump_tile->y);
             if (ui_res.stats_jump_building.has_value()) {
@@ -9971,7 +9996,9 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                 } else {
                                     ui_state.push_toast(
                                         std::to_string(selected_units.size()) +
-                                            " units selected — Right-click to move/attack/board ship, [G] Board ship.",
+                                            (anno::ui::is_german()
+                                                 ? " Einheit(en) gewählt — Rechtsklick: bewegen/angreifen/an Bord, [G] an Bord."
+                                                 : " units selected — Right-click to move/attack/board ship, [G] Board ship."),
                                         now_ms);
                                 }
                                 audio.play_ui_click();
@@ -10049,7 +10076,9 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                 } else if (!selected_units.empty()) {
                                     ui_state.push_toast(
                                         std::to_string(selected_units.size()) +
-                                            " unit(s) selected — Right-click to move/attack/board ship, [G] Board ship.",
+                                            (anno::ui::is_german()
+                                                 ? " Einheit(en) gewählt — Rechtsklick: bewegen/angreifen/an Bord, [G] an Bord."
+                                                 : " unit(s) selected — Right-click to move/attack/board ship, [G] Board ship."),
                                         now_ms);
                                 }
                                 audio.play_ui_click();
@@ -10927,10 +10956,13 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                             }
                         }
                         const auto ton = anno::sim::kTon;
-                        std::string label = "Cap " + std::to_string(city->stock.capacity / ton) +
-                                            " -> " + std::to_string(after / ton) + " t per good";
+                        const bool label_de = anno::ui::is_german();
+                        std::string label = (label_de ? "Lager " : "Cap ") +
+                                            std::to_string(city->stock.capacity / ton) + " -> " +
+                                            std::to_string(after / ton) +
+                                            (label_de ? " t je Ware" : " t per good");
                         if (lost > 0) {
-                            label += "  |  Stock loss ";
+                            label += label_de ? "  |  Warenverlust " : "  |  Stock loss ";
                             label += lost < ton ? "<1" : std::to_string(lost / ton);
                             label += " t";
                         }

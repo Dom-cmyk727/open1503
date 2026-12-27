@@ -2,7 +2,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <array>
 #include <cctype>
+#include <cstdlib>
 #include <fstream>
 #include <string>
 #include <unordered_map>
@@ -10,7 +12,9 @@
 namespace anno::ui {
 namespace {
 
-std::atomic<std::uint8_t> g_active_lang{static_cast<std::uint8_t>(UiLanguage::English)};
+std::uint8_t language_from_env();
+/// The tools that never call set_active_language() follow OPEN1503_LANG.
+std::atomic<std::uint8_t> g_active_lang{language_from_env()};
 
 std::string to_lower_ascii(std::string_view s) {
     std::string out;
@@ -503,8 +507,240 @@ const std::unordered_map<std::string_view, std::string_view>& german_table() {
         {"Ship construction in progress", "Schiffsbau läuft"},
         {"Cancel construction and refund resources", "Bau abbrechen und Rohstoffe erstatten"},
         {"Clear staged ship order", "Schiffsauswahl verwerfen"},
+        // --- Messages (tr_message) and kinds of buildings ---
+        {"Options",
+         "Optionen"},
+        {"Units landing/boarding — click or drag-box to select, right-click to move/prospect, [G] Board ship.",
+         "Einheiten gehen an Land oder an Bord — antippen oder Rahmen ziehen zum Auswählen, Rechtsklick zum Bewegen/Erkunden, [G] an Bord."},
+        {"Move unit closer to one of your ships (within 16 tiles) or right-click the ship to board.",
+         "Einheit näher an ein eigenes Schiff bringen (höchstens 16 Felder) oder das Schiff rechtsklicken."},
+        {"Sandbox Mode: 10,000,000 Gold & 5,000t of every resource!",
+         "Sandbox-Modus: 10.000.000 Gold & 5.000t von jeder Ware!"},
+        {"Sandbox grant is singleplayer only.",
+         "Den Sandbox-Vorrat gibt es nur im Einzelspieler."},
+        {"Quick Saved -> QuickSave.o153save",
+         "Schnellgespeichert -> QuickSave.o153save"},
+        {"Disconnected from multiplayer session",
+         "Verbindung zum Mehrspieler-Spiel getrennt"},
+        {"Multiplayer match started!",
+         "Mehrspieler-Spiel gestartet!"},
+        {"Toggled automated shuttle route for vessel.",
+         "Automatische Pendelroute des Schiffs umgeschaltet."},
+        {"Sail next to a Kontor to unload cargo holds.",
+         "Zum Entladen neben ein Kontor segeln."},
+        {"Scout & Pack Mule landing/boarding — click Scout to explore or prospect!",
+         "Kundschafter & Packesel gehen an Land oder an Bord — Kundschafter zum Erkunden anklicken!"},
+        {"Scout & Pack Mule selected — Right-click mountains to prospect ores, [M] Market House, [G] Board ship.",
+         "Kundschafter & Packesel gewählt — Rechtsklick auf Berge sucht Erze, [M] Markthaus, [G] an Bord."},
+        {"Units boarding ship.",
+         "Einheiten gehen an Bord."},
+        {"Moving to shore toward ship — right-click ship or press [G] when within 16 tiles to board.",
+         "Einheiten gehen zum Ufer — ab 16 Feldern Abstand das Schiff rechtsklicken oder [G] drücken."},
+        {"Joined match in progress (synced)!",
+         "Laufendem Spiel beigetreten (synchronisiert)!"},
+        {"Auto-resynced to host state!",
+         "Automatisch mit dem Host abgeglichen!"},
+        {"Creating the archipelago. One moment please...",
+         "Die Inselwelt entsteht. Einen Moment bitte..."},
+        {"Route refused: no reachable ocean dock at destination",
+         "Route abgelehnt: am Ziel ist kein Hafen über das Meer erreichbar"},
+        {"Order not sent: disconnected from multiplayer session",
+         "Befehl nicht gesendet: keine Verbindung zum Mehrspieler-Spiel"},
+        {"Order not sent: session is syncing snapshot",
+         "Befehl nicht gesendet: das Spiel wird gerade abgeglichen"},
+        {"Order not sent: command rejected at network admission",
+         "Befehl nicht gesendet: vom Netzwerk abgelehnt"},
+        {"Residence",
+         "Wohnhaus"},
+        {"Market / Kontor",
+         "Markt / Kontor"},
+        {"Market Booth",
+         "Marktstand"},
+        {"Public Service",
+         "Öffentliches Gebäude"},
+        {"Farm / Gathering",
+         "Farm / Sammler"},
+        {"Craft / Workshop",
+         "Handwerk"},
+        {"Mine / Quarry",
+         "Mine / Steinbruch"},
+        {"Harbor / Coastal",
+         "Hafen / Küste"},
+        {"Structure",
+         "Bauwerk"},
     };
     return kMap;
+}
+
+/// The original's own names (Texte.dat) for a game installed in English; its fonts and the names
+/// of a German installation are Windows-1252, see original_text().
+const std::unordered_map<std::string_view, std::string_view>& german_original_table() {
+    static const std::unordered_map<std::string_view, std::string_view> kMap = {
+        {"Forest", "Wald"},
+        {"Pioneer house", "Pionierhaus"},
+        {"Settler's house", "Siedlerhaus"},
+        {"Citizen's house", "Bürgerhaus"},
+        {"Merchants", "Kaufmannshaus"},
+        {"Ruin", "Ruine"},
+        {"Aristocrats", "Aristokratenhaus"},
+        {"Indigo field", "Indigofeld"},
+        {"Hemp field", "Hanffeld"},
+        {"Potato field", "Kartoffelfeld"},
+        {"Grain field", "Getreidefeld"},
+        {"Vineyard", "Weinberg"},
+        {"Hops field", "Hopfenfeld"},
+        {"Sugarcane", "Zuckerrohr"},
+        {"Cotton field", "Baumwollfeld"},
+        {"Spice field", "Gewürzfeld"},
+        {"Tobacco field", "Tabakfeld"},
+        {"Silk field", "Seidenfeld"},
+        {"Medicinal herbs", "Heilkräuter"},
+        {"Forester's hut", "Forsthaus"},
+        {"Marble stonemason", "Marmorsteinmetz"},
+        {"Stonemason", "Steinmetz"},
+        {"Hunting lodge", "Jagdhütte"},
+        {"Sheep farm", "Schaffarm"},
+        {"Hemp plantation", "Hanfplantage"},
+        {"Small farm", "Kleine Farm"},
+        {"Fisherman's hut", "Fischerhütte"},
+        {"Grain farm", "Getreidefarm"},
+        {"Spice plantation", "Gewürzplantage"},
+        {"Tobacco plantation", "Tabakplantage"},
+        {"Sugar plantation", "Zuckerplantage"},
+        {"Hops farm", "Hopfenfarm"},
+        {"Silk plantation", "Seidenplantage"},
+        {"Indigo plantation", "Indigoplantage"},
+        {"Cotton plantation", "Baumwollplantage"},
+        {"Cattle farm", "Rinderfarm"},
+        {"Whaler", "Walfänger"},
+        {"Winery", "Weingut"},
+        {"Herb plantation", "Kräuterplantage"},
+        {"Trapper", "Pelztierjäger"},
+        {"Weaving mill", "Weberei"},
+        {"Mill", "Mühle"},
+        {"Bakery", "Bäckerei"},
+        {"Weaver's hut", "Webstube"},
+        {"Bow maker", "Bogenmacher"},
+        {"Tobacco factory", "Tabakfabrik"},
+        {"Dye works", "Färberei"},
+        {"War machine builder", "Kriegsmaschinenbauer"},
+        {"Gunsmith", "Büchsenmacher"},
+        {"Distillery", "Brennerei"},
+        {"Brewery", "Brauerei"},
+        {"Ore smelter", "Erzschmelze"},
+        {"Butcher's shop", "Metzgerei"},
+        {"Smith", "Schmiede"},
+        {"Small shipyard", "Kleine Werft"},
+        {"Large shipyard", "Große Werft"},
+        {"Salt works", "Saline"},
+        {"Tannery", "Gerberei"},
+        {"Tailor's shop", "Schneiderei"},
+        {"Whale oil factory", "Transiederei"},
+        {"Armorer", "Rüstungsschmied"},
+        {"Ropemaker", "Seilerei"},
+        {"Large ore smelter", "Große Erzschmelze"},
+        {"Charcoal burner", "Köhlerei"},
+        {"Large weapons smithy", "Große Waffenschmiede"},
+        {"Small weapons smithy", "Kleine Waffenschmiede"},
+        {"Cannon foundry", "Kanonengießerei"},
+        {"Goldsmith", "Goldschmied"},
+        {"Quarry", "Steinbruch"},
+        {"Salt mine", "Salzmine"},
+        {"Ore mine", "Erzmine"},
+        {"Gold mine", "Goldmine"},
+        {"Gem mine", "Edelsteinmine"},
+        {"Large ore mine", "Große Erzmine"},
+        {"Marble quarry", "Marmorsteinbruch"},
+        {"Main market building", "Markthaus"},
+        {"Warehouse", "Kontor"},
+        {"Food and salt stand", "Marktstand für Nahrung und Salz"},
+        {"Jewelry stand", "Marktstand für Schmuck"},
+        {"Cloth and leather stand", "Marktstand für Stoffe und Leder"},
+        {"Tobacco and spice stand", "Marktstand für Tabak und Gewürze"},
+        {"Wine stand", "Marktstand für Wein"},
+        {"Lamp oil stand", "Marktstand für Lampenöl"},
+        {"Clothing stand", "Marktstand für Kleidung"},
+        {"Chapel", "Kapelle"},
+        {"Church", "Kirche"},
+        {"Gallows", "Galgen"},
+        {"Cathedral", "Kathedrale"},
+        {"Tavern", "Wirtshaus"},
+        {"Large tavern", "Großes Wirtshaus"},
+        {"Doctor", "Arzt"},
+        {"District Court", "Amtsgericht"},
+        {"Well", "Brunnen"},
+        {"School", "Schule"},
+        {"Fire brigade", "Feuerwehr"},
+        {"Theater", "Theater"},
+        {"Public bath", "Badehaus"},
+        {"Library", "Bibliothek"},
+        {"University", "Hochschule"},
+        {"Main Palace", "Palast"},
+        {"Palace wing", "Palastflügel"},
+        {"Palace corner", "Palastecke"},
+        {"Palace archway", "Palastdurchgang"},
+        {"Pavilion", "Pavillon"},
+        {"Large fortress", "Große Festung"},
+        {"Medium fortress", "Mittlere Festung"},
+        {"Damaged warehouse", "Beschädigtes Kontor"},
+        {"Damaged market building", "Beschädigtes Markthaus"},
+        {"Small fortress", "Kleine Festung"},
+        {"Defensive tower", "Wehrturm"},
+        {"Cannon tower", "Kanonenturm"},
+        {"Large city gate", "Großes Stadttor"},
+        {"Small city gate", "Kleines Stadttor"},
+        {"Large city gate open", "Großes Stadttor, offen"},
+        {"Small city gate open", "Kleines Stadttor, offen"},
+        {"Wall", "Mauer"},
+        {"Watchtower", "Wachturm"},
+        {"Wall access", "Maueraufgang"},
+        {"Cobblestone street", "Pflasterstraße"},
+        {"Stone pier", "Steinsteg"},
+        {"Stone bridge", "Steinbrücke"},
+        {"Grand bridge", "Prachtbrücke"},
+        {"Dirt road", "Feldweg"},
+        {"Wooden pier", "Holzsteg"},
+        {"Wooden bridge", "Holzbrücke"},
+        {"Marketplace", "Marktplatz"},
+        {"Cobblestone square", "Gepflasterter Platz"},
+        {"Monument", "Denkmal"},
+        {"Obelisk", "Obelisk"},
+        {"Ornamental well", "Zierbrunnen"},
+        {"Ornamental hedge", "Zierhecke"},
+        {"Ornamental entry", "Zierdurchgang"},
+        {"Ornamental tree", "Zierbaum"},
+        {"Flower bed", "Blumenbeet"},
+        {"Ornamental square", "Zierplatz"},
+        {"Ornamental fence", "Zierzaun"},
+        {"River", "Fluss"},
+        {"Surf", "Brandung"},
+        {"Triumphal arch", "Triumphbogen"},
+        {"Ocean", "Meer"},
+        {"Palace, arch element", "Palast, Bogenelement"},
+        {"Palace gate", "Palasttor"},
+        {"Hall of Generals", "Feldherrnhalle"},
+        {"Lions' portal", "Löwenportal"},
+        {"Equestrian statue", "Reiterstandbild"},
+        {"Fountain of Venus", "Venusbrunnen"},
+        {"Ornamental garden", "Ziergarten"},
+        {"Decorative flag", "Zierflagge"},
+        {"Public buildings", "Öffentliche Gebäude"},
+        {"Squares, Streets", "Plätze, Straßen"},
+        {"Farms, Plantations", "Farmen, Plantagen"},
+        {"Workshops", "Handwerksbetriebe"},
+        {"Coastal buildings", "Küstengebäude"},
+        {"Pits, Mines", "Gruben, Minen"},
+        {"Military installations", "Militäranlagen"},
+        {"Ornamentals", "Zierobjekte"},
+        {"Continue game", "Spiel fortsetzen"},
+        {"Pause!", "Pause!"},
+    };
+    return kMap;
+}
+
+std::uint8_t language_from_env() {
+    const char* v = std::getenv("OPEN1503_LANG");
+    return static_cast<std::uint8_t>(v != nullptr ? parse_language_code(v) : UiLanguage::English);
 }
 
 } // namespace
@@ -570,6 +806,63 @@ std::string_view tr(UiLanguage lang, std::string_view en) {
         return it->second;
     }
     return en;
+}
+
+std::string tr_message(std::string text) {
+    if (!is_german()) {
+        return text;
+    }
+    if (const std::string_view whole = tr(UiLanguage::German, text); whole != text) {
+        return std::string(whole);
+    }
+    static constexpr std::array<std::pair<std::string_view, std::string_view>, 12> kStarts = {{
+        {"Start failed: ", "Start fehlgeschlagen: "},
+        {"Load failed: ", "Laden fehlgeschlagen: "},
+        {"Save failed: ", "Speichern fehlgeschlagen: "},
+        {"Host failed: ", "Hosten fehlgeschlagen: "},
+        {"Join failed: ", "Beitritt fehlgeschlagen: "},
+        {"Cannot build: ", "Bau nicht möglich: "},
+        {"Cannot place road: ", "Straße nicht möglich: "},
+        {"MP start error: ", "Mehrspieler-Start fehlgeschlagen: "},
+        {"Snapshot rejected: ", "Spielabgleich abgelehnt: "},
+        {"Snapshot rejected (metadata): ", "Spielabgleich abgelehnt (Metadaten): "},
+        {"Simulation fault: ", "Simulationsfehler: "},
+        {"Cannot issue orders: ", "Keine Befehle möglich: "},
+    }};
+    for (const auto& [en, de] : kStarts) {
+        if (text.starts_with(en)) {
+            return std::string(de) + text.substr(en.size());
+        }
+    }
+    return text;
+}
+
+std::string original_text(std::string_view english) {
+    std::string key; // the file has a few doubled and trailing spaces
+    for (const char c : english) {
+        if (c != ' ' || (!key.empty() && key.back() != ' ')) {
+            key.push_back(c);
+        }
+    }
+    while (!key.empty() && key.back() == ' ') {
+        key.pop_back();
+    }
+    const auto it = german_original_table().find(key);
+    if (it == german_original_table().end()) {
+        return std::string(english);
+    }
+    std::string out;
+    const std::string_view de = it->second;
+    for (std::size_t i = 0; i < de.size(); ++i) {
+        const auto c = static_cast<unsigned char>(de[i]);
+        if ((c == 0xC2 || c == 0xC3) && i + 1 < de.size()) {
+            const auto next = static_cast<unsigned char>(de[++i]);
+            out.push_back(static_cast<char>(c == 0xC3 ? next + 0x40 : next));
+        } else {
+            out.push_back(de[i]);
+        }
+    }
+    return out;
 }
 
 } // namespace anno::ui

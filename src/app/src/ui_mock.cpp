@@ -20,6 +20,7 @@
 #include <anno/formats/zei.hpp>
 #include <anno/render/iso.hpp>
 #include <anno/ui/canvas.hpp>
+#include <anno/ui/i18n.hpp>
 
 namespace anno::app {
 
@@ -69,6 +70,45 @@ std::string format_building_display_name(std::uint32_t id, std::string name, boo
         break;
     }
     return name;
+}
+
+OriginalTexte original_texte(const std::optional<formats::GameSource>& source,
+                             const std::filesystem::path& game_dir, bool german) {
+    OriginalTexte out;
+    out.path = source ? source->texte_path() : game_dir / "Texte.dat";
+    if (source && source->is_history_edition()) { // it has a folder per language
+        formats::GameSource other = *source;
+        other.language = german ? "Ger" : "Eng";
+        std::error_code ec;
+        if (const auto p = other.texte_path(); std::filesystem::is_regular_file(p, ec)) {
+            out.path = p;
+        }
+    }
+    const bool file_german = ui::detect_game_language({}, out.path) == ui::UiLanguage::German;
+    out.translate = german && !file_german;
+    out.german = german || file_german;
+    return out;
+}
+
+std::map<std::uint32_t, std::string> original_building_names(const OriginalTexte& from) {
+    std::map<std::uint32_t, std::string> out;
+    std::ifstream in(from.path, std::ios::binary);
+    const std::vector<std::uint8_t> bytes{std::istreambuf_iterator<char>(in), {}};
+    const auto texte = formats::text::Texte::parse(bytes);
+    if (const auto* section = texte.section("ANLAGEN")) {
+        for (const auto& line : section->lines) {
+            if (const auto entry = formats::text::id_text(line)) {
+                std::string raw(reinterpret_cast<const char*>(entry->second.data()),
+                                entry->second.size());
+                if (from.translate) {
+                    raw = ui::original_text(raw);
+                }
+                out.try_emplace(entry->first, format_building_display_name(
+                                                  entry->first, std::move(raw), from.german));
+            }
+        }
+    }
+    return out;
 }
 
 namespace {
@@ -171,46 +211,34 @@ class TexCache {
     /// or the id is missing. Texte.dat is read once and kept (raw Windows-1252 bytes, the
     /// encoding `.zei` codes use).
     const std::string* anlagen_name(std::uint32_t id) {
-        if (!names_loaded_) {
-            names_loaded_ = true;
-            const std::filesystem::path tp = gs_ ? gs_->texte_path() : (game_dir_ / "Texte.dat");
-            const bool de = gs_ ? (gs_->language == "Ger") : false;
-            if (auto bytes = read_binary(tp)) {
-                const auto texte = formats::text::Texte::parse(*bytes);
-                if (const auto* section = texte.section("ANLAGEN")) {
-                    for (const auto& line : section->lines) {
-                        if (const auto entry = formats::text::id_text(line)) {
-                            std::string raw(reinterpret_cast<const char*>(entry->second.data()),
-                                            entry->second.size());
-                            names_.try_emplace(
-                                entry->first,
-                                format_building_display_name(entry->first, std::move(raw), de));
-                        }
-                    }
-                }
-            }
+        const bool de = ui::is_german();
+        auto& names = names_[de ? 1 : 0];
+        if (!names) {
+            names = original_building_names(original_texte(gs_, game_dir_, de));
         }
-        const auto it = names_.find(id);
-        return it != names_.end() ? &it->second : nullptr;
+        const auto it = names->find(id);
+        return it != names->end() ? &it->second : nullptr;
     }
 
     /// UI-PLANK-1: line `index` (0-based) of `Texte.dat` section `section` (raw Windows-1252
     /// bytes, as `.zei` codes use them), or nullptr when the file, the section or the line is
     /// missing. Each section is read once and kept.
     const std::string* text_line(const std::string& section, std::size_t index) {
-        auto it = sections_.find(section);
+        const auto key = std::pair{section, ui::is_german()};
+        auto it = sections_.find(key);
         if (it == sections_.end()) {
             std::vector<std::string> lines;
-            const std::filesystem::path tp = gs_ ? gs_->texte_path() : (game_dir_ / "Texte.dat");
-            if (auto bytes = read_binary(tp)) {
+            const OriginalTexte from = original_texte(gs_, game_dir_, key.second);
+            if (auto bytes = read_binary(from.path)) {
                 const auto texte = formats::text::Texte::parse(*bytes);
                 if (const auto* s = texte.section(section)) {
                     for (const auto& line : s->lines) {
-                        lines.emplace_back(reinterpret_cast<const char*>(line.data()), line.size());
+                        std::string text(reinterpret_cast<const char*>(line.data()), line.size());
+                        lines.push_back(from.translate ? ui::original_text(text) : std::move(text));
                     }
                 }
             }
-            it = sections_.emplace(section, std::move(lines)).first;
+            it = sections_.emplace(key, std::move(lines)).first;
         }
         return index < it->second.size() ? &it->second[index] : nullptr;
     }
@@ -442,9 +470,9 @@ class TexCache {
     std::map<std::string, std::optional<LoadedTex>> files_;
     std::map<std::string, std::future<std::optional<LoadedTex>>> file_jobs_;
     std::map<std::string, std::optional<LoadedFont>> fonts_;
-    bool names_loaded_ = false;
-    std::map<std::uint32_t, std::string> names_;
-    std::map<std::string, std::vector<std::string>> sections_;
+    /// In English and in German.
+    std::array<std::optional<std::map<std::uint32_t, std::string>>, 2> names_;
+    std::map<std::pair<std::string, bool>, std::vector<std::string>> sections_;
     std::map<std::tuple<std::uint32_t, std::uint8_t, std::size_t>, std::optional<DecodedSprite>>
         previews_;
     std::optional<assets::figure::Rgb> player_rgb_;

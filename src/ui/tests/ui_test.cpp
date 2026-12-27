@@ -1993,3 +1993,24 @@ TEST_CASE("ui: enlarged menus take clicks where they are drawn, and long lists o
     (void)at(z, mid, 84, false, false);
     CHECK(st.save_scroll == 0);
 }
+
+TEST_CASE("German messages and names of the original's English Texte.dat") {
+    using namespace anno::ui;
+    set_active_language(UiLanguage::English);
+    CHECK(tr_message("Load failed: no file") == "Load failed: no file");
+    set_active_language(UiLanguage::German);
+    CHECK(tr_message("Load failed: no file") == "Laden fehlgeschlagen: no file");
+    CHECK(tr_message("Units boarding ship.") == "Einheiten gehen an Bord.");
+    CHECK(tr_message("something else") == "something else");
+    UiState st;
+    st.push_toast("Units boarding ship.", 0);
+    REQUIRE(st.toasts.size() == 1);
+    CHECK(st.toasts.front().text == "Einheiten gehen an Bord.");
+    set_active_language(UiLanguage::English);
+    // Windows-1252, as the file and the original's fonts are; its doubled and trailing spaces.
+    CHECK(original_text("Hunting lodge") == "Jagdh\xFCtte");
+    CHECK(original_text("Large shipyard") == "Gro\xDF" "e Werft");
+    CHECK(original_text("Damaged  market building") == original_text("Damaged market building"));
+    CHECK(original_text("Gold mine ") == "Goldmine");
+    CHECK(original_text("no such name") == "no such name");
+}

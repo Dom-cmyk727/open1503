@@ -897,6 +897,7 @@ struct UiState {
 
     void push_toast(std::string text, std::uint64_t now_ms, bool is_error = false,
                     std::uint64_t duration_ms = 5000, std::uint64_t game_sec = 0) {
+        text = tr_message(std::move(text));
         if (event_log.empty() || event_log.front().text != text ||
             event_log.front().game_seconds != game_sec) {
             push_log(game_sec, text, is_error);

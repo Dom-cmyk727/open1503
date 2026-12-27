@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <string>
 #include <string_view>
 
 namespace anno::ui {
@@ -37,5 +38,13 @@ void set_active_language(UiLanguage lang);
 [[nodiscard]] inline std::string_view tr(std::string_view en) {
     return tr(active_language(), en);
 }
+
+/// A message in the active language: translated as a whole, or its known beginning ("Load failed: ")
+/// with the rest as it is; else unchanged.
+[[nodiscard]] std::string tr_message(std::string text);
+
+/// The German for a text of the original's English Texte.dat (building names, banner texts), in
+/// Windows-1252 as that file is; `english` itself when unknown.
+[[nodiscard]] std::string original_text(std::string_view english);
 
 } // namespace anno::ui

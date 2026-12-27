@@ -453,7 +453,11 @@ class GameSessionDriver {
     std::filesystem::path game_dir_;
     std::filesystem::path saves_dir_;
     std::optional<formats::GameSource> source_;
-    std::map<std::uint32_t, std::string> building_names_;
+    /// In English and in German.
+    std::array<std::map<std::uint32_t, std::string>, 2> building_names_;
+    [[nodiscard]] const std::map<std::uint32_t, std::string>& building_names() const {
+        return building_names_[ui::is_german() ? 1 : 0];
+    }
     std::vector<std::pair<std::uint8_t, std::uint32_t>> catalog_entries_; // (category 0..7, TypeId)
 
     std::shared_ptr<const sim::TypeRegistry> registry_;

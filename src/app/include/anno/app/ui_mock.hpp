@@ -17,6 +17,7 @@
 #include <vector>
 
 #include <anno/app/minimap.hpp>
+#include <anno/formats/game_source.hpp>
 #include <anno/app/ui_layout.hpp>
 #include <anno/assets/texture.hpp>
 #include <anno/formats/anlagen.hpp>
@@ -30,6 +31,18 @@ namespace anno::app {
 /// (1301/1303/1305) & Kontor (1302/1304/1306) tiers with I / II / III suffixes.
 [[nodiscard]] std::string format_building_display_name(std::uint32_t id, std::string name,
                                                        bool is_german);
+
+/// The original's Texte.dat for a language, whatever language the game is installed in.
+struct OriginalTexte {
+    std::filesystem::path path;
+    bool translate = false; ///< German is wanted, but the file is English: ui::original_text()
+    bool german = false;    ///< the texts are German in the end
+};
+[[nodiscard]] OriginalTexte original_texte(const std::optional<formats::GameSource>& source,
+                                           const std::filesystem::path& game_dir, bool german);
+
+/// The `[ANLAGEN]` names of that file by building id, for display.
+[[nodiscard]] std::map<std::uint32_t, std::string> original_building_names(const OriginalTexte& texte);
 
 /// Caches every `.tex` file `draw_live_screen_xrgb` has decoded so far, across frames (ADR 0004
 /// "Atlases": "textures are uploaded once... no upload per frame" - the first H1/C1 drawing slice

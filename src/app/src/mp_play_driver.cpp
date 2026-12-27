@@ -376,29 +376,6 @@ std::vector<std::pair<std::uint8_t, std::uint32_t>> default_construction_catalog
     return out;
 }
 
-std::map<std::uint32_t, std::string> load_building_names(const formats::GameSource& src) {
-    std::map<std::uint32_t, std::string> out;
-    const auto p = src.texte_path();
-    std::ifstream in(p, std::ios::binary);
-    if (!in) {
-        return out;
-    }
-    const std::vector<std::uint8_t> buf{std::istreambuf_iterator<char>(in),
-                                        std::istreambuf_iterator<char>()};
-    const auto texte = formats::text::Texte::parse(buf);
-    const bool de = (src.language == "Ger");
-    if (const auto* sec = texte.section("ANLAGEN"); sec != nullptr) {
-        for (const auto& line : sec->lines) {
-            if (auto pair = formats::text::id_text(line)) {
-                std::string raw(pair->second.begin(), pair->second.end());
-                out[pair->first] = anno::app::format_building_display_name(
-                    pair->first, std::move(raw), de);
-            }
-        }
-    }
-    return out;
-}
-
 sim::EndlessGenParams lobby_to_endless_params(const net::LobbyConfig& cfg,
                                               const std::vector<net::LobbySeat>& seats) {
     sim::EndlessGenParams ep;
@@ -525,7 +502,10 @@ GameSessionDriver::GameSessionDriver(std::filesystem::path game_dir,
     : game_dir_(std::move(game_dir)), saves_dir_(std::move(saves_dir)) {
     if (auto src = formats::GameSource::open(game_dir_); src.ok()) {
         source_ = std::move(src).value();
-        building_names_ = load_building_names(*source_);
+        for (const bool german : {false, true}) {
+            building_names_[german ? 1 : 0] =
+                original_building_names(original_texte(source_, game_dir_, german));
+        }
     }
     catalog_entries_ = default_construction_catalog();
     host_hooks_.executor = &sim_pool_;
@@ -4927,8 +4907,8 @@ std::string GameSessionDriver::unlock_hint(sim::TypeId type, bool short_label) c
     }
     const bool de = ui::is_german();
     const std::string bname = [&]() -> std::string {
-        if (auto it = building_names_.find(type.v);
-            it != building_names_.end() && !it->second.empty()) {
+        if (auto it = building_names().find(type.v);
+            it != building_names().end() && !it->second.empty()) {
             return it->second;
         }
         return (de ? "Geb\xC3\xA4ude #" : "Building #") + std::to_string(type.v);
@@ -6300,9 +6280,9 @@ std::vector<GameSessionDriver::SimNoticeItem> GameSessionDriver::drain_sim_notic
         std::vector<std::string> newly_unlocked;
         for (const auto& [tid, allowed] : construction_eligibility()) {
             if (allowed && seen_unlocked_types_.insert(tid.v).second) {
-                const auto nit = building_names_.find(tid.v);
+                const auto nit = building_names().find(tid.v);
                 const std::string nm =
-                    nit != building_names_.end() ? nit->second : std::string{};
+                    nit != building_names().end() ? nit->second : std::string{};
                 if (!nm.empty() &&
                     std::find(newly_unlocked.begin(), newly_unlocked.end(), nm) ==
                         newly_unlocked.end()) {
@@ -6407,11 +6387,11 @@ ui::GameHudView GameSessionDriver::build_game_hud_view(
     };
 
     auto lookup_building_name = [&](sim::TypeId tid) -> std::string {
-        if (auto it = building_names_.find(tid.v); it != building_names_.end() &&
+        if (auto it = building_names().find(tid.v); it != building_names().end() &&
                                                    !it->second.empty()) {
             return it->second;
         }
-        return "Building #" + std::to_string(tid.v);
+        return (ui::is_german() ? "Geb\xC3\xA4" "ude #" : "Building #") + std::to_string(tid.v);
     };
 
     // Cities, warehouse goods, fertilities, minimap islands & discovered ores
@@ -6884,7 +6864,8 @@ ui::GameHudView GameSessionDriver::build_game_hud_view(
             bi.id = b->id;
             bi.type = b->type;
             bi.name = lookup_building_name(b->type);
-            bi.category_label = bt != nullptr ? runtime_class_label(*bt) : "Structure";
+            bi.category_label =
+                std::string(ui::tr(bt != nullptr ? runtime_class_label(*bt) : "Structure"));
             bi.tile_x = b->x;
             bi.tile_y = b->y;
             bi.rotation = static_cast<std::uint8_t>(b->rotation & 3u);
@@ -8286,7 +8267,7 @@ ui::GameHudView GameSessionDriver::build_game_hud_view(
             stats_cache_.horizon_min != stats_horizon_min || stats_cache_.german != de) {
             stats_cache_.value =
                 build_statistics_hud(w, local_player_, stats_tracker_, stats_city_filter,
-                                     stats_horizon_min, building_names_);
+                                     stats_horizon_min, building_names());
             stats_cache_.valid = true;
             stats_cache_.scene_gen = scene_gen_;
             stats_cache_.sim_tick = cur_tick;
