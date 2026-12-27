@@ -9,8 +9,8 @@ android {
         applicationId "org.open1503.android"
         minSdkVersion 29
         targetSdkVersion 35
-        versionCode 15
-        versionName "0.1.0-alpha.5-android15"
+        versionCode 16
+        versionName "0.1.0-alpha.5-android16"
     }
     compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
     lint { abortOnError = false }

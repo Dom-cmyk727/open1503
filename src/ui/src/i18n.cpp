@@ -195,6 +195,7 @@ const std::unordered_map<std::string_view, std::string_view>& german_table() {
         {"River Flow Speed:", "Flusstempo:"},
         {"Interface Scale:", "UI-Skalierung:"},
         {"Fullscreen Window", "Vollbildfenster"},
+        {"Log Drawing Times", "Zeichenzeiten protokollieren"},
         {"Show FPS & Telemetry", "FPS & Telemetrie anzeigen"},
         {"Show Road Connection Markers on Buildings",
          "Straßenanschlusspunkte an Gebäuden anzeigen"},

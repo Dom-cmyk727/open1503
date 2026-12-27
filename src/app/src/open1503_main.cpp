@@ -3898,6 +3898,8 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                                 : anno::render::WaterStyle::Original;
             ui_state.graphics.ragdolls = saved("ragdolls", ui_state.graphics.ragdolls);
             ui_state.graphics.blood = saved("blood", ui_state.graphics.blood);
+            ui_state.graphics.show_fps = saved("show_fps", ui_state.graphics.show_fps);
+            ui_state.graphics.log_gpu_times = saved("log_gpu_times", false);
         }
         (void)figures.set_ragdolls(ui_state.graphics.ragdolls, ui_state.graphics.blood);
     }
@@ -8711,6 +8713,10 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                 (void)anno::app::save_profile_value(
                     driver.saves_dir(), "enhanced_water",
                     act_gfx->settings.water_style == anno::render::WaterStyle::Enhanced ? "1" : "0");
+                (void)anno::app::save_profile_value(driver.saves_dir(), "show_fps",
+                                                    act_gfx->settings.show_fps ? "1" : "0");
+                (void)anno::app::save_profile_value(driver.saves_dir(), "log_gpu_times",
+                                                    act_gfx->settings.log_gpu_times ? "1" : "0");
                 (void)anno::app::save_profile_value(driver.saves_dir(), "ui_scale",
                                                     std::to_string(act_gfx->settings.ui_scale));
                 (void)anno::app::save_profile_value(
@@ -12542,7 +12548,8 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                         timing_since = now_ms;
                     }
                     const bool time_passes =
-                        now_ms > timing_since + 2000u && !timed_views.contains(timing_now);
+                        ui_state.graphics.log_gpu_times && now_ms > timing_since + 2000u &&
+                        !timed_views.contains(timing_now);
                     gpu->frame->set_gpu_timing(time_passes);
                     if (time_passes) {
                         timed_views.insert(timing_now);

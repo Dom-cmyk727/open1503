@@ -50,7 +50,7 @@ than 1080, and the coastal wave simulation is off on phones. The enhanced water 
 Maleoon 920C); the choice is saved. The interface keeps its size at every resolution, as far as its
 layout fits; the map shows a smaller part at a lower one.
 
-The log (`files/logs/game.log`) has a line `gpu passes:` with the GPU time of each drawing step, once
+With "Log Drawing Times" on (off by default), the log (`files/logs/game.log`) has a line `gpu passes:` with the GPU time of each drawing step, once
 for every resolution and zoom.
 
 ## How it fits together

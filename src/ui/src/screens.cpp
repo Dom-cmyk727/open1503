@@ -1979,9 +1979,15 @@ void render_ingame_menu(UiCanvas& c, UiState& st, const GameHudView& game, const
             changed = true;
         }
         y += 36;
+#ifdef __ANDROID__ // always fullscreen there
+        if (c.checkbox(Rect{x, y, bw / 2, 28}, "Log Drawing Times", g.log_gpu_times, in)) {
+            changed = true;
+        }
+#else
         if (c.checkbox(Rect{x, y, bw / 2, 28}, "Fullscreen Window", g.fullscreen, in)) {
             changed = true;
         }
+#endif
         if (c.checkbox(Rect{x + bw / 2, y, bw / 2, 28}, "Show FPS & Telemetry", g.show_fps, in)) {
             changed = true;
         }
