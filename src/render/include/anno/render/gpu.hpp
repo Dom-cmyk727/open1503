@@ -377,6 +377,9 @@ struct GpuLimits {
     /// water does: on a dense screen the checkerboard flickers as soon as the picture moves.
     /// false = the original's look.
     bool smooth_original_sea = false;
+    /// Draw the original water with programs of its own instead of the shared ones, which carry
+    /// the wave and river simulation: the same picture, much cheaper on phones and tablets.
+    bool original_programs = false;
     /// How long an offscreen target (`under`, terrain, the resample's `scene` grid) may sit above
     /// three times the needed area before it is made again at that size (+25 %). The `scene` grid
     /// is never freed below the window (+25 %), only shrunk toward it, so the first zoom-out after
@@ -973,6 +976,8 @@ class GpuFrame {
     /// starts the pre-creation if the compositor was made without it, and 0 stops
     /// refilling. Planes already made stay in use.
     void set_prewarm_chunks(std::size_t chunks);
+    /// Turns GpuLimits::gpu_timing on or off for the next render() calls.
+    void set_gpu_timing(bool on);
     /// The window size in pixels: sizes how many chunks the parked rotation slots keep (all
     /// three parked views with their margin, at least; switch_rotation_slot). Call after a
     /// resize.

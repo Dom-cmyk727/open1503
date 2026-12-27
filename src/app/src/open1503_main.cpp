@@ -2298,6 +2298,7 @@ struct WindowGpu {
         lim.object_waterline = true;
 #ifdef __ANDROID__
         lim.smooth_original_sea = true;
+        lim.original_programs = true;
 #else
         lim.smooth_original_sea = std::getenv("OPEN1503_SMOOTH_SEA") != nullptr;
 #endif
@@ -3884,7 +3885,8 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
             fps_default = 60;
             waves_default = tablet;
             water_default = false; // three times the frame rate on a tablet's Maleoon 920C
-            percent_default = std::min(win_w, win_h) > (tablet ? 1600 : 1080) ? 75 : 100;
+            // A tablet's Maleoon 920C with 1600 lines: at most 14 ms of GPU time a frame at 75 %.
+            percent_default = std::min(win_w, win_h) > (tablet ? 1200 : 1080) ? 75 : 100;
 #endif
             const int fps = number("fps_limit", fps_default);
             ui_state.graphics.fps_limit = fps <= 0 ? 0 : std::clamp(fps, 20, 240);
@@ -5565,6 +5567,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
 #ifdef __ANDROID__
     int touch_buttons_sent = -1;
     int render_percent_sent = 100;
+    [[maybe_unused]] bool gpu_passes_timed = false; // the last frame: read them after presenting
 #endif
     auto is_modal_overlay = [](anno::ui::InGameOverlay ov) {
         return ov != anno::ui::InGameOverlay::None &&
@@ -12524,6 +12527,28 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                     // Leave the last ~7 ms of a 60 Hz frame for sprites, water,
                     // UI composition and submission, including on cold jumps.
                     gpu->frame->set_chunk_deadline(perf.frame_start + std::chrono::milliseconds(9));
+#ifdef __ANDROID__
+                    // How long each pass takes, for the log: one frame per picture size and zoom,
+                    // once the view has kept them for two seconds (the reading waits for the GPU).
+                    static std::set<std::array<int, 4>> timed_views;
+                    static std::array<int, 4> timing_view{};
+                    static std::uint64_t timing_since = 0;
+                    const std::array<int, 4> timing_now{
+                        win_w, static_cast<int>(zoom_group),
+                        static_cast<int>(std::lround(zoom_scale * 10.0)),
+                        ui_state.graphics.water_style == anno::render::WaterStyle::Enhanced};
+                    if (timing_now != timing_view) {
+                        timing_view = timing_now;
+                        timing_since = now_ms;
+                    }
+                    const bool time_passes =
+                        now_ms > timing_since + 2000u && !timed_views.contains(timing_now);
+                    gpu->frame->set_gpu_timing(time_passes);
+                    if (time_passes) {
+                        timed_views.insert(timing_now);
+                        gpu_passes_timed = true;
+                    }
+#endif
                     const auto rs = gpu->frame->render(*frames, scene, fv.view, zoom_group,
                                                        world_anim_ms,
                                                        ui_state.graphics.water_style, raw_tview,
@@ -12758,6 +12783,24 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                     wgpuSurfacePresent(gpu->surface.get());
                     wgpuTextureRelease(stex.texture);
                 }
+#ifdef __ANDROID__
+                if (gpu_passes_timed) {
+                    gpu_passes_timed = false;
+                    (void)gpu->frame->sea_pass_ms();
+                    const auto p = gpu->frame->pass_gpu_ms().value_or(anno::render::gpu::GpuPassTimes{});
+                    const auto ms = [](const std::optional<double>& v) { return v.value_or(0.0); };
+                    std::fprintf(stderr,
+                                 "gpu passes: %dx%d zoom %zu x %.2f %s water, %.0f fps: frame %.1f "
+                                 "terrain %.1f ground %.1f sea %.1f objects %.1f resample %.1f "
+                                 "waves %.1f ms\n",
+                                 win_w, win_h, zoom_group, zoom_scale,
+                                 ui_state.graphics.water_style == anno::render::WaterStyle::Enhanced
+                                     ? "enhanced"
+                                     : "original",
+                                 fps_smooth, ms(p.frame), ms(p.terrain), ms(p.under), ms(p.sea),
+                                 ms(p.objects), ms(p.resample), ms(p.fluid));
+                }
+#endif
                 perf.mark(FramePerf::Present);
                 if (static bool first_frame = true; first_frame) {
                     first_frame = false;

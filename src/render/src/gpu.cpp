@@ -637,6 +637,9 @@ struct GpuFrame::Impl {
     bool patch_has_obj_depth = false;
     /// Ground and sea with blending, for the draws of chunks fading in.
     RenderPipeline ground_fade_pipe, sea_fade_pipe;
+    /// The original water's own programs (GpuLimits::original_programs; else empty).
+    RenderPipeline sea_original_pipe, sea_original_fade_pipe, objects_original_pipe,
+        sea_over_original_pipe;
     Buffer frame_uniform;
     /// What each draw of a chunk shows (struct Piece in gpu.wgsl): slot 0 is the
     /// chunk itself (kind 0), the others are the parts of stand-ins drawn this
@@ -5628,6 +5631,27 @@ GpuFrame::create(const Context& c, WGPUTextureFormat format, GpuLimits limits) {
         m.sea_over_pipe = m.pipeline("sea over objects", m.chunk_pl.get(), "chunk_vs",
                                      "sea_submerged_fs", nullptr, 0, format, &alpha);
     });
+    if (m.limits.original_programs) {
+        compile([&] {
+            m.sea_original_pipe = m.pipeline("sea original", m.chunk_pl.get(), "chunk_vs",
+                                             "sea_original_fs", nullptr, 0, format, nullptr);
+        });
+        compile([&] {
+            m.sea_original_fade_pipe =
+                m.pipeline("sea original fade", m.chunk_pl.get(), "chunk_vs", "sea_original_fs",
+                           nullptr, 0, format, &alpha);
+        });
+        compile([&] {
+            m.objects_original_pipe =
+                m.pipeline("objects original", m.chunk_pl.get(), "chunk_vs", "objects_original_fs",
+                           nullptr, 0, format, &alpha);
+        });
+        compile([&] {
+            m.sea_over_original_pipe =
+                m.pipeline("sea over objects original", m.chunk_pl.get(), "chunk_vs",
+                           "sea_submerged_original_fs", nullptr, 0, format, &alpha);
+        });
+    }
     compile([&] {
         m.patch_objects_pipe = m.pipeline("patch objects", m.patch_pl.get(), "patch_vs",
                                           "patch_objects_fs", nullptr, 0, format, &alpha);
@@ -5901,6 +5925,10 @@ void GpuFrame::set_view_size(std::uint32_t width, std::uint32_t height) {
                  "gpu: %ux%u view, %zu chunks per rotation with margin; parked rotations hold up "
                  "to %zu chunks (about %zu MiB of device memory)\n",
                  width, height, chunks, cap, cap * kChunkByteEstimate >> 20);
+}
+
+void GpuFrame::set_gpu_timing(bool on) {
+    impl_->limits.gpu_timing = on;
 }
 
 void GpuFrame::set_prewarm_chunks(std::size_t chunks) {
@@ -6808,8 +6836,9 @@ GpuStats GpuFrame::render(FrameRenderer& frames, const Scene& scene, Rect view, 
             wgpuRenderPassEncoderSetBindGroup(p, 0, pass2, 0, nullptr);
         };
         setup();
-        wgpuRenderPassEncoderSetPipeline(p, m.sea_pipe.get());
-        draw_chunks(p, 0, m.sea_fade_pipe.get());
+        const bool own = style == WaterStyle::Original && m.limits.original_programs;
+        wgpuRenderPassEncoderSetPipeline(p, own ? m.sea_original_pipe.get() : m.sea_pipe.get());
+        draw_chunks(p, 0, own ? m.sea_original_fade_pipe.get() : m.sea_fade_pipe.get());
         if (!m.water_highlights.empty() && m.water_hl_pipe) {
             const std::size_t n_hl = m.water_highlights.size();
             const std::size_t hl_bytes = n_hl * 8u;
@@ -6855,7 +6884,8 @@ GpuStats GpuFrame::render(FrameRenderer& frames, const Scene& scene, Rect view, 
             ++draw_calls;
             bind_group_sets += 2;
         }
-        wgpuRenderPassEncoderSetPipeline(p, m.objects_pipe.get());
+        wgpuRenderPassEncoderSetPipeline(p, own ? m.objects_original_pipe.get()
+                                                : m.objects_pipe.get());
         draw_chunks(p, 2u);
         WGPUBindGroup patch_frame = nullptr;
         auto& patch_chunks = m.patch_chunks_scratch;
@@ -6892,7 +6922,8 @@ GpuStats GpuFrame::render(FrameRenderer& frames, const Scene& scene, Rect view, 
             // frame.enhanced for the colour, since object_in_water's column-foot
             // heuristic misses tall thin objects like pier poles that this per-pixel
             // pass still covers.
-            wgpuRenderPassEncoderSetPipeline(p, m.sea_over_pipe.get());
+            wgpuRenderPassEncoderSetPipeline(p, own ? m.sea_over_original_pipe.get()
+                                                    : m.sea_over_pipe.get());
             draw_chunks(p, kChunkFlagSubmerged);
             if (!patch_chunks.empty() && m.patch_has_submerged) {
                 wgpuRenderPassEncoderSetPipeline(p, m.patch_submerged_pipe.get());

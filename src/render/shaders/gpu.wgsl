@@ -1848,6 +1848,88 @@ fn sea_submerged_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32>
     return vec4<f32>(sprite.rgb, sprite.a * (1.0 - piece.transparent));
 }
 
+// ---- The original water's own programs (GpuLimits::original_programs) ----
+// sea_fs, objects_fs and sea_submerged_fs carry the whole wave and river simulation, and mobile
+// GPUs pay for its size (registers, threads) even when a uniform switches it off. These draw the
+// same picture as they do with frame.enhanced == 0 and never reach sea_shade.
+fn original_filled(px: vec2<i32>) -> vec3<f32> {
+    let pi = pattern_px(px);
+    if (frame.sea_smooth_layer & SEA_SMOOTH_ORIGINAL) == 0u {
+        return textureLoad(sea_filled, pi, frame.steps.x, 0).rgb;
+    }
+    let n = frame.sea_smooth_layer & ~SEA_SMOOTH_ORIGINAL;
+    if n != 0u {
+        return unpremultiply(mix(textureLoad(sea_filled, pi, frame.steps.x + n, 0),
+                                 textureLoad(sea_filled, pi, frame.steps.y + n, 0), frame.frac)).rgb;
+    }
+    return unpremultiply(mix(smoothed_filled(px, frame.steps.x),
+                             smoothed_filled(px, frame.steps.y), frame.frac)).rgb;
+}
+
+@fragment
+fn sea_original_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let px = scene_px(pos);
+    var cover = 255u;
+    if (chunk.flags & 4u) != 0u {
+        let f = textureLoad(field_tex, chunk_local(px), 0);
+        cover = select(0u, f.r, (f.a & 1u) != 0u);
+    }
+    let opacity = 1.0 - piece.transparent;
+    if cover == 255u {
+        return vec4<f32>(original_filled(px), opacity); // open sea hides what lies under it
+    }
+    let under = textureLoad(under_tex, vec2<i32>(floor(pos.xy)), 0).rgb;
+    if cover == 0u {
+        return vec4<f32>(under, opacity);
+    }
+    let sprite = original_sprite(px);
+    let c = under * (1.0 - sprite.a) + sprite.rgb * sprite.a;
+    return vec4<f32>(mix(c, original_filled(px), f32(cover - 1u) / 254.0), opacity);
+}
+
+@fragment
+fn objects_original_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let px = scene_px(pos);
+    if piece.kind == 0u && in_patch_rect(px) {
+        discard;
+    }
+    var c: vec4<f32>;
+    if frame.grid_step != 1.0 {
+        var sum = vec4<f32>(0.0);
+        for (var i = 0; i < 4; i = i + 1) {
+            sum = sum + premul(textureLoad(objects_tex, chunk_local(scene_sample(pos, i)), 0));
+        }
+        c = unpremultiply(sum * 0.25);
+    } else {
+        c = textureLoad(objects_tex, chunk_local(px), 0);
+    }
+    if c.a == 0.0 {
+        discard;
+    }
+    return vec4<f32>(c.rgb, c.a * (1.0 - piece.transparent));
+}
+
+@fragment
+fn sea_submerged_original_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    if (chunk.flags & 68u) != 68u || piece.kind != 0u {
+        discard;
+    }
+    let px = scene_px(pos);
+    let local = chunk_local(px);
+    if textureLoad(submerged_tex, local, 0).r == 0u || in_patch_rect(px) {
+        discard;
+    }
+    let f = textureLoad(field_tex, local, 0);
+    if f.r == 0u || (f.a & 1u) == 0u {
+        discard;
+    }
+    let sprite = original_sprite(px);
+    if sprite.a == 0.0 {
+        discard;
+    }
+    return vec4<f32>(sprite.rgb, sprite.a * (1.0 - piece.transparent));
+}
+
 // ---- Dynamic objects patch (UI-GHOST-2) ----
 // Group 2 bindings 2..5 keep clear of atlas (0) and piece (1), and share a
 // reduced frame group (group 0 bindings 0..2) so pipeline texture counts stay <= 14.

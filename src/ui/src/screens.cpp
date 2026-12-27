@@ -2033,7 +2033,10 @@ void render_ingame_menu(UiCanvas& c, UiState& st, const GameHudView& game, const
         if (c.cycle_button(Rect{x + bw / 2, y, bw / 2, 28},
                            is_german() ? "Aufl\xC3\xB6sung:" : "Resolution:",
                            std::to_string(g.render_percent) + "%", in)) {
-            g.render_percent = g.render_percent > 75 ? 75 : (g.render_percent > 50 ? 50 : 100);
+            g.render_percent = g.render_percent > 75   ? 75
+                               : g.render_percent > 60 ? 60
+                               : g.render_percent > 50 ? 50
+                                                       : 100;
             changed = true;
         }
 #endif
