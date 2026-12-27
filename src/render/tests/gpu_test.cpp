@@ -7098,6 +7098,86 @@ TEST_CASE("tile_gpu: a zoom between two levels looks nearly the same with five s
     }
 }
 
+TEST_CASE("tile_gpu: ground and original sea in one pass draw the same picture (game files)") {
+    const auto dir = anno::test::game_dir();
+    if (!dir) {
+        MESSAGE("skipping: ANNO1503_GAME_DIR not set");
+        return;
+    }
+    auto ctx = device_or_skip();
+    if (!ctx) {
+        return;
+    }
+    constexpr int kW = 1000, kH = 640;
+    const char* name = "Single_24.sze";
+    const Loaded loaded = load_scene(*dir, name);
+    // The interface at half size, stretched: a block in the middle and a pixel at a block's corner.
+    anno::assets::Rgba ui;
+    ui.width = kW / 2;
+    ui.height = kH / 2;
+    ui.pixels.assign(std::size_t{ui.width} * ui.height * 4, 0);
+    const auto dot = [&](std::size_t x, std::size_t y, std::uint8_t a) {
+        const std::size_t i = (y * ui.width + x) * 4;
+        ui.pixels[i] = 250;
+        ui.pixels[i + 1] = static_cast<std::uint8_t>(x);
+        ui.pixels[i + 3] = a;
+    };
+    for (std::size_t y = 100; y < 150; ++y) {
+        for (std::size_t x = 90; x < 300; ++x) {
+            dot(x, y, static_cast<std::uint8_t>(100 + x / 2));
+        }
+    }
+    dot(64, 32, 255);
+    dot(383, 255, 200);
+    std::size_t coast = 0;
+    for (const std::size_t group : {std::size_t{0}, std::size_t{1}, std::size_t{2}}) {
+        for (const bool smooth : {false, true}) {
+            for (const bool direct : {false, true}) {
+                CAPTURE(group);
+                CAPTURE(smooth);
+                CAPTURE(direct);
+                const render::Rect at = digest_view(*loaded.scene, name, group, kW, kH);
+                auto rv = gpu::resampled_view(at.x + at.w / 2 + 0.3, at.y + at.h / 2 + 0.6, kW, kH,
+                                              0.6, gpu::ResampleFilter::Area);
+                rv.resample.direct = true;
+                const auto shoot = [&](bool tile, const anno::assets::Rgba* overlay) {
+                    gpu::GpuLimits limits;
+                    limits.uploads_per_frame = SIZE_MAX;
+                    limits.smooth_original_sea = smooth;
+                    limits.original_programs = true;
+                    limits.tile_gpu = tile;
+                    auto g = gpu::GpuFrame::create(*ctx, WGPUTextureFormat_RGBA8Unorm, limits);
+                    REQUIRE(g);
+                    const auto target = g.value()->offscreen_target(kW, kH);
+                    render::FrameRenderer frames(4, false);
+                    if (overlay != nullptr) {
+                        g.value()->set_ui_overlay_rect(0, 0, kW, kH);
+                    }
+                    g.value()->render(frames, *loaded.scene, direct ? rv.view : at, group, 1010,
+                                      render::WaterStyle::Original, target.second.get(),
+                                      direct ? &rv.resample : nullptr, {}, {}, overlay);
+                    CHECK(g.value()->errors() == 0);
+                    return g.value()->read_back(target.first.get(), kW, kH);
+                };
+                const auto two = shoot(false, &ui), one = shoot(true, &ui), bare = shoot(true, nullptr);
+                REQUIRE(two.size() == std::size_t{kW} * kH * 4);
+                REQUIRE(one.size() == two.size());
+                int worst = 0;
+                for (std::size_t i = 0; i < one.size(); ++i) {
+                    worst = std::max(worst, std::abs(int{one[i]} - int{two[i]}));
+                }
+                CHECK(worst <= 2); // rounding, once more than with a texture between
+                CHECK(one != bare);
+                for (std::size_t i = 0; i < bare.size(); i += 4) {
+                    coast += bare[i + 2] > bare[i + 1] ? 1 : 0; // bluish: the sea is in the picture
+                }
+            }
+        }
+    }
+    MESSAGE("bluish pixels ", coast);
+    CHECK(coast > 10000);
+}
+
 TEST_CASE("the scene grid is kept at the window floor when idle, never dropped") {
     auto ctx = device_or_skip();
     if (!ctx) {

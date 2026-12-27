@@ -1887,6 +1887,29 @@ fn sea_original_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> 
     return vec4<f32>(mix(c, original_filled(px), f32(cover - 1u) / 254.0), opacity);
 }
 
+// sea_original_fs for a pass that already holds the ground (GpuLimits::tile_gpu): the same mix as a
+// premultiplied colour, so that blending does what reading under_tex did. No fading chunks.
+@fragment
+fn sea_original_over_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let px = scene_px(pos);
+    var cover = 255u;
+    if (chunk.flags & 4u) != 0u {
+        let f = textureLoad(field_tex, chunk_local(px), 0);
+        cover = select(0u, f.r, (f.a & 1u) != 0u);
+    }
+    if cover == 0u {
+        return vec4<f32>(0.0);
+    }
+    let filled = original_filled(px);
+    if cover == 255u {
+        return vec4<f32>(filled, 1.0);
+    }
+    let sprite = original_sprite(px);
+    let k = f32(cover - 1u) / 254.0;
+    return vec4<f32>(sprite.rgb * (sprite.a * (1.0 - k)) + filled * k,
+                     1.0 - (1.0 - sprite.a) * (1.0 - k));
+}
+
 @fragment
 fn objects_original_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let px = scene_px(pos);
@@ -2681,6 +2704,14 @@ fn scale_fast_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 // pipeline's group 3 holds only the texture (no uniform - a straight 1:1 pixel sample, never
 // resampled, matching the CPU path's own exact-size gate, R3 still open).
 @group(3) @binding(0) var ui_overlay_src: texture_2d<f32>;
+
+// The blocks of the overlay that hold something (GpuLimits::tile_gpu), one instance each.
+@vertex
+fn ui_block_vs(@builtin(vertex_index) i: u32,
+               @location(0) ndc: vec4<f32>) -> @builtin(position) vec4<f32> {
+    return vec4<f32>(select(ndc.x, ndc.z, i == 1u || i >= 4u),
+                     select(ndc.y, ndc.w, i == 2u || i == 3u || i == 5u), 0.0, 1.0);
+}
 
 @fragment
 fn ui_overlay_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {

@@ -51,7 +51,8 @@ Maleoon 920C); the choice is saved. The interface keeps its size at every resolu
 layout fits; the map shows a smaller part at a lower one.
 
 With "Log Drawing Times" on (off by default), the log (`files/logs/game.log`) has a line `gpu passes:` with the GPU time of each drawing step, once
-for every resolution and zoom; the interface counts to `objects`, or to `resample` where there is one.
+for every resolution and zoom; the interface counts to `objects`, or to `resample` where there is one, and
+`ground` is 0 when it is drawn together with the sea.
 Every 20 seconds a line `[perf]` has the CPU side: frame times, `work` (without waiting for the
 display or the frame limit), and each stage as average/longest in ms.
 
