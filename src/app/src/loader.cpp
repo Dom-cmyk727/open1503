@@ -845,7 +845,10 @@ Result<LoadedScene, std::string> complete_scene(const fs::path& dir, std::string
         gs_res ? gs_res.value().textures_path("Felder.tex") : (dir / "Textures" / "Felder.tex");
     const fs::path anl_path = gs_res ? gs_res.value().anlagen_path() : (dir / "Anlagen.dat");
     const auto felder_bytes = load(felder_path);
-    const auto anl_bytes = load(anl_path);
+    // 200 MB, of which a game looks at a part.
+    auto anl_file = formats::view_file(anl_path);
+    const std::optional<formats::Bytes> anl_bytes =
+        anl_file ? std::optional<formats::Bytes>(anl_file->bytes) : std::nullopt;
     if (!felder_bytes || !anl_bytes) {
         return std::string("cannot read Textures/Felder.tex or Anlagen (.addon/.dat) in the game directory");
     }
@@ -878,8 +881,9 @@ Result<LoadedScene, std::string> complete_scene(const fs::path& dir, std::string
     // The scene owns the bytes its islands and Anlagen view (round dv, R3). Moving the outer
     // vector keeps every buffer at its address, so the spans taken above and the unit source
     // stay valid.
-    render::Scene::Backing backing =
-        std::make_shared<const std::vector<std::vector<std::uint8_t>>>(std::move(out.buffers));
+    using Buffers = const std::vector<std::vector<std::uint8_t>>;
+    render::Scene::Backing backing(new Buffers(std::move(out.buffers)),
+                                   [file = std::move(anl_file->owner)](Buffers* b) { delete b; });
     out.buffers.clear();
     out.scene =
         render::Scene::create(std::move(name), std::move(all), std::move(textures).value(),

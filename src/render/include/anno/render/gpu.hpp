@@ -319,6 +319,12 @@ struct GpuLimits {
     /// 94 MB) plus a pool of a view's chunks; raise it with prewarm_chunks.
     /// Uploaded chunks are counted separately. 0 = no idle planes are pre-created.
     std::size_t idle_plane_budget_mb = 256;
+    /// How many planes of dropped chunks are kept for the next ones, at most (0 = 384).
+    std::size_t pool_planes = 0;
+    /// For a device short of memory: frees the scene's sea patterns once all are on the GPU, and
+    /// uploads only the smoothed steps while smooth_original_sea needs no others (the enhanced
+    /// water does: it makes the patterns again).
+    bool release_sea = false;
     /// Active GPU cache target, independent of the CPU cache's byte budget. 0 chooses
     /// 512 chunks on discrete GPUs, 144 integrated/unknown, 128 software. Visible
     /// chunks, their actual stand-ins and the current prefetch selection stay pinned

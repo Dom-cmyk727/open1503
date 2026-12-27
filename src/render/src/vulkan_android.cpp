@@ -28,6 +28,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -36,6 +37,7 @@
 
 namespace anno::render::gpu {
 void keep_vulkan_programs(); // called by gpu.cpp
+std::uint64_t vulkan_memory_bytes(); // called by the app
 }
 
 extern "C" void* __real_dlsym(void* handle, const char* name);
@@ -214,6 +216,36 @@ struct Spare {
     std::vector<std::pair<VkDeviceMemory, void*>> handed;
 };
 Spare g_spare;
+
+/// The size of every block taken from the driver, for vulkan_memory_bytes().
+struct Taken {
+    std::mutex mutex;
+    std::unordered_map<VkDeviceMemory, VkDeviceSize> blocks;
+    std::uint64_t bytes = 0;
+};
+Taken g_taken;
+
+VkResult take(VkDevice device, const VkMemoryAllocateInfo* info,
+              const VkAllocationCallbacks* allocator, VkDeviceMemory* memory) {
+    const VkResult result = g_allocate.load()(device, info, allocator, memory);
+    if (result == VK_SUCCESS) {
+        const std::lock_guard lock(g_taken.mutex);
+        g_taken.blocks[*memory] = info->allocationSize;
+        g_taken.bytes += info->allocationSize;
+    }
+    return result;
+}
+
+void give_back(VkDevice device, VkDeviceMemory memory, const VkAllocationCallbacks* allocator) {
+    {
+        const std::lock_guard lock(g_taken.mutex);
+        if (const auto it = g_taken.blocks.find(memory); it != g_taken.blocks.end()) {
+            g_taken.bytes -= it->second;
+            g_taken.blocks.erase(it);
+        }
+    }
+    g_free.load()(device, memory, allocator);
+}
 constexpr VkDeviceSize kBlockBytes = VkDeviceSize{128} << 20U; ///< wgpu's block for textures
 
 void make_spare() {
@@ -232,10 +264,10 @@ void make_spare() {
     }
     VkDeviceMemory memory = VK_NULL_HANDLE;
     void* data = nullptr;
-    if (g_allocate.load()(device, &info, nullptr, &memory) != VK_SUCCESS) {
+    if (take(device, &info, nullptr, &memory) != VK_SUCCESS) {
         memory = VK_NULL_HANDLE;
     } else if (g_map.load()(device, memory, 0, VK_WHOLE_SIZE, 0, &data) != VK_SUCCESS) {
-        g_free.load()(device, memory, nullptr);
+        give_back(device, memory, nullptr);
         memory = VK_NULL_HANDLE;
     }
     const std::lock_guard lock(s.mutex);
@@ -253,7 +285,7 @@ VKAPI_ATTR VkResult VKAPI_CALL allocate_memory(VkDevice device, const VkMemoryAl
         next != nullptr && next->sType == VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
     if (info->allocationSize != kBlockBytes || allocator != nullptr || g_map.load() == nullptr ||
         g_free.load() == nullptr || (next != nullptr && (!has_flags || next->pNext != nullptr))) {
-        return g_allocate.load()(device, info, allocator, memory);
+        return take(device, info, allocator, memory);
     }
     VkMemoryAllocateFlagsInfo flags{};
     if (has_flags) {
@@ -287,7 +319,7 @@ VKAPI_ATTR VkResult VKAPI_CALL allocate_memory(VkDevice device, const VkMemoryAl
             }
         }
     }
-    return g_allocate.load()(device, info, allocator, memory);
+    return take(device, info, allocator, memory);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL map_memory(VkDevice device, VkDeviceMemory memory,
@@ -321,7 +353,7 @@ VKAPI_ATTR void VKAPI_CALL free_memory(VkDevice device, VkDeviceMemory memory,
         const std::lock_guard lock(s.mutex);
         std::erase_if(s.handed, [&](const auto& h) { return h.first == memory; });
     }
-    g_free.load()(device, memory, allocator);
+    give_back(device, memory, allocator);
 }
 
 /// Before the device goes: its spare block must be gone.
@@ -340,7 +372,7 @@ void drop_spare(VkDevice device) {
     }
     const std::lock_guard lock(s.mutex);
     if (s.memory != VK_NULL_HANDLE) {
-        g_free.load()(device, s.memory, nullptr);
+        give_back(device, s.memory, nullptr);
     }
     s.memory = VK_NULL_HANDLE;
     s.data = nullptr;
@@ -414,6 +446,11 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL instance_proc(VkInstance instance, cons
 } // namespace
 
 namespace anno::render::gpu {
+std::uint64_t vulkan_memory_bytes() {
+    const std::lock_guard lock(g_taken.mutex);
+    return g_taken.bytes;
+}
+
 void keep_vulkan_programs() {
     Programs& p = g_programs;
     const std::lock_guard lock(p.mutex);

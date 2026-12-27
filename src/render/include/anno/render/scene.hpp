@@ -674,6 +674,9 @@ class Scene : public std::enable_shared_from_this<Scene> {
     [[nodiscard]] bool sea_built(std::size_t group) const;
     /// Whether island `index` has water objects below / above the waterline.
     [[nodiscard]] std::pair<bool, bool> has_water_objects(std::size_t index) const;
+    /// Frees the pattern of `group`, for a caller that has all it needs of it; sea() makes it again.
+    /// Pointers from sea() and sea_if_ready() end here: only for the one thread that uses them.
+    void release_sea(std::size_t group) const;
     /// The sprites of `layer` touching `rect` at time_ms, in draw order,
     /// anchors in scene coordinates.
     [[nodiscard]] std::vector<SpriteDraw> sprites_in(Rect rect, std::size_t group,
@@ -825,11 +828,13 @@ class Scene : public std::enable_shared_from_this<Scene> {
     /// own_bytes at construction (see own_).
     [[nodiscard]] std::size_t metadata_bytes() const;
     struct SeaSlot {
-        std::once_flag once;
-        std::optional<sea::SeaPattern> pattern;
-        /// Set (release) once `pattern` is final; read by sea_if_ready.
+        std::mutex mutex; ///< held while the pattern is made
+        std::shared_ptr<const sea::SeaPattern> pattern; ///< null and `ready`: there is none
+        /// Set (release) once `pattern` is made; read by sea_if_ready.
         std::atomic<bool> ready{false};
     };
+    [[nodiscard]] SeaSlot* sea_slot(std::size_t group) const;
+    [[nodiscard]] std::shared_ptr<const sea::SeaPattern> sea_shared(std::size_t group) const;
 
     const sea::IslandWater* island_water(std::size_t i) const;
     /// River pixels near the sea: distance (shore byte) and cover blend.

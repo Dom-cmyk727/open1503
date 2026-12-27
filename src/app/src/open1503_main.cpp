@@ -3,10 +3,17 @@
 // Enhanced Water ON by default, robust UDP lockstep multiplayer, and the brand-new In-Game Menu.
 #include <SDL3/SDL.h>
 #ifdef __ANDROID__
+#include <cstdint>
+
 #include <SDL3/SDL_main.h> // renames main to SDL_main, which SDLActivity calls
 
 #include <android/log.h>
 #include <jni.h>
+#include <malloc.h>
+
+namespace anno::render::gpu {
+std::uint64_t vulkan_memory_bytes(); // vulkan_android.cpp
+}
 #endif
 
 #include <algorithm>
@@ -2393,7 +2400,11 @@ struct WindowGpu {
     }
 
     std::size_t prewarm_budget_mb() const {
+#ifdef __ANDROID__
+        return 128u; // shared with everything else on the device
+#else
         return (ctx.adapter_type == WGPUAdapterType_DiscreteGPU) ? 1024u : 256u;
+#endif
     }
 
 #ifdef __ANDROID__
@@ -2488,6 +2499,9 @@ struct WindowGpu {
         lim.smooth_original_sea = true;
         lim.original_programs = true;
         lim.tile_gpu = true;
+        lim.release_sea = true;
+        lim.pool_planes = 160;
+        lim.active_chunk_limit = 176;
 #else
         lim.smooth_original_sea = std::getenv("OPEN1503_SMOOTH_SEA") != nullptr;
 #endif
@@ -4033,7 +4047,9 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
     // may touch what these threads fill in.
     anno::assets::Rgba fire_sheet;
     auto menu_files = std::async(std::launch::async, [&] {
+#ifndef __ANDROID__ // there once something burns (wants_building_fire)
         auto fire = std::async(std::launch::async, [&] { fire_sheet = read_building_fire(); });
+#endif
         auto icons = std::async(std::launch::async, [&] {
             if (auto sil = anno::app::StatusIconLayer::load(game_dir); sil.ok()) {
                 status_icons = std::move(sil).value();
@@ -5824,6 +5840,8 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
     std::optional<std::uint32_t> touch_tool; // the tool whose preview `touch` holds
 #ifdef __ANDROID__
     int touch_buttons_sent = -1;
+    bool fire_asked = false; // the fire animation is being loaded, or was
+    std::future<std::optional<anno::app::FigureLayer::FireLoop>> fire_loop;
     int render_percent_sent = 100;
     [[maybe_unused]] bool gpu_passes_timed = false; // the last frame: read them after presenting
 #endif
@@ -12879,6 +12897,37 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                                        fv.resample_ptr(), ghost_sprites,
                                                        unit_sprites, final_overlay, false,
                                                        overlay_rev, nullptr);
+#ifdef __ANDROID__
+                    if (figures.wants_building_fire() && !fire_asked) {
+                        fire_asked = true;
+                        fire_loop = std::async(std::launch::async, [] {
+                            return anno::app::FigureLayer::cut_building_fire(read_building_fire());
+                        });
+                    }
+                    if (fire_loop.valid() &&
+                        fire_loop.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+                        if (auto loop = fire_loop.get()) {
+                            figures.set_building_fire(std::move(*loop));
+                        }
+                    }
+                    if (static std::uint64_t said_ms = 0; perf.log && now_ms > said_ms + 5000u) {
+                        said_ms = now_ms;
+                        const auto mb = [](std::uint64_t b) { return static_cast<int>(b >> 20U); };
+                        const auto kept = [&](std::size_t r) {
+                            return rot_frames[r] ? mb(rot_frames[r]->cache_bytes()) : 0;
+                        };
+                        const struct mallinfo heap = mallinfo();
+                        std::fprintf(stderr,
+                                     "memory: GPU %d MiB (chunks %zu shown, %zu parked, %zu idle "
+                                     "planes, atlases %.0f + %.0f), heap %d MiB (chunks %d shown, "
+                                     "%d %d %d %d other rotations)\n",
+                                     mb(anno::render::gpu::vulkan_memory_bytes()), rs.active_chunks,
+                                     rs.parked_chunks, rs.idle_planes, rs.chunk_atlas_committed_mb,
+                                     rs.unit_atlas_committed_mb,
+                                     mb(static_cast<std::uint64_t>(heap.uordblks)),
+                                     mb(frames->cache_bytes()), kept(0), kept(1), kept(2), kept(3));
+                    }
+#endif
                     if (perf.log && rs.total_ms > 15.0) {
                         char b[96];
                         for (const auto& [name, ms] : rs.steps()) {

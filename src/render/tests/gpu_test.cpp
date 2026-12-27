@@ -727,6 +727,70 @@ TEST_CASE("original_programs: the original water's own programs draw the same pi
     }
 }
 
+TEST_CASE("release_sea: freeing the sea patterns changes no picture, nor does a change of the water "
+          "style after it (game files)") {
+    const auto dir = anno::test::game_dir();
+    if (!dir) {
+        MESSAGE("skipping: ANNO1503_GAME_DIR not set");
+        return;
+    }
+    auto ctx = device_or_skip();
+    if (!ctx) {
+        return;
+    }
+    constexpr int kW = 1000, kH = 640;
+    const char* name = "Single_24.sze";
+    const auto shoot = [&](bool release) {
+        Loaded loaded = load_scene(*dir, name);
+        // Shared, as in the game: the patterns are made again in the background.
+        const std::shared_ptr<render::Scene> scene = std::move(loaded.scene);
+        gpu::GpuLimits limits;
+        limits.uploads_per_frame = SIZE_MAX;
+        limits.smooth_original_sea = true;
+        limits.original_programs = true;
+        limits.release_sea = release;
+        limits.sea_steps_per_frame = 2; // of the groups not shown
+        auto g = gpu::GpuFrame::create(*ctx, WGPUTextureFormat_RGBA8Unorm, limits);
+        REQUIRE(g);
+        const auto target = g.value()->offscreen_target(kW, kH);
+        render::FrameRenderer frames(4, false);
+        const auto draw = [&](std::size_t group, render::WaterStyle style) {
+            g.value()->render(frames, *scene, digest_view(*scene, name, group, kW, kH),
+                              group, 1010, style, target.second.get());
+        };
+        const auto built = [&] {
+            bool any = false;
+            for (std::size_t i = 0; i < scene->levels().size(); ++i) {
+                any = any || scene->sea_if_ready(i) != nullptr;
+            }
+            return any;
+        };
+        std::vector<std::vector<std::uint8_t>> pictures;
+        for (const auto style : {render::WaterStyle::Original, render::WaterStyle::Enhanced,
+                                 render::WaterStyle::Original}) {
+            for (const std::size_t group : {std::size_t{1}, std::size_t{0}}) {
+                CAPTURE(group);
+                draw(group, style);
+                pictures.push_back(g.value()->read_back(target.first.get(), kW, kH));
+            }
+            // The other groups are made in the background, uploaded a few steps a frame, and freed.
+            for (int i = 0; release && built() && i < 2000; ++i) {
+                draw(0, style);
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            CHECK(built() != release);
+        }
+        CHECK(g.value()->errors() == 0);
+        return pictures;
+    };
+    const auto kept = shoot(false), freed = shoot(true);
+    REQUIRE(kept.size() == freed.size());
+    for (std::size_t i = 0; i < kept.size(); ++i) {
+        CAPTURE(i);
+        CHECK(kept[i] == freed[i]);
+    }
+}
+
 TEST_CASE("smooth_original_sea: the original water loses its checkerboard and its jumps between "
           "steps, and the land stays (game files)") {
     const auto dir = anno::test::game_dir();

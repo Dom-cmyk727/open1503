@@ -1419,62 +1419,61 @@ void Scene::set_levels(ZoomLevels levels) {
     derived_seas_ = std::move(next_seas);
 }
 
-const sea::SeaPattern* Scene::sea(std::size_t group) const {
-    if (group >= kGroups) {
-        // A derived level: the pattern of its source reduced once.
-        if (group >= levels_.size() || !derived_seas_) {
-            return nullptr;
-        }
-        const std::size_t idx = group - levels_.built_count();
-        if (idx >= derived_seas_->size()) {
-            return nullptr;
-        }
-        SeaSlot& d = (*derived_seas_)[idx];
-        std::call_once(d.once, [&] {
-            if (const sea::SeaPattern* src = sea(levels_[group].source)) {
-                d.pattern = sea::SeaPattern::reduced(*src);
-            }
-            d.ready.store(true, std::memory_order_release);
-        });
-        return d.pattern ? &*d.pattern : nullptr;
+Scene::SeaSlot* Scene::sea_slot(std::size_t group) const {
+    if (group < kGroups) {
+        return &caches_->seas[group];
     }
-    SeaSlot& s = caches_->seas[group];
-    std::call_once(s.once, [&] {
-        s.pattern = sea::SeaPattern::build(anlagen, group, lift, textures.water(), sprites);
-        s.ready.store(true, std::memory_order_release);
-    });
-    return s.pattern ? &*s.pattern : nullptr;
+    if (group >= levels_.size() || !derived_seas_) {
+        return nullptr;
+    }
+    const std::size_t idx = group - levels_.built_count();
+    return idx < derived_seas_->size() ? &(*derived_seas_)[idx] : nullptr;
+}
+
+std::shared_ptr<const sea::SeaPattern> Scene::sea_shared(std::size_t group) const {
+    SeaSlot* s = sea_slot(group);
+    if (s == nullptr) {
+        return nullptr;
+    }
+    const std::lock_guard lock(s->mutex);
+    if (!s->ready.load(std::memory_order_relaxed)) {
+        if (group < kGroups) {
+            if (auto made = sea::SeaPattern::build(anlagen, group, lift, textures.water(), sprites)) {
+                s->pattern = std::make_shared<const sea::SeaPattern>(std::move(*made));
+            }
+        } else if (const auto src = sea_shared(levels_[group].source)) {
+            // A derived level: the pattern of its source reduced once.
+            s->pattern = std::make_shared<const sea::SeaPattern>(sea::SeaPattern::reduced(*src));
+        }
+        s->ready.store(true, std::memory_order_release);
+    }
+    return s->pattern;
+}
+
+const sea::SeaPattern* Scene::sea(std::size_t group) const {
+    return sea_shared(group).get();
 }
 
 const sea::SeaPattern* Scene::sea_if_ready(std::size_t group) const {
-    const SeaSlot* s = nullptr;
-    if (group < kGroups) {
-        s = &caches_->seas[group];
-    } else if (group < levels_.size() && derived_seas_) {
-        const std::size_t idx = group - levels_.built_count();
-        if (idx >= derived_seas_->size()) {
-            return nullptr;
-        }
-        s = &(*derived_seas_)[idx];
-    } else {
-        return nullptr;
+    const SeaSlot* s = sea_slot(group);
+    return s != nullptr && s->ready.load(std::memory_order_acquire) ? s->pattern.get() : nullptr;
+}
+
+void Scene::release_sea(std::size_t group) const {
+    SeaSlot* s = sea_slot(group);
+    if (s == nullptr || !s->ready.load(std::memory_order_acquire)) {
+        return;
     }
-    if (!s->ready.load(std::memory_order_acquire)) {
-        return nullptr;
+    const std::lock_guard lock(s->mutex);
+    if (s->pattern) { // a missing one stays known as missing
+        s->ready.store(false, std::memory_order_release);
+        s->pattern.reset();
     }
-    return s->pattern ? &*s->pattern : nullptr;
 }
 
 bool Scene::sea_built(std::size_t group) const {
-    if (group < kGroups) {
-        return caches_->seas[group].ready.load(std::memory_order_acquire);
-    }
-    if (group >= levels_.size() || !derived_seas_) {
-        return false;
-    }
-    const std::size_t idx = group - levels_.built_count();
-    return idx < derived_seas_->size() &&
-           (*derived_seas_)[idx].ready.load(std::memory_order_acquire);
+    const SeaSlot* s = sea_slot(group);
+    return s != nullptr && s->ready.load(std::memory_order_acquire);
 }
 
 std::pair<bool, bool> Scene::has_water_objects(std::size_t index) const {

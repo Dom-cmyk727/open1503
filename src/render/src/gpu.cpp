@@ -811,11 +811,15 @@ struct GpuFrame::Impl {
         std::uint64_t step_ms = 0;
         /// Layers steps .. 2 steps - 1 hold the smoothed steps (FrameUniform::sea_smooth_layer).
         bool smoothed = false;
+        /// The smoothed steps alone, from layer 0 on.
+        bool only_smoothed = false;
         Texture sprite_t, filled_t;
         TextureView sprite_v, filled_v;
     };
     std::map<std::size_t, Sea> seas;
     std::optional<std::size_t> sea_group;
+    /// GpuLimits::release_sea: makes patterns that were freed and are needed again.
+    std::future<void> sea_maker;
     /// The zoom levels of the FrameRenderer being drawn (set at the start of render()).
     const ZoomLevels* levels = &ZoomLevels::original();
 
@@ -929,7 +933,7 @@ struct GpuFrame::Impl {
     }
     void recycle_chunk_planes(Chunk& ch) {
         for (Plane& p : ch.planes) {
-            if (plane_pool.size() < kPoolPlanes) {
+            if (plane_pool.size() < pool_cap()) {
                 plane_pool.push_back(std::move(p));
             }
         }
@@ -1036,6 +1040,9 @@ struct GpuFrame::Impl {
     /// so even a full view of new placeholders needs just one immutable binding.
     Chunk open_sea;
     static constexpr std::size_t kPoolPlanes = 8 * 48;
+    [[nodiscard]] std::size_t pool_cap() const {
+        return limits.pool_planes != 0 ? limits.pool_planes : kPoolPlanes;
+    }
     /// plane_pool.size(), readable from the pre-creation thread (which keeps
     /// the idle planes, pooled and pre-created, within GpuLimits::idle_plane_
     /// budget_mb: the pool counts first, the thread fills the rest).
@@ -1221,7 +1228,7 @@ struct GpuFrame::Impl {
             uniform_pool.push_back(std::move(c.uniform));
         }
         for (Plane& p : c.planes) {
-            if (plane_pool.size() < kPoolPlanes) {
+            if (plane_pool.size() < pool_cap()) {
                 plane_pool.push_back(std::move(p));
             }
         }
@@ -1697,8 +1704,8 @@ struct GpuFrame::Impl {
     /// Uploads up to `max` missing animation steps of `p` as the pattern of
     /// `group` (stopping once `budget_ms` > 0 are spent, after at least one
     /// step); returns the number uploaded.
-    std::size_t upload_sea_steps(std::size_t group, const sea::SeaPattern& p, std::size_t max,
-                                 double budget_ms = 0.0) {
+    std::size_t upload_sea_steps(std::size_t group, const sea::SeaPattern& p, bool only_smoothed,
+                                 std::size_t max, double budget_ms = 0.0) {
         const auto begin = Clock::now();
         const auto w = static_cast<std::uint32_t>(p.width),
                    h = static_cast<std::uint32_t>(p.height);
@@ -1711,8 +1718,9 @@ struct GpuFrame::Impl {
             // The enhanced sea's 2 x 2 smoothing is a function of the pattern alone: made once
             // here, behind the plain steps, it costs the sea pass 4 loads per pixel, not 16.
             s.smoothed = 2 * p.step_count() <= max_layers;
-            const auto layers = array_layers(
-                static_cast<std::uint32_t>(p.step_count() * (s.smoothed ? 2 : 1)));
+            s.only_smoothed = only_smoothed;
+            const auto layers = array_layers(static_cast<std::uint32_t>(
+                p.step_count() * (s.smoothed && !only_smoothed ? 2 : 1)));
             const auto usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst;
             s.sprite_t =
                 make_texture(dev(), "sea", WGPUTextureFormat_RGBA8Unorm, w, h, layers, usage);
@@ -1730,12 +1738,14 @@ struct GpuFrame::Impl {
             }
             const auto k = s.uploaded;
             const auto [sprite, filled] = p.step_images(k);
-            write_layer(queue(), s.sprite_t.get(), static_cast<std::uint32_t>(k), 0, 0, w, h, 4,
-                        sprite.data(), sprite.size() * 4);
-            write_layer(queue(), s.filled_t.get(), static_cast<std::uint32_t>(k), 0, 0, w, h, 4,
-                        filled.data(), filled.size() * 4);
-            if (s.smoothed) {
-                const auto layer = static_cast<std::uint32_t>(s.steps + k);
+            if (!s.only_smoothed) {
+                write_layer(queue(), s.sprite_t.get(), static_cast<std::uint32_t>(k), 0, 0, w, h, 4,
+                            sprite.data(), sprite.size() * 4);
+                write_layer(queue(), s.filled_t.get(), static_cast<std::uint32_t>(k), 0, 0, w, h, 4,
+                            filled.data(), filled.size() * 4);
+            }
+            if (s.smoothed || s.only_smoothed) {
+                const auto layer = static_cast<std::uint32_t>(s.only_smoothed ? k : s.steps + k);
                 const auto sm_sprite = p.smoothed_image(sprite);
                 const auto sm_filled = p.smoothed_image(filled);
                 write_layer(queue(), s.sprite_t.get(), layer, 0, 0, w, h, 4, sm_sprite.data(),
@@ -1753,13 +1763,20 @@ struct GpuFrame::Impl {
     /// blocking) and uploads a few steps of the other groups' patterns that
     /// are already rendered (within the frame's upload time budget), so a
     /// zoom change finds them on the GPU.
-    void ensure_sea(const Scene& scene, std::size_t group) {
+    void ensure_sea(const Scene& scene, std::size_t group, WaterStyle style) {
         sea_group.reset();
+        const bool only_smoothed = limits.release_sea && limits.smooth_original_sea &&
+                                   limits.original_programs && style == WaterStyle::Original;
+        if (!only_smoothed && std::any_of(seas.begin(), seas.end(), [](const auto& s) {
+                return s.second.only_smoothed;
+            })) {
+            seas.clear();
+        }
         if (const auto it = seas.find(group);
             it != seas.end() && it->second.uploaded >= it->second.steps) {
             sea_group = group;
         } else if (const sea::SeaPattern* p = scene.sea(group)) {
-            upload_sea_steps(group, *p, SIZE_MAX);
+            upload_sea_steps(group, *p, only_smoothed, SIZE_MAX);
             sea_group = group;
         }
         std::size_t budget = limits.sea_steps_per_frame;
@@ -1777,7 +1794,37 @@ struct GpuFrame::Impl {
                     }
                     left = std::max(left, 1e-6);
                 }
-                budget -= upload_sea_steps(g, *p, budget, left);
+                budget -= upload_sea_steps(g, *p, only_smoothed, budget, left);
+            }
+        }
+        if (limits.release_sea) {
+            const auto uploaded = [&](std::size_t g) {
+                const auto it = seas.find(g);
+                return it != seas.end() ? it->second.uploaded >= it->second.steps
+                                        : scene.sea_built(g) && scene.sea_if_ready(g) == nullptr;
+            };
+            bool all = true; // a derived level may still need its source
+            for (std::size_t g = 0; g < scene.levels().size() && all; ++g) {
+                all = uploaded(g);
+            }
+            for (std::size_t g = 0; g < scene.levels().size() && all; ++g) {
+                scene.release_sea(g);
+            }
+            if (!all && (!sea_maker.valid() || sea_maker.wait_for(std::chrono::seconds(0)) ==
+                                                   std::future_status::ready)) {
+                std::vector<std::size_t> missing;
+                for (std::size_t g = 0; g < scene.levels().size(); ++g) {
+                    if (!uploaded(g) && !scene.sea_built(g)) {
+                        missing.push_back(g);
+                    }
+                }
+                if (const auto kept = scene.weak_from_this().lock(); kept && !missing.empty()) {
+                    sea_maker = std::async(std::launch::async, [kept, missing] {
+                        for (const std::size_t g : missing) {
+                            (void)kept->sea(g);
+                        }
+                    });
+                }
             }
         }
     }
@@ -2011,7 +2058,7 @@ struct GpuFrame::Impl {
         // The children were temporary: recycle their planes for later uploads.
         for (Chunk& ch : up) {
             for (Plane& p : ch.planes) {
-                if (plane_pool.size() < kPoolPlanes) {
+                if (plane_pool.size() < pool_cap()) {
                     plane_pool.push_back(std::move(p));
                 }
             }
@@ -2303,7 +2350,7 @@ struct GpuFrame::Impl {
     /// Forgets an upload in progress; its planes are reused.
     void drop_staged(std::map<ChunkKey, Staged>::iterator it) {
         for (Plane& p : it->second.out.planes) {
-            if (plane_pool.size() < kPoolPlanes) {
+            if (plane_pool.size() < pool_cap()) {
                 plane_pool.push_back(std::move(p));
             }
         }
@@ -4949,7 +4996,9 @@ struct GpuFrame::Impl {
             f.step0 = static_cast<std::uint32_t>(k0);
             f.step1 = static_cast<std::uint32_t>(k1);
             f.pattern_size = s->size;
-            f.sea_smooth_layer = s->smoothed ? static_cast<std::uint32_t>(s->steps) : 0U;
+            f.sea_smooth_layer = s->only_smoothed ? 0x40000000U // SEA_SMOOTHED_ONLY in gpu.wgsl
+                                 : s->smoothed    ? static_cast<std::uint32_t>(s->steps)
+                                                  : 0U;
             if (limits.smooth_original_sea) {
                 f.sea_smooth_layer |= 0x80000000U; // SEA_SMOOTH_ORIGINAL in gpu.wgsl
             }
@@ -6442,7 +6491,7 @@ GpuStats GpuFrame::render(FrameRenderer& frames, const Scene& scene, Rect view, 
     const bool compose_grid = resampling && !direct;
     m.ensure_scene(compose_grid ? w : 0, compose_grid ? h : 0, win_w, win_h);
     stats.under_ms = lap();
-    m.ensure_sea(scene, group);
+    m.ensure_sea(scene, group, style);
     stats.sea_ms = lap();
     const auto visible = visible_chunks(view);
     stats.chunks_visible = visible.size();

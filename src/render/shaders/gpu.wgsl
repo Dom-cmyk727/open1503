@@ -1351,6 +1351,8 @@ fn unpremultiply(p: vec4<f32>) -> vec4<f32> {
 
 // Bit 31 of sea_smooth_layer: the original water is smoothed too (GpuLimits::smooth_original_sea).
 const SEA_SMOOTH_ORIGINAL: u32 = 0x80000000u;
+// Bit 30: the arrays hold the smoothed steps alone, from layer 0 on (GpuLimits::release_sea).
+const SEA_SMOOTHED_ONLY: u32 = 0x40000000u;
 
 // The original water's sea sprite at a scene pixel: as it is, or smoothed and blended.
 fn original_sprite(px: vec2<i32>) -> vec4<f32> {
@@ -1358,8 +1360,8 @@ fn original_sprite(px: vec2<i32>) -> vec4<f32> {
     if (frame.sea_smooth_layer & SEA_SMOOTH_ORIGINAL) == 0u {
         return textureLoad(sea_sprite, pi, frame.steps.x, 0);
     }
-    let n = frame.sea_smooth_layer & ~SEA_SMOOTH_ORIGINAL;
-    if n != 0u {
+    let n = frame.sea_smooth_layer & ~(SEA_SMOOTH_ORIGINAL | SEA_SMOOTHED_ONLY);
+    if n != 0u || (frame.sea_smooth_layer & SEA_SMOOTHED_ONLY) != 0u {
         return unpremultiply(mix(textureLoad(sea_sprite, pi, frame.steps.x + n, 0),
                                  textureLoad(sea_sprite, pi, frame.steps.y + n, 0), frame.frac));
     }
@@ -1857,8 +1859,8 @@ fn original_filled(px: vec2<i32>) -> vec3<f32> {
     if (frame.sea_smooth_layer & SEA_SMOOTH_ORIGINAL) == 0u {
         return textureLoad(sea_filled, pi, frame.steps.x, 0).rgb;
     }
-    let n = frame.sea_smooth_layer & ~SEA_SMOOTH_ORIGINAL;
-    if n != 0u {
+    let n = frame.sea_smooth_layer & ~(SEA_SMOOTH_ORIGINAL | SEA_SMOOTHED_ONLY);
+    if n != 0u || (frame.sea_smooth_layer & SEA_SMOOTHED_ONLY) != 0u {
         return unpremultiply(mix(textureLoad(sea_filled, pi, frame.steps.x + n, 0),
                                  textureLoad(sea_filled, pi, frame.steps.y + n, 0), frame.frac)).rgb;
     }
