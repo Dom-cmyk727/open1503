@@ -2028,11 +2028,22 @@ void render_ingame_menu(UiCanvas& c, UiState& st, const GameHudView& game, const
             changed = true;
         }
         y += 34;
-        const std::string limit = g.fps_limit > 0 ? std::to_string(g.fps_limit) + " FPS"
-                                                  : std::string(is_german() ? "Aus" : "Off");
+        const bool saver = g.battery_saver && g.fps_limit == 60;
+        const std::string limit =
+            saver             ? std::string(is_german() ? "Akku sparen (60/30)" : "Battery Saver (60/30)")
+            : g.fps_limit > 0 ? std::to_string(g.fps_limit) + " FPS"
+                              : std::string(is_german() ? "Aus" : "Off");
         if (c.cycle_button(Rect{x, y, bw / 2 - 12, 28},
                            is_german() ? "Bildrate:" : "Frame Limit:", limit, in)) {
-            g.fps_limit = g.fps_limit == 0 ? 60 : (g.fps_limit > 30 ? 30 : 0);
+#ifdef __ANDROID__
+            const bool save_next = g.fps_limit == 60 && !saver;
+#else
+            const bool save_next = false;
+#endif
+            if (!save_next) {
+                g.fps_limit = g.fps_limit == 0 ? 60 : (g.fps_limit > 30 ? 30 : 0);
+            }
+            g.battery_saver = save_next;
             changed = true;
         }
 #ifdef __ANDROID__

@@ -325,6 +325,9 @@ struct GpuLimits {
     /// uploads only the smoothed steps while smooth_original_sea needs no others (the enhanced
     /// water does: it makes the patterns again).
     bool release_sea = false;
+    /// With tile_gpu and original_programs: the steps of the original sea are blended once a frame
+    /// for one period of its pattern, not for every pixel of the picture.
+    bool bake_sea = false;
     /// Active GPU cache target, independent of the CPU cache's byte budget. 0 chooses
     /// 512 chunks on discrete GPUs, 144 integrated/unknown, 128 software. Visible
     /// chunks, their actual stand-ins and the current prefetch selection stay pinned

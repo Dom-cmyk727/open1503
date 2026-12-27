@@ -2500,6 +2500,7 @@ struct WindowGpu {
         lim.original_programs = true;
         lim.tile_gpu = true;
         lim.release_sea = true;
+        lim.bake_sea = true;
         lim.pool_planes = 160;
         lim.active_chunk_limit = 176;
 #else
@@ -4147,6 +4148,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
             ui_state.graphics.blood = saved("blood", ui_state.graphics.blood);
             ui_state.graphics.show_fps = saved("show_fps", ui_state.graphics.show_fps);
             ui_state.graphics.log_gpu_times = saved("log_gpu_times", false);
+            ui_state.graphics.battery_saver = saved("battery_saver", false);
         }
         (void)figures.set_ragdolls(ui_state.graphics.ragdolls, ui_state.graphics.blood);
     }
@@ -5843,6 +5845,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
     bool fire_asked = false; // the fire animation is being loaded, or was
     std::future<std::optional<anno::app::FigureLayer::FireLoop>> fire_loop;
     int render_percent_sent = 100;
+    int refresh_sent = 0;
     [[maybe_unused]] bool gpu_passes_timed = false; // the last frame: read them after presenting
 #endif
     auto is_modal_overlay = [](anno::ui::InGameOverlay ov) {
@@ -8749,6 +8752,13 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
             if (percent != render_percent_sent && SDL_SendAndroidMessage(0x8002, percent)) {
                 render_percent_sent = percent; // the window then changes size
             }
+            // With a frame limit, a display rate it fits into: Android otherwise changes the rate
+            // with every touch, and the pictures come unevenly. 30 is every second one of 60.
+            const int fps = ui_state.graphics.fps_limit;
+            const int refresh = fps > 0 && 60 % fps == 0 ? 60 : fps;
+            if (refresh != refresh_sent && SDL_SendAndroidMessage(0x8004, refresh)) {
+                refresh_sent = refresh;
+            }
         }
 #endif
         if (static anno::ui::UiLanguage language_shown = language_at_start;
@@ -9035,6 +9045,8 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                     act_gfx->settings.water_style == anno::render::WaterStyle::Enhanced ? "1" : "0");
                 (void)anno::app::save_profile_value(driver.saves_dir(), "show_fps",
                                                     act_gfx->settings.show_fps ? "1" : "0");
+                (void)anno::app::save_profile_value(driver.saves_dir(), "battery_saver",
+                                                    act_gfx->settings.battery_saver ? "1" : "0");
                 (void)anno::app::save_profile_value(driver.saves_dir(), "log_gpu_times",
                                                     act_gfx->settings.log_gpu_times ? "1" : "0");
                 (void)anno::app::save_profile_value(driver.saves_dir(), "ui_scale",
@@ -13243,10 +13255,18 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
             SDL_RenderPresent(sdl_ren);
         }
 
-        if (ui_state.graphics.fps_limit > 0 && (!opt.headless || smoke.active) &&
-            !opt.perf_bench_out) {
+        int fps_limit = ui_state.graphics.fps_limit;
+#ifdef __ANDROID__
+        // GraphicsSettings::battery_saver: half the pictures after ten seconds without a touch or
+        // a movement of the view; the next one brings them back.
+        if (ui_state.graphics.battery_saver && fps_limit == 60 && !smoke.active &&
+            now_ms > active_ms + 10000u) {
+            fps_limit = 30;
+        }
+#endif
+        if (fps_limit > 0 && (!opt.headless || smoke.active) && !opt.perf_bench_out) {
             const auto period = std::chrono::duration_cast<Clock::duration>(
-                std::chrono::duration<double>(1.0 / ui_state.graphics.fps_limit));
+                std::chrono::duration<double>(1.0 / fps_limit));
             // One millisecond early: the display's own wait then lands on the wanted refresh.
             perf.mark(FramePerf::Other);
             std::this_thread::sleep_until(frame_tp + period - std::chrono::milliseconds(1));

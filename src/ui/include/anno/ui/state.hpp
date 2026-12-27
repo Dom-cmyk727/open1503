@@ -67,6 +67,7 @@ struct GraphicsSettings {
     bool ragdolls = true; ///< the hit throws a killed soldier down, and smashes ships
     bool blood = false;   ///< and the soldier bleeds and loses limbs; needs `ragdolls`
     int fps_limit = 0;    ///< frames per second at most; 0 = as fast as the display
+    bool battery_saver = false; ///< Android, with a limit of 60: 30 while nobody touches the screen
     bool log_gpu_times = false; ///< Android: GPU time per drawing step and CPU time per stage in the log
     int render_percent = 100; ///< Android: the picture's size as a share of the screen's pixels
 };

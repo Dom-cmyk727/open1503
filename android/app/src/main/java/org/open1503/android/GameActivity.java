@@ -4,6 +4,7 @@ import android.content.Context;
 import android.graphics.Color;
 import android.graphics.Matrix;
 import android.graphics.drawable.GradientDrawable;
+import android.os.Build;
 import android.os.Bundle;
 import android.system.ErrnoException;
 import android.system.Os;
@@ -12,6 +13,7 @@ import android.view.Gravity;
 import android.view.InputDevice;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
+import android.view.Surface;
 import android.view.SurfaceHolder;
 import android.view.View;
 import android.view.ViewGroup;
@@ -128,6 +130,22 @@ public class GameActivity extends SDLActivity {
         @Override protected void onMeasure(int widthSpec, int heightSpec) {
             setMeasuredDimension(MeasureSpec.getSize(widthSpec), MeasureSpec.getSize(heightSpec));
         }
+        private int refresh;
+
+        /** Asks for a display rate in Hz; 0: Android chooses, and changes it with every touch. */
+        void setRefresh(int hz) {
+            refresh = hz;
+            applyRefresh();
+        }
+        private void applyRefresh() {
+            Surface s = getHolder().getSurface();
+            if (Build.VERSION.SDK_INT >= 30 && s != null && s.isValid())
+                s.setFrameRate(refresh, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT);
+        }
+        @Override public void surfaceChanged(SurfaceHolder holder, int format, int w, int h) {
+            super.surfaceChanged(holder, format, w, h);
+            if (refresh > 0) applyRefresh(); // a new surface has forgotten it
+        }
         /** Android takes the window back when this returns: the game must not be drawing on it then. */
         @Override public void surfaceDestroyed(SurfaceHolder holder) {
             super.surfaceDestroyed(holder); // tells the game to pause
@@ -162,7 +180,7 @@ public class GameActivity extends SDLActivity {
     @Override protected SDLSurface createSDLSurface(Context context) { return new ScaledSurface(context); }
 
     // On-screen buttons. The game says which to show; each one sends a key it already handles.
-    private static final int MESSAGE_BUTTONS = 0x8001, MESSAGE_RESOLUTION = 0x8002, MESSAGE_STARTED = 0x8003;
+    private static final int MESSAGE_BUTTONS = 0x8001, MESSAGE_RESOLUTION = 0x8002, MESSAGE_STARTED = 0x8003, MESSAGE_REFRESH = 0x8004;
     private static final int SHOW_MAP = 1, SHOW_PLACE = 2, SHOW_TOOL = 4, SELECTING = 8, SHOW_BOARD = 16, SHOW_MARKET = 32, SHOW_CONFIRM = 64, SHOW_TIME = 128, PAUSED = 256;
     private static final int SPEED_SHIFT = 9, FASTER_SHIFT = 11; // two bits each: 1x, 2x, 4x, 8x
     private static final int[] SPEED_KEYS = {KeyEvent.KEYCODE_F5, KeyEvent.KEYCODE_F6, KeyEvent.KEYCODE_F7, KeyEvent.KEYCODE_F8};
@@ -259,6 +277,10 @@ public class GameActivity extends SDLActivity {
     @Override protected boolean onUnhandledMessage(int command, Object param) {
         if (command == MESSAGE_RESOLUTION && mSurface instanceof ScaledSurface) {
             ((ScaledSurface) mSurface).setPercent((Integer) param);
+            return true;
+        }
+        if (command == MESSAGE_REFRESH && mSurface instanceof ScaledSurface) {
+            ((ScaledSurface) mSurface).setRefresh((Integer) param);
             return true;
         }
         if (command == MESSAGE_STARTED) {

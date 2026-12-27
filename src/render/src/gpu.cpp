@@ -756,6 +756,15 @@ struct GpuFrame::Impl {
     /// Ground and sea with blending, for the draws of chunks fading in.
     RenderPipeline ground_fade_pipe, sea_fade_pipe;
     /// The original water's own programs (GpuLimits::original_programs; else empty).
+    /// GpuLimits::bake_sea.
+    RenderPipeline sea_bake_pipe, sea_baked_open_pipe, sea_baked_over_pipe;
+    PipelineLayout sea_bake_pl, sea_baked_pl;
+    BindGroupLayout sea_baked_layout;
+    Sampler sea_baked_sampler;
+    Texture baked_sprite_t, baked_filled_t;
+    TextureView baked_sprite_v, baked_filled_v;
+    BindGroup sea_baked_bind;
+    std::pair<int, int> baked_size{0, 0};
     RenderPipeline sea_original_over_pipe, ui_block_pipe, ui_block_scaled_pipe; ///< tile_gpu
     RenderPipeline sea_original_pipe, sea_original_fade_pipe, objects_original_pipe,
         sea_over_original_pipe;
@@ -5453,6 +5462,34 @@ struct GpuFrame::Impl {
         return patch_frame_bind_cache.bind.get();
     }
 
+    /// The two baked pictures at the size of the current pattern.
+    void ensure_baked(std::pair<int, int> size) {
+        if (baked_size == size) {
+            return;
+        }
+        const auto w = static_cast<std::uint32_t>(size.first),
+                   h = static_cast<std::uint32_t>(size.second);
+        const auto usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding;
+        baked_sprite_t =
+            make_texture(dev(), "baked sea", WGPUTextureFormat_RGBA8Unorm, w, h, 1, usage);
+        baked_filled_t =
+            make_texture(dev(), "baked sea", WGPUTextureFormat_RGBA8Unorm, w, h, 1, usage);
+        baked_sprite_v = make_view(baked_sprite_t.get(), false);
+        baked_filled_v = make_view(baked_filled_t.get(), false);
+        WGPUBindGroupEntry smp = WGPU_BIND_GROUP_ENTRY_INIT;
+        smp.binding = 14;
+        smp.sampler = sea_baked_sampler.get();
+        const std::array entries = {view_entry(12, baked_sprite_v.get()),
+                                    view_entry(13, baked_filled_v.get()), smp};
+        WGPUBindGroupDescriptor bd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+        bd.label = sv("baked sea");
+        bd.layout = sea_baked_layout.get();
+        bd.entryCount = entries.size();
+        bd.entries = entries.data();
+        sea_baked_bind = BindGroup(wgpuDeviceCreateBindGroup(dev(), &bd));
+        baked_size = size;
+    }
+
     WGPUBindGroup scale_fast_bind_cached() {
         CachedScaleBind& c = scale_fast_bind_cache;
         if (!c.bind || c.uniform != scale_uniform.get() || c.scene != scene_v.get()) {
@@ -5745,6 +5782,39 @@ void GpuFrame::Impl::compile_pipelines(bool ui, bool world) {
                 m.pipeline("sea original over", m.chunk_pl.get(), "chunk_vs",
                            "sea_original_over_fs", nullptr, 0, format, &over);
         }
+        if (m.sea_baked_pl) {
+            WGPUBlendState over{};
+            over.color = {WGPUBlendOperation_Add, WGPUBlendFactor_One,
+                          WGPUBlendFactor_OneMinusSrcAlpha};
+            over.alpha = over.color;
+            m.sea_baked_over_pipe =
+                m.pipeline("sea baked over", m.sea_baked_pl.get(), "chunk_vs", "sea_baked_over_fs",
+                           nullptr, 0, format, &over);
+            m.sea_baked_open_pipe =
+                m.pipeline("sea baked open", m.sea_baked_pl.get(), "chunk_vs", "sea_baked_open_fs",
+                           nullptr, 0, format, nullptr);
+            std::array<WGPUColorTargetState, 2> ct;
+            for (auto& c : ct) {
+                c = WGPU_COLOR_TARGET_STATE_INIT;
+                c.format = WGPUTextureFormat_RGBA8Unorm;
+                c.writeMask = WGPUColorWriteMask_All;
+            }
+            WGPUFragmentState frag = WGPU_FRAGMENT_STATE_INIT;
+            frag.module = m.module.get();
+            frag.entryPoint = sv("sea_bake_fs");
+            frag.targetCount = ct.size();
+            frag.targets = ct.data();
+            WGPURenderPipelineDescriptor rdesc = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+            rdesc.label = sv("sea bake");
+            rdesc.layout = m.sea_bake_pl.get();
+            rdesc.vertex.module = m.module.get();
+            rdesc.vertex.entryPoint = sv("scale_vs");
+            rdesc.primitive.topology = WGPUPrimitiveTopology_TriangleList;
+            rdesc.multisample.count = 1;
+            rdesc.multisample.mask = 0xFFFFFFFFU;
+            rdesc.fragment = &frag;
+            m.sea_bake_pipe = RenderPipeline(wgpuDeviceCreateRenderPipeline(d, &rdesc));
+        }
         m.sprite_pipe = m.pipeline("sprite", m.sprite_pl.get(), "sprite_vs", "sprite_fs", &vbl, 1,
                                    format, &alpha);
     });
@@ -6013,6 +6083,29 @@ GpuFrame::create(const Context& c, WGPUTextureFormat format, GpuLimits limits) {
         pd.bindGroupLayoutCount = layouts.size();
         pd.bindGroupLayouts = layouts.data();
         m.chunk_pl = PipelineLayout(wgpuDeviceCreatePipelineLayout(d, &pd));
+        if (m.limits.bake_sea && m.limits.tile_gpu && m.limits.original_programs) {
+            WGPUBindGroupLayoutEntry smp = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+            smp.binding = 14;
+            smp.visibility = WGPUShaderStage_Fragment;
+            smp.sampler.type = WGPUSamplerBindingType_NonFiltering;
+            m.sea_baked_layout =
+                layout(d, "baked sea",
+                       {texture_entry(12, kFloat, WGPUTextureViewDimension_2D),
+                        texture_entry(13, kFloat, WGPUTextureViewDimension_2D), smp});
+            const std::array baked = {m.frame_layout.get(), m.chunk_layout.get(),
+                                      m.piece_layout.get(), m.sea_baked_layout.get()};
+            pd.label = sv("baked sea");
+            pd.bindGroupLayoutCount = baked.size();
+            pd.bindGroupLayouts = baked.data();
+            m.sea_baked_pl = PipelineLayout(wgpuDeviceCreatePipelineLayout(d, &pd));
+            pd.label = sv("sea bake");
+            pd.bindGroupLayoutCount = 1;
+            m.sea_bake_pl = PipelineLayout(wgpuDeviceCreatePipelineLayout(d, &pd));
+            WGPUSamplerDescriptor sd = WGPU_SAMPLER_DESCRIPTOR_INIT;
+            sd.label = sv("baked sea");
+            sd.addressModeU = sd.addressModeV = WGPUAddressMode_Repeat;
+            m.sea_baked_sampler = Sampler(wgpuDeviceCreateSampler(d, &sd));
+        }
         // Group 1 is unused by the sprite shaders. Rust passes None there;
         // wgpu-native v29 aborts on a NULL layout, so it gets an empty one
         // (and an empty bind group at draw time).
@@ -7081,8 +7174,9 @@ GpuStats GpuFrame::render(FrameRenderer& frames, const Scene& scene, Rect view, 
     // the sprite/resample/UI passes add their own fixed few further down.
     std::size_t draw_calls = 0;
     std::size_t bind_group_sets = 0;
+    // `field`: only the draws with (1) or without (0) a sea field; -1: all.
     auto draw_chunks = [&](WGPURenderPassEncoder p, std::uint32_t any_plane,
-                           WGPURenderPipeline fade = nullptr) {
+                           WGPURenderPipeline fade = nullptr, int field = -1) {
         bool fading = false;
         WGPUBindGroup last_chunk_bg = nullptr;
         std::uint32_t last_piece_off = std::numeric_limits<std::uint32_t>::max();
@@ -7090,6 +7184,9 @@ GpuStats GpuFrame::render(FrameRenderer& frames, const Scene& scene, Rect view, 
             // Mirror the fragment shaders' unconditional discard tests. The
             // sea pass alone has useful work for a zero-plane placeholder.
             if (any_plane != 0 && (d.flags & any_plane) == 0) {
+                continue;
+            }
+            if (field >= 0 && ((d.flags & 4u) != 0 ? 1 : 0) != field) {
                 continue;
             }
             if (fade != nullptr && d.fading && !fading) {
@@ -7191,6 +7288,28 @@ GpuStats GpuFrame::render(FrameRenderer& frames, const Scene& scene, Rect view, 
             bind_group_sets += 2;
         }
     };
+    const auto* sea_now = m.current_sea();
+    const bool baked = one_pass && m.sea_bake_pipe && sea_now != nullptr;
+    if (baked) {
+        m.ensure_baked(sea_now->size);
+        std::array<WGPURenderPassColorAttachment, 2> ca;
+        for (auto& c : ca) {
+            c = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+            c.loadOp = WGPULoadOp_Clear;
+            c.storeOp = WGPUStoreOp_Store;
+        }
+        ca[0].view = m.baked_sprite_v.get();
+        ca[1].view = m.baked_filled_v.get();
+        WGPURenderPassDescriptor rpd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+        rpd.colorAttachmentCount = ca.size();
+        rpd.colorAttachments = ca.data();
+        rpd.timestampWrites = stamp(TimedPass::Under); // the ground has no pass of its own then
+        WGPURenderPassEncoder p = wgpuCommandEncoderBeginRenderPass(enc.get(), &rpd);
+        wgpuRenderPassEncoderSetBindGroup(p, 0, pass1, 0, nullptr);
+        wgpuRenderPassEncoderSetPipeline(p, m.sea_bake_pipe.get());
+        wgpuRenderPassEncoderDraw(p, 3, 1, 0, 0);
+        end_pass(p);
+    }
     if (!one_pass) {
         WGPURenderPassEncoder p = begin(enc.get(), m.under_v.get(), clear, stamp(TimedPass::Under));
         draw_ground(p);
@@ -7211,10 +7330,18 @@ GpuStats GpuFrame::render(FrameRenderer& frames, const Scene& scene, Rect view, 
             draw_ground(p);
         }
         setup();
-        wgpuRenderPassEncoderSetPipeline(p, one_pass ? m.sea_original_over_pipe.get()
-                                            : own    ? m.sea_original_pipe.get()
-                                                     : m.sea_pipe.get());
-        draw_chunks(p, 0, own ? m.sea_original_fade_pipe.get() : m.sea_fade_pipe.get());
+        if (baked) {
+            wgpuRenderPassEncoderSetBindGroup(p, 3, m.sea_baked_bind.get(), 0, nullptr);
+            wgpuRenderPassEncoderSetPipeline(p, m.sea_baked_open_pipe.get());
+            draw_chunks(p, 0, nullptr, 0);
+            wgpuRenderPassEncoderSetPipeline(p, m.sea_baked_over_pipe.get());
+            draw_chunks(p, 0, nullptr, 1);
+        } else {
+            wgpuRenderPassEncoderSetPipeline(p, one_pass ? m.sea_original_over_pipe.get()
+                                                : own    ? m.sea_original_pipe.get()
+                                                         : m.sea_pipe.get());
+            draw_chunks(p, 0, own ? m.sea_original_fade_pipe.get() : m.sea_fade_pipe.get());
+        }
         if (!m.water_highlights.empty() && m.water_hl_pipe) {
             const std::size_t n_hl = m.water_highlights.size();
             const std::size_t hl_bytes = n_hl * 8u;

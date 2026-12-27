@@ -44,7 +44,7 @@ Menus and panels are enlarged to finger size, as far as the screen has room for 
 Single-player games are saved as `Autosave` when leaving the app and after every five minutes of
 play; `Autosave 2` and `Autosave 3` are the two five-minute saves before.
 
-Options, page Water / Gfx: frame limit (off, 60, 30) and resolution (100, 75, 60, 50 %). At first start
+Options, page Water / Gfx: frame limit (off, 60, battery saver: 60 and 30 after ten seconds without a touch, 30) and resolution (100, 75, 60, 50 %). At first start
 the limit is 60, the resolution 75 % on tablets with more than 1200 lines and phones with more
 than 1080, and the coastal wave simulation is off on phones. The enhanced water is off (10 instead of 33 frames on a
 Maleoon 920C); the choice is saved. The interface keeps its size at every resolution, as far as its

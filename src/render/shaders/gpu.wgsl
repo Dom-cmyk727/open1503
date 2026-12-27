@@ -1912,6 +1912,52 @@ fn sea_original_over_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<
                      1.0 - (1.0 - sprite.a) * (1.0 - k));
 }
 
+// GpuLimits::bake_sea: the pattern's two pictures of this frame, made once for one period of the
+// pattern, so that a pixel of the sea is one read (two along a coast) without any blending of steps.
+@group(3) @binding(12) var baked_sprite: texture_2d<f32>; // premultiplied
+@group(3) @binding(13) var baked_filled: texture_2d<f32>;
+@group(3) @binding(14) var baked_smp: sampler; // nearest, repeating
+
+struct BakedSea {
+    @location(0) sprite: vec4<f32>,
+    @location(1) filled: vec4<f32>,
+}
+
+@fragment
+fn sea_bake_fs(@builtin(position) pos: vec4<f32>) -> BakedSea {
+    let px = vec2<i32>(floor(pos.xy));
+    return BakedSea(premul(original_sprite(px)), vec4<f32>(original_filled(px), 1.0));
+}
+
+fn baked_uv(px: vec2<i32>) -> vec2<f32> {
+    return (vec2<f32>(px) + 0.5) / vec2<f32>(frame.pattern_size);
+}
+
+// Water without any land in the chunk: opaque.
+@fragment
+fn sea_baked_open_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    return vec4<f32>(textureSampleLevel(baked_filled, baked_smp, baked_uv(scene_px(pos)), 0.0).rgb, 1.0);
+}
+
+// sea_original_over_fs from the baked pictures, for a chunk with a sea field.
+@fragment
+fn sea_baked_over_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let px = scene_px(pos);
+    let f = textureLoad(field_tex, chunk_local(px), 0);
+    let cover = select(0u, f.r, (f.a & 1u) != 0u);
+    if cover == 0u {
+        return vec4<f32>(0.0);
+    }
+    let uv = baked_uv(px);
+    let filled = textureSampleLevel(baked_filled, baked_smp, uv, 0.0).rgb;
+    if cover == 255u {
+        return vec4<f32>(filled, 1.0);
+    }
+    let sprite = textureSampleLevel(baked_sprite, baked_smp, uv, 0.0);
+    let k = f32(cover - 1u) / 254.0;
+    return vec4<f32>(sprite.rgb * (1.0 - k) + filled * k, 1.0 - (1.0 - sprite.a) * (1.0 - k));
+}
+
 @fragment
 fn objects_original_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let px = scene_px(pos);

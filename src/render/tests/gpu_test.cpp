@@ -699,11 +699,12 @@ TEST_CASE("original_programs: the original water's own programs draw the same pi
                 auto rv = gpu::resampled_view(at.x + at.w / 2 + 0.3, at.y + at.h / 2 + 0.6, kW, kH,
                                               0.6, gpu::ResampleFilter::Area);
                 rv.resample.direct = true;
-                const auto shoot = [&](bool own) {
+                const auto shoot = [&](bool own, bool baked = false) {
                     gpu::GpuLimits limits;
                     limits.uploads_per_frame = SIZE_MAX;
                     limits.smooth_original_sea = smooth;
                     limits.original_programs = own;
+                    limits.tile_gpu = limits.bake_sea = baked;
                     auto g = gpu::GpuFrame::create(*ctx, WGPUTextureFormat_RGBA8Unorm, limits);
                     REQUIRE(g);
                     const auto target = g.value()->offscreen_target(kW, kH);
@@ -722,6 +723,14 @@ TEST_CASE("original_programs: the original water's own programs draw the same pi
                     worst = std::max(worst, std::abs(int{own[i]} - int{shared[i]}));
                 }
                 CHECK(worst <= 1); // rounding
+                // The sea's steps blended beforehand, rounded once more (GpuLimits::bake_sea).
+                const auto baked = shoot(true, true);
+                REQUIRE(baked.size() == own.size());
+                worst = 0;
+                for (std::size_t i = 0; i < own.size(); ++i) {
+                    worst = std::max(worst, std::abs(int{baked[i]} - int{own[i]}));
+                }
+                CHECK(worst <= 2);
             }
         }
     }
