@@ -16,9 +16,6 @@
     <string name="cancel">Abbrechen</string>
     <string name="rotate">Gebäude drehen</string>
     <string name="place">Hier bauen</string>
-    <string name="pause">Pause</string>
-    <string name="resume">Weiter</string>
-    <string name="speed">Spielgeschwindigkeit</string>
     <string name="report">Fehlerbericht teilen</string>
     <string name="crashed">Das Spiel wurde beim letzten Mal durch einen Fehler beendet. Du kannst einen Bericht mit dem Protokoll teilen; er nennt auch das Gerätemodell und die Android-Version.</string>
     <string name="report_failed">Der Bericht konnte nicht erstellt werden: %1$s</string>

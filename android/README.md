@@ -28,7 +28,8 @@ The APK is written to `android/app/build/outputs/apk/debug/app-debug.apk`. It ne
 | Back | Esc |
 
 Buttons on the left: turn the map, select units with a box, next ship, land/board, market house.
-Top left: pause, and the speed (1x, 2x, 4x, 8x in turn). While a building is dragged, its preview
+Top left, in one row: statistics, pause, the playing time with the speed (a tap changes it: 1x, 2x,
+4x, 8x in turn), and the frame rate, which opens the graphics options. While a building is dragged, its preview
 stays above the finger.
 
 While a tool is active: cancel, rotate, place. Demolition is only marked by a tap or a drag; the

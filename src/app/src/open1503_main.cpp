@@ -1512,8 +1512,21 @@ struct HeHudShell {
     // cached by revision for frames that draw floating UI / build outlines onto a copy.
     bool gpu_stretch = false;
     anno::app::UiTransform last_t{};
-    /// Where the frame rate is shown in the HUD layer; a click there opens the graphics options.
-    std::optional<anno::ui::Rect> fps_pill;
+    /// The row at the top left, in units of the HUD layer.
+    struct TopRow {
+        anno::ui::Rect stats, pause, clock; ///< by touch, the clock also changes the speed
+        std::optional<anno::ui::Rect> fps;   ///< a click there opens the graphics options
+        std::string stats_label, pause_label;
+        int font = 1;
+        bool fps_low = true; ///< room for the lowest rate as well
+        [[nodiscard]] int right() const { return fps ? fps->right() : clock.right(); }
+        /// A finger may also land in the gaps, above the row and just below it.
+        [[nodiscard]] static bool hit(const anno::ui::Rect& r, int x, int y) {
+            return anno::ui::Rect{r.x - 3, 0, r.w + 6, r.bottom() + 6}.contains(x, y);
+        }
+    } row;
+    /// HUD units per dp when played by touch (the row is then finger-sized), 0 with a mouse.
+    float touch_dp = 0.0f;
     std::uint64_t full_cached_rev = 0;
     const anno::assets::Rgba* full_cached_ptr = nullptr;
     double last_minimap_ms = 0.0, last_draw_ms = 0.0, last_scale_ms = 0.0;
@@ -1770,6 +1783,67 @@ struct HeHudShell {
                                       cam_rot);
     }
 
+    [[nodiscard]] TopRow top_row(const anno::app::GameSessionDriver& driver, int ui_w, int ui_h,
+                                 bool show_fps) const {
+        const auto measure = [](std::string_view text, int font) {
+            return anno::ui::UiCanvas::measure_text(text, font);
+        };
+        const bool multi = driver.is_multiplayer();
+        TopRow out;
+        out.stats_label = anno::ui::tr("Stats (F2)");
+        out.pause_label = anno::ui::tr(driver.is_paused() ? "Paused" : "Pause (P)");
+        if (touch_dp <= 0.0f) {
+            const int x = multi ? 180 : 12;
+            out.stats = {x, 8, std::max(96, measure(out.stats_label, 1) + 18), 26};
+            out.pause = {out.stats.right() + 6, 8, std::max(80, measure(out.pause_label, 1) + 18),
+                         26};
+            out.clock = {out.pause.right() + 6, 8, 92, 26};
+            if (show_fps) {
+                out.fps = anno::ui::Rect{out.clock.right() + 6, 8, 136, 26};
+            }
+            return out;
+        }
+        const auto without_key = [](std::string& label) { // there is no keyboard
+            label.resize(std::min(label.size(), label.find(" (")));
+        };
+        without_key(out.stats_label);
+        without_key(out.pause_label);
+        std::string pause_other(anno::ui::tr(driver.is_paused() ? "Pause (P)" : "Paused"));
+        without_key(pause_other);
+        const int h = std::clamp(static_cast<int>(std::lround(36.0f * touch_dp)), 26, 56);
+        // On a low screen the map buttons at the left edge (GameActivity) reach up beside the row.
+        const float high = static_cast<float>(ui_h);
+        int x0 = high < 440.0f * touch_dp ? static_cast<int>(std::lround(60.0f * touch_dp)) : 12;
+        if (multi) { // behind the connection's state, which grows with the panels (view_zoom)
+            const float zoom = std::max(1.0f, std::min(touch_dp, high / 600.0f));
+            x0 = std::max(x0, static_cast<int>(std::lround(238.0f * zoom)) + 6);
+        }
+        // The largest letters that leave the column at the right free.
+        const int largest = std::clamp(static_cast<int>(std::lround(1.5f * touch_dp)), 1, 3);
+        for (int step = 2 * largest; step >= 1; --step) {
+            out.font = (step + 1) / 2;
+            out.fps_low = step % 2 == 0;
+            int x = x0;
+            const auto next = [&](int text_w, int least) {
+                const anno::ui::Rect r{x, 8, std::max(least, text_w + 12 + 6 * out.font), h};
+                x = r.right() + 6;
+                return r;
+            };
+            out.stats = next(measure(out.stats_label, out.font), h);
+            out.pause = next(std::max(measure(out.pause_label, out.font),
+                                      measure(pause_other, out.font)), h);
+            out.clock = next(measure("00:00 0.5x", out.font), 0);
+            out.fps.reset();
+            if (show_fps) {
+                out.fps = next(measure(out.fps_low ? "100 FPS, low 60" : "100 FPS", out.font), 0);
+            }
+            if (out.right() <= ui_w - 282) {
+                break;
+            }
+        }
+        return out;
+    }
+
     const anno::assets::Rgba*
     compose(int win_w, int win_h, float ui_scale_pref, const anno::app::GameSessionDriver& driver,
             const anno::render::Scene* scene, double cam_tx, double cam_ty, std::size_t zoom_group,
@@ -2013,15 +2087,11 @@ struct HeHudShell {
             spec.subtab = 0;
         }
 
-        // The top pills are drawn below; the last two change by themselves.
-        const std::string stats_lbl(anno::ui::tr("Stats (F2)"));
-        const std::string pause_lbl(anno::ui::tr(driver.is_paused() ? "Paused" : "Pause (P)"));
-        const int stats_x = driver.is_multiplayer() ? 180 : 12;
-        const int stats_w = std::max(96, anno::ui::UiCanvas::measure_text(stats_lbl) + 18);
-        const int pause_w = std::max(80, anno::ui::UiCanvas::measure_text(pause_lbl) + 18);
-        const int clock_x = stats_x + stats_w + 6 + pause_w + 6;
+        // The top row is drawn below; from the clock on it changes by itself.
+        row = top_row(driver, t.ui_w, t.ui_h,
+                      show_fps && game_hud != nullptr && game_hud->fps > 0.0);
         const std::array<anno::app::UiClip, 2> parts{
-            anno::app::UiClip{clock_x, 8, clock_x + 98 + 136, 34},
+            anno::app::UiClip{row.clock.x, 8, row.right(), row.clock.bottom()},
             mm_ptr != nullptr && mm_ptr->raster != nullptr
                 ? anno::app::UiClip{mm_ptr->x, mm_ptr->y, mm_ptr->x + int{mm_ptr->raster->width},
                                     mm_ptr->y + int{mm_ptr->raster->height}}
@@ -2073,7 +2143,9 @@ struct HeHudShell {
         put(int{driver.is_paused()} + 2 * int{selected_house} + 4 * int{construction_open} +
             8 * int{placement_open} + 16 * int{demolish_armed} + 32 * int{show_fps} +
             64 * int{game_hud != nullptr && game_hud->fps > 0.0} + 128 * int{anno::ui::is_german()});
-        put(stats_x);
+        put(row.stats.x);
+        put(row.stats.h);
+        put(row.font);
         if (game_hud != nullptr) {
             for (const auto& own : game_hud->own_cities) {
                 put(own.name);
@@ -2223,15 +2295,13 @@ struct HeHudShell {
         // (visible from Frame 1 with zero per-frame overlay copy cost).
         {
             anno::ui::UiCanvas qc(base_canvas);
-            const anno::ui::Rect sb{stats_x, 8, stats_w, 26};
-            const anno::ui::Rect pb{stats_x + stats_w + 6, 8, pause_w, 26};
             const auto draw_pill = [&](anno::ui::Rect r, const char* lbl, anno::ui::Color bg) {
                 qc.fill_rect(r, bg);
                 qc.stroke_rect(r, anno::ui::Color{132, 108, 72, 225}, 1);
-                qc.draw_text_centered(r, lbl, anno::ui::Color{232, 214, 174, 255}, 1, true);
+                qc.draw_text_centered(r, lbl, anno::ui::Color{232, 214, 174, 255}, row.font, true);
             };
             if (!partial) {
-                draw_pill(sb, stats_lbl.c_str(), anno::ui::Color{44, 34, 24, 215});
+                draw_pill(row.stats, row.stats_label.c_str(), anno::ui::Color{44, 34, 24, 215});
             }
             // Same scope as the four material counters, including their hover/focus fallback.
             // Never disclose a foreign warehouse when only its population is visible.
@@ -2277,11 +2347,10 @@ struct HeHudShell {
                 }
             }
             if (!partial) {
-                draw_pill(pb, pause_lbl.c_str(),
+                draw_pill(row.pause, row.pause_label.c_str(),
                           driver.is_paused() ? anno::ui::Color{104, 68, 28, 235}
                                              : anno::ui::Color{44, 34, 24, 215});
             }
-            int pill_x = clock_x;
             if (game_hud != nullptr) {
                 const std::uint64_t gs = game_hud->game_seconds;
                 const std::uint64_t hh = gs / 3600u;
@@ -2303,18 +2372,17 @@ struct HeHudShell {
                                   static_cast<unsigned long long>(mm),
                                   static_cast<unsigned long long>(ss), sbuf);
                 }
-                draw_pill(anno::ui::Rect{pill_x, 8, 92, 26}, cbuf,
-                          anno::ui::Color{38, 30, 20, 215});
-                pill_x += 98;
+                draw_pill(row.clock, cbuf, anno::ui::Color{38, 30, 20, 215});
             }
-            fps_pill.reset();
-            if (show_fps && game_hud != nullptr && game_hud->fps > 0.0) {
+            if (row.fps) {
                 char fbuf[32];
-                std::snprintf(fbuf, sizeof(fbuf), "%.0f FPS, low %.0f", game_hud->fps,
-                              game_hud->fps_low);
-                fps_pill = anno::ui::Rect{pill_x, 8, 136, 26};
-                draw_pill(*fps_pill, fbuf,
-                          anno::ui::Color{38, 30, 20, 215});
+                if (row.fps_low) {
+                    std::snprintf(fbuf, sizeof(fbuf), "%.0f FPS, low %.0f", game_hud->fps,
+                                  game_hud->fps_low);
+                } else {
+                    std::snprintf(fbuf, sizeof(fbuf), "%.0f FPS", game_hud->fps);
+                }
+                draw_pill(*row.fps, fbuf, anno::ui::Color{38, 30, 20, 215});
             }
         }
         const auto scale_t0 = Clock::now();
@@ -6946,8 +7014,18 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
             he_hud.mark_dirty();
         };
 
+        const auto on_top_row = [&](float x, float y) {
+            if (!he_hud.ok || he_hud.touch_dp <= 0.0f) {
+                return false;
+            }
+            const auto u = he_hud.transform(win_w, win_h, ui_state.graphics.ui_scale)
+                               .to_ui(to_px(x), to_px(y));
+            return u && u->first >= he_hud.row.stats.x - 3 &&
+                   u->first < he_hud.row.right() + 3 &&
+                   u->second < he_hud.row.stats.bottom() + 6;
+        };
         const auto touch_on_map = [&](float x, float y) {
-            return ui_state.screen == anno::ui::AppScreen::InGame &&
+            return !on_top_row(x, y) && ui_state.screen == anno::ui::AppScreen::InGame &&
                    !is_modal_overlay(ui_state.overlay) && !prev_ui_captures_mouse &&
                    !(he_hud.ok && he_hud
                                       .hit_test(win_w, win_h, ui_state.graphics.ui_scale, to_px(x),
@@ -6996,6 +7074,13 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
 #else
         ui_state.max_zoom = smoke.active ? per_dp : 1.0f;
 #endif
+#ifdef __ANDROID__
+        const bool finger_row = true;
+#else
+        const bool finger_row = smoke.active && std::getenv("OPEN1503_TOUCH_SMOKE") != nullptr;
+#endif
+        const auto hud_t = he_hud.transform(win_w, win_h, ui_state.graphics.ui_scale);
+        he_hud.touch_dp = finger_row && hud_t.k > 0.0 ? per_dp / static_cast<float>(hud_t.k) : 0.0f;
         touch.lift = 56.0f * per_dp; // clear of the fingertip
         // The letters are 8 pixels high: about 12 dp of them read well at arm's length.
         g_hint_scale =
@@ -8748,26 +8833,12 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
             const bool playing = ui_state.screen == anno::ui::AppScreen::InGame &&
                                  !is_modal_overlay(ui_state.overlay) && !driver.is_paused() && !typing;
             const bool tool = armed_build_type || demolish_armed || founding_armed_ship;
-            // Pause and speed also while paused; in multiplayer they are the host's, up to 4x.
-            const bool timing = ui_state.screen == anno::ui::AppScreen::InGame &&
-                                !is_modal_overlay(ui_state.overlay) && !typing &&
-                                (!driver.is_multiplayer() || driver.mp_session()->is_host());
-            const auto percent_now = driver.speed_percent();
-            const int speed = percent_now >= 800u   ? 3
-                              : percent_now >= 400u ? 2
-                              : percent_now >= 200u ? 1
-                                                    : 0;
-            const int faster = speed >= (driver.is_multiplayer() ? 2 : 3) ? 0 : speed + 1;
-            const int time_buttons =
-                !timing ? 0
-                        : 128 | (driver.is_paused() ? 256 : 0) | (speed << 9) | (faster << 11);
-            const int buttons = time_buttons |
-                                (!playing ? 0
+            const int buttons = !playing ? 0
                                          : 1 | (touch_placing ? 2 : 0) | (tool ? 4 : 0) |
                                                (touch_box_select ? 8 : 0) |
                                                (selected_ship || !selected_units.empty() ? 16 : 0) |
                                                (!selected_units.empty() ? 32 : 0) |
-                                               (touch_demolish ? 64 : 0));
+                                               (touch_demolish ? 64 : 0);
             if (buttons != touch_buttons_sent && SDL_SendAndroidMessage(0x8001, buttons)) {
                 touch_buttons_sent = buttons;
             }
@@ -9371,29 +9442,24 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                 if (!in_game_he || is_modal_overlay(ui_state.overlay) || ui_res.captures_mouse) {
                     return false;
                 }
-                // Check top-left Stats (F2) & Pause (P) quick buttons drawn on HeHudShell base_canvas
+                // The row at the top left, drawn on HeHudShell's base_canvas
                 {
                     const auto ht = he_hud.transform(win_w, win_h, ui_state.graphics.ui_scale);
                     if (const auto hu = ht.to_ui(static_cast<double>(px), static_cast<double>(py))) {
-                        const int qx = driver.is_multiplayer() ? 180 : 12;
-                        const int sw = std::max(
-                            96, anno::ui::UiCanvas::measure_text(anno::ui::tr("Stats (F2)")) + 18);
-                        const int pw = std::max(
-                            80, anno::ui::UiCanvas::measure_text(
-                                    anno::ui::tr(driver.is_paused() ? "Paused" : "Pause (P)")) +
-                                    18);
-                        const anno::ui::Rect sb{qx, 8, sw, 26};
-                        const anno::ui::Rect pb{qx + sw + 6, 8, pw, 26};
-                        if (sb.contains(hu->first, hu->second)) {
+                        const auto& row = he_hud.row;
+                        const bool by_touch = he_hud.touch_dp > 0.0f;
+                        const auto on = [&](const anno::ui::Rect& r) {
+                            return by_touch ? he_hud.row.hit(r, hu->first, hu->second)
+                                            : r.contains(hu->first, hu->second);
+                        };
+                        if (on(row.stats)) {
                             he_ui_press = left_down;
                             left_release_map = false;
                             ui_state.overlay = anno::ui::InGameOverlay::StatisticsPanel;
                             audio.play_ui_click();
                             return true;
                         }
-                        if (const auto& fb = he_hud.fps_pill;
-                            fb && anno::ui::Rect{fb->x, 0, fb->w + 6, fb->bottom() + 6}.contains(
-                                      hu->first, hu->second)) {
+                        if (row.fps && he_hud.row.hit(*row.fps, hu->first, hu->second)) {
                             he_ui_press = left_down;
                             left_release_map = false;
                             ui_state.overlay = anno::ui::InGameOverlay::InGameMenu;
@@ -9401,7 +9467,23 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                             audio.play_ui_click();
                             return true;
                         }
-                        if (pb.contains(hu->first, hu->second)) {
+                        if (by_touch && on(row.clock)) { // 1x, 2x, 4x, 8x (not in multiplayer)
+                            he_ui_press = left_down;
+                            left_release_map = false;
+                            const auto now = driver.speed_percent();
+                            const bool last = now >= (driver.is_multiplayer() ? 400u : 800u);
+                            SDL_Event key{};
+                            key.type = SDL_EVENT_KEY_DOWN;
+                            key.key.down = true;
+                            key.key.key = last || now < 100u ? SDLK_F5
+                                          : now < 200u       ? SDLK_F6
+                                          : now < 400u       ? SDLK_F7
+                                                             : SDLK_F8;
+                            SDL_PushEvent(&key);
+                            audio.play_ui_click();
+                            return true;
+                        }
+                        if (on(row.pause)) {
                             he_ui_press = left_down;
                             left_release_map = false;
                             if (!driver.is_multiplayer() || mp_hud.is_host) {
@@ -14044,7 +14126,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                 }
                 case 8998: { // Touch: the frame rate opens the graphics options
                     disarm_tools();
-                    const auto& pill = he_hud.fps_pill;
+                    const auto& pill = he_hud.row.fps;
                     smoke.check(pill.has_value(), "Touch: the frame rate is shown");
                     if (pill) {
                         const auto ht = he_hud.transform(win_w, win_h, ui_state.graphics.ui_scale);
@@ -14062,6 +14144,47 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                     ui_state.menu_tab == anno::ui::InGameMenuTab::GraphicsWater,
                                 "Touch: tapping the frame rate opens the graphics options");
                     ui_state.overlay = anno::ui::InGameOverlay::None;
+                    smoke.wait_frames = 5;
+                    smoke.phase = 9030;
+                    break;
+                }
+                case 9030: { // Touch: the speed goes 1x, 2x, 4x, 8x, 1x; also with a building in hand
+                    static constexpr std::array<std::uint32_t, 5> kSpeeds{100u, 200u, 400u, 800u,
+                                                                          100u};
+                    static std::size_t taps = 0;
+                    if (taps == 0) {
+                        driver.set_speed(100);
+                        armed_build_type = anno::sim::TypeId{kTouchSmokeType};
+                    }
+                    smoke.check(driver.speed_percent() == kSpeeds[taps],
+                                "Touch: speed " + std::to_string(kSpeeds[taps]) + " after " +
+                                    std::to_string(taps) + " taps");
+                    if (taps == 1) {
+                        smoke.pending_shot = "touch_05_top_row.png";
+                    }
+                    smoke.check(armed_build_type.has_value(), "Touch: the row keeps the tool");
+                    const bool done = ++taps == kSpeeds.size();
+                    const auto& pill = done ? he_hud.row.pause : he_hud.row.clock;
+                    const auto ht = he_hud.transform(win_w, win_h, ui_state.graphics.ui_scale);
+                    const double x = ht.off_x + ht.k * (pill.x + pill.w / 2);
+                    const double y = ht.off_y + ht.k * (pill.y + pill.h / 2);
+                    push_finger(SDL_EVENT_FINGER_DOWN, 1, x, y);
+                    push_finger(SDL_EVENT_FINGER_UP, 1, x, y);
+                    smoke.wait_frames = 10;
+                    smoke.phase = done ? 9031 : 9030;
+                    break;
+                }
+                case 9031: {
+                    smoke.check(driver.is_paused(), "Touch: the row pauses");
+                    smoke.pending_shot = "touch_06_paused.png";
+                    smoke.wait_frames = 5;
+                    smoke.phase = 9032;
+                    break;
+                }
+                case 9032: {
+                    driver.set_paused(false);
+                    disarm_tools();
+                    he_hud.mark_dirty();
                     smoke.wait_frames = 5;
                     smoke.phase = 9000;
                     break;
