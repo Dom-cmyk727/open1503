@@ -47,6 +47,11 @@ struct Frame {
     river_time_ms: f32,
     // View-space world tile dimensions (0, 0 = unbounded); sea outside [0, world_size) is black.
     world_size: vec2<f32>,
+    // Resample::direct: scene pixels per target pixel (1 = the target is the scene grid) and
+    // the scene position of the target's corner from view_origin; view_size is the target's.
+    grid_offset: vec2<f32>,
+    grid_step: f32,
+    _pad: f32,
 }
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -185,6 +190,9 @@ fn tile_pos(p: vec2<f32>) -> vec2<f32> {
 // The texel of the chunk's textures that scene pixel `px` shows.
 fn chunk_local(px: vec2<i32>) -> vec2<i32> {
     if piece.kind == 0u {
+        if frame.grid_step != 1.0 {
+            return clamp(px - chunk.origin, vec2<i32>(0), vec2<i32>(chunk.size - 1));
+        }
         return px - chunk.origin;
     }
     let src = vec2<i32>(
@@ -197,7 +205,11 @@ fn chunk_local(px: vec2<i32>) -> vec2<i32> {
 // Scene pixel rectangle → clip space.
 fn to_clip(p: vec2<f32>) -> vec4<f32> {
     let size = vec2<f32>(frame.view_size);
-    let rel = (p - vec2<f32>(frame.view_origin)) / size;
+    var rel = p - vec2<f32>(frame.view_origin);
+    if frame.grid_step != 1.0 {
+        rel = (rel - frame.grid_offset) / frame.grid_step;
+    }
+    rel = rel / size;
     return vec4<f32>(rel.x * 2.0 - 1.0, 1.0 - rel.y * 2.0, 0.0, 1.0);
 }
 
@@ -223,13 +235,36 @@ fn chunk_vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
 
 // Scene pixel of a fragment.
 fn scene_px(pos: vec4<f32>) -> vec2<i32> {
-    return frame.view_origin + vec2<i32>(floor(pos.xy));
+    return frame.view_origin + vec2<i32>(floor(grid_pos(pos.xy)));
+}
+
+// Position in the scene grid, from view_origin, of a target position.
+fn grid_pos(p: vec2<f32>) -> vec2<f32> {
+    if frame.grid_step == 1.0 {
+        return p;
+    }
+    return frame.grid_offset + p * frame.grid_step;
+}
+
+// Resample::direct: the scene pixel `i` of the 2 x 2 around the target pixel's centre. Always
+// neighbours: the water sprites are checkerboards, and samples further apart hit only their gaps
+// in some pixels.
+fn scene_sample(pos: vec4<f32>, i: i32) -> vec2<i32> {
+    return frame.view_origin + vec2<i32>(floor(grid_pos(pos.xy) - vec2<f32>(0.5))) +
+           vec2<i32>(i & 1, i >> 1u);
 }
 
 @fragment
 fn ground_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     if (chunk.flags & 1u) == 0u {
         discard;
+    }
+    if frame.grid_step != 1.0 {
+        var sum = vec3<f32>(0.0);
+        for (var i = 0; i < 4; i = i + 1) {
+            sum = sum + textureLoad(ground_tex, chunk_local(scene_sample(pos, i)), 0).rgb;
+        }
+        return vec4<f32>(sum * 0.25, 1.0 - piece.transparent);
     }
     let local = chunk_local(scene_px(pos));
     return vec4<f32>(textureLoad(ground_tex, local, 0).rgb, 1.0 - piece.transparent);
@@ -277,7 +312,16 @@ fn objects_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         discard;
     }
     let local = chunk_local(px);
-    let c = textureLoad(objects_tex, local, 0);
+    var c: vec4<f32>;
+    if frame.grid_step != 1.0 {
+        var sum = vec4<f32>(0.0);
+        for (var i = 0; i < 4; i = i + 1) {
+            sum = sum + premul(textureLoad(objects_tex, chunk_local(scene_sample(pos, i)), 0));
+        }
+        c = unpremultiply(sum * 0.25);
+    } else {
+        c = textureLoad(objects_tex, local, 0);
+    }
     if c.a == 0.0 {
         discard;
     }
@@ -1838,7 +1882,18 @@ fn patch_objects_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32>
     if p_local.x < 0 || p_local.y < 0 || p_local.x >= patch_u.size.x || p_local.y >= patch_u.size.y {
         discard;
     }
-    let c = textureLoad(patch_objects, p_local, 0);
+    var c: vec4<f32>;
+    if frame.grid_step != 1.0 {
+        var sum = vec4<f32>(0.0);
+        for (var i = 0; i < 4; i = i + 1) {
+            let q = clamp(scene_sample(pos, i) - patch_u.origin, vec2<i32>(0),
+                          patch_u.size - vec2<i32>(1));
+            sum = sum + premul(textureLoad(patch_objects, q, 0));
+        }
+        c = unpremultiply(sum * 0.25);
+    } else {
+        c = textureLoad(patch_objects, p_local, 0);
+    }
     if c.a == 0.0 {
         discard;
     }
@@ -2150,6 +2205,7 @@ fn sprite_fs(in: SpriteOut) -> @location(0) vec4<f32> {
     let flags = in.layer_shadow.y;
     var fig_h64_override = -1;
     var ghost_shade = 1.0;
+    var covered = 1.0; // share of the pixel, for shadows
     var c: vec4<f32>;
     if (flags & 32u) != 0u {
         let vp = vec2<i32>(floor(in.pos.xy));
@@ -2181,8 +2237,9 @@ fn sprite_fs(in: SpriteOut) -> @location(0) vec4<f32> {
                             i32(tr) - i32(tl), hl && hr);
             let gy = select(select(select(0, 2 * (ti32 - i32(tu)), hu), 2 * (i32(td) - ti32), hd),
                             i32(td) - i32(tu), hu && hd);
-            let sx_q4 = (clamp(gx, -16384, 16384) * lq8) >> 10u;
-            let sy_q4 = (clamp(gy, -16384, 16384) * lq8) >> 10u;
+            let step = max(i32(round(frame.grid_step * 256.0)), 1);
+            let sx_q4 = ((clamp(gx, -16384, 16384) * 256 / step) * lq8) >> 10u;
+            let sy_q4 = ((clamp(gy, -16384, 16384) * 256 / step) * lq8) >> 10u;
             let delta = clamp((-(sx_q4 + 2 * sy_q4)) >> 1u, -60, 20);
             ghost_shade = f32(256 + delta) / 256.0;
         }
@@ -2204,6 +2261,18 @@ fn sprite_fs(in: SpriteOut) -> @location(0) vec4<f32> {
         c = vec4<f32>(min(c.rgb * ghost_shade, vec3<f32>(1.0)), c.a);
     } else if in.scaled != 0u {
         c = sprite_scaled(in, local);
+    } else if frame.grid_step != 1.0 {
+        let hi = vec2<i32>(in.size) - vec2<i32>(1);
+        var sum = vec4<f32>(0.0);
+        covered = 0.0;
+        for (var i = 0; i < 4; i = i + 1) {
+            let q = clamp(scene_sample(in.pos, i) - in.dst, vec2<i32>(0), hi);
+            let s = textureLoad(atlas, in.src + q, in.layer_shadow.x, 0);
+            sum = sum + premul(s);
+            covered = covered + select(0.0, 0.25, s.a > 0.0);
+        }
+        c = unpremultiply(sum * 0.25);
+        local = clamp(local, vec2<i32>(0), hi);
     } else {
         c = textureLoad(atlas, in.src + local, in.layer_shadow.x, 0);
     }
@@ -2308,7 +2377,7 @@ fn sprite_fs(in: SpriteOut) -> @location(0) vec4<f32> {
     }
     if (flags & 1u) != 0u {
         // iso::SHADOW: 37.5 % black.
-        return vec4<f32>(0.0, 0.0, 0.0, 96.0 / 255.0 * in.opacity);
+        return vec4<f32>(0.0, 0.0, 0.0, 96.0 / 255.0 * in.opacity * covered);
     }
     if (flags & 2u) != 0u {
         // Placement preview ghost: bit 1 = valid translucent ghost (72% alpha; 90% for draped
@@ -2724,7 +2793,7 @@ fn range_is_lit(t: vec2<i32>) -> bool {
 fn range_tile_at(vp: vec2<i32>, pos_xy: vec2<f32>) -> vec4<f32> {
     let th = textureLoad(terrain_view, vp, 0).r;
     let z = select(max(f32(th) / 64.0, 32.0), 32.0, th == 0xFFFFu);
-    let sp = vec2<f32>(frame.view_origin) + pos_xy;
+    let sp = vec2<f32>(frame.view_origin) + grid_pos(pos_xy);
     let p0 = vec2<f32>(sp.x, sp.y + z * frame.river_lambda);
     let ft = tile_pos(p0);
     let fl = floor(ft);
@@ -2948,7 +3017,8 @@ fn building_hl_fs(in: BuildingHlOut) -> @location(0) vec4<f32> {
         let th = textureLoad(terrain_view, vp, 0).r;
         let front = textureLoad(obj_depth_view, vp, 0).r;
         let ref_h = select(i32(th), 0, th == 0xFFFFu);
-        let scene_dz = range_depth_at_f(vp.y, ref_h) - f32(front) * 16.0;
+        let gy = i32(floor(grid_pos(in.pos.xy).y));
+        let scene_dz = range_depth_at_f(gy, ref_h) - f32(front) * 16.0;
         var pd = f32(in.depth_meta.x);
         if cls == 1u {
             let zb = textureLoad(hl_atlas_z, ac, layer, 0).r;
@@ -2959,7 +3029,7 @@ fn building_hl_fs(in: BuildingHlOut) -> @location(0) vec4<f32> {
         } else {
             let draped = (flags & 64u) != 0u;
             let h64 = select(i32(64u * ((flags >> 8u) & 0xFFu)), i32(th), draped && th != 0xFFFFu);
-            pd = range_depth_at_f(vp.y, h64);
+            pd = range_depth_at_f(gy, h64);
         }
         if pd > scene_dz + 384.0 {
             discard;

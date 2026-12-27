@@ -4554,6 +4554,15 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
         fv.view = rv.view;
         fv.resample = rv.resample;
         fv.resample.sharpen = (scale >= 0.78) ? 0.25f : 0.30f;
+#ifdef __ANDROID__
+        const bool cheap = true;
+#else
+        static const bool cheap = std::getenv("OPEN1503_DIRECT_ZOOM") != nullptr;
+#endif
+        if (cheap && scale < 0.78) {
+            fv.resample.direct = true;
+            fv.resample.sharpen = 0.0f; // sharpening takes five area samples per pixel, not one
+        }
         fv.exact_native = false;
         return fv;
     };

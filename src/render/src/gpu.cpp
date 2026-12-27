@@ -49,7 +49,7 @@ constexpr std::uint64_t kInstanceBytes = 32;
 /// the frame (a few hundred pixels) is under one pixel. The shift is a 4-bit field.
 constexpr unsigned kMaxShipShift = 10;
 /// Bytes of the frame uniform (see Frame in gpu.wgsl).
-constexpr std::uint64_t kFrameUniformBytes = 128;
+constexpr std::uint64_t kFrameUniformBytes = 144;
 /// Bytes of the patch uniform (see PatchU in gpu.wgsl).
 constexpr std::uint64_t kPatchUniformBytes = 32;
 
@@ -266,6 +266,10 @@ std::vector<std::uint8_t> frame_uniform_bytes(const FrameUniform& f) {
     u.f32(f.river_time_ms);
     u.f32(f.world_size.first);
     u.f32(f.world_size.second);
+    u.f32(f.grid_offset.first);
+    u.f32(f.grid_offset.second);
+    u.f32(f.grid_step);
+    u.f32(0.0F);
     return std::move(u.b);
 }
 
@@ -4754,9 +4758,17 @@ struct GpuFrame::Impl {
 
     void write_frame_uniform(Rect view, std::size_t group, std::uint64_t time_ms, WaterStyle style,
                              const Scene& scene, bool fluid_on, bool river_flow,
-                             const ObjectsPatch* patch, std::uint64_t river_time_ms) {
+                             const ObjectsPatch* patch, std::uint64_t river_time_ms,
+                             const Resample* direct = nullptr) {
         FrameUniform f;
         f.view = view;
+        if (direct != nullptr) {
+            f.view.w = static_cast<int>(direct->out_w);
+            f.view.h = static_cast<int>(direct->out_h);
+            f.grid_offset = {static_cast<float>(direct->offset_x),
+                             static_cast<float>(direct->offset_y)};
+            f.grid_step = static_cast<float>(1.0 / direct->scale);
+        }
         if (const Sea* s = current_sea()) {
             std::size_t k0 = 0, k1 = 0;
             std::tie(k0, k1, f.frac) = steps_at(s->steps, s->step_ms, time_ms);
@@ -6087,12 +6099,19 @@ GpuStats GpuFrame::render(FrameRenderer& frames, const Scene& scene, Rect view, 
     m.scenery_omitted = 0;
     m.unit_atlas_bytes = 0;
     auto t = Clock::now();
-    m.ensure_under(w, h);
     const bool resampling = resample != nullptr && !resample->is_noop_for(view.w, view.h);
+    const bool direct = resampling && resample->direct && resample->scale < 1.0 &&
+                        resample->out_w != 0 && resample->out_h != 0 &&
+                        style == WaterStyle::Original;
     // The window's output size: the resample target when resampling, else the view (= the grid).
     const std::uint32_t win_w = resampling && resample->out_w != 0 ? resample->out_w : w;
     const std::uint32_t win_h = resampling && resample->out_h != 0 ? resample->out_h : h;
-    m.ensure_scene(resampling ? w : 0, resampling ? h : 0, win_w, win_h);
+    // The passes' size: the scene grid, or with Resample::direct the output.
+    const std::uint32_t pass_w = direct ? win_w : w;
+    const std::uint32_t pass_h = direct ? win_h : h;
+    m.ensure_under(pass_w, pass_h);
+    const bool compose_grid = resampling && !direct;
+    m.ensure_scene(compose_grid ? w : 0, compose_grid ? h : 0, win_w, win_h);
     stats.under_ms = lap();
     m.ensure_sea(scene, group);
     stats.sea_ms = lap();
@@ -6478,7 +6497,7 @@ GpuStats GpuFrame::render(FrameRenderer& frames, const Scene& scene, Rect view, 
         m.ensure_patch_gpu(*patch);
     }
     m.write_frame_uniform(view, group, time_ms, style, scene, fluid_on, river_flow, patch,
-                          frames.river_time_ms.value_or(time_ms));
+                          frames.river_time_ms.value_or(time_ms), direct ? resample : nullptr);
     stats.fluid_fade = m.fluid_fade_drawn;
     {
         RiverParams rp = scene.river_cfg.params();
@@ -6738,9 +6757,9 @@ GpuStats GpuFrame::render(FrameRenderer& frames, const Scene& scene, Rect view, 
         rpd.colorAttachments = ca.data();
         rpd.timestampWrites = stamp(TimedPass::Terrain);
         WGPURenderPassEncoder p = wgpuCommandEncoderBeginRenderPass(enc.get(), &rpd);
-        wgpuRenderPassEncoderSetViewport(p, 0.0F, 0.0F, static_cast<float>(w),
-                                         static_cast<float>(h), 0.0F, 1.0F);
-        wgpuRenderPassEncoderSetScissorRect(p, 0, 0, w, h);
+        wgpuRenderPassEncoderSetViewport(p, 0.0F, 0.0F, static_cast<float>(pass_w),
+                                         static_cast<float>(pass_h), 0.0F, 1.0F);
+        wgpuRenderPassEncoderSetScissorRect(p, 0, 0, pass_w, pass_h);
         wgpuRenderPassEncoderSetBindGroup(p, 0, pass1, 0, nullptr);
         wgpuRenderPassEncoderSetPipeline(p, m.terrain_pipe.get());
         draw_chunks(p, 8u | kChunkFlagObjDepth);
@@ -6759,9 +6778,9 @@ GpuStats GpuFrame::render(FrameRenderer& frames, const Scene& scene, Rect view, 
     }
     {
         WGPURenderPassEncoder p = begin(enc.get(), m.under_v.get(), clear, stamp(TimedPass::Under));
-        wgpuRenderPassEncoderSetViewport(p, 0.0F, 0.0F, static_cast<float>(w),
-                                         static_cast<float>(h), 0.0F, 1.0F);
-        wgpuRenderPassEncoderSetScissorRect(p, 0, 0, w, h);
+        wgpuRenderPassEncoderSetViewport(p, 0.0F, 0.0F, static_cast<float>(pass_w),
+                                         static_cast<float>(pass_h), 0.0F, 1.0F);
+        wgpuRenderPassEncoderSetScissorRect(p, 0, 0, pass_w, pass_h);
         wgpuRenderPassEncoderSetBindGroup(p, 0, pass1, 0, nullptr);
         wgpuRenderPassEncoderSetPipeline(p, m.ground_pipe.get());
         draw_chunks(p, 1u, m.ground_fade_pipe.get());
@@ -6780,12 +6799,12 @@ GpuStats GpuFrame::render(FrameRenderer& frames, const Scene& scene, Rect view, 
     {
         // Pass 2 writes the target itself, or the scene grid a resample reads.
         // Always clear with open-ocean color so outer map corners never flash black.
-        WGPUTextureView out = resampling ? m.scene_v.get() : target;
+        WGPUTextureView out = compose_grid ? m.scene_v.get() : target;
         WGPURenderPassEncoder p = begin(enc.get(), out, clear, stamp(TimedPass::Sea));
         auto setup = [&] {
-            wgpuRenderPassEncoderSetViewport(p, 0.0F, 0.0F, static_cast<float>(w),
-                                             static_cast<float>(h), 0.0F, 1.0F);
-            wgpuRenderPassEncoderSetScissorRect(p, 0, 0, w, h);
+            wgpuRenderPassEncoderSetViewport(p, 0.0F, 0.0F, static_cast<float>(pass_w),
+                                             static_cast<float>(pass_h), 0.0F, 1.0F);
+            wgpuRenderPassEncoderSetScissorRect(p, 0, 0, pass_w, pass_h);
             wgpuRenderPassEncoderSetBindGroup(p, 0, pass2, 0, nullptr);
         };
         setup();
@@ -6944,7 +6963,7 @@ GpuStats GpuFrame::render(FrameRenderer& frames, const Scene& scene, Rect view, 
         wgpuRenderPassEncoderEnd(p);
         wgpuRenderPassEncoderRelease(p);
     }
-    if (resampling) {
+    if (compose_grid) {
         // The composed grid onto the target (struct Scale in gpu.wgsl).
         Bytes u;
         u.f32(static_cast<float>(resample->scale));

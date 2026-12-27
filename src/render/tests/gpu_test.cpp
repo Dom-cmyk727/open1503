@@ -253,8 +253,10 @@ TEST_CASE("the frame uniform matches struct Frame in gpu.wgsl") {
     f.patch_origin = {12, -4};
     f.patch_size = {64, 48};
     f.world_size = {500.0F, 350.0F};
+    f.grid_offset = {0.25F, 0.75F};
+    f.grid_step = 1.75F;
     const auto b = gpu::frame_uniform_bytes(f);
-    REQUIRE(b.size() == 128);
+    REQUIRE(b.size() == 144);
     auto u32_at = [&](std::size_t o) {
         return std::uint32_t{b[o]} | std::uint32_t{b[o + 1]} << 8 | std::uint32_t{b[o + 2]} << 16 |
                std::uint32_t{b[o + 3]} << 24;
@@ -298,6 +300,9 @@ TEST_CASE("the frame uniform matches struct Frame in gpu.wgsl") {
     CHECK(f32_at(116) == 3125.0F); // independent river phase
     CHECK(f32_at(120) == 500.0F); // world_size.x
     CHECK(f32_at(124) == 350.0F); // world_size.y
+    CHECK(f32_at(128) == 0.25F); // grid_offset.x
+    CHECK(f32_at(132) == 0.75F); // grid_offset.y
+    CHECK(f32_at(136) == 1.75F); // grid_step
     f.sea_smooth_layer = 9;
     CHECK(gpu::frame_uniform_bytes(f)[112] == 9);
     f.river_flow = false;
@@ -599,6 +604,76 @@ TEST_CASE("set_prewarm_chunks starts and changes the pre-creation of planes") {
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
     CHECK(g.warm_planes_ready() == 20);
     CHECK(g.errors() == 0);
+}
+
+TEST_CASE("Resample::direct: the zoomed-out picture is close to the reduced scene grid, without "
+          "seams (game files)") {
+    const auto dir = anno::test::game_dir();
+    if (!dir) {
+        MESSAGE("skipping: ANNO1503_GAME_DIR not set");
+        return;
+    }
+    auto ctx = device_or_skip();
+    if (!ctx) {
+        return;
+    }
+    constexpr int kW = 1000, kH = 640;
+    const char* name = "Single_24.sze";
+    const Loaded loaded = load_scene(*dir, name);
+    const render::Rect at = digest_view(*loaded.scene, name, 2, kW, kH);
+    for (const double scale : {0.55, 0.71}) {
+        CAPTURE(scale);
+        auto rv = gpu::resampled_view(at.x + at.w / 2 + 0.3, at.y + at.h / 2 + 0.6, kW, kH, scale,
+                                      gpu::ResampleFilter::Area);
+        const auto shoot = [&](bool direct) {
+            gpu::GpuLimits limits;
+            limits.uploads_per_frame = SIZE_MAX;
+            limits.smooth_original_sea = true;
+            auto g = gpu::GpuFrame::create(*ctx, WGPUTextureFormat_RGBA8Unorm, limits);
+            REQUIRE(g);
+            const auto target = g.value()->offscreen_target(kW, kH);
+            render::FrameRenderer frames(4, false);
+            rv.resample.direct = direct;
+            g.value()->render(frames, *loaded.scene, rv.view, 2, 1000,
+                              render::WaterStyle::Original, target.second.get(),
+                              &rv.resample);
+            CHECK(g.value()->errors() == 0);
+            return g.value()->read_back(target.first.get(), kW, kH);
+        };
+        const auto grid = shoot(false), direct = shoot(true);
+        REQUIRE(grid.size() == direct.size());
+        REQUIRE(grid.size() == std::size_t{kW} * kH * 4);
+        if (const char* out = std::getenv("ANNO_DIRECT_ZOOM_OUT"); out != nullptr) {
+            const std::string base = std::string(out) + "/" + std::to_string(scale);
+            std::ofstream(base + "_grid.rgba", std::ios::binary)
+                .write(reinterpret_cast<const char*>(grid.data()),
+                       static_cast<std::streamsize>(grid.size()));
+            std::ofstream(base + "_direct.rgba", std::ios::binary)
+                .write(reinterpret_cast<const char*>(direct.data()),
+                       static_cast<std::streamsize>(direct.size()));
+        }
+        // Over the picture, and per row and column: a chunk's seam would stand out in one.
+        double sum = 0;
+        std::vector<double> rows(kH), cols(kW);
+        for (int y = 0; y < kH; ++y) {
+            for (int x = 0; x < kW; ++x) {
+                for (int c = 0; c < 3; ++c) {
+                    const std::size_t i = (std::size_t(y) * kW + std::size_t(x)) * 4 + std::size_t(c);
+                    const double d = std::abs(int{grid[i]} - int{direct[i]}) / 3.0;
+                    sum += d;
+                    rows[std::size_t(y)] += d / kW;
+                    cols[std::size_t(x)] += d / kH;
+                }
+            }
+        }
+        const double mean = sum / (double{kW} * kH);
+        const double row = *std::max_element(rows.begin(), rows.end());
+        const double col = *std::max_element(cols.begin(), cols.end());
+        MESSAGE("mean difference ", mean, ", worst row ", row, ", worst column ", col);
+        CHECK(mean < 8.0);
+        CHECK(row < 20.0);
+        CHECK(col < 20.0);
+    }
 }
 
 TEST_CASE("smooth_original_sea: the original water loses its checkerboard and its jumps between "

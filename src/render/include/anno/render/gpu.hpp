@@ -585,8 +585,12 @@ struct FrameUniform {
     /// View-space world tile bounds (0, 0 = unbounded); sea pixels outside [0, world_size)
     /// render pure black matching Anno 1503's hard isometric map edge.
     std::pair<float, float> world_size{0.0F, 0.0F};
+    /// Resample::direct: scene pixels per target pixel, and the scene position of the target's
+    /// corner from `view`'s; `view`'s size is then the target's.
+    std::pair<float, float> grid_offset{0.0F, 0.0F};
+    float grid_step = 1.0F;
 };
-/// Bytes of the frame uniform (128, little-endian, WGSL uniform layout).
+/// Bytes of the frame uniform (144, little-endian, WGSL uniform layout).
 std::vector<std::uint8_t> frame_uniform_bytes(const FrameUniform& f);
 
 /// The binding contract of the river flow with gpu.wgsl (a test reads the
