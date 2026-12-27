@@ -1171,3 +1171,78 @@ TEST_CASE("minimap base cache: apply_minimap_owners matches build_minimap_image 
     const auto actual = app::apply_minimap_owners(cfg, base, tv, rule);
     CHECK(actual == expected);
 }
+
+TEST_CASE("the interface redrawn in parts equals a whole redraw (game files)") {
+    const auto game = anno::test::game_dir();
+    if (!game) {
+        MESSAGE("skipping: ANNO1503_GAME_DIR not set");
+        return;
+    }
+    const fs::path ui = fs::path(ANNO_REPO_DIR) / "data" / "ui";
+    const auto hud = app::load_hud_layout(ui / "hud.txt");
+    const auto construction = app::load_construction_layout(ui / "construction.txt");
+    const auto masks = app::load_mask_layout(ui / "masks.txt");
+    REQUIRE(hud.ok());
+    REQUIRE(construction.ok());
+    REQUIRE(masks.ok());
+    app::UiTexCache cache(*game);
+    app::HudCounters counters;
+    counters.gold = 12345;
+    counters.tools = 40;
+    counters.wood = 120;
+    counters.bricks = 0;
+    counters.marble = 7;
+    counters.residents = 13;
+    counters.fertility = {0, 1, 2};
+    counters.fertility_pct = {100, 50, 100};
+    const int w = 1228, h = 800;
+    anno::assets::Rgba raster;
+    raster.width = 256;
+    raster.height = 140;
+    raster.pixels.resize(std::size_t{256} * 140 * 4);
+    const auto overlay_of = [&](unsigned seed) {
+        for (std::size_t i = 0; i < raster.pixels.size(); ++i) {
+            raster.pixels[i] = static_cast<std::uint8_t>((i * 31U + seed) % 251U);
+        }
+        app::MinimapOverlay o;
+        o.raster = &raster;
+        o.x = w - 259;
+        o.y = 12;
+        for (int i = 0; i < 40; ++i) {
+            o.box.emplace_back(o.x + 60 + i, o.y + 30 + static_cast<int>(seed % 20U));
+        }
+        return o;
+    };
+    const std::array<app::UiClip, 2> parts{app::UiClip{210, 8, 444, 34},
+                                           app::UiClip{w - 259, 12, w - 3, 152}};
+    for (const bool build_menu : {false, true}) {
+        app::UiMockSpec spec;
+        if (build_menu) {
+            spec.kind = app::UiMockScreen::Construction;
+            spec.category = "public";
+        }
+        const auto draw = [&](anno::assets::Rgba& canvas, const app::MinimapOverlay& o,
+                              std::span<const app::UiClip> only) {
+            return app::draw_live_screen_rgba_into(canvas, w, h, hud.value(), construction.value(),
+                                                   masks.value(), spec, cache, nullptr, counters,
+                                                   false, false, false, false, nullptr, nullptr, &o,
+                                                   only);
+        };
+        anno::assets::Rgba whole, part;
+        const auto first = overlay_of(3);
+        REQUIRE(draw(part, first, {}).empty());
+        const auto second = overlay_of(17);
+        REQUIRE(draw(whole, second, {}).empty());
+        CHECK(part.pixels != whole.pixels);
+        // What was drawn over the layer in a part goes too.
+        part.pixels[(std::size_t{20} * w + 300) * 4 + 3] = 200;
+        REQUIRE(draw(part, second, parts).empty());
+        CHECK(part.pixels == whole.pixels);
+    }
+    anno::assets::Rgba other;
+    CHECK_FALSE(app::draw_live_screen_rgba_into(other, w, h, hud.value(), construction.value(),
+                                                masks.value(), app::UiMockSpec{}, cache, nullptr,
+                                                counters, false, false, false, false, nullptr,
+                                                nullptr, nullptr, parts)
+                    .empty());
+}

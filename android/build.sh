@@ -23,5 +23,7 @@ cp "$BIN/sysroot/usr/lib/$T/libc++_shared.so" "$OUT/"
 cp "$(find "$B" -name libmain.so)" "build/libmain-$ABI-$(sed -n 's/.*versionCode //p' android/app/build.gradle).so"
 mkdir -p android/app/src/main/assets/data/ui
 cp data/ui/*.txt android/app/src/main/assets/data/ui/
+mkdir -p android/app/src/main/assets/data/effects
+cp data/effects/building_fire.png data/effects/golondrina.bin android/app/src/main/assets/data/effects/
 cd android && ./gradlew --no-daemon assembleDebug
 echo "APK: android/app/build/outputs/apk/debug/app-debug.apk"

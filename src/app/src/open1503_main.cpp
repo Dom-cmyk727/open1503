@@ -309,6 +309,8 @@ struct FramePerf {
     double last_frame_ms = 16.0;
     Clock::time_point report_start = frame_start;
     Clock::duration report_every = std::chrono::seconds(2);
+    std::string note;          ///< more about this frame, for its line in case it is slow
+    double cpu_at_start = 0.0; ///< this thread's own computing time, for the slow frames' lines
     bool resting = false; ///< this frame waited on purpose (paused, no input): not counted
     /// Turns the log on or off while playing (the graphics options on Android).
     void set_log(bool on, Clock::duration every) {
@@ -318,6 +320,7 @@ struct FramePerf {
         }
         log = on;
         report_every = every;
+        slow_ms = 25.0;
     }
     /// --perf-bench --headless with OPEN1503_BENCH_HZ: waits as a display of that rate would.
     void wait_for_display() {
@@ -336,6 +339,16 @@ struct FramePerf {
         while (Clock::now() < next) {
             std::this_thread::yield();
         }
+    }
+
+    static double thread_cpu_ms() {
+#ifdef __linux__
+        timespec ts{};
+        if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) == 0) {
+            return static_cast<double>(ts.tv_sec) * 1e3 + static_cast<double>(ts.tv_nsec) / 1e6;
+        }
+#endif
+        return 0.0;
     }
 
     void mark(Phase p) {
@@ -370,9 +383,18 @@ struct FramePerf {
                     line += b;
                 }
             }
+            if (const double cpu = thread_cpu_ms(); cpu > 0.0) {
+                std::snprintf(b, sizeof(b), " | computing %.1f", cpu - cpu_at_start);
+                line += b; // the rest was waiting: for a lock, the display, or a free processor
+            }
+            line += note;
             std::fprintf(stderr, "[slow] %.1f ms:%s\n", total, line.c_str());
         }
+        if (bench || log) {
+            cpu_at_start = thread_cpu_ms();
+        }
         prev = cur;
+        note.clear();
         cur.fill(0.0);
         frame_start = now;
         last = now;
@@ -1492,6 +1514,14 @@ struct HeHudShell {
     bool dirty = true;
     std::uint64_t revision = 0;
     std::uint64_t last_compose_ms = 0;
+    // Three times a second the layer is drawn again. Mostly only the minimap, the clock and the
+    // frame rate differ: then only they are (a whole redraw took 20 ms on a tablet, a dropped frame).
+    std::string last_key;          ///< everything the rest of the layer shows
+    std::uint64_t last_whole_ms = 0;
+    std::array<anno::app::UiClip, 2> last_parts{};
+    bool last_marks_inside = false;
+    std::uint64_t partial_from = 0; ///< the revision the last partial redraw changed, or 0
+    std::uint32_t partial_rows = 0; ///< in the rows [0, partial_rows)
     double last_cam_tx = -1e9;
     double last_cam_ty = -1e9;
     std::uint8_t last_cam_rot = 0;
@@ -1768,6 +1798,7 @@ struct HeHudShell {
             return cached_scaled;
         }
 
+        const bool only_due = !force && !dirty && !resized && !rot_changed && cached_scaled != nullptr;
         const auto mm_t0 = Clock::now();
         // Refresh minimap world + territory layers only when they change
         const auto& tv = driver.territory_view();
@@ -1974,14 +2005,114 @@ struct HeHudShell {
             spec.subtab = 0;
         }
 
+        // The top pills are drawn below; the last two change by themselves.
+        const std::string stats_lbl(anno::ui::tr("Stats (F2)"));
+        const std::string pause_lbl(anno::ui::tr(driver.is_paused() ? "Paused" : "Pause (P)"));
+        const int stats_x = driver.is_multiplayer() ? 180 : 12;
+        const int stats_w = std::max(96, anno::ui::UiCanvas::measure_text(stats_lbl) + 18);
+        const int pause_w = std::max(80, anno::ui::UiCanvas::measure_text(pause_lbl) + 18);
+        const int clock_x = stats_x + stats_w + 6 + pause_w + 6;
+        const std::array<anno::app::UiClip, 2> parts{
+            anno::app::UiClip{clock_x, 8, clock_x + 98 + 136, 34},
+            mm_ptr != nullptr && mm_ptr->raster != nullptr
+                ? anno::app::UiClip{mm_ptr->x, mm_ptr->y, mm_ptr->x + int{mm_ptr->raster->width},
+                                    mm_ptr->y + int{mm_ptr->raster->height}}
+                : anno::app::UiClip{}};
+        const bool marks_inside =
+            mm_ptr == nullptr ||
+            (std::all_of(mm_ptr->box.begin(), mm_ptr->box.end(),
+                         [&](const auto& p) { return parts[1].has(p.first, p.second); }) &&
+             std::all_of(mm_ptr->marks.begin(), mm_ptr->marks.end(),
+                         [&](const auto& m) { return parts[1].has(m.x, m.y); }));
+        std::string key;
+        const auto put = [&key](const auto& v) {
+            if constexpr (std::is_convertible_v<decltype(v), std::string_view>) {
+                key += v;
+            } else {
+                key += std::to_string(v);
+            }
+            key += '|';
+        };
+        const auto put_opt = [&](const auto& v) {
+            if (v) {
+                put(*v);
+            } else {
+                key += "-|";
+            }
+        };
+        put_opt(counters.gold);
+        put_opt(counters.tools);
+        put_opt(counters.wood);
+        put_opt(counters.bricks);
+        put_opt(counters.marble);
+        put_opt(counters.residents);
+        for (const auto v : counters.fertility) {
+            put(v);
+        }
+        for (const auto v : counters.fertility_pct) {
+            put(int{v});
+        }
+        for (const auto& [name, value] : counters.rows) {
+            put(name);
+            put(value);
+        }
+        put(spec.category);
+        put(spec.view);
+        put(spec.subtab);
+        for (const auto& [type, allowed] : elig) {
+            put(type.v * 2u + (allowed ? 1u : 0u));
+        }
+        put(int{driver.is_paused()} + 2 * int{selected_house} + 4 * int{construction_open} +
+            8 * int{placement_open} + 16 * int{demolish_armed} + 32 * int{show_fps} +
+            64 * int{game_hud != nullptr && game_hud->fps > 0.0} + 128 * int{anno::ui::is_german()});
+        put(stats_x);
+        if (game_hud != nullptr) {
+            for (const auto& own : game_hud->own_cities) {
+                put(own.name);
+                put(own.capacity_tons);
+            }
+        }
+        if (active_city) {
+            put(active_city->island.v);
+            put(active_city->city.v);
+        }
+        if (pick.counters_city) {
+            put(pick.counters_city->island.v);
+            put(pick.counters_city->city.v);
+        }
+        if (hovered_build_type) {
+            put(hovered_build_type->v);
+            put(hovered_build_lock_reason);
+        }
+        const auto same = [](const anno::app::UiClip& a, const anno::app::UiClip& b) {
+            return a.x0 == b.x0 && a.y0 == b.y0 && a.x1 == b.x1 && a.y1 == b.y1;
+        };
+        // Below the minimap's frame other texts are drawn over the layer. A whole redraw every few
+        // seconds in any case.
+        const bool partial = only_due && !sel_active && !info && !counters.armed_cost &&
+                             key == last_key && marks_inside && last_marks_inside &&
+                             same(parts[0], last_parts[0]) && same(parts[1], last_parts[1]) &&
+                             parts[1].y1 <= 256 && parts[0].x1 <= parts[1].x0 &&
+                             now_ms < last_whole_ms + 5000 && base_canvas.width == t.ui_w &&
+                             base_canvas.height == t.ui_h;
+        last_key = sel_active || info || counters.armed_cost ? std::string() : std::move(key);
+        last_parts = parts;
+        last_marks_inside = marks_inside;
+        if (!partial) {
+            last_whole_ms = now_ms;
+        }
+
         const std::string err = anno::app::draw_live_screen_rgba_into(
             base_canvas, t.ui_w, t.ui_h, hud, construction, masks, spec, *tex_cache, &elig,
             counters, construction_open && placement_open, demolish_armed, driver.is_paused(),
-            selected_house, info ? &*info : nullptr, scene ? &scene->anlagen : nullptr, mm_ptr);
+            selected_house, info ? &*info : nullptr, scene ? &scene->anlagen : nullptr, mm_ptr,
+            partial ? std::span<const anno::app::UiClip>(parts) : std::span<const anno::app::UiClip>{});
         if (!err.empty()) {
             return cached_scaled;
         }
-        if (sel_active) {
+        if (partial) {
+            // Everything up to the top pills lies outside the redrawn parts.
+        } else if (sel_active) {
             anno::app::draw_he_selection_panel(base_canvas, t.ui_w, t.ui_h, hud, *tex_cache,
                                                scene ? &scene->anlagen : nullptr, *game_hud,
                                                sel_state, construction_open, is_info_view());
@@ -1995,7 +2126,9 @@ struct HeHudShell {
                 cc.draw_text_centered(key, "X", anno::ui::theme::kGoldBright, 1, true);
             }
         }
-        if (!sel_active && construction_open && !placement_open && t.ui_h >= 820) {
+        if (partial) {
+            // As above.
+        } else if (!sel_active && construction_open && !placement_open && t.ui_h >= 820) {
             // Keep the stone strip compact inside y 768..823 (above the iron chain ornament, U7);
             // detailed build costs & lock reasons appear in a clean tooltip beside the sidebar.
             const int dx = t.ui_w - hud.resolution_w;
@@ -2081,23 +2214,20 @@ struct HeHudShell {
         // Subtle bronze top-left Stats (F2) & Pause (P) pills drawn into the cached HE HUD layer
         // (visible from Frame 1 with zero per-frame overlay copy cost).
         {
-            const int qx = driver.is_multiplayer() ? 180 : 12;
             anno::ui::UiCanvas qc(base_canvas);
-            const std::string stats_lbl(anno::ui::tr("Stats (F2)"));
-            const std::string pause_lbl(anno::ui::tr(driver.is_paused() ? "Paused" : "Pause (P)"));
-            const int sw = std::max(96, qc.measure_text(stats_lbl) + 18);
-            const int pw = std::max(80, qc.measure_text(pause_lbl) + 18);
-            const anno::ui::Rect sb{qx, 8, sw, 26};
-            const anno::ui::Rect pb{qx + sw + 6, 8, pw, 26};
+            const anno::ui::Rect sb{stats_x, 8, stats_w, 26};
+            const anno::ui::Rect pb{stats_x + stats_w + 6, 8, pause_w, 26};
             const auto draw_pill = [&](anno::ui::Rect r, const char* lbl, anno::ui::Color bg) {
                 qc.fill_rect(r, bg);
                 qc.stroke_rect(r, anno::ui::Color{132, 108, 72, 225}, 1);
                 qc.draw_text_centered(r, lbl, anno::ui::Color{232, 214, 174, 255}, 1, true);
             };
-            draw_pill(sb, stats_lbl.c_str(), anno::ui::Color{44, 34, 24, 215});
+            if (!partial) {
+                draw_pill(sb, stats_lbl.c_str(), anno::ui::Color{44, 34, 24, 215});
+            }
             // Same scope as the four material counters, including their hover/focus fallback.
             // Never disclose a foreign warehouse when only its population is visible.
-            if (game_hud != nullptr && counters.tools) {
+            if (!partial && game_hud != nullptr && counters.tools) {
                 const auto ref = pick.counters_city ? pick.counters_city : active_city;
                 for (const auto& own : game_hud->own_cities) {
                     if (!ref || own.ref != *ref) {
@@ -2138,10 +2268,12 @@ struct HeHudShell {
                     break;
                 }
             }
-            draw_pill(pb, pause_lbl.c_str(),
-                      driver.is_paused() ? anno::ui::Color{104, 68, 28, 235}
-                                         : anno::ui::Color{44, 34, 24, 215});
-            int pill_x = pb.right() + 6;
+            if (!partial) {
+                draw_pill(pb, pause_lbl.c_str(),
+                          driver.is_paused() ? anno::ui::Color{104, 68, 28, 235}
+                                             : anno::ui::Color{44, 34, 24, 215});
+            }
+            int pill_x = clock_x;
             if (game_hud != nullptr) {
                 const std::uint64_t gs = game_hud->game_seconds;
                 const std::uint64_t hh = gs / 3600u;
@@ -2192,6 +2324,8 @@ struct HeHudShell {
         last_zoom_group = zoom_group;
         last_zoom_scale = zoom_scale;
         dirty = false;
+        partial_from = partial ? revision : 0;
+        partial_rows = partial ? static_cast<std::uint32_t>(std::max(parts[0].y1, parts[1].y1)) : 0u;
         ++revision;
         return cached_scaled;
     }
@@ -5717,9 +5851,9 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
     // as soon as this event is queued: the game is saved from inside the event watch. It runs on
     // this thread, from the event poll, where no simulation step is under way.
     // Returns the reason when it failed.
-    const auto autosave = [&]() -> std::optional<std::string> {
+    const auto autosave = [&](const char* slot) -> std::optional<std::string> {
         const auto t0 = Clock::now();
-        const auto sr = driver.save_game_file("Autosave");
+        const auto sr = driver.save_game_file(slot);
         if (!sr.ok()) {
             std::fprintf(stderr, "open1503: autosave failed: %s\n", sr.error().c_str());
             return sr.error();
@@ -5729,14 +5863,14 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                      std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
         return std::nullopt;
     };
+    constexpr const char* kLeaveSlot = "Autosave_App"; // its own: switching apps is frequent
     std::function<void()> save_on_leave = [&] {
         if (ui_state.screen == anno::ui::AppScreen::InGame && driver.world() != nullptr &&
             !driver.is_multiplayer() && !driver.has_sim_fault()) {
-            (void)autosave();
+            (void)autosave(kLeaveSlot);
         }
     };
-    // While playing, a save every five minutes. The two before it are kept as well; leaving the app
-    // replaces only the newest, so that switching apps does not push them out.
+    // While playing, a save every five minutes. The two before it are kept as well.
     constexpr double kAutosaveEveryMs = 5.0 * 60.0 * 1000.0;
     double autosave_play_ms = 0.0;
     const auto rotate_autosaves = [&] {
@@ -6891,7 +7025,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                 !right_dragging) {
                 autosave_play_ms = 0.0;
                 rotate_autosaves();
-                if (const auto why = autosave()) {
+                if (const auto why = autosave("Autosave")) {
                     ui_state.push_toast((anno::ui::is_german()
                                              ? "Automatisches Speichern fehlgeschlagen: "
                                              : "Autosave failed: ") +
@@ -12681,6 +12815,10 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                 gpu->frame->set_ui_overlay_rows(y0, y1);
                             }
                         }
+                    } else if (final_overlay == base_overlay && hud_small && gpu_ovl_was_small &&
+                               he_hud.partial_from != 0 && gpu_ovl_rev == he_hud.partial_from &&
+                               overlay_rev == he_hud.revision) {
+                        gpu->frame->set_ui_overlay_rows(0u, he_hud.partial_rows);
                     } else if (final_overlay == base_overlay && !hud_small && !gpu_ovl_was_small &&
                                gpu_ovl_rev != 0) {
                         // A disappearing toast still needs its previous rows restored,
@@ -12741,6 +12879,19 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                                        fv.resample_ptr(), ghost_sprites,
                                                        unit_sprites, final_overlay, false,
                                                        overlay_rev, nullptr);
+                    if (perf.log && rs.total_ms > 15.0) {
+                        char b[96];
+                        for (const auto& [name, ms] : rs.steps()) {
+                            if (ms >= 2.0) {
+                                std::snprintf(b, sizeof(b), "%s%s=%.1f", perf.note.empty() ? " | " : " ",
+                                              std::string(name).c_str(), ms);
+                                perf.note += b;
+                            }
+                        }
+                        std::snprintf(b, sizeof(b), " chunks=%zu new_sprites=%zu warm=%zu zoom=%zu",
+                                      rs.chunks_uploaded, rs.sprites_new, rs.planes_warm, zoom_group);
+                        perf.note += b;
+                    }
                     if (bench.active) {
                         bench.gpu_last = {rs.total_ms,
                                           rs.chunks_ms,
@@ -13944,7 +14095,10 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                     smoke.check(std::abs(cam_cx - smoke.saved_cam_cx) > 50.0,
                                 "Touch: one finger pans the map");
                     std::error_code ec;
-                    fs::remove(driver.saves_dir() / "Autosave.o153save", ec);
+                    const auto regular = driver.saves_dir() / "Autosave.o153save";
+                    const auto on_leave = driver.saves_dir() / (std::string(kLeaveSlot) + ".o153save");
+                    fs::remove(regular, ec);
+                    fs::remove(on_leave, ec);
                     SDL_Event e{};
                     e.type = SDL_EVENT_WILL_ENTER_BACKGROUND;
                     const auto t0 = Clock::now();
@@ -13954,17 +14108,19 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                                  Clock::now() - t0)
                                                  .count()) +
                               " ms");
-                    smoke.check(fs::file_size(driver.saves_dir() / "Autosave.o153save", ec) > 1000 &&
-                                    !ec && !fs::exists(driver.saves_dir() / "Autosave.o153save.part"),
-                                "Leaving the app writes a complete autosave");
+                    smoke.check(fs::file_size(on_leave, ec) > 1000 && !ec &&
+                                    !fs::exists(fs::path(on_leave) += ".part") &&
+                                    !fs::exists(regular),
+                                "Leaving the app writes a complete save of its own");
                     const std::size_t before = count_own_tile_objects(1u, 9999u);
-                    const auto lr = driver.load_save_file(driver.saves_dir() / "Autosave.o153save");
+                    const auto lr = driver.load_save_file(on_leave);
                     smoke.check(lr.ok() && count_own_tile_objects(1u, 9999u) == before,
                                 "The autosave loads with the same buildings");
                     sync_scene_renderer(true);
                     smoke.check(std::any_of(ui_state.saves.begin(), ui_state.saves.end(),
-                                            [](const auto& s) { return s.name == "Autosave"; }),
+                                            [&](const auto& s) { return s.name == kLeaveSlot; }),
                                 "The autosave is in the list of saves");
+                    fs::copy_file(on_leave, regular, ec); // the autosave before the next one
                     for (const char* old : {"Autosave 2.o153save", "Autosave 3.o153save"}) {
                         fs::remove(driver.saves_dir() / old, ec);
                     }

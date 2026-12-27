@@ -14,6 +14,11 @@
 // wgpu creates its pipelines without a VkPipelineCache; here they get one that is read from and
 // written to $TMPDIR/vulkan_programs.bin (the app's cache folder). While the driver works with a
 // file's data the file has another name, so that data it cannot stand crashes one start at most.
+//
+// 3. wgpu takes texture memory in blocks of 128 MiB and maps each as a whole. That took 21 to 61 ms
+// on the 920C, under wgpu's lock: the picture stood still for as long, also when another thread
+// asked. One block is kept ready, made by a thread of its own.
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -22,6 +27,8 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <thread>
+#include <utility>
 #include <vector>
 
 #include <sys/system_properties.h>
@@ -42,6 +49,9 @@ std::atomic<PFN_vkCreateDescriptorSetLayout> g_create_layout{nullptr};
 std::atomic<PFN_vkCreateGraphicsPipelines> g_create_graphics{nullptr};
 std::atomic<PFN_vkCreateComputePipelines> g_create_compute{nullptr};
 std::atomic<PFN_vkDestroyDevice> g_destroy_device{nullptr};
+std::atomic<PFN_vkAllocateMemory> g_allocate{nullptr};
+std::atomic<PFN_vkFreeMemory> g_free{nullptr};
+std::atomic<PFN_vkMapMemory> g_map{nullptr};
 
 /// The programs of the first device that compiles; another device at the same time gets none.
 struct Programs {
@@ -168,22 +178,6 @@ VKAPI_ATTR VkResult VKAPI_CALL create_compute(VkDevice device, VkPipelineCache c
     return g_create_compute.load()(device, used, count, infos, allocator, pipelines);
 }
 
-VKAPI_ATTR void VKAPI_CALL destroy_device(VkDevice device, const VkAllocationCallbacks* allocator) {
-    {
-        Programs& p = g_programs;
-        const std::lock_guard lock(p.mutex);
-        if (device != VK_NULL_HANDLE && p.device == device) {
-            if (p.cache != VK_NULL_HANDLE) {
-                reinterpret_cast<PFN_vkDestroyPipelineCache>(
-                    g_device_proc.load()(device, "vkDestroyPipelineCache"))(device, p.cache, nullptr);
-            }
-            p.cache = VK_NULL_HANDLE;
-            p.device = VK_NULL_HANDLE;
-        }
-    }
-    g_destroy_device.load()(device, allocator);
-}
-
 VKAPI_ATTR VkResult VKAPI_CALL create_layout(VkDevice device,
                                              const VkDescriptorSetLayoutCreateInfo* info,
                                              const VkAllocationCallbacks* allocator,
@@ -205,11 +199,188 @@ VKAPI_ATTR VkResult VKAPI_CALL create_layout(VkDevice device,
     return g_create_layout.load()(device, info, allocator, layout);
 }
 
+/// 3. (see the top) One block of GPU memory, mapped and ready, of the first device that asks.
+struct Spare {
+    std::mutex mutex;
+    VkDevice device = VK_NULL_HANDLE;
+    std::uint32_t type = 0;
+    bool has_flags = false;
+    VkMemoryAllocateFlagsInfo flags{};
+    VkDeviceMemory memory = VK_NULL_HANDLE; ///< null: used, being made, or not to be had
+    void* data = nullptr;
+    bool making = false;
+    std::thread maker;
+    /// Handed out, and not yet mapped by wgpu (as it sees it).
+    std::vector<std::pair<VkDeviceMemory, void*>> handed;
+};
+Spare g_spare;
+constexpr VkDeviceSize kBlockBytes = VkDeviceSize{128} << 20U; ///< wgpu's block for textures
+
+void make_spare() {
+    Spare& s = g_spare;
+    VkMemoryAllocateInfo info{};
+    VkMemoryAllocateFlagsInfo flags{};
+    VkDevice device = VK_NULL_HANDLE;
+    {
+        const std::lock_guard lock(s.mutex);
+        device = s.device;
+        flags = s.flags;
+        info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        info.pNext = s.has_flags ? &flags : nullptr;
+        info.allocationSize = kBlockBytes;
+        info.memoryTypeIndex = s.type;
+    }
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    void* data = nullptr;
+    if (g_allocate.load()(device, &info, nullptr, &memory) != VK_SUCCESS) {
+        memory = VK_NULL_HANDLE;
+    } else if (g_map.load()(device, memory, 0, VK_WHOLE_SIZE, 0, &data) != VK_SUCCESS) {
+        g_free.load()(device, memory, nullptr);
+        memory = VK_NULL_HANDLE;
+    }
+    const std::lock_guard lock(s.mutex);
+    s.memory = memory;
+    s.data = data;
+    s.making = false;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL allocate_memory(VkDevice device, const VkMemoryAllocateInfo* info,
+                                               const VkAllocationCallbacks* allocator,
+                                               VkDeviceMemory* memory) {
+    // Only plain blocks: nothing chained but the allocation flags.
+    const auto* next = static_cast<const VkBaseInStructure*>(info->pNext);
+    const bool has_flags =
+        next != nullptr && next->sType == VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
+    if (info->allocationSize != kBlockBytes || allocator != nullptr || g_map.load() == nullptr ||
+        g_free.load() == nullptr || (next != nullptr && (!has_flags || next->pNext != nullptr))) {
+        return g_allocate.load()(device, info, allocator, memory);
+    }
+    VkMemoryAllocateFlagsInfo flags{};
+    if (has_flags) {
+        flags = *reinterpret_cast<const VkMemoryAllocateFlagsInfo*>(next);
+    }
+    Spare& s = g_spare;
+    {
+        const std::lock_guard lock(s.mutex);
+        if (s.device == VK_NULL_HANDLE) {
+            s.device = device;
+            s.type = info->memoryTypeIndex;
+            s.has_flags = has_flags;
+            s.flags = flags;
+        }
+        if (s.device == device && s.type == info->memoryTypeIndex && s.has_flags == has_flags &&
+            s.flags.flags == flags.flags && s.flags.deviceMask == flags.deviceMask && !s.making) {
+            const bool ready = s.memory != VK_NULL_HANDLE;
+            if (ready) {
+                *memory = s.memory;
+                s.handed.emplace_back(s.memory, s.data);
+                s.memory = VK_NULL_HANDLE;
+                s.data = nullptr;
+            }
+            if (s.maker.joinable()) {
+                s.maker.join(); // over already: it is not `making`
+            }
+            s.making = true;
+            s.maker = std::thread(make_spare);
+            if (ready) {
+                return VK_SUCCESS;
+            }
+        }
+    }
+    return g_allocate.load()(device, info, allocator, memory);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL map_memory(VkDevice device, VkDeviceMemory memory,
+                                          VkDeviceSize offset, VkDeviceSize size,
+                                          VkMemoryMapFlags flags, void** data) {
+    {
+        Spare& s = g_spare;
+        const std::lock_guard lock(s.mutex);
+        const auto it = std::find_if(s.handed.begin(), s.handed.end(),
+                                     [&](const auto& h) { return h.first == memory; });
+        if (it != s.handed.end()) { // mapped as a whole already
+            *data = static_cast<unsigned char*>(it->second) + offset;
+            s.handed.erase(it);
+            return VK_SUCCESS;
+        }
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    const VkResult result = g_map.load()(device, memory, offset, size, flags, data);
+    const double ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (ms >= 5.0) {
+        std::fprintf(stderr, "open1503: waited %.0f ms for a block of GPU memory\n", ms);
+    }
+    return result;
+}
+
+VKAPI_ATTR void VKAPI_CALL free_memory(VkDevice device, VkDeviceMemory memory,
+                                       const VkAllocationCallbacks* allocator) {
+    {
+        Spare& s = g_spare;
+        const std::lock_guard lock(s.mutex);
+        std::erase_if(s.handed, [&](const auto& h) { return h.first == memory; });
+    }
+    g_free.load()(device, memory, allocator);
+}
+
+/// Before the device goes: its spare block must be gone.
+void drop_spare(VkDevice device) {
+    Spare& s = g_spare;
+    std::thread maker;
+    {
+        const std::lock_guard lock(s.mutex);
+        if (device == VK_NULL_HANDLE || s.device != device) {
+            return;
+        }
+        maker = std::move(s.maker);
+    }
+    if (maker.joinable()) {
+        maker.join();
+    }
+    const std::lock_guard lock(s.mutex);
+    if (s.memory != VK_NULL_HANDLE) {
+        g_free.load()(device, s.memory, nullptr);
+    }
+    s.memory = VK_NULL_HANDLE;
+    s.data = nullptr;
+    s.handed.clear();
+    s.device = VK_NULL_HANDLE;
+}
+
+VKAPI_ATTR void VKAPI_CALL destroy_device(VkDevice device, const VkAllocationCallbacks* allocator) {
+    drop_spare(device);
+    {
+        Programs& p = g_programs;
+        const std::lock_guard lock(p.mutex);
+        if (device != VK_NULL_HANDLE && p.device == device) {
+            if (p.cache != VK_NULL_HANDLE) {
+                reinterpret_cast<PFN_vkDestroyPipelineCache>(
+                    g_device_proc.load()(device, "vkDestroyPipelineCache"))(device, p.cache, nullptr);
+            }
+            p.cache = VK_NULL_HANDLE;
+            p.device = VK_NULL_HANDLE;
+        }
+    }
+    g_destroy_device.load()(device, allocator);
+}
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL device_proc(VkDevice device, const char* name) {
     const PFN_vkVoidFunction found = g_device_proc.load()(device, name);
     if (found != nullptr && std::strcmp(name, "vkCreateDescriptorSetLayout") == 0) {
         g_create_layout = reinterpret_cast<PFN_vkCreateDescriptorSetLayout>(found);
         return reinterpret_cast<PFN_vkVoidFunction>(&create_layout);
+    }
+    if (found != nullptr && std::strcmp(name, "vkMapMemory") == 0) {
+        g_map = reinterpret_cast<PFN_vkMapMemory>(found);
+        return reinterpret_cast<PFN_vkVoidFunction>(&map_memory);
+    }
+    if (found != nullptr && std::strcmp(name, "vkAllocateMemory") == 0) {
+        g_allocate = reinterpret_cast<PFN_vkAllocateMemory>(found);
+        return reinterpret_cast<PFN_vkVoidFunction>(&allocate_memory);
+    }
+    if (found != nullptr && std::strcmp(name, "vkFreeMemory") == 0) {
+        g_free = reinterpret_cast<PFN_vkFreeMemory>(found);
+        return reinterpret_cast<PFN_vkVoidFunction>(&free_memory);
     }
     if (found != nullptr && std::strcmp(name, "vkCreateGraphicsPipelines") == 0) {
         g_create_graphics = reinterpret_cast<PFN_vkCreateGraphicsPipelines>(found);

@@ -49,6 +49,7 @@ public class GameActivity extends SDLActivity {
             log(this).getParentFile().mkdirs();
             Os.setenv("OPEN1503_LOG", log(this).getPath(), true);
             unpack("data/ui");
+            unpack("data/effects");
             Os.setenv("OPEN1503_APP_DIR", getFilesDir().getPath(), true);
             Os.setenv("OPEN1503_GAME_DIR", gameDir(this).getPath(), true);
             Os.setenv("HOME", getFilesDir().getPath(), true);
@@ -275,16 +276,20 @@ public class GameActivity extends SDLActivity {
         return true;
     }
 
-    /** Copies the engine's own layout files (small text files) out of the APK. */
+    /** Copies the engine's own files out of the APK: once after each installation. */
     private void unpack(String dir) throws IOException {
         File to = new File(getFilesDir(), dir);
         if (!to.isDirectory() && !to.mkdirs()) throw new IOException(to.getPath());
         byte[] buffer = new byte[16384];
+        long installed = new File(getPackageCodePath()).lastModified();
         for (String name : getAssets().list(dir)) {
+            File file = new File(to, name), part = new File(to, name + ".part");
+            if (file.lastModified() > installed) continue;
             try (InputStream in = getAssets().open(dir + "/" + name);
-                 OutputStream out = new FileOutputStream(new File(to, name))) {
+                 OutputStream out = new FileOutputStream(part)) {
                 for (int n; (n = in.read(buffer)) > 0; ) out.write(buffer, 0, n);
             }
+            if (!part.renameTo(file)) throw new IOException(file.getPath());
         }
     }
 
