@@ -6,10 +6,12 @@
 #include <SDL3/SDL_main.h> // renames main to SDL_main, which SDLActivity calls
 
 #include <android/log.h>
+#include <jni.h>
 #endif
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -2210,6 +2212,15 @@ WGPUTextureFormat linear_format(WGPUTextureFormat f) {
     return f;
 }
 
+#ifdef __ANDROID__
+/// Android destroys the window when the app goes into the background, and wgpu ends the program when
+/// a surface without a window is configured. From leaving until the return nothing is drawn, and the
+/// surface is made anew for the new window. Set from SDL's event watch, on the game's thread;
+/// GameActivity waits for it before it lets the window go.
+std::atomic<bool> g_in_background{false};
+bool g_surface_stale = false;
+#endif
+
 struct WindowGpu {
     bool wave_simulation = false;
     bool headless = false;
@@ -2244,21 +2255,38 @@ struct WindowGpu {
         return (ctx.adapter_type == WGPUAdapterType_DiscreteGPU) ? 1024u : 256u;
     }
 
-    /// Android destroys the window's surface in the background: makes one for the new window.
-    bool recreate_surface(SDL_Window* win) {
-        if (headless) {
-            return true;
-        }
-        surface.reset();
-        auto made = anno::app::create_surface(ctx.instance.get(), win, metal_view);
-        if (!made) {
-            std::fprintf(stderr, "open1503: %s\n", made.error().c_str());
+#ifdef __ANDROID__
+    /// Whether the window can be drawn on now; makes a surface for a new window.
+    bool surface_ready(SDL_Window* win) {
+        if (g_in_background) {
             return false;
         }
-        surface = std::move(made).value();
-        configure(width, height);
-        return true;
+        if (g_surface_stale) {
+            surface.reset();
+            auto made = anno::app::create_surface(ctx.instance.get(), win, metal_view);
+            if (!made) {
+                return false; // no window yet: the next frame tries again
+            }
+            surface = std::move(made).value();
+            g_surface_stale = false;
+            configure(width, height);
+            if (!g_surface_stale) {
+                std::fprintf(stderr, "open1503: new surface, %ux%u\n", width, height);
+            }
+        }
+        return !g_surface_stale;
     }
+
+    /// Whether the surface still has its window: without one it supports no format.
+    bool surface_alive() const {
+        WGPUSurfaceCapabilities caps = WGPU_SURFACE_CAPABILITIES_INIT;
+        const bool ok = wgpuSurfaceGetCapabilities(surface.get(), ctx.adapter.get(), &caps) ==
+                            WGPUStatus_Success &&
+                        caps.formatCount != 0;
+        wgpuSurfaceCapabilitiesFreeMembers(caps);
+        return ok;
+    }
+#endif
 
     void configure(std::uint32_t w, std::uint32_t h) {
         if (w == 0 || h == 0) {
@@ -2277,7 +2305,11 @@ struct WindowGpu {
             c.viewFormatCount = view_format != format ? 1 : 0;
             c.viewFormats = &view_format;
             c.presentMode = present_mode;
-            wgpuSurfaceConfigure(surface.get(), &c);
+#ifdef __ANDROID__
+            g_surface_stale = g_surface_stale || !surface || !surface_alive();
+            if (!g_surface_stale) // otherwise surface_ready() configures the next one
+#endif
+                wgpuSurfaceConfigure(surface.get(), &c);
         }
         width = w;
         height = h;
@@ -5640,6 +5672,14 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
         fs::rename(slot("Autosave.o153save"), slot("Autosave 2.o153save"), ec);
     };
     const SDL_EventFilter leave_watch = [](void* user, SDL_Event* e) {
+#ifdef __ANDROID__
+        if (e->type == SDL_EVENT_WILL_ENTER_BACKGROUND) {
+            g_surface_stale = true;
+            g_in_background = true; // before saving, which takes a moment
+        } else if (e->type == SDL_EVENT_DID_ENTER_FOREGROUND) {
+            g_in_background = false;
+        }
+#endif
         if (e->type == SDL_EVENT_WILL_ENTER_BACKGROUND) {
             (*static_cast<std::function<void()>*>(user))();
         }
@@ -6726,11 +6766,6 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                 if (e.type == SDL_EVENT_KEY_DOWN && e.key.key == SDLK_AC_BACK) {
                     e.key.key = SDLK_ESCAPE;
                 }
-#if defined(__ANDROID__) && defined(ANNO_VIEWER_GPU)
-                if (e.type == SDL_EVENT_DID_ENTER_FOREGROUND && gpu) {
-                    (void)gpu->recreate_surface(window);
-                }
-#endif
                 touch_used = touch_used || e.type == SDL_EVENT_FINGER_DOWN;
                 // Keys of the on-screen buttons (GameActivity) that no keyboard shortcut covers.
                 if (e.type == SDL_EVENT_KEY_DOWN && e.key.key == SDLK_PAUSE) {
@@ -12443,6 +12478,10 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                 acquired = (raw_tview != nullptr);
                 perf.wait_for_display();
                 perf.mark(FramePerf::Acquire);
+#ifdef __ANDROID__
+            } else if (!gpu->surface_ready(window)) {
+                SDL_Delay(10);
+#endif
             } else {
                 wgpuSurfaceGetCurrentTexture(gpu->surface.get(), &stex);
                 perf.mark(FramePerf::Acquire);
@@ -12838,6 +12877,10 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
             } else if (!gpu->headless &&
                        (stex.status == WGPUSurfaceGetCurrentTextureStatus_Outdated ||
                         stex.status == WGPUSurfaceGetCurrentTextureStatus_Lost)) {
+#ifdef __ANDROID__
+                g_surface_stale =
+                    g_surface_stale || stex.status == WGPUSurfaceGetCurrentTextureStatus_Lost;
+#endif
                 gpu->configure(static_cast<std::uint32_t>(win_w),
                                static_cast<std::uint32_t>(win_h));
             }
@@ -15227,6 +15270,9 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
     // surface/device WHILE the SDL window & X11/Wayland display are still alive (prevents Linux
     // SIGSEGV inside wgpuSurfaceUnconfigure/wgpuSurfaceRelease), and finally SDL window + SDL_Quit.
     SDL_RemoveEventWatch(leave_watch, &save_on_leave);
+#ifdef __ANDROID__
+    g_in_background = true; // nothing is drawn any more: closing need not wait
+#endif
     driver.join_steps();
     clear_rot_cache();
     frames.reset();
@@ -15305,6 +15351,17 @@ static void start_android_log() {
     if (const char* log = std::getenv("OPEN1503_LOG"); log != nullptr) {
         (void)anno::app::crash_log::start(log, echo);
     }
+}
+
+/// Called on Android's own thread when the window is about to go: returns once the game has stopped
+/// drawing on it, or after a second.
+extern "C" JNIEXPORT void JNICALL
+Java_org_open1503_android_GameActivity_waitUntilStopped(JNIEnv*, jclass) {
+#ifdef ANNO_VIEWER_GPU
+    for (int i = 0; i < 200 && !g_in_background; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+#endif
 }
 #endif
 

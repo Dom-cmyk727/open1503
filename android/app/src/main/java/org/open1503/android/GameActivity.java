@@ -12,6 +12,7 @@ import android.view.Gravity;
 import android.view.InputDevice;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
+import android.view.SurfaceHolder;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.FrameLayout;
@@ -30,6 +31,8 @@ import java.io.PrintWriter;
 
 /** Runs the native game. Paths reach it through the environment variables it already reads. */
 public class GameActivity extends SDLActivity {
+    private static native void waitUntilStopped();
+
     static File gameDir(android.content.Context c) { return new File(c.getExternalFilesDir(null), "game"); }
 
     @Override protected String[] getLibraries() { return new String[] {"SDL3", "main"}; }
@@ -90,6 +93,11 @@ public class GameActivity extends SDLActivity {
         /** Always the whole screen: a SurfaceView would shrink to the size set with setFixedSize. */
         @Override protected void onMeasure(int widthSpec, int heightSpec) {
             setMeasuredDimension(MeasureSpec.getSize(widthSpec), MeasureSpec.getSize(heightSpec));
+        }
+        /** Android takes the window back when this returns: the game must not be drawing on it then. */
+        @Override public void surfaceDestroyed(SurfaceHolder holder) {
+            super.surfaceDestroyed(holder); // tells the game to pause
+            waitUntilStopped();
         }
         @Override protected void onSizeChanged(int w, int h, int oldW, int oldH) {
             super.onSizeChanged(w, h, oldW, oldH);
