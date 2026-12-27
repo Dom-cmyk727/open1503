@@ -3807,6 +3807,15 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                          10);
         }
     };
+    // The same for loading a world later on: each step's own time.
+    auto load_mark = [&, last = Clock::now()](const char* what) mutable {
+        const auto now = Clock::now();
+        if (boot_trace && what != nullptr) {
+            std::fprintf(stderr, "open1503: load %-14s %7.0f ms%c", what,
+                         std::chrono::duration<double, std::milli>(now - last).count(), 10);
+        }
+        last = now;
+    };
     // Fingers are translated by TouchInput; SDL must not also turn them into mouse events.
     SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
     SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");
@@ -5451,6 +5460,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                 }
                 if (gpu->frame) {
                     gpu->frame->ensure_ready();
+                    load_mark("GPU programs");
                     if (std::string river = gpu->river_measured();
                         !river.empty() && river != gpu->river_saved) {
                         gpu->river_saved = std::move(river);
@@ -5469,6 +5479,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
             // Build the active starting viewport synchronously when loading a new world so Frame 1
             // never renders animals floating over empty ocean placeholders.
             rebuild_chunk_renderer(/*sync_visible=*/center_cam);
+            load_mark("visible map");
             loaded_scene_gen = driver.scene_generation();
             rot_world_gen = loaded_scene_gen;
             he_hud.reset_for_new_world();
@@ -5566,8 +5577,9 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
         return now_ms_fn();
     });
     // The world asked for in the menu, and the frames until the message about it is on the screen.
-    std::optional<anno::sim::EndlessGenParams> new_world;
-    int new_world_frames = 0;
+    std::optional<anno::ui::UiAction> world_action;
+    int world_action_frames = 0;
+    bool loading_shown = true; // Android's loading picture, from the start of the app
 
     // --fast-forward: runs the world on without a picture and saves it. The hash tells whether two
     // builds took the same course; the times are the simulation's cost alone.
@@ -8635,25 +8647,11 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
             }
         };
 
-        if (new_world && --new_world_frames < 0) {
-            auto r = driver.start_endless(*new_world, true);
-            new_world.reset();
-            if (r) {
-                ui_state.screen = anno::ui::AppScreen::InGame;
-                ui_state.overlay = anno::ui::InGameOverlay::None;
-                audio.set_music_mood(anno::audio::MusicMood::Normal);
-                on_world_replaced(true);
-                ui_state.push_toast(
-                    anno::ui::is_german()
-                        ? "Inselwelt generiert! W\xC3\xA4hlt Euer Flaggschiff zum Siedeln."
-                        : "Archipelago generated! Select your flagship to settle.",
-                    now_ms_fn());
-            } else {
-                ui_state.push_toast(std::string(anno::ui::is_german() ? "Generierung fehlgeschlagen: "
-                                                                      : "Generation failed: ") +
-                                        r.error(),
-                                    now_ms_fn(), true);
-            }
+        // Loading a world stops everything for seconds: first the message about it is shown.
+        const bool world_due = world_action && --world_action_frames < 0;
+        if (world_due) {
+            ui_res.actions.push_back(std::move(*world_action));
+            world_action.reset();
         }
 
         // 4. Execute OPEN1503 UI Actions (Main Menu, Modals, Ship Panel, Kontor, Settings)
@@ -8663,13 +8661,50 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                 !std::holds_alternative<anno::ui::ActApplyGraphics>(act)) {
                 audio.play_ui_click();
             }
+            const bool loads_world = std::holds_alternative<anno::ui::ActStartEndless>(act) ||
+                                     std::holds_alternative<anno::ui::ActStartScenario>(act) ||
+                                     std::holds_alternative<anno::ui::ActLoadSave>(act) ||
+                                     std::holds_alternative<anno::ui::ActQuickLoad>(act);
+            if (loads_world && !(world_due && &act == &ui_res.actions.back())) {
+                if (world_due || world_action) {
+                    continue; // one is on its way
+                }
+                world_action = act;
+                world_action_frames = 3;
+#ifdef __ANDROID__
+                loading_shown = SDL_SendAndroidMessage(0x8003, anno::ui::is_german() ? 2 : 1);
+#endif
+                if (!loading_shown || std::holds_alternative<anno::ui::ActStartEndless>(act)) {
+                    const bool creates = std::holds_alternative<anno::ui::ActStartEndless>(act);
+                    ui_state.push_toast(
+                        anno::ui::is_german()
+                            ? (creates ? "Die Inselwelt entsteht. Einen Augenblick bitte..."
+                                       : "Das Spiel wird geladen. Einen Augenblick bitte...")
+                            : (creates ? "Creating the archipelago. One moment please..."
+                                       : "Loading the game. One moment please..."),
+                        now_ms);
+                }
+                continue;
+            }
             if (const auto* act_endless = std::get_if<anno::ui::ActStartEndless>(&act)) {
-                new_world = act_endless->params;
-                new_world_frames = 2;
-                ui_state.push_toast(anno::ui::is_german()
-                                        ? "Die Inselwelt entsteht. Einen Augenblick bitte..."
-                                        : "Creating the archipelago. One moment please...",
-                                    now_ms);
+                auto r = driver.start_endless(act_endless->params, true);
+                if (r) {
+                    ui_state.screen = anno::ui::AppScreen::InGame;
+                    ui_state.overlay = anno::ui::InGameOverlay::None;
+                    audio.set_music_mood(anno::audio::MusicMood::Normal);
+                    on_world_replaced(true);
+                    ui_state.push_toast(
+                        anno::ui::is_german()
+                            ? "Inselwelt generiert! W\xC3\xA4hlt Euer Flaggschiff zum Siedeln."
+                            : "Archipelago generated! Select your flagship to settle.",
+                        now_ms_fn());
+                } else {
+                    ui_state.push_toast(
+                        std::string(anno::ui::is_german() ? "Generierung fehlgeschlagen: "
+                                                          : "Generation failed: ") +
+                            r.error(),
+                        now_ms_fn(), true);
+                }
             } else if (const auto* act_scen = std::get_if<anno::ui::ActStartScenario>(&act)) {
                 auto r = driver.start_scenario(act_scen->file, act_scen->enhanced_rules, true,
                                                false, 0u, act_scen->ai_mode, act_scen->ai_subsidy,
@@ -8688,7 +8723,9 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                         now_ms, true);
                 }
             } else if (const auto* act_load = std::get_if<anno::ui::ActLoadSave>(&act)) {
+                load_mark(nullptr);
                 auto r = driver.load_save_file(act_load->file, true);
+                load_mark("save and scene");
                 if (r) {
                     ui_state.screen = anno::ui::AppScreen::InGame;
                     ui_state.overlay = anno::ui::InGameOverlay::None;
@@ -12954,10 +12991,12 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                 if (static bool first_frame = true; first_frame) {
                     first_frame = false;
                     boot_mark("first frame");
-#ifdef __ANDROID__
-                    SDL_SendAndroidMessage(0x8003, 0); // takes the loading picture away
-#endif
                 }
+#ifdef __ANDROID__
+                if (loading_shown && !world_action) {
+                    loading_shown = !SDL_SendAndroidMessage(0x8003, 0); // away with the picture
+                }
+#endif
             } else if (!gpu->headless &&
                        (stex.status == WGPUSurfaceGetCurrentTextureStatus_Outdated ||
                         stex.status == WGPUSurfaceGetCurrentTextureStatus_Lost)) {

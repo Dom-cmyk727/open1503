@@ -5804,6 +5804,10 @@ void GpuFrame::Impl::compile_pipelines(bool ui, bool world) {
     });
 }
 
+#ifdef __ANDROID__
+void keep_vulkan_programs(); // vulkan_android.cpp
+#endif
+
 /// What create() leaves out with GpuLimits::compile_in_background; needs every pipeline.
 void GpuFrame::Impl::finish_setup(GpuFrame& f) {
     Impl& m = *this;
@@ -6169,6 +6173,9 @@ GpuFrame::create(const Context& c, WGPUTextureFormat format, GpuLimits limits) {
                 m.dynamics.emplace(*m.ref);
             }
             (void)m.cb_init();
+#ifdef __ANDROID__
+            keep_vulkan_programs();
+#endif
         });
     } else {
         f->ensure_ready();

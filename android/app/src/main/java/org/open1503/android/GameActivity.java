@@ -60,14 +60,15 @@ public class GameActivity extends SDLActivity {
         super.onCreate(state);
         if (mLayout != null) {
             addButtons();
-            showLoading();
+            showLoading(getString(R.string.loading));
         }
     }
 
     private View loading;
 
-    /** Covers the game's surface, which stays black until the first frame. */
-    private void showLoading() {
+    /** Covers the game's surface, which stands still until the first frame of the menu or a world. */
+    private void showLoading(String what) {
+        if (loading != null) return;
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
         box.setGravity(Gravity.CENTER);
@@ -79,7 +80,7 @@ public class GameActivity extends SDLActivity {
         name.setGravity(Gravity.CENTER);
         box.addView(name);
         TextView text = new TextView(this);
-        text.setText(R.string.loading);
+        text.setText(what);
         text.setTextColor(Color.WHITE);
         text.setTextSize(18);
         text.setGravity(Gravity.CENTER);
@@ -260,6 +261,11 @@ public class GameActivity extends SDLActivity {
             return true;
         }
         if (command == MESSAGE_STARTED) {
+            // 1: a world is being loaded, 2: the same in German, 0: its first picture is there
+            if (!Integer.valueOf(0).equals(param)) {
+                showLoading(Integer.valueOf(2).equals(param) ? "Wird geladen…" : "Loading…");
+                return true;
+            }
             if (loading != null) mLayout.removeView(loading);
             loading = null;
             return true;
