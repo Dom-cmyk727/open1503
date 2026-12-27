@@ -8,6 +8,7 @@
     <string name="wrong_folder">This folder has no Anlagen.addon or Anlagen.dat. Choose the main installation folder.</string>
     <string name="failed">Copying failed: %1$s</string>
     <string name="turn_left">Turn map left</string>
+    <string name="loading">Loading…</string>
     <string name="turn_right">Turn map right</string>
     <string name="select">Select units with a box</string>
     <string name="next_ship">Next ship</string>

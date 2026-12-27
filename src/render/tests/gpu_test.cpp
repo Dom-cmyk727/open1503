@@ -7178,6 +7178,60 @@ TEST_CASE("tile_gpu: ground and original sea in one pass draw the same picture (
     CHECK(coast > 10000);
 }
 
+TEST_CASE("compile_in_background: the interface draws at once, the map as without it (game files)") {
+    const auto dir = anno::test::game_dir();
+    if (!dir) {
+        MESSAGE("skipping: ANNO1503_GAME_DIR not set");
+        return;
+    }
+    auto ctx = device_or_skip();
+    if (!ctx) {
+        return;
+    }
+    constexpr int kW = 640, kH = 480;
+    const char* name = "Single_24.sze";
+    const Loaded loaded = load_scene(*dir, name);
+    const render::Rect at = digest_view(*loaded.scene, name, 1, kW, kH);
+    anno::assets::Rgba ui;
+    ui.width = kW;
+    ui.height = kH;
+    for (int i = 0; i < kW * kH; ++i) {
+        ui.pixels.insert(ui.pixels.end(), {200, 100, 50, 255});
+    }
+    const auto create = [&](bool background) {
+        gpu::GpuLimits limits;
+        limits.uploads_per_frame = SIZE_MAX;
+        limits.original_programs = true;
+        limits.compile_in_background = background;
+        auto g = gpu::GpuFrame::create(*ctx, WGPUTextureFormat_RGBA8Unorm, limits);
+        REQUIRE(g);
+        return std::move(g).value();
+    };
+    { // closed again before the map's pipelines are done
+        const auto g = create(true);
+    }
+    const auto shoot = [&](bool background) {
+        const auto g = create(background);
+        const auto target = g->offscreen_target(kW, kH);
+        g->present_overlay(target.second.get(), ui);
+        const auto menu = g->read_back(target.first.get(), kW, kH);
+        REQUIRE(menu.size() == ui.pixels.size());
+        CHECK(menu == ui.pixels);
+        CHECK(g->fresh());
+        render::FrameRenderer frames(4, false);
+        g->render(frames, *loaded.scene, at, 1, 1000, render::WaterStyle::Enhanced,
+                  target.second.get());
+        CHECK_FALSE(g->fresh());
+        g->render(frames, *loaded.scene, at, 1, 1000, render::WaterStyle::Original,
+                  target.second.get());
+        CHECK(g->errors() == 0);
+        return g->read_back(target.first.get(), kW, kH);
+    };
+    const auto before = shoot(false), after = shoot(true);
+    REQUIRE(before.size() == std::size_t{kW} * kH * 4);
+    CHECK(before == after);
+}
+
 TEST_CASE("the scene grid is kept at the window floor when idle, never dropped") {
     auto ctx = device_or_skip();
     if (!ctx) {

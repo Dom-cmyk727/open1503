@@ -380,6 +380,10 @@ struct GpuLimits {
     /// Draw the original water with programs of its own instead of the shared ones, which carry
     /// the wave and river simulation: the same picture, much cheaper on phones and tablets.
     bool original_programs = false;
+    /// create() waits only for the pipelines that present_overlay() needs and makes the others on
+    /// threads of its own: a menu shows at once. The first call that needs them (ensure_ready())
+    /// waits for the rest, and only then is an automatic river_quality measured.
+    bool compile_in_background = false;
     /// For GPUs that draw in tiles (phones, tablets), where every pass loads, clears and stores its
     /// whole attachment, however little of it is drawn: the offscreen targets are as large as the
     /// window (larger only while a resampled frame needs it), and the dim veil, the markers and the
@@ -877,6 +881,10 @@ class GpuFrame {
     /// Whether every chunk in this view is cached on the CPU and has real
     /// GPU content. A pending rebuild can keep displaying its previous pixels.
     [[nodiscard]] bool view_ready(const FrameRenderer& frames, std::size_t group, Rect view) const;
+    /// Finishes what GpuLimits::compile_in_background left running. render() does it by itself.
+    void ensure_ready();
+    /// Whether nothing has been drawn with render() yet: as good as a new GpuFrame.
+    [[nodiscard]] bool fresh() const;
     /// Waits until the GPU has finished all submitted work.
     void wait() const;
     /// The tier the river flow shading runs at (GpuLimits::river_quality, or

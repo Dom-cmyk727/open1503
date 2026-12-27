@@ -1063,33 +1063,29 @@ fs::path find_ui_data_dir() {
     return {};
 }
 
-/// The burning-building loop made with tools/fire_showcase. Without it the original's fire is
-/// drawn.
-void load_building_fire(anno::app::FigureLayer& figures) {
+/// The burning-building loop made with tools/fire_showcase. Empty without it: the original's fire
+/// is drawn then.
+anno::assets::Rgba read_building_fire() {
+    anno::assets::Rgba sheet;
 #if SDL_VERSION_ATLEAST(3, 4, 0) // SDL_LoadPNG
     const fs::path path = find_ui_data_dir().parent_path() / "effects" / "building_fire.png";
     SDL_Surface* png = SDL_LoadPNG(anno::app::to_utf8(path).c_str());
     SDL_Surface* rgba = png != nullptr ? SDL_ConvertSurface(png, SDL_PIXELFORMAT_RGBA32) : nullptr;
-    bool ok = false;
     if (rgba != nullptr && rgba->w <= UINT16_MAX && rgba->h <= UINT16_MAX) {
-        anno::assets::Rgba sheet;
         sheet.width = static_cast<std::uint16_t>(rgba->w);
         sheet.height = static_cast<std::uint16_t>(rgba->h);
         const auto* row = static_cast<const std::uint8_t*>(rgba->pixels);
         for (int y = 0; y < rgba->h; ++y, row += rgba->pitch) {
             sheet.pixels.insert(sheet.pixels.end(), row, row + rgba->w * 4);
         }
-        ok = figures.set_building_fire(sheet);
-    }
-    if (!ok) {
+    } else {
         std::fprintf(stderr, "open1503: %s not usable (%s); drawing the original fire\n",
                      anno::app::to_utf8(path).c_str(), SDL_GetError());
     }
     SDL_DestroySurface(rgba);
     SDL_DestroySurface(png);
-#else
-    (void)figures;
 #endif
+    return sheet;
 }
 
 const char* reject_reason_text(anno::sim::Reject r) {
@@ -2234,6 +2230,8 @@ struct WindowGpu {
     /// Fifo (vsync) unless OPEN1503_PRESENT=mailbox|immediate names a mode the surface supports.
     WGPUPresentMode present_mode = WGPUPresentMode_Fifo;
     std::unique_ptr<anno::render::gpu::GpuFrame> frame;
+    /// The river quality measured on an earlier start, "<0-2>|<adapter>" as in the profile.
+    std::string river_saved;
     anno::render::gpu::Texture headless_tex;
     anno::render::gpu::TextureView headless_view;
 
@@ -2249,6 +2247,15 @@ struct WindowGpu {
         if (metal_view != nullptr) {
             SDL_Metal_DestroyView(metal_view);
         }
+    }
+
+    /// What to keep of the river quality this frame has measured; empty = nothing new.
+    std::string river_measured() const {
+        if (!frame || frame->river_costs().size() < 2 ||
+            !std::ranges::all_of(frame->river_costs(), [](const auto& c) { return c.measured(); })) {
+            return {};
+        }
+        return std::to_string(static_cast<int>(frame->river_quality())) + "|" + ctx.name;
     }
 
     std::size_t prewarm_budget_mb() const {
@@ -2350,6 +2357,11 @@ struct WindowGpu {
 #else
         lim.smooth_original_sea = std::getenv("OPEN1503_SMOOTH_SEA") != nullptr;
 #endif
+        lim.compile_in_background = true;
+        if (river_saved.size() > 2 && river_saved[0] >= '0' && river_saved[0] <= '2' &&
+            std::string_view(river_saved).substr(1) == "|" + ctx.name) {
+            lim.river_quality = static_cast<anno::render::RiverQuality>(river_saved[0] - '0');
+        }
         lim.uploads_per_frame = 32; // count caps bursts; upload_budget_ms + gpu_chunks_per_frame bound heavy uploads
         lim.upload_budget_ms = 4.0;
         lim.gpu_chunks_per_frame = 8;
@@ -2380,8 +2392,10 @@ struct WindowGpu {
 };
 
 std::unique_ptr<WindowGpu> create_window_gpu(SDL_Window* win, int w, int h,
-                                             const anno::ui::GraphicsSettings& gfx) {
+                                             const anno::ui::GraphicsSettings& gfx,
+                                             std::string river_saved) {
     auto g = std::make_unique<WindowGpu>();
+    g->river_saved = std::move(river_saved);
     // Vulkan alone starts in a fraction of the time all backends take (wgpu's GL start-up costs
     // 0.6-1.8 s on Windows); all backends only when there is no Vulkan adapter or WGPU_BACKEND
     // asks for another one.
@@ -3781,7 +3795,11 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
     // OPEN1503_PERF=1 also traces where startup time goes.
     const auto boot_t0 = Clock::now();
     const char* boot_env = std::getenv("OPEN1503_PERF");
+#ifdef __ANDROID__
+    const bool boot_trace = boot_env == nullptr || *boot_env != '0'; // a few lines in the log
+#else
     const bool boot_trace = boot_env != nullptr && *boot_env != '\0' && *boot_env != '0';
+#endif
     auto boot_mark = [&](const char* what) {
         if (boot_trace) {
             std::fprintf(stderr, "open1503: boot %-14s %7.0f ms%c", what,
@@ -3825,21 +3843,13 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
 
     anno::app::GameSessionDriver driver(game_dir, anno::app::prepared_saves_dir());
     anno::app::FigureLayer figures(game_dir);
-    load_building_fire(figures);
-    boot_mark("building_fire");
     // Option B: interactive render & picking never block on foreground volume reads or joins.
     figures.set_async_only(true);
     bool world_fig_discovered = false;
     std::vector<anno::app::LiveFigureSnapshot> near_figs_scratch;
     HeHudShell he_hud;
-    (void)he_hud.init(game_dir);
     std::shared_ptr<const anno::app::StatusIconLayer> status_icons;
-    if (auto sil = anno::app::StatusIconLayer::load(game_dir); sil.ok()) {
-        status_icons = std::move(sil).value();
-    }
     anno::ui::UiState ui_state;
-    ui_state.use_he_hud = he_hud.ok;
-    ui_state.scenarios = driver.list_scenarios();
     auto refresh_saves = [&]() {
         auto primary = anno::ui::scan_save_slots(driver.saves_dir());
         const auto fb = anno::app::fallback_saves_dir();
@@ -3860,8 +3870,22 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
         }
         ui_state.saves = std::move(primary);
     };
-    refresh_saves();
-    boot_mark("assets");
+    // The menu's files are read while the GPU starts; until menu_files.get() below, nothing here
+    // may touch what these threads fill in.
+    anno::assets::Rgba fire_sheet;
+    auto menu_files = std::async(std::launch::async, [&] {
+        auto fire = std::async(std::launch::async, [&] { fire_sheet = read_building_fire(); });
+        auto icons = std::async(std::launch::async, [&] {
+            if (auto sil = anno::app::StatusIconLayer::load(game_dir); sil.ok()) {
+                status_icons = std::move(sil).value();
+            }
+        });
+        auto lists = std::async(std::launch::async, [&] {
+            ui_state.scenarios = driver.list_scenarios();
+            refresh_saves();
+        });
+        (void)he_hud.init(game_dir);
+    });
     // Both intro playback paths read master/mute directly, before the game mixer opens.
     ui_state.audio = anno::app::load_audio_profile(driver.saves_dir());
     bool audio_profile_dirty = false;
@@ -3983,9 +4007,19 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
 #ifdef ANNO_VIEWER_GPU
     std::unique_ptr<WindowGpu> gpu =
         opt.headless ? create_headless_gpu(win_w, win_h, ui_state.graphics)
-                     : create_window_gpu(window, win_w, win_h, ui_state.graphics);
+                     : create_window_gpu(window, win_w, win_h, ui_state.graphics,
+                                         anno::app::load_profile_value(driver.saves_dir(),
+                                                                       "river_quality")
+                                             .value_or(""));
 #endif
     boot_mark("gpu");
+    menu_files.get();
+    if (!fire_sheet.pixels.empty() && !figures.set_building_fire(fire_sheet)) {
+        std::fprintf(stderr, "open1503: building_fire.png refused; drawing the original fire\n");
+    }
+    fire_sheet = {};
+    ui_state.use_he_hud = he_hud.ok;
+    boot_mark("assets");
     const bool use_gpu =
 #ifdef ANNO_VIEWER_GPU
         (gpu != nullptr);
@@ -5393,8 +5427,19 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
             }
 #ifdef ANNO_VIEWER_GPU
             if (gpu) {
-                gpu->recreate_frame(ui_state.graphics);
+                // The one the menu started with has compiled its pipelines meanwhile.
+                if (!gpu->frame || !gpu->frame->fresh() ||
+                    gpu->wave_simulation != ui_state.graphics.wave_simulation) {
+                    gpu->recreate_frame(ui_state.graphics);
+                }
                 if (gpu->frame) {
+                    gpu->frame->ensure_ready();
+                    if (std::string river = gpu->river_measured();
+                        !river.empty() && river != gpu->river_saved) {
+                        gpu->river_saved = std::move(river);
+                        (void)anno::app::save_profile_value(driver.saves_dir(), "river_quality",
+                                                            gpu->river_saved);
+                    }
                     gpu->frame->switch_rotation_slot(cam_rot & 3u);
                     gpu->frame->warm_zoom_targets(static_cast<std::uint32_t>(win_w),
                                                   static_cast<std::uint32_t>(win_h));
@@ -12877,6 +12922,9 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                 if (static bool first_frame = true; first_frame) {
                     first_frame = false;
                     boot_mark("first frame");
+#ifdef __ANDROID__
+                    SDL_SendAndroidMessage(0x8003, 0); // takes the loading picture away
+#endif
                 }
             } else if (!gpu->headless &&
                        (stex.status == WGPUSurfaceGetCurrentTextureStatus_Outdated ||

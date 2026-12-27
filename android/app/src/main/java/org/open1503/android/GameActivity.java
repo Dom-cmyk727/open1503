@@ -17,6 +17,7 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
+import android.widget.ProgressBar;
 import android.widget.TextView;
 
 import org.libsdl.app.SDLActivity;
@@ -57,7 +58,38 @@ public class GameActivity extends SDLActivity {
             throw new IllegalStateException(e);
         }
         super.onCreate(state);
-        if (mLayout != null) addButtons();
+        if (mLayout != null) {
+            addButtons();
+            showLoading();
+        }
+    }
+
+    private View loading;
+
+    /** Covers the game's surface, which stays black until the first frame. */
+    private void showLoading() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setGravity(Gravity.CENTER);
+        box.setBackgroundColor(0xFF123F4B);
+        TextView name = new TextView(this);
+        name.setText(R.string.app_name);
+        name.setTextColor(0xFFE59A4C);
+        name.setTextSize(40);
+        name.setGravity(Gravity.CENTER);
+        box.addView(name);
+        TextView text = new TextView(this);
+        text.setText(R.string.loading);
+        text.setTextColor(Color.WHITE);
+        text.setTextSize(18);
+        text.setGravity(Gravity.CENTER);
+        text.setPadding(0, dp(8), 0, dp(24));
+        box.addView(text);
+        ProgressBar wheel = new ProgressBar(this);
+        box.addView(wheel, new LinearLayout.LayoutParams(dp(48), dp(48)));
+        int match = ViewGroup.LayoutParams.MATCH_PARENT;
+        mLayout.addView(box, new ViewGroup.LayoutParams(match, match));
+        loading = box;
     }
 
     /** An error in this wrapper goes into the engine's log as well, then to Android as usual. */
@@ -128,7 +160,7 @@ public class GameActivity extends SDLActivity {
     @Override protected SDLSurface createSDLSurface(Context context) { return new ScaledSurface(context); }
 
     // On-screen buttons. The game says which to show; each one sends a key it already handles.
-    private static final int MESSAGE_BUTTONS = 0x8001, MESSAGE_RESOLUTION = 0x8002;
+    private static final int MESSAGE_BUTTONS = 0x8001, MESSAGE_RESOLUTION = 0x8002, MESSAGE_STARTED = 0x8003;
     private static final int SHOW_MAP = 1, SHOW_PLACE = 2, SHOW_TOOL = 4, SELECTING = 8, SHOW_BOARD = 16, SHOW_MARKET = 32, SHOW_CONFIRM = 64, SHOW_TIME = 128, PAUSED = 256;
     private static final int SPEED_SHIFT = 9, FASTER_SHIFT = 11; // two bits each: 1x, 2x, 4x, 8x
     private static final int[] SPEED_KEYS = {KeyEvent.KEYCODE_F5, KeyEvent.KEYCODE_F6, KeyEvent.KEYCODE_F7, KeyEvent.KEYCODE_F8};
@@ -225,6 +257,11 @@ public class GameActivity extends SDLActivity {
     @Override protected boolean onUnhandledMessage(int command, Object param) {
         if (command == MESSAGE_RESOLUTION && mSurface instanceof ScaledSurface) {
             ((ScaledSurface) mSurface).setPercent((Integer) param);
+            return true;
+        }
+        if (command == MESSAGE_STARTED) {
+            if (loading != null) mLayout.removeView(loading);
+            loading = null;
             return true;
         }
         if (command != MESSAGE_BUTTONS || side == null) return super.onUnhandledMessage(command, param);
