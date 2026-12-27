@@ -765,6 +765,11 @@ struct GpuFrame::Impl {
     TextureView baked_sprite_v, baked_filled_v;
     BindGroup sea_baked_bind;
     std::pair<int, int> baked_size{0, 0};
+    /// What the baked pictures show: the sea's texture, its steps there, and the time.
+    WGPUTextureView baked_from = nullptr;
+    std::size_t baked_steps = 0;
+    std::uint64_t baked_time = 0;
+    static constexpr std::uint64_t kBakeEveryMs = 28; // every second picture of 60 a second
     RenderPipeline sea_original_over_pipe, ui_block_pipe, ui_block_scaled_pipe; ///< tile_gpu
     RenderPipeline sea_original_pipe, sea_original_fade_pipe, objects_original_pipe,
         sea_over_original_pipe;
@@ -1780,6 +1785,7 @@ struct GpuFrame::Impl {
                 return s.second.only_smoothed;
             })) {
             seas.clear();
+            baked_from = nullptr;
         }
         if (const auto it = seas.find(group);
             it != seas.end() && it->second.uploaded >= it->second.steps) {
@@ -5488,6 +5494,7 @@ struct GpuFrame::Impl {
         bd.entries = entries.data();
         sea_baked_bind = BindGroup(wgpuDeviceCreateBindGroup(dev(), &bd));
         baked_size = size;
+        baked_from = nullptr;
     }
 
     WGPUBindGroup scale_fast_bind_cached() {
@@ -7292,6 +7299,13 @@ GpuStats GpuFrame::render(FrameRenderer& frames, const Scene& scene, Rect view, 
     const bool baked = one_pass && m.sea_bake_pipe && sea_now != nullptr;
     if (baked) {
         m.ensure_baked(sea_now->size);
+    }
+    if (baked &&
+        (m.baked_from != sea_now->sprite_v.get() || m.baked_steps != sea_now->uploaded ||
+         time_ms < m.baked_time || time_ms - m.baked_time >= Impl::kBakeEveryMs)) {
+        m.baked_from = sea_now->sprite_v.get();
+        m.baked_steps = sea_now->uploaded;
+        m.baked_time = time_ms;
         std::array<WGPURenderPassColorAttachment, 2> ca;
         for (auto& c : ca) {
             c = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
@@ -7872,6 +7886,35 @@ void GpuFrame::set_chunk_deadline(std::chrono::steady_clock::time_point deadline
 void GpuFrame::request_initial_burst(double max_ms) {
     impl_->burst_upload = true;
     impl_->burst_budget_ms = std::max(0.0, max_ms);
+}
+
+void GpuFrame::trim_memory() {
+    ensure_ready();
+    Impl& m = *impl_;
+    for (std::size_t i = 0; i < m.rot_slots.size(); ++i) {
+        if (i != m.active_rot_slot) {
+            m.rot_slots[i].chunks.clear();
+            m.rot_slots[i].has_target = false;
+        }
+    }
+    for (auto it = m.chunks.begin(); m.park_box_fresh && it != m.chunks.end();) {
+        const auto& [g, cx, cy] = it->first;
+        const bool keep = g == m.park_group && cx >= m.park_box[0] && cy >= m.park_box[1] &&
+                          cx <= m.park_box[2] && cy <= m.park_box[3];
+        it = keep ? std::next(it) : m.drop_chunk(it);
+    }
+    m.plane_pool.clear();
+    m.uniform_pool.clear();
+    m.pool_planes.store(0);
+    std::vector<Impl::Plane> warm;
+    {
+        const std::lock_guard lock(m.warm_mutex);
+        m.warm_remaining.store(0); // the next quiet frame starts it again
+        warm.swap(m.warm_planes);
+        m.warm_count = {};
+    }
+    warm.clear();
+    wait(); // the device frees a texture once the GPU is done with it
 }
 
 void GpuFrame::switch_rotation_slot(std::uint8_t slot) {

@@ -9,6 +9,7 @@ import android.os.Bundle;
 import android.system.ErrnoException;
 import android.system.Os;
 
+import android.view.Choreographer;
 import android.view.Gravity;
 import android.view.InputDevice;
 import android.view.KeyEvent;
@@ -35,6 +36,36 @@ import java.io.PrintWriter;
 /** Runs the native game. Paths reach it through the environment variables it already reads. */
 public class GameActivity extends SDLActivity {
     private static native void waitUntilStopped();
+    private static native void displayRefresh(long at, long period);
+
+    /** Tells the game four times a second when the display refreshes and how often: the rate changes with touches. */
+    private final Choreographer.FrameCallback refreshes = new Choreographer.FrameCallback() {
+        private long last, shortest;
+        private int seen;
+        @Override public void doFrame(long at) {
+            if (seen > 0 && at > last) shortest = seen == 1 ? at - last : Math.min(shortest, at - last);
+            last = at;
+            if (++seen < 4) {
+                Choreographer.getInstance().postFrameCallback(this);
+                return;
+            }
+            displayRefresh(at, shortest);
+            seen = 0;
+            Choreographer.getInstance().postFrameCallbackDelayed(this, 200);
+        }
+    };
+
+    @Override protected void onResume() {
+        super.onResume();
+        if (mLayout == null) return; // the game's library is missing
+        Choreographer.getInstance().removeFrameCallback(refreshes);
+        Choreographer.getInstance().postFrameCallback(refreshes);
+    }
+
+    @Override protected void onPause() {
+        Choreographer.getInstance().removeFrameCallback(refreshes);
+        super.onPause();
+    }
 
     static File gameDir(android.content.Context c) { return new File(c.getExternalFilesDir(null), "game"); }
 

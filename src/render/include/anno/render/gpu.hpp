@@ -326,7 +326,8 @@ struct GpuLimits {
     /// water does: it makes the patterns again).
     bool release_sea = false;
     /// With tile_gpu and original_programs: the steps of the original sea are blended once a frame
-    /// for one period of its pattern, not for every pixel of the picture.
+    /// for one period of its pattern, not for every pixel of the picture, and at most about every
+    /// 30 ms of the animation's time.
     bool bake_sea = false;
     /// Active GPU cache target, independent of the CPU cache's byte budget. 0 chooses
     /// 512 chunks on discrete GPUs, 144 integrated/unknown, 128 software. Visible
@@ -836,6 +837,11 @@ class GpuFrame {
     /// pipelines, pooled chunk textures, sprite atlas, and sea patterns intact. Use when swapping
     /// to an unrelated Scene (e.g. loading a new world).
     void reset_chunks();
+
+    /// Frees what the picture on the screen does not need: the other rotations' chunks, those of
+    /// this one outside the last view, and idle textures. All of it is made again when needed.
+    /// For an app that goes to the background.
+    void trim_memory();
 
     /// Requests a one-shot initial chunk upload burst capped at `max_ms` milliseconds so the first
     /// rendered frame of a newly loaded world fills the starting viewport without open-sea holes

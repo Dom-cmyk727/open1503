@@ -13,6 +13,7 @@
 
 namespace anno::render::gpu {
 std::uint64_t vulkan_memory_bytes(); // vulkan_android.cpp
+void release_vulkan_spare();
 }
 #endif
 
@@ -2355,6 +2356,11 @@ WGPUTextureFormat linear_format(WGPUTextureFormat f) {
 /// surface is made anew for the new window. Set from SDL's event watch, on the game's thread;
 /// GameActivity waits for it before it lets the window go.
 std::atomic<bool> g_in_background{false};
+#ifdef __ANDROID__
+/// A refresh of the display and the time from one to the next, ns of steady_clock; period 0: not
+/// known yet. GameActivity measures them four times a second.
+std::atomic<std::int64_t> g_vsync_ns{0}, g_vsync_period_ns{0};
+#endif
 bool g_surface_stale = false;
 #endif
 
@@ -5860,6 +5866,9 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
     double fps_span_s = 0.0;
     double fps_longest_s = 0.0;
     std::uint64_t own_commands_seen = 0;
+#ifdef __ANDROID__
+    std::int64_t paced_at = 0; // the refresh the last picture began at (g_vsync_ns)
+#endif
     std::uint64_t active_ms = 0; // the last input or movement of the view
     std::array<double, 5> active_view{};
     auto prev_frame_tp = Clock::now();
@@ -5890,6 +5899,20 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
             !driver.is_multiplayer() && !driver.has_sim_fault()) {
             (void)autosave(kLeaveSlot);
         }
+#if defined(__ANDROID__) && defined(ANNO_VIEWER_GPU)
+        // Android ends the largest apps in the background first.
+        if (gpu && gpu->frame && gpu->frame->fresh() == false) {
+            const auto t0 = Clock::now();
+            const std::uint64_t before = anno::render::gpu::vulkan_memory_bytes();
+            gpu->frame->trim_memory();
+            anno::render::gpu::release_vulkan_spare();
+            std::fprintf(stderr, "open1503: background: GPU memory %llu -> %llu MiB in %.0f ms\n",
+                         static_cast<unsigned long long>(before >> 20U),
+                         static_cast<unsigned long long>(
+                             anno::render::gpu::vulkan_memory_bytes() >> 20U),
+                         std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+        }
+#endif
     };
     // While playing, a save every five minutes. The two before it are kept as well.
     constexpr double kAutosaveEveryMs = 5.0 * 60.0 * 1000.0;
@@ -13264,7 +13287,40 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
             fps_limit = 30;
         }
 #endif
-        if (fps_limit > 0 && (!opt.headless || smoke.active) && !opt.perf_bench_out) {
+        bool paced = false;
+#ifdef __ANDROID__
+        // Whole refreshes of the display, which Huawei switches between 60 and 90 Hz with every
+        // touch: 60 pictures a second come unevenly at 90 Hz. The limit gives way to 90 then, and
+        // with the battery saver to 45.
+        if (const std::int64_t refresh = g_vsync_period_ns; fps_limit > 0 && refresh > 0) {
+            const double per_picture = 1e9 / static_cast<double>(refresh) / fps_limit;
+            const auto n = std::max<std::int64_t>(
+                1, static_cast<std::int64_t>(ui_state.graphics.battery_saver
+                                                 ? std::ceil(per_picture - 0.1)
+                                                 : std::floor(per_picture + 0.1)));
+            paced = true;
+            if (n > 1) { // with one, presenting waits for the display
+                const std::int64_t at = g_vsync_ns;
+                const std::int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                             Clock::now().time_since_epoch())
+                                             .count();
+                const auto on_grid = [&](std::int64_t t) {
+                    return at + std::llround(static_cast<double>(t - at) /
+                                             static_cast<double>(refresh)) *
+                                    refresh;
+                };
+                paced_at = on_grid(paced_at + n * refresh);
+                if (paced_at < now - refresh || paced_at > now + n * refresh) {
+                    paced_at = on_grid(now); // too late, or the rate has changed
+                }
+                perf.mark(FramePerf::Other);
+                std::this_thread::sleep_until(
+                    Clock::time_point(std::chrono::nanoseconds(paced_at + 1'000'000)));
+                perf.mark(FramePerf::Limit);
+            }
+        }
+#endif
+        if (!paced && fps_limit > 0 && (!opt.headless || smoke.active) && !opt.perf_bench_out) {
             const auto period = std::chrono::duration_cast<Clock::duration>(
                 std::chrono::duration<double>(1.0 / fps_limit));
             // One millisecond early: the display's own wait then lands on the wanted refresh.
@@ -15703,6 +15759,12 @@ static void start_android_log() {
 
 /// Called on Android's own thread when the window is about to go: returns once the game has stopped
 /// drawing on it, or after a second.
+extern "C" JNIEXPORT void JNICALL
+Java_org_open1503_android_GameActivity_displayRefresh(JNIEnv*, jclass, jlong at, jlong period) {
+    g_vsync_ns = at;
+    g_vsync_period_ns = period;
+}
+
 extern "C" JNIEXPORT void JNICALL
 Java_org_open1503_android_GameActivity_waitUntilStopped(JNIEnv*, jclass) {
 #ifdef ANNO_VIEWER_GPU

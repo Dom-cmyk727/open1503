@@ -49,6 +49,8 @@ the limit is 60, the resolution 75 % on tablets with more than 1200 lines and ph
 than 1080, and the coastal wave simulation is off on phones. The enhanced water is off (10 instead of 33 frames on a
 Maleoon 920C); the choice is saved. The interface keeps its size at every resolution, as far as its
 layout fits; the map shows a smaller part at a lower one.
+The limits follow the display: while it runs at 90 Hz (on Huawei tablets with every touch), 60 becomes 90,
+and 45 with the battery saver, as 60 pictures a second come unevenly there.
 
 With "Log Drawing Times" on (off by default), the log (`files/logs/game.log`) has a line `gpu passes:` with the GPU time of each drawing step, once
 for every resolution and zoom; the interface counts to `objects`, or to `resample` where there is one, and

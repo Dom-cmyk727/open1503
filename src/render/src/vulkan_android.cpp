@@ -38,6 +38,7 @@
 namespace anno::render::gpu {
 void keep_vulkan_programs(); // called by gpu.cpp
 std::uint64_t vulkan_memory_bytes(); // called by the app
+void release_vulkan_spare();
 }
 
 extern "C" void* __real_dlsym(void* handle, const char* name);
@@ -449,6 +450,25 @@ namespace anno::render::gpu {
 std::uint64_t vulkan_memory_bytes() {
     const std::lock_guard lock(g_taken.mutex);
     return g_taken.bytes;
+}
+
+/// Gives the spare block back; the next block taken makes a new one.
+void release_vulkan_spare() {
+    Spare& s = g_spare;
+    std::thread maker;
+    {
+        const std::lock_guard lock(s.mutex);
+        maker = std::move(s.maker);
+    }
+    if (maker.joinable()) {
+        maker.join();
+    }
+    const std::lock_guard lock(s.mutex);
+    if (s.memory != VK_NULL_HANDLE) {
+        give_back(s.device, s.memory, nullptr);
+        s.memory = VK_NULL_HANDLE;
+        s.data = nullptr;
+    }
 }
 
 void keep_vulkan_programs() {

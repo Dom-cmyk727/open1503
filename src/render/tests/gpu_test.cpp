@@ -800,6 +800,62 @@ TEST_CASE("release_sea: freeing the sea patterns changes no picture, nor does a 
     }
 }
 
+TEST_CASE("trim_memory and the sea blended every 28 ms: later pictures are those of a new frame "
+          "(game files)") {
+    const auto dir = anno::test::game_dir();
+    if (!dir) {
+        MESSAGE("skipping: ANNO1503_GAME_DIR not set");
+        return;
+    }
+    auto ctx = device_or_skip();
+    if (!ctx) {
+        return;
+    }
+    constexpr int kW = 1000, kH = 640;
+    const char* name = "Single_24.sze";
+    const Loaded loaded = load_scene(*dir, name);
+    const render::Rect at = digest_view(*loaded.scene, name, 1, kW, kH);
+    struct Drawer {
+        std::unique_ptr<gpu::GpuFrame> gpu;
+        render::FrameRenderer frames{4, false};
+    };
+    const auto make = [&] {
+        gpu::GpuLimits limits;
+        limits.uploads_per_frame = SIZE_MAX;
+        limits.smooth_original_sea = true;
+        limits.original_programs = true;
+        limits.tile_gpu = true;
+        limits.bake_sea = true;
+        limits.pool_planes = 160;
+        auto g = gpu::GpuFrame::create(*ctx, WGPUTextureFormat_RGBA8Unorm, limits);
+        REQUIRE(g);
+        auto d = std::make_unique<Drawer>();
+        d->gpu = std::move(g).value();
+        return d;
+    };
+    const auto draw = [&](Drawer& d, std::uint64_t time) {
+        const auto target = d.gpu->offscreen_target(kW, kH);
+        d.gpu->render(d.frames, *loaded.scene, at, 1, time, render::WaterStyle::Original,
+                      target.second.get());
+        CHECK(d.gpu->errors() == 0);
+        return d.gpu->read_back(target.first.get(), kW, kH);
+    };
+    const auto fresh = make(), used = make();
+    const auto first = draw(*used, 1010);
+    used->gpu->switch_rotation_slot(1); // parks the chunks
+    CHECK(draw(*used, 1010) == first);
+    CHECK(used->gpu->parked_cache_stats().chunks > 0);
+    used->gpu->trim_memory();
+    CHECK(used->gpu->parked_cache_stats().chunks == 0);
+    CHECK(draw(*used, 1010) == first); // the shown chunks are still there
+    used->gpu->switch_rotation_slot(0);
+    CHECK(draw(*used, 1010) == first); // the parked ones are made again
+    (void)draw(*used, 1020);           // with the sea of 1010
+    const auto later = draw(*used, 1040);
+    CHECK(later == draw(*fresh, 1040));
+    CHECK(later != first);
+}
+
 TEST_CASE("smooth_original_sea: the original water loses its checkerboard and its jumps between "
           "steps, and the land stays (game files)") {
     const auto dir = anno::test::game_dir();
