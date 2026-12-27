@@ -391,6 +391,12 @@ struct GpuFrame::Impl {
         WGPUTextureView scene = nullptr;
         BindGroup bind;
     } scale_bind_cache;
+    /// scale_fast_fs (GpuLimits::tile_gpu): the same uniform and grid, read through a filter.
+    BindGroupLayout scale_fast_layout;
+    PipelineLayout scale_fast_pl;
+    RenderPipeline scale_fast_pipe;
+    Sampler scale_sampler;
+    CachedScaleBind scale_fast_bind_cache;
     struct FrameBindKey {
         WGPUBuffer frame_u = nullptr;
         WGPUTextureView under = nullptr;
@@ -5285,6 +5291,26 @@ struct GpuFrame::Impl {
         return patch_frame_bind_cache.bind.get();
     }
 
+    WGPUBindGroup scale_fast_bind_cached() {
+        CachedScaleBind& c = scale_fast_bind_cache;
+        if (!c.bind || c.uniform != scale_uniform.get() || c.scene != scene_v.get()) {
+            WGPUBindGroupEntry smp = WGPU_BIND_GROUP_ENTRY_INIT;
+            smp.binding = 2;
+            smp.sampler = scale_sampler.get();
+            const std::array entries = {buffer_entry(0, scale_uniform.get(), kScaleBytes),
+                                        view_entry(1, scene_v.get()), smp};
+            WGPUBindGroupDescriptor bd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+            bd.label = sv("scale fast");
+            bd.layout = scale_fast_layout.get();
+            bd.entryCount = entries.size();
+            bd.entries = entries.data();
+            c.bind = BindGroup(wgpuDeviceCreateBindGroup(dev(), &bd));
+            c.uniform = scale_uniform.get();
+            c.scene = scene_v.get();
+        }
+        return c.bind.get();
+    }
+
     WGPUBindGroup scale_bind_cached() {
         if (!scale_bind_cache.bind || scale_bind_cache.uniform != scale_uniform.get() ||
             scale_bind_cache.scene != scene_v.get()) {
@@ -5523,6 +5549,28 @@ GpuFrame::create(const Context& c, WGPUTextureFormat format, GpuLimits limits) {
         pd.bindGroupLayoutCount = scl.size();
         pd.bindGroupLayouts = scl.data();
         m.scale_pl = PipelineLayout(wgpuDeviceCreatePipelineLayout(d, &pd));
+        if (m.limits.tile_gpu) {
+            WGPUBindGroupLayoutEntry smp = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+            smp.binding = 2;
+            smp.visibility = WGPUShaderStage_Fragment;
+            smp.sampler.type = WGPUSamplerBindingType_Filtering;
+            m.scale_fast_layout =
+                layout(d, "scale fast",
+                       {uniform_entry(0),
+                        texture_entry(1, WGPUTextureSampleType_Float, WGPUTextureViewDimension_2D),
+                        smp});
+            const std::array fast = {m.empty_layout.get(), m.empty_layout.get(),
+                                     m.empty_layout.get(), m.scale_fast_layout.get()};
+            pd.label = sv("scale fast");
+            pd.bindGroupLayoutCount = fast.size();
+            pd.bindGroupLayouts = fast.data();
+            m.scale_fast_pl = PipelineLayout(wgpuDeviceCreatePipelineLayout(d, &pd));
+            WGPUSamplerDescriptor sd = WGPU_SAMPLER_DESCRIPTOR_INIT;
+            sd.label = sv("scale");
+            sd.magFilter = WGPUFilterMode_Linear;
+            sd.minFilter = WGPUFilterMode_Linear;
+            m.scale_sampler = Sampler(wgpuDeviceCreateSampler(d, &sd));
+        }
         // The UI overlay pass (group 3 of the module, its own layout - gpu.wgsl's own comment):
         // one texture, no uniform.
         m.ui_overlay_layout =
@@ -5720,6 +5768,12 @@ GpuFrame::create(const Context& c, WGPUTextureFormat format, GpuLimits limits) {
         m.scale_pipe = m.pipeline("scale", m.scale_pl.get(), "scale_vs", "scale_fs", nullptr, 0,
                                   format, nullptr);
     });
+    if (m.limits.tile_gpu) {
+        compile([&] {
+            m.scale_fast_pipe = m.pipeline("scale fast", m.scale_fast_pl.get(), "scale_vs",
+                                           "scale_fast_fs", nullptr, 0, format, nullptr);
+        });
+    }
     // Alpha-blended (the CPU path's own straight-alpha convention, gpu.wgsl's ui_overlay_fs):
     // reuses scale_vs's full-screen triangle, never clears, draws over whatever is already there.
     compile([&] {
@@ -7077,9 +7131,13 @@ GpuStats GpuFrame::render(FrameRenderer& frames, const Scene& scene, Rect view, 
                          kMaxBoxTaps));
         u.f32(resample->sharpen);
         wgpuQueueWriteBuffer(m.queue(), m.scale_uniform.get(), 0, u.b.data(), u.b.size());
-        const WGPUBindGroup scale_bind = m.scale_bind_cached();
+        // Where scale_fs would take scale_bicubic.
+        const bool fast = m.scale_fast_pipe && resample->sharpen > 0.0F &&
+                          resample->filter != ResampleFilter::Nearest && resample->scale >= 0.78;
+        const WGPUBindGroup scale_bind =
+            fast ? m.scale_fast_bind_cached() : m.scale_bind_cached();
         WGPURenderPassEncoder p = begin(enc.get(), target, clear, stamp(TimedPass::Resample));
-        wgpuRenderPassEncoderSetPipeline(p, m.scale_pipe.get());
+        wgpuRenderPassEncoderSetPipeline(p, fast ? m.scale_fast_pipe.get() : m.scale_pipe.get());
         wgpuRenderPassEncoderSetBindGroup(p, 0, m.empty_bind.get(), 0, nullptr);
         wgpuRenderPassEncoderSetBindGroup(p, 1, m.empty_bind.get(), 0, nullptr);
         wgpuRenderPassEncoderSetBindGroup(p, 2, m.empty_bind.get(), 0, nullptr);

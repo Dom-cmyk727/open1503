@@ -7041,6 +7041,63 @@ TEST_CASE("tile_gpu: the same picture with targets of the window's size and one 
     CHECK(g.errors() == 0);
 }
 
+TEST_CASE("tile_gpu: a zoom between two levels looks nearly the same with five samples (game files)") {
+    const auto dir = anno::test::game_dir();
+    if (!dir) {
+        MESSAGE("skipping: ANNO1503_GAME_DIR not set");
+        return;
+    }
+    auto ctx = device_or_skip();
+    if (!ctx) {
+        return;
+    }
+    constexpr int kW = 1000, kH = 640;
+    const char* name = "Single_24.sze";
+    const Loaded loaded = load_scene(*dir, name);
+    const render::Rect at = digest_view(*loaded.scene, name, 1, kW, kH);
+    for (const double scale : {0.8, 0.89, 1.11, 1.5}) {
+        CAPTURE(scale);
+        auto rv = gpu::resampled_view(at.x + at.w / 2 + 0.3, at.y + at.h / 2 + 0.6, kW, kH, scale,
+                                      gpu::ResampleFilter::Area);
+        const auto shoot = [&](bool tile, float sharpen) {
+            gpu::GpuLimits limits;
+            limits.uploads_per_frame = SIZE_MAX;
+            limits.smooth_original_sea = true;
+            limits.tile_gpu = tile;
+            auto g = gpu::GpuFrame::create(*ctx, WGPUTextureFormat_RGBA8Unorm, limits);
+            REQUIRE(g);
+            const auto target = g.value()->offscreen_target(kW, kH);
+            render::FrameRenderer frames(4, false);
+            rv.resample.sharpen = sharpen;
+            g.value()->render(frames, *loaded.scene, rv.view, 1, 1000, render::WaterStyle::Original,
+                              target.second.get(), &rv.resample);
+            CHECK(g.value()->errors() == 0);
+            return g.value()->read_back(target.first.get(), kW, kH);
+        };
+        const auto full = shoot(false, 0.25F), fast = shoot(true, 0.25F), area = shoot(false, 0.0F);
+        REQUIRE(full.size() == std::size_t{kW} * kH * 4);
+        REQUIRE(fast.size() == full.size());
+        if (const char* out = std::getenv("ANNO_FAST_SCALE_OUT"); out != nullptr) {
+            const std::string base = std::string(out) + "/" + std::to_string(scale);
+            for (const auto& [suffix, px] : {std::pair{"_full.rgba", &full}, {"_fast.rgba", &fast}}) {
+                std::ofstream(base + suffix, std::ios::binary)
+                    .write(reinterpret_cast<const char*>(px->data()),
+                           static_cast<std::streamsize>(px->size()));
+            }
+        }
+        const auto mean = [&](const std::vector<std::uint8_t>& other) {
+            double sum = 0;
+            for (std::size_t i = 0; i < full.size(); ++i) {
+                sum += std::abs(int{full[i]} - int{other[i]});
+            }
+            return sum / (3.0 * kW * kH); // alpha is equal
+        };
+        MESSAGE("mean difference: five samples ", mean(fast), ", area filter ", mean(area));
+        CHECK(mean(fast) < 2.5);
+        CHECK(mean(fast) < mean(area));
+    }
+}
+
 TEST_CASE("the scene grid is kept at the window floor when idle, never dropped") {
     auto ctx = device_or_skip();
     if (!ctx) {

@@ -384,6 +384,8 @@ struct GpuLimits {
     /// whole attachment, however little of it is drawn: the offscreen targets are as large as the
     /// window (larger only while a resampled frame needs it), and the dim veil, the markers and the
     /// interface are drawn in the last pass of the map instead of one pass each. The same picture.
+    /// A sharpened zoom between two levels takes 5 filtered samples per pixel (scale_fast_fs)
+    /// instead of 20 single ones: nearly the same picture.
     /// The target must have the size of the picture (the view, or the resample's output).
     bool tile_gpu = false;
     /// How long an offscreen target (`under`, terrain, the resample's `scene` grid) may sit above

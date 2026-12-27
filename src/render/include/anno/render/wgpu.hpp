@@ -55,6 +55,7 @@ using ShaderModule = Handle<WGPUShaderModule, wgpuShaderModuleRelease>;
 using Buffer = Handle<WGPUBuffer, wgpuBufferRelease>;
 using QuerySet = Handle<WGPUQuerySet, wgpuQuerySetRelease>;
 using Texture = Handle<WGPUTexture, wgpuTextureRelease>;
+using Sampler = Handle<WGPUSampler, wgpuSamplerRelease>;
 using TextureView = Handle<WGPUTextureView, wgpuTextureViewRelease>;
 using BindGroup = Handle<WGPUBindGroup, wgpuBindGroupRelease>;
 using BindGroupLayout = Handle<WGPUBindGroupLayout, wgpuBindGroupLayoutRelease>;

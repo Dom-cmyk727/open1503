@@ -98,6 +98,9 @@ public:
     /// No finger is down and nothing waits to be delivered.
     [[nodiscard]] bool idle() const { return fingers_.empty() && out_.empty(); }
 
+    /// Whether a pinch has ended since the last call (its last wheel steps are delivered first).
+    [[nodiscard]] bool take_pinch_end() { return out_.empty() && std::exchange(pinched_, false); }
+
     /// Ends every gesture and releases a held button (interruption, focus loss).
     void cancel() {
         end_hold();
@@ -181,6 +184,7 @@ private:
             return;
         }
         fingers_.erase(f);
+        pinched_ = pinched_ || mode_ == Mode::Pinch;
         if (mode_ == Mode::Pending && tap_hovers(start_x_, start_y_)) {
             hover(start_x_, start_y_);
         } else if (mode_ == Mode::Pending) {
@@ -246,6 +250,7 @@ private:
     Mode mode_ = Mode::Idle;
     Uint8 held_ = 0;
     bool blocked_ = false;
+    bool pinched_ = false;
     std::uint64_t down_ms_ = 0, tap_ms_ = 0;
     float start_x_ = 0, start_y_ = 0, last_x_ = 0, last_y_ = 0, tap_x_ = 0, tap_y_ = 0, dist_ = 0;
 };

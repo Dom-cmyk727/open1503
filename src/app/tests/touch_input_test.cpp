@@ -1,5 +1,6 @@
 #include <doctest/doctest.h>
 
+#include "anno/app/zoom.hpp"
 #include "../src/touch_input.hpp"
 
 #include <vector>
@@ -93,8 +94,22 @@ TEST_CASE("a pinch zooms and leaves no button held") {
     CHECK(std::pow(1.18f, wheel) == doctest::Approx(1.5f).epsilon(0.02));
     send(t, SDL_EVENT_FINGER_UP, 1, 400, 500, 1040);
     send(t, SDL_EVENT_FINGER_UP, 2, 700, 500, 1041);
+    CHECK_FALSE(t.take_pinch_end()); // events of the pinch still wait
     CHECK(count(frame(t, 1048), SDL_EVENT_MOUSE_BUTTON_UP, SDL_BUTTON_RIGHT) == 1);
     CHECK(frame(t, 1064).empty());
+    CHECK(t.take_pinch_end());
+    CHECK_FALSE(t.take_pinch_end()); // once
+}
+
+TEST_CASE("a pinch that ends close to an exact zoom level comes to rest on it") {
+    const auto& levels = anno::render::ZoomLevels::original();
+    const double native = levels.tile_w(0);
+    CHECK(anno::app::zoom_snap(native * 1.03, levels) == native);
+    CHECK(anno::app::zoom_snap(native * 0.96, levels) == native);
+    CHECK(anno::app::zoom_snap(native * 1.97, levels) == native * 2.0);
+    CHECK(anno::app::zoom_snap(levels.tile_w(1) * 1.04, levels) == levels.tile_w(1));
+    CHECK(anno::app::zoom_snap(native * 1.2, levels) == native * 1.2);
+    CHECK(anno::app::zoom_snap(native * 0.75, levels) == native * 0.75);
 }
 
 TEST_CASE("a centred pinch never presses a button, so it gives no order") {

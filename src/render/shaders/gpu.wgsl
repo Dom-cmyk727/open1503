@@ -2638,6 +2638,43 @@ fn scale_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     return vec4<f32>(sharp, col.a);
 }
 
+// scale_bicubic for phones and tablets (GpuLimits::tile_gpu): the same Catmull-Rom curve from five
+// filtered samples. The two middle weights of an axis fall into one sample between their pixels; the
+// four corners, which have the smallest weights, are left out.
+@group(3) @binding(2) var scale_smp: sampler;
+
+@fragment
+fn scale_fast_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let src = vec2<f32>(scale_u.off_x, scale_u.off_y) + pos.xy / scale_u.scale;
+    let c = floor(src - vec2<f32>(0.5)) + vec2<f32>(0.5); // centre of the upper left middle pixel
+    let t = src - c;
+    let w0 = t * (vec2<f32>(-0.5) + t * (vec2<f32>(1.0) - 0.5 * t));
+    let w1 = vec2<f32>(1.0) + t * t * (vec2<f32>(-2.5) + 1.5 * t);
+    let w2 = t * (vec2<f32>(0.5) + t * (vec2<f32>(2.0) - 1.5 * t));
+    let w3 = t * t * (vec2<f32>(-0.5) + 0.5 * t);
+    let wm = w1 + w2;
+    let hi = vec2<f32>(f32(scale_u.src_w), f32(scale_u.src_h)) - vec2<f32>(0.5);
+    let px = vec2<f32>(1.0) / vec2<f32>(textureDimensions(scale_src));
+    let p0 = max(c - vec2<f32>(1.0), vec2<f32>(0.5)) * px;
+    let pm = clamp(c + w2 / wm, vec2<f32>(0.5), hi) * px;
+    let p3 = min(c + vec2<f32>(2.0), hi) * px;
+    let mid = textureSampleLevel(scale_src, scale_smp, pm, 0.0).rgb;
+    let n = textureSampleLevel(scale_src, scale_smp, vec2<f32>(pm.x, p0.y), 0.0).rgb;
+    let s = textureSampleLevel(scale_src, scale_smp, vec2<f32>(pm.x, p3.y), 0.0).rgb;
+    let w = textureSampleLevel(scale_src, scale_smp, vec2<f32>(p0.x, pm.y), 0.0).rgb;
+    let e = textureSampleLevel(scale_src, scale_smp, vec2<f32>(p3.x, pm.y), 0.0).rgb;
+    let km = wm.x * wm.y;
+    let kn = wm.x * w0.y;
+    let ks = wm.x * w3.y;
+    let kw = w0.x * wm.y;
+    let ke = w3.x * wm.y;
+    let sum = (mid * km + n * kn + s * ks + w * kw + e * ke) / (km + kn + ks + kw + ke);
+    // Against halos, as scale_bicubic does.
+    let lo = min(mid, min(min(n, s), min(w, e))) - vec3<f32>(0.04);
+    let up = max(mid, max(max(n, s), max(w, e))) + vec3<f32>(0.04);
+    return vec4<f32>(clamp(clamp(sum, lo, up), vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+}
+
 // ---- UI overlay (ADR 0004 R1, the GPU path): one straight-alpha RGBA image, exactly the
 // target's own size, alpha-blended over the whole frame as a single full-screen quad - the GPU
 // counterpart of app::draw_live_screen_rgba. Reuses scale_vs's own full-screen triangle; its own

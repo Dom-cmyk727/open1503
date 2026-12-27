@@ -7593,6 +7593,10 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                 return sc_now->sea_built(g);
             };
             const double min_tile = anno::app::zoom_min_tile_for_grid(win_w, win_h, zoom_levels);
+            if (touch.take_pinch_end()) {
+                zoom_target = std::min(anno::app::zoom_snap(zoom_target, zoom_levels),
+                                       zoom_max_tile_w());
+            }
             zoom_now = std::max(zoom_now, min_tile);
             zoom_target = std::max(zoom_target, min_tile);
             anno::app::ZoomState zs;
