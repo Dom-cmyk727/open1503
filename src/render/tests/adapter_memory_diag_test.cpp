@@ -476,7 +476,8 @@ TEST_CASE("RENDER-DIRECT-1d question 3: the largest single 2048x2048 texture arr
 
 TEST_CASE("RENDER-DIRECT-1d question 4 (orchestrator follow-up): endless02.sze's full pair "
           "split under the single-resource ceiling, both resident and byte-exact, then the "
-          "total heap's own stopping point on the Radeon iGPU") {
+          "total heap's own stopping point on the Radeon iGPU (that part opt-in: "
+          "ANNO_MEASURE_TEXTURE_CEILING=1)") {
     // CI gate fix (orchestrator, 2026-11-17): game_dir() checked before on_named_adapter - see
     // question 1's own doc comment above.
     const auto dir = anno::test::game_dir();
@@ -547,6 +548,14 @@ TEST_CASE("RENDER-DIRECT-1d question 4 (orchestrator follow-up): endless02.sze's
                 << " MiB) - splitting under the per-resource ceiling DOES hold the real worst "
                    "case's full bytes, answering the orchestrator's own question: splitting is "
                    "enough for the bytes themselves.");
+
+        // On request only: an integrated adapter's heap is the PC's own memory. Filling it made
+        // the kernel kill other programs on a PC with 16 GB.
+        if (std::getenv("ANNO_MEASURE_TEXTURE_CEILING") == nullptr) {
+            MESSAGE("skipping the total heap: set ANNO_MEASURE_TEXTURE_CEILING=1 to fill it (up "
+                    "to 7.5 GiB)");
+            return;
+        }
 
         // Where does the TOTAL heap stop? Add more page_size=2048, 12-layer (240 MiB) blocks on
         // top of the 340 MiB already resident (dummy content: there is no more real scene data
