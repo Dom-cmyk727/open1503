@@ -1915,3 +1915,50 @@ TEST_CASE("MpSession: 4x speed with 50ms LAN turn cadence and adaptive slowest-p
     CHECK(host.session->resync_count() == 0u);
     CHECK(peer.session->resync_count() == 0u);
 }
+
+TEST_CASE("MpSession: 4x governor reacts under production 1000ms ping interval via Ch0 AckOnly telemetry") {
+    SimNetwork net(0x41004100ULL);
+    net.set_conditions(SimNetConditions{10, 2, 0, 0, 0}); // 20ms RTT LAN
+    SessionTuning tuning;
+    tuning.turn_interval_ms = 100;
+    tuning.ping_interval_ms = 1000; // production default (1 Hz Ping/Pong)
+    tuning.adaptive_speed_governor = true;
+    tuning.fast_lan_turns_at_4x = true;
+
+    PeerNode host{std::make_unique<MpSession>(net.create_endpoint(), tuning), {}, false};
+    PeerNode peer{std::make_unique<MpSession>(net.create_endpoint(), tuning), {}, false};
+    LobbyConfig cfg;
+    cfg.max_players = 2;
+    REQUIRE(host.session->host(0, cfg, "Host", false).ok());
+    REQUIRE(peer.session->join(host.session->local_endpoint(), "Peer").ok());
+    std::uint64_t now = 1000;
+    auto step = [&](std::uint64_t ms) {
+        for (std::uint64_t t = 0; t < ms; t += 25) {
+            now += 25;
+            net.advance_to(now);
+            host.pump(now);
+            peer.pump(now);
+        }
+    };
+    step(400);
+    peer.session->set_local_ready(true);
+    step(200);
+    REQUIRE(host.session->start_game().ok());
+    step(600);
+
+    host.session->report_local_advance_ms(1.0);
+    peer.session->report_local_advance_ms(1.0);
+    host.session->request_speed(400);
+    step(600);
+    CHECK(host.session->effective_speed_percent() == 400u);
+
+    // Overload peer CPU right after a ping boundary; Ch0 AckOnly piggybacking must carry EMA to
+    // the host and drop effective speed well before the next 1000 ms Ping/Pong cycle!
+    for (int i = 0; i < 16; ++i) {
+        peer.session->report_local_advance_ms(12.0);
+    }
+    step(400);
+    CHECK(host.session->speed_governed());
+    CHECK(host.session->effective_speed_percent() < 400u);
+    CHECK(host.session->effective_speed_percent() >= 40u);
+}

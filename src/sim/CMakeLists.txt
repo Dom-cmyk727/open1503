@@ -61,7 +61,6 @@ if(ANNO_BUILD_TESTS)
   # directory for the link resolver (S14 stage 2).
   target_link_libraries(anno_sim_tests PRIVATE anno_sim anno_sim_load anno_test_support
                                                doctest::doctest)
-  target_include_directories(anno_sim_tests PRIVATE "${PROJECT_SOURCE_DIR}/src/sim_load/src")
   # The goldens (fixtures/synthetic/sim/pins.txt).
   target_compile_definitions(anno_sim_tests PRIVATE
     ANNO_FIXTURES_DIR="${PROJECT_SOURCE_DIR}/fixtures/synthetic"

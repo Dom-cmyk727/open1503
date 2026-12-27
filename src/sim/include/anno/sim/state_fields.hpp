@@ -1957,6 +1957,8 @@ struct StateIO {
                 w.ids_ = ids;
                 w.players_ = std::move(players);
                 w.islands_ = std::move(islands);
+                w.island_grid_.rebuild(w.islands_, w.settings_.world_width,
+                                       w.settings_.world_height);
                 w.figures_ = std::move(figures);
                 w.events_ = std::move(events);
                 w.timers_ = std::move(timers);

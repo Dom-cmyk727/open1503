@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  static-gates:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check CTest/doctest names
+        run: cmake -DSOURCE_DIR=. -P cmake/CheckTestNames.cmake
+      - name: Sim determinism lint + self-test
+        run: |
+          python3 -I tools/lint_sim.py --self-test
+          python3 -I tools/lint_sim.py
+      - name: Layer boundary check + self-test
+        run: |
+          python3 -I tools/layer_check.py --self-test
+          python3 -I tools/layer_check.py --root .
+
+  linux-gcc:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build cmake g++ pkg-config libsdl3-dev || \
+            sudo apt-get install -y ninja-build cmake g++ pkg-config
+      - name: Configure (headless, no GPU)
+        run: |
+          cmake -B build/ci-gcc -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DANNO_BUILD_VIEWER=OFF -DANNO_BUILD_GPU=OFF -DANNO_WARNINGS_AS_ERRORS=OFF
+      - name: Layer check with generated link graph
+        run: python3 -I tools/layer_check.py --root . --link-list build/ci-gcc/layer_check_links.txt
+      - name: Build core test suites
+        run: |
+          cmake --build build/ci-gcc --target anno_formats_tests anno_sim_tests anno_net_tests anno_ui_tests anno_assets_tests
+      - name: Run unit tests
+        run: ctest --test-dir build/ci-gcc --output-on-failure -LE "gpu|heavy" -j4

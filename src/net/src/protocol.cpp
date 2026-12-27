@@ -175,7 +175,10 @@ decompress_bytes(std::span<const std::uint8_t> compressed, std::size_t max_outpu
         return std::string("decompressed size exceeds limit");
     }
     std::vector<std::uint8_t> out;
-    out.reserve(expected);
+    const std::size_t safe_reserve = (compressed.size() <= max_output_bytes / 8u)
+                                         ? (compressed.size() * 8u + 4096u)
+                                         : max_output_bytes;
+    out.reserve(std::min<std::size_t>(expected, safe_reserve));
     std::size_t pos = 4;
     while (pos < compressed.size()) {
         const std::uint8_t tok = compressed[pos++];
@@ -360,7 +363,7 @@ ReliableChannel::poll_tx(std::uint64_t now_ms, std::uint64_t rtt_ms) {
                 noted_loss = true;
                 last_loss_ms_ = now_ms;
                 const std::size_t floor =
-                    std::min<std::size_t>(max_window_, max_window_ >= 128u ? 64u : 16u);
+                    std::min<std::size_t>(max_window_, max_window_ >= 128u ? 8u : 4u);
                 const std::size_t next_cwnd = rto_due ? ((cwnd_ * 3u) / 4u) : ((cwnd_ * 7u) / 8u);
                 cwnd_ = std::max<std::size_t>(floor, next_cwnd);
                 cwnd_ack_acc_ = 0;

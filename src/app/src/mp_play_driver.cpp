@@ -28,6 +28,7 @@
 #include <anno/sim/site_checks.hpp>
 #include <anno/sim/transport.hpp>
 #include <anno/sim/walk_search.hpp>
+#include <anno/sim_load/island_builder.hpp>
 #include <anno/sim_load/original_registry.hpp>
 #include <anno/ui/i18n.hpp>
 #include <anno/sim_load/world_gen_load.hpp>
@@ -1231,6 +1232,7 @@ void GameSessionDriver::prepare_endless(const sim::EndlessGenParams* chosen, std
 
 formats::Result<bool, std::string>
 GameSessionDriver::start_endless(const sim::EndlessGenParams& params, bool with_scene) {
+    join_steps();
     with_scene_ = with_scene;
     enhanced_rules_ = params.enhanced_rules;
     sandbox_mode_ = params.sandbox_mode;
@@ -1298,8 +1300,10 @@ GameSessionDriver::start_endless(const sim::EndlessGenParams& params, bool with_
     last_shortage_good_.clear();
     refresh_initial_camera();
     if (with_scene_ && !rebuild_scene()) {
+        sim_load::clear_island_builder_cache();
         return std::string("failed to build render scene for endless world");
     }
+    sim_load::clear_island_builder_cache();
     return true;
 }
 
@@ -1309,6 +1313,7 @@ GameSessionDriver::start_scenario(const std::filesystem::path& scenario_file, bo
                                   std::uint32_t mp_human_seat_mask, std::uint8_t ai_mode,
                                   bool ai_subsidy, bool any_side_road_access,
                                   bool allow_golondrina) {
+    join_steps();
     with_scene_ = with_scene;
     enhanced_rules_ = enhanced_rules;
     sandbox_mode_ = false;
@@ -1331,7 +1336,20 @@ GameSessionDriver::start_scenario(const std::filesystem::path& scenario_file, bo
     }
     opt.extensions.road_access_rules.any_side = any_side_road_access ? 1u : 0u;
     opt.extensions.golondrina.enabled = allow_golondrina ? 1u : 0u;
-    auto loaded = load_play(game_dir_, scenario_file, opt);
+    auto loaded = [&] {
+        if (wait_hook_) {
+            auto job = std::async(std::launch::async,
+                                  [&] { return load_play(game_dir_, scenario_file, opt); });
+            while (job.wait_for(std::chrono::milliseconds(15)) != std::future_status::ready) {
+                const std::uint64_t now_ms = wait_hook_();
+                if (mp_) {
+                    mp_->tick(now_ms);
+                }
+            }
+            return job.get();
+        }
+        return load_play(game_dir_, scenario_file, opt);
+    }();
     if (!loaded) {
         return loaded.error();
     }
@@ -1431,7 +1449,7 @@ GameSessionDriver::save_game_file(const std::string& slot_name) const {
 
 formats::Result<bool, std::string>
 GameSessionDriver::load_save_file(const std::filesystem::path& save_path, bool with_scene) {
-    with_scene_ = with_scene;
+    join_steps();
     auto read = formats::read_file(save_path);
     if (!read) {
         return "cannot open save file: " + save_path.string();
@@ -1443,16 +1461,18 @@ GameSessionDriver::load_save_file(const std::filesystem::path& save_path, bool w
     if (!r.ok() || magic != kSaveMagic || (ver != 1u && ver != kSaveVersion)) {
         return std::string("invalid or unsupported OPEN1503 save file header");
     }
-    map_origin_ = static_cast<MapOrigin>(r.u8());
-    enhanced_rules_ = r.u8() != 0;
-    local_player_ = sim::PlayerId{r.u32()};
-    map_name_ = r.str(256);
-    scenario_path_ = r.str(512);
+    // Parse into locals first so a corrupt or incompatible save leaves the live session untouched.
+    const MapOrigin staged_origin = static_cast<MapOrigin>(r.u8());
+    const bool staged_enhanced = r.u8() != 0;
+    const sim::PlayerId staged_local_player{r.u32()};
+    std::string staged_map_name = r.str(256);
+    std::string staged_scenario_path = r.str(512);
     const std::uint32_t np = r.u32();
     if (!r.ok() || np > 512) {
         return std::string("corrupt placed islands table in save");
     }
-    placed_islands_.clear();
+    std::vector<PlacedIsland> staged_placed;
+    staged_placed.reserve(np);
     for (std::uint32_t i = 0; i < np; ++i) {
         PlacedIsland pi;
         pi.number = r.u32();
@@ -1472,18 +1492,19 @@ GameSessionDriver::load_save_file(const std::filesystem::path& save_path, bool w
                 pi.inline_bytes = std::move(dec).value();
             }
         }
-        placed_islands_.push_back(std::move(pi));
+        staged_placed.push_back(std::move(pi));
     }
     const std::uint32_t nl = r.u32();
     if (!r.ok() || nl > 512) {
         return std::string("corrupt scenario links table in save");
     }
-    scenario_links_.clear();
+    std::vector<LinkTemplate> staged_links;
+    staged_links.reserve(nl);
     for (std::uint32_t i = 0; i < nl; ++i) {
         LinkTemplate lk;
         lk.number = r.u32();
         lk.file = r.str(512);
-        scenario_links_.push_back(std::move(lk));
+        staged_links.push_back(std::move(lk));
     }
     const std::uint32_t sim_len = r.u32();
     if (!r.ok() || r.remaining() < sim_len) {
@@ -1499,9 +1520,9 @@ GameSessionDriver::load_save_file(const std::filesystem::path& save_path, bool w
         registry_ = std::move(reg.types);
     }
     const sim::SimConfig cfg;
-    const sim::Seams seams = enhanced_rules_ ? sim::enhanced_seams(cfg) : sim::Seams{};
+    const sim::Seams seams = staged_enhanced ? sim::enhanced_seams(cfg) : sim::Seams{};
     auto loaded_w = sim::World::load(sim_span, registry_, seams);
-    if (!loaded_w && enhanced_rules_ &&
+    if (!loaded_w && staged_enhanced &&
         loaded_w.error().find("seam names differ") != std::string::npos) {
         // Legacy seam fallback: pre-wildlife enhanced saves recorded default wildlife_sweep,
         // pre-a578cee saves also recorded default drought_tiles, and older saves default on_placed.
@@ -1525,7 +1546,16 @@ GameSessionDriver::load_save_file(const std::filesystem::path& save_path, bool w
     if (!loaded_w) {
         return "sim world load failed: " + loaded_w.error();
     }
+    // Commit atomically only after full validation succeeds.
     cancel_async_snapshot();
+    with_scene_ = with_scene;
+    map_origin_ = staged_origin;
+    enhanced_rules_ = staged_enhanced;
+    local_player_ = staged_local_player;
+    map_name_ = std::move(staged_map_name);
+    scenario_path_ = std::move(staged_scenario_path);
+    placed_islands_ = std::move(staged_placed);
+    scenario_links_ = std::move(staged_links);
     world_.emplace(std::move(loaded_w).value());
     (void)world_->repair_legacy_native_coastal_posts();
     reset_world_caches();
@@ -1607,7 +1637,7 @@ GameSessionDriver::start_world_from_lobby(const net::LobbyConfig& cfg,
 }
 
 GameSessionDriver::~GameSessionDriver() {
-    join_steps();
+    join_steps_nothrow();
     if (step_worker_.joinable()) {
         {
             std::lock_guard<std::mutex> lk(step_mu_);
@@ -2026,9 +2056,11 @@ GameSessionDriver::join_multiplayer(const std::string& host_ip, std::uint16_t po
 }
 
 void GameSessionDriver::leave_multiplayer() {
+    join_steps_nothrow();
     cancel_async_snapshot();
     mp_active_turn_.reset();
     mp_clock_ = {};
+    last_step_mp_wall_ = {};
     if (mp_) {
         mp_->disconnect();
         mp_.reset();
@@ -2042,9 +2074,11 @@ void GameSessionDriver::leave_multiplayer() {
 }
 
 void GameSessionDriver::stop_world() {
+    join_steps_nothrow();
     cancel_async_snapshot();
     mp_active_turn_.reset();
     mp_clock_ = {};
+    last_step_mp_wall_ = {};
     seat_to_player_.clear();
     reset_world_caches();
     world_.reset();
@@ -2059,10 +2093,17 @@ void GameSessionDriver::stop_world() {
 void GameSessionDriver::step_mp(std::uint64_t now_ms) {
     using PumpClock = std::chrono::steady_clock;
     const auto adv0 = PumpClock::now();
+    const double frame_dt_ms =
+        (last_step_mp_wall_.time_since_epoch().count() > 0)
+            ? std::chrono::duration<double, std::milli>(adv0 - last_step_mp_wall_).count()
+            : 0.0;
+    last_step_mp_wall_ = adv0;
     const int before = pump_times_.advances;
     const bool fast_catchup = (mp_->phase() == net::SessionPhase::CatchingUp);
     int substep_budget = fast_catchup ? 200 : 24;
     const double max_pump_ms = fast_catchup ? 16.0 : 10.0;
+    bool hit_time_slice = false;
+    std::uint64_t last_backlog = 0u;
 
     auto begin_next_turn = [&]() -> bool {
         auto turn = mp_->poll_ready_turn();
@@ -2126,6 +2167,7 @@ void GameSessionDriver::step_mp(std::uint64_t now_ms) {
         if (pump_times_.advances > before &&
             std::chrono::duration<double, std::milli>(PumpClock::now() - adv0).count() >=
                 max_pump_ms) {
+            hit_time_slice = true;
             break; // F3: time-slice strictly between indivisible deterministic advances
         }
         if (!mp_active_turn_) {
@@ -2141,6 +2183,7 @@ void GameSessionDriver::step_mp(std::uint64_t now_ms) {
             (mp_->current_turn() > mp_active_turn_->turn)
                 ? (mp_->current_turn() - mp_active_turn_->turn)
                 : 0u;
+        last_backlog = backlog;
         if (backlog >= 1u) {
             mp_clock_.ready(now_ms);
         }
@@ -2161,7 +2204,11 @@ void GameSessionDriver::step_mp(std::uint64_t now_ms) {
         ++pump_times_.advances;
         const double took =
             std::chrono::duration<double, std::milli>(PumpClock::now() - a0).count();
-        mp_->report_local_advance_ms(took);
+        if (sub == 20u) {
+            mp_->report_local_advance_ms(took);
+        } else if (sub > 0u) {
+            mp_->report_local_advance_ms(took * (20.0 / static_cast<double>(sub)));
+        }
         if (took > pump_times_.advance_max_ms) {
             pump_times_.advance_max_ms = took;
             for (std::size_t k = 0; k < pump_times_.slowest_phases.size(); ++k) {
@@ -2190,6 +2237,13 @@ void GameSessionDriver::step_mp(std::uint64_t now_ms) {
             // Launch/deliver any pending async snapshots strictly at this turn boundary!
             drain_async_snapshots();
         }
+    }
+    const int ran = pump_times_.advances - before;
+    if (!fast_catchup && hit_time_slice && last_backlog >= 2u && ran > 0 && frame_dt_ms >= 8.0 &&
+        frame_dt_ms <= 200.0) {
+        // Couple frame-budget ceiling (e.g. 30 FPS weak GPU hitting max_pump_ms) into the governor
+        // so the host paces to our true sustainable substep rate instead of letting backlog grow.
+        mp_->report_local_advance_ms(frame_dt_ms / static_cast<double>(ran));
     }
     pump_times_.advance_ms +=
         std::chrono::duration<double, std::milli>(PumpClock::now() - adv0).count();
@@ -2322,6 +2376,14 @@ void GameSessionDriver::join_steps() {
     }
 }
 
+void GameSessionDriver::join_steps_nothrow() noexcept {
+    std::unique_lock<std::mutex> lk(step_mu_);
+    if (step_busy_) {
+        step_done_cv_.wait(lk, [&] { return !step_busy_; });
+    }
+    step_err_ = nullptr;
+}
+
 void GameSessionDriver::settle_steps(std::string& out_notice) {
     if (!step_notice_.empty()) {
         out_notice = std::exchange(step_notice_, {});
@@ -2408,6 +2470,7 @@ float GameSessionDriver::sim_interp_alpha(std::uint64_t now_ms) const {
 }
 
 bool GameSessionDriver::submit_command(sim::Body body) {
+    join_steps();
     if (!sim_fault_.empty()) {
         pending_driver_notices_.push_back(
             SimNoticeItem{"Cannot issue orders: simulation faulted (" + sim_fault_ + ")", true, 0});

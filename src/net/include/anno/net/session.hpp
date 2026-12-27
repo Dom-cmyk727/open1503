@@ -395,7 +395,9 @@ class MpSession {
         std::uint32_t total_bytes = 0;
         std::uint32_t chunk_count = 0;
         bool is_jip = false;
-        std::map<std::uint32_t, std::vector<std::uint8_t>> chunks;
+        std::vector<std::uint8_t> data;
+        std::vector<std::uint8_t> got_chunk;
+        std::uint32_t received_chunks = 0;
     };
 
     struct StagedSnapshotMeta {
@@ -431,7 +433,9 @@ class MpSession {
     void send_snapshot_ack(std::uint32_t snap_id, std::uint32_t recovery_gen, std::uint64_t turn,
                            std::uint64_t hash, bool accepted);
     [[nodiscard]] std::uint32_t player_id_for_seat(std::uint8_t seat) const;
-    void flush_peer(PeerState& peer, std::uint64_t now_ms);
+    [[nodiscard]] std::uint64_t effective_max_client_lag_turns() const;
+    void flush_peer_ch0(PeerState& peer, std::uint64_t now_ms);
+    void flush_peer_ch1(PeerState& peer, std::uint64_t now_ms);
     void enqueue_ch0(PeerState& peer, MsgType type, std::vector<std::uint8_t> payload);
     [[nodiscard]] std::string
     deduplicate_name(std::string_view desired,
@@ -510,6 +514,7 @@ class MpSession {
     std::uint32_t speed_percent_ = 100;
     std::uint32_t effective_speed_percent_ = 100;
     std::uint32_t active_turn_interval_ms_ = 100;
+    std::uint64_t last_turn_iv_switch_ms_ = 0;
     std::uint32_t governed_step_ms_ = 0;
     std::uint32_t governor_ramp_counter_ = 0;
     std::uint16_t local_advance_ema_0p1ms_ = 0;
@@ -546,6 +551,7 @@ class MpSession {
     std::uint32_t local_recovery_gen_ = 0;
     std::uint32_t committed_recovery_gen_ = 0;
     std::uint64_t recovery_started_ms_ = 0;
+    std::uint64_t last_rx_snapshot_progress_ms_ = 0;
     std::uint32_t verify_sent_gen_ = 0;
     std::uint64_t verify_sent_ms_ = 0;
     std::optional<std::uint64_t> pending_activation_turn_;

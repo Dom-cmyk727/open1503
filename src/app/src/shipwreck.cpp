@@ -1371,7 +1371,10 @@ struct Breaking {
     }
 
     std::shared_ptr<Half> half(bool fore, const M3& turn, V3 place, double level) {
-        const double s = fore ? 1 : -1, end = fore ? model.fore : model.aft, near = cut + s * kGap;
+        const double s = fore ? 1 : -1, end = fore ? model.fore : model.aft;
+        const double gap = std::min(kGap, std::max(0.0, std::abs(end - cut) * 0.45));
+        const double near = cut + s * gap;
+        const double span = std::max(1.0, std::abs(end - near));
         std::vector<ShipModel::Slice> mine;
         double mid = 0, all = 0, hi = 0;
         for (const ShipModel::Slice& q : model.hull) {
@@ -1383,7 +1386,7 @@ struct Breaking {
                 mine.push_back(q);
             }
         }
-        mid /= all; // it floats level at first
+        mid = (all > 1e-6) ? (mid / all) : (0.5 * (near + end)); // it floats level at first
         auto h = std::make_shared<Half>();
         h->o = {mid, 0, level - 9};
         for (std::size_t k = 0; k < mine.size(); k += 4) {
@@ -1392,7 +1395,7 @@ struct Breaking {
                 for (double z = q.lo - 10; z < q.hi; z += 9) {
                     h->samples.push_back(
                         {{q.x - mid, (q.a + q.b) / 2 + y * (q.b - q.a) / 3, z - h->o.z},
-                         std::abs(q.x - near) / std::abs(end - near)});
+                         std::clamp(std::abs(q.x - near) / span, 0.0, 1.0)});
                 }
             }
         }

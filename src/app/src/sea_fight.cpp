@@ -107,6 +107,7 @@ void SeaFight::clear() {
     pending_.clear();
     shots_.clear();
     fights_.clear(); // waits for the jobs
+    yards_.clear();  // waits for any yard build jobs & releases cached ship models
     seen_.clear();
     last_ms_ = 0;
 }
@@ -184,8 +185,23 @@ const SeaFight::Yard* SeaFight::yard(const Seen& seen, const View& view, const A
     return b.yard ? &*b.yard : nullptr;
 }
 
-SeaFight::Fight& SeaFight::fight(sim::FigureId id, std::uint32_t hp, const Yard& yard,
+SeaFight::Fight* SeaFight::fight(sim::FigureId id, std::uint32_t hp, const Yard& yard,
                                  const View& view) {
+    constexpr std::size_t kMaxActiveFights = 12u;
+    if (!fights_.contains(id) && fights_.size() >= kMaxActiveFights) {
+        // Evict the oldest idle/non-working fight so fleet clashes stay bounded in RAM and threads.
+        auto victim = fights_.end();
+        for (auto it = fights_.begin(); it != fights_.end(); ++it) {
+            if (!it->second.working &&
+                (victim == fights_.end() || it->second.busy_ms < victim->second.busy_ms)) {
+                victim = it;
+            }
+        }
+        if (victim == fights_.end()) {
+            return nullptr;
+        }
+        fights_.erase(victim);
+    }
     const auto [it, made] = fights_.try_emplace(id);
     Fight& f = it->second;
     if (made) {
@@ -199,7 +215,7 @@ SeaFight::Fight& SeaFight::fight(sim::FigureId id, std::uint32_t hp, const Yard&
         f.patch = f.holes > 0;
     }
     f.busy_ms = view.ms;
-    return f;
+    return &f;
 }
 
 bool SeaFight::resolve(const Pending& p, const View& view, const Art& art) {
@@ -219,7 +235,11 @@ bool SeaFight::resolve(const Pending& p, const View& view, const Art& art) {
         return true;
     }
     const double now = seconds(view.ms);
-    Fight& f = fight(p.at, p.hp, *target, view);
+    Fight* fp = fight(p.at, p.hp, *target, view);
+    if (fp == nullptr) {
+        return true;
+    }
+    Fight& f = *fp;
     if (sinks) {
         double ends = now + 0.35;
         for (const Shot& s : shots_) {
@@ -396,15 +416,25 @@ void SeaFight::update(const View& view) {
         finish(f, turned);
     }
     if (turned) { // the old pictures do not fit: without waiting the damage would flicker
+        static const std::size_t kBatch =
+            std::clamp<std::size_t>(std::thread::hardware_concurrency() / 2, 2, 6);
+        std::vector<Fight*> started;
         for (auto& [id, f] : fights_) {
             const Seen& s = seen_.at(id);
             if ((!f.shown.quiet || f.shown.ship.image) &&
                 near(view, s.place.x / kTilePx, s.place.y / kTilePx)) {
                 start(f, s, view);
+                started.push_back(&f);
+                if (started.size() >= kBatch) {
+                    for (Fight* sf : started) {
+                        finish(*sf, true);
+                    }
+                    started.clear();
+                }
             }
         }
-        for (auto& [id, f] : fights_) {
-            finish(f, true);
+        for (Fight* sf : started) {
+            finish(*sf, true);
         }
     }
     tidy(view);

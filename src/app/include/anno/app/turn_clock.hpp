@@ -43,9 +43,10 @@ public:
             least_spare_ = kNoTurnYet;
             turns_ = 0;
         }
-        if (surplus_ >= 10u) { // 10 ms per turn: a tenth faster is not seen, and orders act sooner
+        if (surplus_ >= 10u && period > 1u) { // trim ~10% (at least 1 ms) so 4x 5ms steps still drain surplus
+            const std::uint32_t trim = std::max<std::uint32_t>(1u, period / 10u);
             surplus_ -= 10u;
-            period -= period / 10u;
+            period = (period > trim) ? (period - trim) : 1u;
         }
         return period_ = period;
     }

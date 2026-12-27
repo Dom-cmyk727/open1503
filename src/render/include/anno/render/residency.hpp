@@ -114,6 +114,9 @@ class AtlasResidency {
     void set_budget(std::uint64_t budget_bytes) {
         const std::uint64_t layer = std::uint64_t{size_} * size_ * bpp_;
         max_layers_ = layer == 0 ? 0 : static_cast<std::size_t>(budget_bytes / layer);
+        while (layers_.size() > max_layers_ && layers_.back().frames.empty()) {
+            layers_.pop_back();
+        }
     }
 
   private:

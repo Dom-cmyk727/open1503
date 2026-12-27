@@ -174,7 +174,7 @@ const WorldTileSource::Entry* WorldTileSource::entry_at(std::int32_t x, std::int
                       static_cast<std::uint64_t>(cx));
     if (list != partial_.end()) {
         for (const std::int32_t i : list->second) {
-            ++entries_examined_;
+            entries_examined_.fetch_add(1u, std::memory_order_relaxed);
             const Entry& e = entries_[static_cast<std::uint64_t>(i)];
             if (e.island->tiles.contains(x, z)) {
                 return &e;

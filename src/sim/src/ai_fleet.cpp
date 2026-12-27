@@ -490,7 +490,8 @@ void run_ai_scout_prospecting(const TickContext& tc, const SerialWorld& sw,
                               const WorldTileSource& wts, const Player& pl,
                               const std::vector<CityCensus>& cities,
                               const std::vector<const Figure*>& ships, AiMemoryTurn& memory,
-                              std::vector<Command>& out, AiTraceSink* trace) {
+                              std::vector<Command>& out, AiTraceSink* trace,
+                              LandPathCache* land_paths) {
     const Figure* scout = nullptr;
     for (const auto& sl : sw.figures().list.slots) {
         if (sl.has_value() && !sl->expiry_stamp.has_value() && sl->owner == pl.index &&
@@ -594,7 +595,7 @@ void run_ai_scout_prospecting(const TickContext& tc, const SerialWorld& sw,
                 return;
             }
             const auto end = land_unit_path_end(*scout_city->island, tc.types, tc.cfg, scout->pos,
-                                                ore.x, ore.y);
+                                                ore.x, ore.y, land_paths);
             if (!end.has_value() || (end->x == sx && end->y == sy)) {
                 memory.hold(*scout_city, kAiHoldScoutOre, tc.tick + kAiAvoidLeftIslandTicks,
                             ore_key);
@@ -650,7 +651,7 @@ void run_ai_scout_prospecting(const TickContext& tc, const SerialWorld& sw,
     const std::int64_t sdy = static_cast<std::int64_t>(sy) - dock->y;
     if (sdx * sdx + sdy * sdy > kAiScoutDisembarkRangeSq) {
         const auto end = land_unit_path_end(*scout_city->island, tc.types, tc.cfg, scout->pos,
-                                            dock->x, dock->y);
+                                            dock->x, dock->y, land_paths);
         if (end.has_value() && (end->x != sx || end->y != sy)) {
             const std::int64_t ddx = static_cast<std::int64_t>(end->x) - dock->x;
             const std::int64_t ddy = static_cast<std::int64_t>(end->y) - dock->y;
@@ -900,7 +901,8 @@ std::uint32_t trader_limit(const std::vector<CityCensus>& cities, const TickCont
 bool run_ai_fleet_and_colonies(const TickContext& tc, const SerialWorld& sw,
                                const WorldTileSource& wts, const Player& pl, const AiProfile& prof,
                                const std::vector<CityCensus>& cities, AiMemoryTurn& memory,
-                               std::vector<Command>& out, AiTraceSink* trace) {
+                               std::vector<Command>& out, AiTraceSink* trace,
+                               LandPathCache* land_paths) {
     // Gather all live ships belonging to this AI
     std::vector<const Figure*> ships;
     std::uint32_t trader_ships = 0;
@@ -1370,7 +1372,7 @@ bool run_ai_fleet_and_colonies(const TickContext& tc, const SerialWorld& sw,
     }
 
     if (tc.ai_improved) {
-        run_ai_scout_prospecting(tc, sw, wts, pl, cities, ships, memory, out, trace);
+        run_ai_scout_prospecting(tc, sw, wts, pl, cities, ships, memory, out, trace, land_paths);
     }
 
     // --- CASE C: Assign Native Inter-Island Freight Routes for Secondary Colonies! ---

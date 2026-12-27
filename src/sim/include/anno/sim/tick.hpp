@@ -164,7 +164,7 @@ class IslandsView {
         if (islands_ == nullptr) {
             return std::nullopt;
         }
-        if (grid_ != nullptr && grid_->matches(*islands_)) {
+        if (grid_ != nullptr && grid_->cols != 0u && grid_->island_count == islands_->size()) {
             const std::uint16_t c = grid_->cell_at(x, y);
             if (c == 0xFFFFu) {
                 return std::nullopt;
@@ -255,6 +255,9 @@ struct TickContext {
     /// The figure phase only (it is filled while it is read); null elsewhere and in contexts that
     /// have no world behind them. Changes no answer (wildlife_index.hpp).
     WildlifeIndex* wildlife_index = nullptr;
+    /// Serial figure phase only: reusable land A* scratch + route cache (never shared across
+    /// threads; parallel AI tasks use task-local scratch).
+    LandPathPool* land_paths = nullptr;
 };
 
 /// A figure a building asks for. The building's own counter was already raised in

@@ -1819,6 +1819,12 @@ void FigureLayer::clear_ambient_cache() {
     fallen_.clear();
     sea_fight_.clear();
     burning_.clear();
+    burning_ms_ = 0;
+    fires_in_view_ = 0;
+    jets_.clear();
+    jets_ms_ = 0;
+    prewarm_at_ = 0;
+    discover_cursor_ = 0;
 }
 
 void FigureLayer::push_combat_vfx(std::span<const sim::CombatVfxEvent> events,
@@ -4427,6 +4433,11 @@ FigureLayer::build_sprites(const std::vector<LiveFigureSnapshot>& figs,
     }
     append_ambient_marine_wildlife(out, scene, world, ambient_ms, cam_rot);
     append_ambient_birds(out, scene, world, ambient_ms, cam_rot);
+    // Mark ONLY ambient wildlife/birds as decorative (droppable under hot-atlas pressure);
+    // burning buildings, water jets, ragdolls, sea battles, and combat VFX stay non-decorative.
+    for (auto i = first_ambient; i < out.size(); ++i) {
+        out[i].decorative = true;
+    }
     if (world != nullptr && has_building_fire()) {
         append_burning_buildings(out, ambient_ms, scene, *world, cam_rot);
     }
@@ -4443,9 +4454,6 @@ FigureLayer::build_sprites(const std::vector<LiveFigureSnapshot>& figs,
              return frame_sides(kSailorFigKind, colour, {FigureAction::Idle, 0, 0}, cam_rot, never);
          }});
     append_combat_vfx(out, ambient_ms, scene, world, cam_rot);
-    for (auto i = first_ambient; i < out.size(); ++i) {
-        out[i].decorative = true;
-    }
     return out;
 }
 

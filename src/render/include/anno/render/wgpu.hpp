@@ -77,6 +77,9 @@ std::string str(WGPUStringView v);
 /// assert that none occurred.
 using ErrorCount = std::shared_ptr<std::atomic<std::uint64_t>>;
 
+/// Shared flag flipped to true if the GPU device is lost (TDR, driver reset, sleep/resume).
+using DeviceLostFlag = std::shared_ptr<std::atomic<bool>>;
+
 /// An instance, adapter, device and queue.
 struct Context {
     /// First, so it is destroyed last. The device's error callback holds a
@@ -84,6 +87,7 @@ struct Context {
     /// whole process, because GPU objects (textures, views) keep the device
     /// alive after every Context and DeviceRef is gone.
     ErrorCount errors = std::make_shared<std::atomic<std::uint64_t>>(0);
+    DeviceLostFlag device_lost = std::make_shared<std::atomic<bool>>(false);
     Instance instance;
     Adapter adapter;
     Device device;
@@ -123,6 +127,7 @@ std::optional<std::size_t> pick_adapter(std::string_view want,
 /// error count), so a renderer stays valid when the Context is moved.
 struct DeviceRef {
     ErrorCount errors;
+    DeviceLostFlag device_lost;
     Instance instance;
     Device device;
     Queue queue;
@@ -134,7 +139,7 @@ struct DeviceRef {
     ~DeviceRef() = default;
 
   private:
-    DeviceRef(WGPUInstance i, WGPUDevice d, WGPUQueue q, ErrorCount e);
+    DeviceRef(WGPUInstance i, WGPUDevice d, WGPUQueue q, ErrorCount e, DeviceLostFlag lost);
 };
 
 /// Opens the high-performance adapter without a surface and a device with

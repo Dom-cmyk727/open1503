@@ -26,7 +26,7 @@ bool sails(const Figure& f) {
 }
 
 bool is_land_combat(const Figure& f) {
-    return !f.nav.has_value() && !f.parent.valid() && !f.expiry_stamp.has_value() && f.hp > 0u &&
+    return !f.nav.has_value() && !f.parent.valid() && !f.expiry_stamp.has_value() &&
            (f.job == 0x3Bu || f.job == 0x3Cu);
 }
 
@@ -246,6 +246,15 @@ std::string figure_index_problem(const FigureRegistry& registry) {
     }
     if (fresh.combat_cells != registry.combat_cells) {
         return "figure index: combat_cells differs from a fresh reconstruction";
+    }
+    if (fresh.figure_cells != registry.figure_cells) {
+        return "figure index: figure_cells differs from a fresh reconstruction";
+    }
+    if (fresh.by_home != registry.by_home) {
+        return "figure index: by_home differs from a fresh reconstruction";
+    }
+    if (fresh.by_resident_target != registry.by_resident_target) {
+        return "figure index: by_resident_target differs from a fresh reconstruction";
     }
     return {};
 }

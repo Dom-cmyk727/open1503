@@ -116,6 +116,10 @@ NAMED_EXCEPTIONS = {
         "a generated fixture (original-data component projection), not a header; included once, "
         "textually, the same as a fixture array literal would be written inline"
     ),
+    ("src/sim_load/src/island_painter.hpp", "emmintrin.h"): (
+        "x86 SSE2 SAD acceleration for island seam matching, guarded by "
+        "#if defined(_M_X64) || defined(__SSE2__) with a bit-exact scalar fallback"
+    ),
 }
 
 SUFFIXES = (".hpp", ".cpp", ".h", ".inl", ".ipp")
@@ -227,12 +231,17 @@ def parse_link_list(text):
 
 def check_links(links):
     """[(library, bad target)] for every link LIBS's table does not allow."""
+    # anno_sim_load runs procedural island generation on host cores (std::thread needs -lpthread on
+    # Linux). anno_formats and anno_sim stay strictly thread-free.
+    extra_allowed_links = {
+        "anno_sim_load": {"Threads::Threads"},
+    }
     violations = []
     for lib, linked in links.items():
         if lib not in LIBS:
             continue
         index = STACK.index(lib)
-        allowed = set(STACK[:index])  # strictly below, not itself
+        allowed = set(STACK[:index]) | extra_allowed_links.get(lib, set())  # strictly below, not itself
         for target in linked:
             if target not in allowed:
                 violations.append((lib, target))

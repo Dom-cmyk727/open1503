@@ -101,7 +101,9 @@ struct Decoder {
         }
         std::uint32_t groups = 0;
         for (const auto& fs : sets) {
-            groups = std::max(groups, fs.group + 1);
+            if (fs.group < 16u) {
+                groups = std::max(groups, fs.group + 1u);
+            }
         }
         // Shadows are coverage masks: no colours.
         if (shadow) {

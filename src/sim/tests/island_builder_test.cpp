@@ -14,7 +14,7 @@
 #include <anno/sim_load/scenario_load.hpp>
 #include <anno/test/game_dir.hpp>
 
-#include "island_builder.hpp"
+#include <anno/sim_load/island_builder.hpp>
 
 using namespace anno;
 

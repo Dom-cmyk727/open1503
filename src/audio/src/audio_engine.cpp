@@ -2,6 +2,7 @@
 #include <array>
 #include <atomic>
 #include <cctype>
+#include <condition_variable>
 #include <cstdio>
 #include <deque>
 #include <map>
@@ -91,14 +92,22 @@ void put_pcm(SDL_AudioStream* stream, const PcmBuffer& buf, bool clear_first) {
     SDL_FlushAudioStream(stream); // Release the last resampler frames of this complete clip.
 }
 
-/// Music tracks are 10-30 MB WAVs: they are decoded on a worker so that a track change never
-/// stalls a frame. The worker queues the track itself (SDL audio streams are thread-safe) unless
-/// a newer request superseded it or the engine shut down (stream null).
+/// Music tracks are 10-30 MB WAVs: decoded on a single persistent worker so track changes never
+/// stall a frame, rapid mood switches coalesce onto the latest request, and failed tracks back off
+/// instead of spawning a thread per frame. The worker joins before music_stream is destroyed, so
+/// put_pcm() runs off-lock (never stalling tick() on the render thread).
 struct MusicFeed {
     std::mutex mutex;
+    std::condition_variable cv;
     SDL_AudioStream* stream = nullptr;
     std::uint64_t gen = 0;
+    std::uint64_t req_gen = 0;
+    fs::path req_path;
+    bool has_request = false;
     bool pending = false;
+    bool stop = false;
+    std::uint32_t consecutive_failures = 0;
+    std::uint64_t retry_after_ms = 0;
 };
 #endif
 
@@ -130,6 +139,7 @@ struct AudioEngine::Impl {
     std::uint64_t next_combat_voice_ms = 0;
     std::uint64_t next_wood_chop_ms = 0;
     std::uint64_t next_tree_clear_ms = 0;
+    std::uint64_t last_ambience_now_ms = 0;
     std::uint32_t last_speech_event_key = 0;
     std::uint64_t last_speech_event_ms = 0;
     struct QueuedSpeech {
@@ -148,12 +158,10 @@ struct AudioEngine::Impl {
     static constexpr float kAmbientSfxScale = 0.56F;
 
 #ifdef ANNO_AUDIO_SDL3
-    struct MusicDecodeJob {
-        std::thread thread;
-        std::shared_ptr<std::atomic<bool>> done;
-    };
     std::shared_ptr<MusicFeed> music_feed = std::make_shared<MusicFeed>();
-    std::vector<MusicDecodeJob> music_decode_threads;
+    std::thread music_worker;
+    std::map<std::string, fs::path, std::less<>> sample_ci_index;
+    std::map<std::string, fs::path, std::less<>> speech_ci_index;
     SDL_AudioDeviceID device = 0;
     SDL_AudioStream* music_stream = nullptr;
     std::array<SDL_AudioStream*, 10> effects{};
@@ -163,10 +171,37 @@ struct AudioEngine::Impl {
     SDL_AudioStream* ambient_sfx_stream = nullptr;
     SDL_AudioStream* speech_stream = nullptr;
 
+    static void index_wav_dir(const fs::path& dir,
+                              std::map<std::string, fs::path, std::less<>>& out) {
+        std::error_code ec;
+        if (!fs::is_directory(dir, ec)) {
+            return;
+        }
+        for (const auto& e : fs::directory_iterator(dir, ec)) {
+            if (!e.is_regular_file(ec)) {
+                continue;
+            }
+            const auto u8 = e.path().filename().u8string();
+            const std::string key = ascii_lower(std::string(u8.begin(), u8.end()));
+            out.try_emplace(key, e.path());
+        }
+    }
+
+    fs::path resolve_audio_path(const fs::path& root,
+                                const std::map<std::string, fs::path, std::less<>>& ci_index,
+                                std::string_view name) const {
+        const std::string key = ascii_lower(std::string(name));
+        if (const auto it = ci_index.find(key); it != ci_index.end()) {
+            return it->second;
+        }
+        return root / fs::path(std::u8string(name.begin(), name.end()));
+    }
+
     Effect* effect(std::string_view name) {
         auto it = sfx_cache.find(name);
         if (it == sfx_cache.end()) {
-            auto dec = decode_wav_file(source.samples_root() / std::string(name));
+            const fs::path p = resolve_audio_path(source.samples_root(), sample_ci_index, name);
+            auto dec = decode_wav_file(p);
             // Remember missing clips too, so a partially installed game doesn't keep hitting disk.
             it = sfx_cache.try_emplace(std::string(name)).first;
             if (dec) {
@@ -179,7 +214,8 @@ struct AudioEngine::Impl {
     Effect* speech_clip(std::string_view name) {
         auto it = speech_cache.find(name);
         if (it == speech_cache.end()) {
-            auto dec = decode_wav_file(source.speech_root() / std::string(name));
+            const fs::path p = resolve_audio_path(source.speech_root(), speech_ci_index, name);
+            auto dec = decode_wav_file(p);
             it = speech_cache.try_emplace(std::string(name)).first;
             if (dec) {
                 it->second.pcm = std::move(dec).value();
@@ -377,7 +413,62 @@ struct AudioEngine::Impl {
 #endif
     }
 
-    void start_mood_track() {
+    void ensure_music_worker() {
+#ifdef ANNO_AUDIO_SDL3
+        if (music_worker.joinable()) {
+            return;
+        }
+        music_feed->stop = false;
+        music_worker = std::thread([feed = music_feed] {
+            std::unique_lock lock(feed->mutex);
+            for (;;) {
+                feed->cv.wait(lock, [&] { return feed->stop || feed->has_request; });
+                if (feed->stop) {
+                    return;
+                }
+                const fs::path path = std::move(feed->req_path);
+                const std::uint64_t gen = feed->req_gen;
+                feed->has_request = false;
+                lock.unlock();
+
+                auto dec = decode_wav_file(path);
+
+                lock.lock();
+                SDL_AudioStream* stream =
+                    (!feed->stop && gen == feed->gen) ? feed->stream : nullptr;
+                if (!dec.ok()) {
+                    if (gen == feed->gen) {
+                        feed->pending = false;
+                        const std::uint32_t fails = ++feed->consecutive_failures;
+                        const std::uint64_t backoff =
+                            std::min<std::uint64_t>(60000u, 2000u << std::min<std::uint32_t>(fails - 1u, 5u));
+                        feed->retry_after_ms = SDL_GetTicks() + backoff;
+                    }
+                    const auto u8 = path.u8string();
+                    const std::string pstr(u8.begin(), u8.end());
+                    std::fprintf(stderr, "[audio] Failed to decode music track %s: %s\n",
+                                 pstr.c_str(), dec.error().c_str());
+                    continue;
+                }
+                if (stream == nullptr) {
+                    continue;
+                }
+                // music_worker is joined before music_stream is destroyed in shutdown(), so
+                // put_pcm() can safely run off-lock without blocking AudioEngine::tick().
+                lock.unlock();
+                put_pcm(stream, dec.value(), /*clear_first=*/true);
+                lock.lock();
+                if (gen == feed->gen) {
+                    feed->pending = false;
+                    feed->consecutive_failures = 0u;
+                    feed->retry_after_ms = 0u;
+                }
+            }
+        });
+#endif
+    }
+
+    void start_mood_track(bool force_now = false) {
 #ifdef ANNO_AUDIO_SDL3
         if (!ready || music_stream == nullptr) {
             return;
@@ -389,45 +480,24 @@ struct AudioEngine::Impl {
         if (it == mood_tracks.end() || it->second.empty()) {
             return;
         }
+        ensure_music_worker();
         const fs::path path = it->second[mood_track_idx % it->second.size()];
         ++mood_track_idx;
-        std::uint64_t gen = 0;
         {
             const std::lock_guard lock(music_feed->mutex);
-            gen = ++music_feed->gen;
+            if (force_now) {
+                music_feed->consecutive_failures = 0u;
+                music_feed->retry_after_ms = 0u;
+            }
+            const std::uint64_t gen = ++music_feed->gen;
+            music_feed->req_path = path;
+            music_feed->req_gen = gen;
+            music_feed->has_request = true;
             music_feed->pending = true;
         }
-        // Reclaim finished decode threads before launching another; never detach threads that can
-        // outlive shutdown()/main().
-        for (auto thr_it = music_decode_threads.begin(); thr_it != music_decode_threads.end();) {
-            if (thr_it->done && thr_it->done->load(std::memory_order_acquire)) {
-                if (thr_it->thread.joinable()) {
-                    thr_it->thread.join();
-                }
-                thr_it = music_decode_threads.erase(thr_it);
-            } else {
-                ++thr_it;
-            }
-        }
-        auto done_flag = std::make_shared<std::atomic<bool>>(false);
-        music_decode_threads.push_back(MusicDecodeJob{
-            std::thread([feed = music_feed, path, gen, done_flag] {
-                auto dec = decode_wav_file(path);
-                {
-                    const std::lock_guard lock(feed->mutex);
-                    if (gen == feed->gen) {
-                        feed->pending = false;
-                        if (dec.ok()) {
-                            put_pcm(feed->stream, dec.value(), /*clear_first=*/true);
-                        } else {
-                            std::fprintf(stderr, "[audio] Failed to decode music track %s: %s\n",
-                                         path.string().c_str(), dec.error().c_str());
-                        }
-                    }
-                }
-                done_flag->store(true, std::memory_order_release);
-            }),
-            done_flag});
+        music_feed->cv.notify_one();
+#else
+        (void)force_now;
 #endif
     }
 };
@@ -471,9 +541,16 @@ bool AudioEngine::init(const formats::GameSource& source) {
         return false;
     }
     impl_->music_stream = SDL_CreateAudioStream(&spec, &spec);
+    if (impl_->music_stream != nullptr &&
+        !SDL_BindAudioStream(impl_->device, impl_->music_stream)) {
+        SDL_DestroyAudioStream(impl_->music_stream);
+        impl_->music_stream = nullptr;
+    }
     {
         const std::lock_guard lock(impl_->music_feed->mutex);
         impl_->music_feed->stream = impl_->music_stream;
+        impl_->music_feed->consecutive_failures = 0u;
+        impl_->music_feed->retry_after_ms = 0u;
     }
     auto make_effect_stream = [&]() -> SDL_AudioStream* {
         auto* stream = SDL_CreateAudioStream(&spec, &spec);
@@ -489,13 +566,13 @@ bool AudioEngine::init(const formats::GameSource& source) {
     }
     impl_->ambient_voice_stream = make_effect_stream();
     impl_->ambient_sfx_stream = make_effect_stream();
-    impl_->speech_stream = SDL_CreateAudioStream(&spec, &spec);
-    if (impl_->music_stream != nullptr) {
-        SDL_BindAudioStream(impl_->device, impl_->music_stream);
-    }
-    if (impl_->speech_stream != nullptr) {
-        SDL_BindAudioStream(impl_->device, impl_->speech_stream);
-    }
+    impl_->speech_stream = make_effect_stream();
+    impl_->sample_ci_index.clear();
+    impl_->speech_ci_index.clear();
+    Impl::index_wav_dir(source.samples_root(), impl_->sample_ci_index);
+    Impl::index_wav_dir(source.resolve_relative("Samples"), impl_->sample_ci_index);
+    Impl::index_wav_dir(source.speech_root(), impl_->speech_ci_index);
+    Impl::index_wav_dir(source.resolve_relative("Speech"), impl_->speech_ci_index);
     impl_->ready = true;
     impl_->apply_gains();
     return true;
@@ -508,16 +585,18 @@ void AudioEngine::shutdown() {
 #ifdef ANNO_AUDIO_SDL3
     {
         const std::lock_guard lock(impl_->music_feed->mutex);
+        impl_->music_feed->stop = true;
+        impl_->music_feed->has_request = false;
         impl_->music_feed->stream = nullptr;
         ++impl_->music_feed->gen;
         impl_->music_feed->pending = false;
     }
-    for (auto& job : impl_->music_decode_threads) {
-        if (job.thread.joinable()) {
-            job.thread.join();
-        }
+    impl_->music_feed->cv.notify_all();
+    if (impl_->music_worker.joinable()) {
+        impl_->music_worker.join();
     }
-    impl_->music_decode_threads.clear();
+    impl_->sample_ci_index.clear();
+    impl_->speech_ci_index.clear();
     if (impl_->music_stream != nullptr) {
         SDL_DestroyAudioStream(impl_->music_stream);
         impl_->music_stream = nullptr;
@@ -584,7 +663,7 @@ void AudioEngine::set_music_mood(MusicMood mood) {
     }
     impl_->mood = mood;
     impl_->mood_track_idx = 0;
-    impl_->start_mood_track();
+    impl_->start_mood_track(/*force_now=*/true);
 }
 
 void AudioEngine::play_sfx(std::string_view relative_sample_name) {
@@ -787,8 +866,10 @@ void AudioEngine::play_wood_chop_sound(float spatial_gain) {
     const std::string_view sample = kAxe[impl_->axe_variant++ % kAxe.size()];
     impl_->one_shot(sample, 2400, "Axt1.wav", 0.52F * std::clamp(spatial_gain, 0.0F, 1.0F));
     impl_->next_wood_chop_ms = now + 2400u;
-    impl_->schedule.due[AmbientSchedule::Woodcutter] =
-        std::max(impl_->schedule.due[AmbientSchedule::Woodcutter], now + 14000u);
+    if (impl_->last_ambience_now_ms > 0u) {
+        impl_->schedule.due[AmbientSchedule::Woodcutter] = std::max(
+            impl_->schedule.due[AmbientSchedule::Woodcutter], impl_->last_ambience_now_ms + 14000u);
+    }
 #else
     (void)spatial_gain;
 #endif
@@ -874,6 +955,7 @@ void AudioEngine::clear_speech_queue() {
 void AudioEngine::update_ambience(Ambience levels, std::uint64_t now_ms) {
 #ifdef ANNO_AUDIO_SDL3
     auto& a = *impl_;
+    a.last_ambience_now_ms = now_ms;
     if (!a.ready || (!a.ambient_voice_stream && !a.ambient_sfx_stream)) {
         return;
     }
@@ -970,12 +1052,14 @@ void AudioEngine::tick() {
         return;
     }
     if (idle(impl_->music_stream)) {
-        bool pending = false;
+        bool should_start = false;
+        const std::uint64_t now = SDL_GetTicks();
         {
             const std::lock_guard lock(impl_->music_feed->mutex);
-            pending = impl_->music_feed->pending;
+            should_start =
+                !impl_->music_feed->pending && now >= impl_->music_feed->retry_after_ms;
         }
-        if (!pending) {
+        if (should_start) {
             impl_->start_mood_track();
         }
     }

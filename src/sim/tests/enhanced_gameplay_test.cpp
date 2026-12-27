@@ -6509,7 +6509,7 @@ TEST_CASE("enhanced: University<->School 1346<->1347 morph, multi-Library cap li
     }
 }
 
-TEST_CASE("playtest_fixes: wildlife avoids City 0, scree > 80 & quarry mask 0x1ff; Large vs Huge, Polar/Steppe, Endless discovery reset, Scout discovery & Pier slope") {
+TEST_CASE("playtest_fixes: wildlife avoids City 0, scree > 80 & quarry mask 0x1ff, Large vs Huge, Polar/Steppe, Endless discovery reset, Scout discovery & Pier slope") {
     const auto dir = anno::test::game_dir();
     if (!dir) {
         return;
@@ -7129,7 +7129,7 @@ TEST_CASE("road_access_rules tag 5 roundtrips, zero-byte default, and kWireSetRo
     CHECK(loaded.value().any_side_road_access());
 }
 
-TEST_CASE("pirates: Pioneer/Settler cities >400 pop never spawn pirates; Citizens unlock scarce random spawns") {
+TEST_CASE("pirates: Pioneer/Settler cities >400 pop never spawn pirates, Citizens unlock scarce random spawns") {
     auto synth = synthetic::make_synthetic_types();
     REQUIRE(synth.ok());
     auto types = synth.value().registry;
@@ -7567,4 +7567,43 @@ TEST_CASE("feedback_bundle_fixes: houses-only fires, brigade radius 40, pasture 
         CHECK(static_cast<double>(flat_unfertile) / static_cast<double>(flat_total) < 0.08);
         CHECK(checked_huge_prairie);
     }
+}
+
+TEST_CASE("island_grid fingerprint detects changes on non-zero island slots and land combat stays indexed at zero hp") {
+    // 1. IslandGrid must invalidate when islands[1] changes even if islands[0] is untouched.
+    std::vector<std::optional<Island>> islands(2);
+    islands[0].emplace();
+    islands[0]->index = IslandId{0};
+    REQUIRE(islands[0]->tiles.reset(10, 10, 16, 16, 8));
+    islands[1].emplace();
+    islands[1]->index = IslandId{1};
+    REQUIRE(islands[1]->tiles.reset(40, 40, 16, 16, 8));
+
+    IslandGrid grid;
+    grid.rebuild(islands, 256u, 256u);
+    CHECK(grid.matches(islands));
+    CHECK(grid.cell_at(45, 45) == 1u);
+
+    // Move islands[1] without touching islands[0] or islands.size().
+    REQUIRE(islands[1]->tiles.reset(80, 80, 16, 16, 8));
+    CHECK_FALSE(grid.matches(islands));
+    grid.rebuild(islands, 256u, 256u);
+    CHECK(grid.matches(islands));
+    CHECK(grid.cell_at(85, 85) == 1u);
+    CHECK(grid.cell_at(45, 45) == 0xFFFFu);
+
+    // 2. SIM-2: a land combat unit with hp == 0 must still be indexed in combat_cells.
+    FigureRegistry reg;
+    SimConfig cfg;
+    Rules rules;
+    Figure scout;
+    scout.id = FigureId{1};
+    scout.kind = 717u;
+    scout.owner = PlayerId{1};
+    scout.job = 0x3Bu; // kJobScoutPatrol / land combat job
+    scout.hp = 0u;
+    scout.pos = FixedPos{256 * 12, 256 * 12};
+    REQUIRE(add_figure(reg, scout, cfg, rules) != kNoSlot);
+    CHECK_FALSE(reg.combat_cells.empty());
+    CHECK(figure_index_problem(reg).empty());
 }

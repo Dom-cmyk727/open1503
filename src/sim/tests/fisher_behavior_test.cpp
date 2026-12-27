@@ -295,6 +295,7 @@ TEST_CASE("fisher behavior: a SmallFarm home is refused before enabled receipt")
     --*old_counter;
     ++*new_counter;
     f->home = small->id;
+    sim::rebuild_figure_index(sim::WorldTestAccess::figures(w));
     CHECK(w.harvest_problem().find("fisher requires a Farm home") != std::string::npos);
     auto loaded = sim::World::load(w.save(), types);
     REQUIRE_FALSE(loaded.ok());

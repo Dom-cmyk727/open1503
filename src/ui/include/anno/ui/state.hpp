@@ -812,6 +812,7 @@ struct UiState {
     std::string save_name_input = "Colony_1";
     bool save_name_focused = false;
     int save_scroll = 0;
+    int load_screen_scroll = 0;
     std::string save_overwrite_pending;
     int diplomacy_scroll = 0;
 
@@ -917,9 +918,7 @@ struct UiState {
     }
 
     void prune_toasts(std::uint64_t now_ms) {
-        while (!toasts.empty() && toasts.front().expires_ms <= now_ms) {
-            toasts.pop_front();
-        }
+        std::erase_if(toasts, [now_ms](const ToastNotice& t) { return t.expires_ms <= now_ms; });
     }
 };
 

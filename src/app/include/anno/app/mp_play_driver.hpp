@@ -123,6 +123,7 @@ class GameSessionDriver {
     /// part of its world, may be touched.
     void step_ahead(std::uint64_t until_ms);
     void join_steps();
+    void join_steps_nothrow() noexcept;
 
     // --- Commands & Controls ---
     bool submit_command(sim::Body body);
@@ -589,6 +590,7 @@ class GameSessionDriver {
     };
     std::optional<ActiveMpTurn> mp_active_turn_;
     TurnClock mp_clock_;
+    std::chrono::steady_clock::time_point last_step_mp_wall_{};
     std::uint64_t own_commands_done_ = 0;
     bool applied_commands_ = false; // since the scene last looked at the plants and roads
     std::chrono::steady_clock::time_point growth_shown_at_{};

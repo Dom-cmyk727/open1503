@@ -1855,3 +1855,39 @@ TEST_CASE("ui: reworked Multiplayer Home/Lobby tabs and road settings render cle
         CHECK(c.take_copy_request() == "10.0.0.88");
     }
 }
+
+TEST_CASE("ui: Main Menu settings modal blocks click-through and prune_toasts is non-FIFO") {
+    anno::assets::Rgba target;
+    target.width = 1280;
+    target.height = 720;
+    target.pixels.assign(static_cast<std::size_t>(target.width) * target.height * 4u, 0u);
+
+    UiState st;
+    st.screen = AppScreen::MainMenu;
+    st.overlay = InGameOverlay::InGameMenu;
+    st.menu_tab = InGameMenuTab::GraphicsWater;
+    GameHudView game;
+    MpHudView mp;
+
+    // Click right on Main Menu's "Exit to Desktop" button region while Settings modal is open.
+    UiInput click;
+    click.mouse_x = 1280 / 2;
+    click.mouse_y = 720 / 2 + 190;
+    click.mouse_clicked = true;
+    auto r = render_and_handle_ui(target, st, game, mp, click, 1000);
+    bool emitted_quit = false;
+    for (const auto& act : r.actions) {
+        if (std::holds_alternative<ActQuit>(act)) {
+            emitted_quit = true;
+        }
+    }
+    CHECK_FALSE(emitted_quit);
+
+    // Long toast at front must not prevent shorter toast behind it from expiring.
+    st.push_toast("Long notice", 1000, false, 12000);
+    st.push_toast("Short notice", 1000, false, 2000);
+    REQUIRE(st.toasts.size() == 2u);
+    st.prune_toasts(4000);
+    REQUIRE(st.toasts.size() == 1u);
+    CHECK(st.toasts.front().text == "Long notice");
+}

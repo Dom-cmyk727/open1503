@@ -8,19 +8,22 @@
 namespace anno::app {
 
 OpeningSaver::OpeningSaver(PlayRunner& runner, OpeningIdentity identity, std::filesystem::path dir)
-    : runner_(runner), identity_(std::move(identity)), dir_(std::move(dir)) {
+    : runner_(runner), identity_(std::move(identity)), dir_(std::move(dir)),
+      state_(std::make_shared<SharedState>()) {
     target_ = dir_ / ("quicksave-seat" + std::to_string(identity_.seat) + ".sav");
     worker_ = std::thread([this] { work(); });
 }
 
 OpeningSaver::~OpeningSaver() {
-    // A capture asked for and not taken yet holds this object: the runner forgets it first.
+    // A capture asked for and not taken yet holds state_: cancel queued captures, mark stop under
+    // SharedState (so an in-flight capture completing on the sim thread after teardown safely drops
+    // its result without touching destroyed OpeningSaver memory), then join the writer thread.
     runner_.cancel_capture();
     {
-        const std::lock_guard lock(mu_);
-        stop_ = true;
+        const std::lock_guard lock(state_->mu);
+        state_->stop = true;
     }
-    cv_.notify_all();
+    state_->cv.notify_all();
     if (worker_.joinable()) {
         worker_.join();
     }
@@ -28,30 +31,33 @@ OpeningSaver::~OpeningSaver() {
 
 std::string OpeningSaver::request() {
     {
-        const std::lock_guard lock(mu_);
-        if (pending_) {
+        const std::lock_guard lock(state_->mu);
+        if (state_->pending) {
             return "a save is already pending";
         }
-        pending_ = true;
+        state_->pending = true;
     }
-    const bool asked = runner_.request_capture([this](WorldCapture c) {
+    const bool asked = runner_.request_capture([st = state_](WorldCapture c) {
         {
-            const std::lock_guard lock(mu_);
-            jobs_.push_back(std::move(c));
+            const std::lock_guard lock(st->mu);
+            if (st->stop) {
+                return;
+            }
+            st->jobs.push_back(std::move(c));
         }
-        cv_.notify_one();
+        st->cv.notify_one();
     });
     if (!asked) {
-        const std::lock_guard lock(mu_);
-        pending_ = false;
+        const std::lock_guard lock(state_->mu);
+        state_->pending = false;
         return "a capture is already pending";
     }
     return "saving at the next turn (result follows)";
 }
 
 std::string OpeningSaver::status() const {
-    const std::lock_guard lock(mu_);
-    return status_;
+    const std::lock_guard lock(state_->mu);
+    return state_->status;
 }
 
 std::string OpeningSaver::write_file(const std::filesystem::path& path,
@@ -91,13 +97,13 @@ void OpeningSaver::work() {
     for (;;) {
         WorldCapture capture;
         {
-            std::unique_lock lock(mu_);
-            cv_.wait(lock, [this] { return stop_ || !jobs_.empty(); });
-            if (jobs_.empty()) {
+            std::unique_lock lock(state_->mu);
+            state_->cv.wait(lock, [this] { return state_->stop || !state_->jobs.empty(); });
+            if (state_->jobs.empty()) {
                 return; // stopping, nothing left to write
             }
-            capture = std::move(jobs_.front());
-            jobs_.pop_front();
+            capture = std::move(state_->jobs.front());
+            state_->jobs.pop_front();
         }
         OpeningSave save;
         save.identity = identity_;
@@ -122,9 +128,9 @@ void OpeningSaver::work() {
                                                std::to_string(save.turn) + ", tick " +
                                                std::to_string(save.tick) + ", hash " + hash + ")"
                                          : "SAVE FAILED: " + error + " (the session continues)";
-        const std::lock_guard lock(mu_);
-        status_ = std::move(line);
-        pending_ = false;
+        const std::lock_guard lock(state_->mu);
+        state_->status = std::move(line);
+        state_->pending = false;
     }
 }
 

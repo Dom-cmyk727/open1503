@@ -294,13 +294,8 @@ CannonLosResult check_cannon_los_sw(const TickContext& tc, const SerialWorld& sw
                                     std::int32_t arc_peak_h, BuildingId ignore_target_building,
                                     TileXY ignore_target_tile) {
     auto lookup = [&](std::int32_t tx, std::int32_t ty) -> const Island* {
-        for (std::uint32_t i = 0; i < tc.islands.count(); ++i) {
-            const Island* isl = sw.island(IslandId{i});
-            if (isl != nullptr && isl->tiles.contains(tx, ty)) {
-                return isl;
-            }
-        }
-        return nullptr;
+        const auto iid = tc.islands.island_at(tx, ty);
+        return iid ? sw.island(*iid) : nullptr;
     };
     return check_cannon_los_core(lookup, tc.types, from, from_h, to, to_h, arc_peak_h,
                                  ignore_target_building, ignore_target_tile);
@@ -512,7 +507,8 @@ void for_each_nearby_ship(const FigureRegistry& reg, FixedPos center, Fn&& fn) {
             for (const FigureId sid : cit->second) {
                 const Figure* ship = find_figure(reg, sid);
                 if (ship != nullptr && ship->nav.has_value() && !ship->parent.valid() &&
-                    !ship->expiry_stamp.has_value()) {
+                    !ship->expiry_stamp.has_value() &&
+                    (ship->state_word & kShipOnStocksState) == 0u) {
                     if (!fn(*ship)) {
                         return;
                     }
@@ -1335,7 +1331,8 @@ find_walkable_perimeter_tile(const Island& isl, const TickContext& tc, const Bui
 /// and routes cleanly around steep mountain cliffs, water, rivers, and buildings.
 std::vector<FixedPos> find_land_unit_path(const Island& isl, const TypeRegistry& types,
                                           const SimConfig& cfg, FixedPos start_pos,
-                                          std::int32_t req_gx, std::int32_t req_gy) {
+                                          std::int32_t req_gx, std::int32_t req_gy,
+                                          LandPathCache* cache = nullptr) {
     const TileRect r = isl.rect();
     if (r.w == 0u || r.h == 0u) {
         return {};
@@ -1349,31 +1346,65 @@ std::vector<FixedPos> find_land_unit_path(const Island& isl, const TypeRegistry&
     const std::int32_t clamped_gx = gx;
     const std::int32_t clamped_gy = gy;
 
-    // Derived generational scratch + 64-entry deterministic route cache (zero per-call 640 KB
-    // heap allocations; invalidated immediately on any tile/road/building write).
-    LandPathCache& lp = isl.cache.auras.land_paths;
+    // Caller-owned generational scratch + 64-entry deterministic route cache (never mutates
+    // const Island&; keyed on walk_writes() + incremental dirty 8x8 chunks so tree/crop phase
+    // updates never thrash the cache).
+    LandPathCache local_cache;
+    LandPathCache& lp = (cache != nullptr) ? *cache : local_cache;
     const std::size_t w = r.w;
     const std::size_t h = r.h;
     const std::size_t total = w * h;
-    const std::uint64_t terrain_stamp =
-        (isl.tiles.writes() + 1u) ^ (isl.cache.building_revision * 0x9E3779B97F4A7C15ULL) ^
-        (static_cast<std::uint64_t>(types.types().size()) << 48);
-    if (lp.grid_w != r.w || lp.grid_h != r.h) {
+    const std::uint64_t walk_w = isl.tiles.walk_writes();
+    const std::uint64_t bldg_rev = isl.cache.building_revision;
+    const std::uint64_t types_n = static_cast<std::uint64_t>(types.types().size());
+    const auto& ws = isl.tiles.walk_stamps();
+    const bool geometry_changed = lp.island_id != isl.index.v || lp.grid_w != r.w ||
+                                  lp.grid_h != r.h || lp.types_count != types_n ||
+                                  lp.walk_kind.size() != total;
+    if (geometry_changed) {
+        lp.island_id = isl.index.v;
         lp.grid_w = r.w;
         lp.grid_h = r.h;
-        lp.terrain_stamp = 0u;
+        lp.types_count = types_n;
+        lp.walk_writes = walk_w;
+        lp.building_revision = bldg_rev;
         lp.search_gen = 0u;
-        lp.route_gen = 0u;
+        lp.route_gen = 1u;
         lp.g_score.assign(total, 0u);
         lp.parent.assign(total, 0u);
         lp.visited_gen.assign(total, 0u);
         lp.closed_gen.assign(total, 0u);
         lp.walk_kind.assign(total, -1);
+        lp.chunk_walk_stamps = ws;
         lp.routes.assign(64u, LandRouteEntry{});
-    }
-    if (lp.terrain_stamp != terrain_stamp) {
-        lp.terrain_stamp = terrain_stamp;
-        std::fill(lp.walk_kind.begin(), lp.walk_kind.end(), std::int8_t{-1});
+    } else if (lp.walk_writes != walk_w || lp.building_revision != bldg_rev) {
+        const std::uint32_t edge = isl.tiles.chunk_edge();
+        if (lp.building_revision != bldg_rev || lp.chunk_walk_stamps.size() != ws.size() ||
+            edge == 0u) {
+            std::fill(lp.walk_kind.begin(), lp.walk_kind.end(), std::int8_t{-1});
+            lp.chunk_walk_stamps = ws;
+        } else {
+            const std::uint32_t cx_n = (r.w + edge - 1u) / edge;
+            for (std::size_t ci = 0; ci < ws.size(); ++ci) {
+                if (lp.chunk_walk_stamps[ci] == ws[ci]) {
+                    continue;
+                }
+                lp.chunk_walk_stamps[ci] = ws[ci];
+                const std::uint32_t c_col = static_cast<std::uint32_t>(ci % cx_n);
+                const std::uint32_t c_row = static_cast<std::uint32_t>(ci / cx_n);
+                const std::size_t x0 = static_cast<std::size_t>(c_col) * edge;
+                const std::size_t y0 = static_cast<std::size_t>(c_row) * edge;
+                const std::size_t x1 = std::min(x0 + edge, w);
+                const std::size_t y1 = std::min(y0 + edge, h);
+                for (std::size_t py = y0; py < y1; ++py) {
+                    std::fill(lp.walk_kind.begin() + static_cast<std::ptrdiff_t>(py * w + x0),
+                              lp.walk_kind.begin() + static_cast<std::ptrdiff_t>(py * w + x1),
+                              std::int8_t{-1});
+                }
+            }
+        }
+        lp.walk_writes = walk_w;
+        lp.building_revision = bldg_rev;
         if (++lp.route_gen == 0u) {
             lp.route_gen = 1u;
             for (auto& re : lp.routes) {
@@ -2310,7 +2341,9 @@ void enhanced_figure_tick(void* /*ctx*/, const TickContext& tc, SerialWorld& sw,
                 std::vector<FixedPos> best_path;
                 std::int32_t best_end = dist_to_footprint(dst, fx, fy);
                 auto consider = [&](std::int32_t tx, std::int32_t ty) {
-                    auto cand = find_land_unit_path(*isl, tc.types, tc.cfg, fig.pos, tx, ty);
+                    LandPathCache* lp =
+                        tc.land_paths ? &tc.land_paths->for_island(isl->index) : nullptr;
+                    auto cand = find_land_unit_path(*isl, tc.types, tc.cfg, fig.pos, tx, ty, lp);
                     if (cand.size() < 2u) {
                         return;
                     }
@@ -2569,9 +2602,11 @@ void enhanced_figure_tick(void* /*ctx*/, const TickContext& tc, SerialWorld& sw,
                         fig.pos.y += step_y;
                     } else if (misl != nullptr) {
                         // Route around solid rock/cliff obstacles instead of clipping through them.
+                        LandPathCache* lp =
+                            tc.land_paths ? &tc.land_paths->for_island(misl->index) : nullptr;
                         const auto detour = find_land_unit_path(
                             *misl, tc.types, tc.cfg, fig.pos, tile_of_q8(scout->pos.x),
-                            tile_of_q8(scout->pos.y));
+                            tile_of_q8(scout->pos.y), lp);
                         if (detour.size() >= 2u) {
                             const std::int64_t ddx =
                                 static_cast<std::int64_t>(detour[1].x) - fig.pos.x;
@@ -3099,9 +3134,11 @@ void enhanced_figure_tick(void* /*ctx*/, const TickContext& tc, SerialWorld& sw,
                     const std::int64_t edx = static_cast<std::int64_t>(chase_enemy->pos.x) - fig.pos.x;
                     const std::int64_t edy = static_cast<std::int64_t>(chase_enemy->pos.y) - fig.pos.y;
                     if (uisl != nullptr) {
+                        LandPathCache* lp =
+                            tc.land_paths ? &tc.land_paths->for_island(uisl->index) : nullptr;
                         auto path = find_land_unit_path(*uisl, tc.types, tc.cfg, fig.pos,
                                                         tile_of_q8(chase_enemy->pos.x),
-                                                        tile_of_q8(chase_enemy->pos.y));
+                                                        tile_of_q8(chase_enemy->pos.y), lp);
                         if (path.size() >= 2u) {
                             fig.transport.route = std::move(path);
                             fig.transport.next = 1u;
@@ -3277,15 +3314,105 @@ void enhanced_figure_tick(void* /*ctx*/, const TickContext& tc, SerialWorld& sw,
             const std::int32_t ww = static_cast<std::int32_t>(tc.settings.world_width);
             const std::int32_t wh = static_cast<std::int32_t>(tc.settings.world_height);
             if (ntx >= 2 && nty >= 2 && ntx + 2 < ww && nty + 2 < wh) {
-                std::vector<const Island*> isls;
-                isls.reserve(tc.islands.count());
-                for (std::uint32_t i = 0; i < tc.islands.count(); ++i) {
-                    isls.push_back(sw.island(IslandId{i}));
-                }
-                const WorldTileSource nav_wts(
-                    isls, tc.types, ww, wh,
-                    ship_route_terrain_options(tc.rules.forestry_claim_hygiene));
-                if (nav_wts.tile_is_water(ntx, nty)) {
+                // O(1) point query matching WorldTileSource::tile_is_water (avoids rebuilding
+                // a full-map 64 KB WorldTileSource on every overlapping ship tick).
+                const bool clearance = tc.rules.forestry_claim_hygiene;
+                auto island_at_pt = [&](std::int32_t px, std::int32_t pz) -> const Island* {
+                    const auto iid = tc.islands.island_at(px, pz);
+                    return iid ? sw.island(*iid) : nullptr;
+                };
+                auto point_is_water = [&](std::int32_t px, std::int32_t pz) -> bool {
+                    const Island* pisl = island_at_pt(px, pz);
+                    if (pisl != nullptr) {
+                        const VertexGrid pgrid = VertexGrid::of(*pisl);
+                        if (pgrid.ok()) {
+                            const auto pv = [&](std::int32_t vx, std::int32_t vz) {
+                                return std::uint32_t{pgrid.at(vx, vz).value_or(0)};
+                            };
+                            const std::uint32_t sum = pv(px, pz) + pv(px + 1, pz) +
+                                                      pv(px, pz + 1) + pv(px + 1, pz + 1);
+                            if ((sum >> 2) > 19u) {
+                                return false;
+                            }
+                        }
+                        const Slot pidx = pisl->tiles.index_of(px, pz);
+                        if (pidx != kNoSlot) {
+                            const std::uint32_t pobj = pisl->tiles.object(pidx);
+                            if (pobj != 0u) {
+                                if (const BuildingType* pbt = tc.types.find(TypeId{pobj});
+                                    pbt != nullptr) {
+                                    if (clearance && is_ship_blocking_building(*pbt)) {
+                                        return false;
+                                    }
+                                    const std::uint32_t f32 =
+                                        pbt->head_raw.size() >= 0x18u
+                                            ? (static_cast<std::uint32_t>(pbt->head_raw[0x14]) |
+                                               (static_cast<std::uint32_t>(pbt->head_raw[0x15]) << 8) |
+                                               (static_cast<std::uint32_t>(pbt->head_raw[0x16]) << 16) |
+                                               (static_cast<std::uint32_t>(pbt->head_raw[0x17]) << 24))
+                                            : 0u;
+                                    if (object_tile_blocks(
+                                            object_height_units(f32),
+                                            std::uint32_t{pisl->tiles.item_height(pidx)})) {
+                                        return false;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (clearance) {
+                        for (std::int32_t dz = -1; dz <= 1; ++dz) {
+                            for (std::int32_t dx = -1; dx <= 1; ++dx) {
+                                if (dx == 0 && dz == 0) {
+                                    continue;
+                                }
+                                const std::int32_t bx = px + dx;
+                                const std::int32_t bz = pz + dz;
+                                if (bx < 0 || bz < 0 || bx >= ww || bz >= wh) {
+                                    continue;
+                                }
+                                const Island* bisl =
+                                    (pisl != nullptr && pisl->tiles.contains(bx, bz))
+                                        ? pisl
+                                        : island_at_pt(bx, bz);
+                                if (bisl == nullptr) {
+                                    continue;
+                                }
+                                const Slot bidx = bisl->tiles.index_of(bx, bz);
+                                if (bidx == kNoSlot) {
+                                    continue;
+                                }
+                                const std::uint32_t bobj = bisl->tiles.object(bidx);
+                                if (bobj == 0u) {
+                                    continue;
+                                }
+                                const BuildingType* bbt = tc.types.find(TypeId{bobj});
+                                if (bbt == nullptr) {
+                                    continue;
+                                }
+                                if (is_ship_blocking_building(*bbt)) {
+                                    return false;
+                                }
+                                if (bbt->cls != RuntimeClass::Plain) {
+                                    const VertexGrid bgrid = VertexGrid::of(*bisl);
+                                    if (bgrid.ok()) {
+                                        const auto bv = [&](std::int32_t vx, std::int32_t vz) {
+                                            return std::uint32_t{bgrid.at(vx, vz).value_or(0)};
+                                        };
+                                        const std::uint32_t bsum =
+                                            bv(bx, bz) + bv(bx + 1, bz) + bv(bx, bz + 1) +
+                                            bv(bx + 1, bz + 1);
+                                        if ((bsum >> 2) <= 19u) {
+                                            return false;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return true;
+                };
+                if (point_is_water(ntx, nty)) {
                     fig.nav->pos_u[0] += static_cast<std::int64_t>(sx_q8) * kNavPosUnitsPerQ8;
                     fig.nav->pos_u[1] += static_cast<std::int64_t>(sy_q8) * kNavPosUnitsPerQ8;
                     fig.pos.x = nx;
@@ -4266,7 +4393,8 @@ void enhanced_ai_pass(void* ctx, const TickContext& tc, const SerialWorld& sw,
                 const Slot sl = sit->second;
                 if (sl < sw.figures().list.slots.size() && sw.figures().list.slots[sl].has_value()) {
                     const Figure& f = *sw.figures().list.slots[sl];
-                    if (f.nav.has_value() && !f.parent.valid() && !f.expiry_stamp.has_value()) {
+                    if (f.nav.has_value() && !f.parent.valid() && !f.expiry_stamp.has_value() &&
+                        (f.state_word & kShipOnStocksState) == 0u) {
                         live_ships.emplace_back(sl, &f);
                     }
                 }
@@ -5378,11 +5506,12 @@ struct EnhancedCommands {
                 return res;
             }
             const ShipyardBuildOrder ord = *it;
-            Island* isl = (cref.island.valid() && cref.island.v < w.islands_.size() &&
-                           w.islands_[cref.island.v].has_value())
-                              ? &*w.islands_[cref.island.v]
+            // Resolve island/city strictly from the authoritative order, never wire cref.
+            Island* isl = (ord.city.island.valid() && ord.city.island.v < w.islands_.size() &&
+                           w.islands_[ord.city.island.v].has_value())
+                              ? &*w.islands_[ord.city.island.v]
                               : nullptr;
-            City* city = (isl != nullptr) ? isl->city(cref.city) : nullptr;
+            City* city = (isl != nullptr) ? isl->city(ord.city.city) : nullptr;
             Player* pl = w.players_.find(ord.owner);
             auto refund_order = [&]() {
                 if (pl != nullptr) {
@@ -5556,7 +5685,8 @@ struct EnhancedCommands {
                     res.status = Reject::OutOfIsland;
                     return res;
                 }
-                auto route = find_land_unit_path(*isl, *w.types_, w.config_, ship->pos, tx, ty);
+                auto route = find_land_unit_path(*isl, *w.types_, w.config_, ship->pos, tx, ty,
+                                                 &w.land_paths_.for_island(isl->index));
                 if (route.size() < 2u) {
                     // Already at or adjacent to target tile (e.g. siege unit targeting a building):
                     // face the target and stay ready to fire.
@@ -5705,7 +5835,7 @@ struct EnhancedCommands {
                         const auto [fw, fh] = footprint(*bt, bs->rotation);
                         if (tx >= bs->x && tx < bs->x + static_cast<std::int32_t>(fw) &&
                             ty >= bs->y && ty < bs->y + static_cast<std::int32_t>(fh)) {
-                            if (mode == 1u || players_at_war(w.players_, cmd.issuer, copt->owner)) {
+                            if (players_at_war(w.players_, cmd.issuer, copt->owner)) {
                                 target_b = &*bs;
                                 target_key = BuildingKey{CityRef{tisl->index, copt->number}, li, si};
                             }
@@ -5740,6 +5870,14 @@ struct EnhancedCommands {
                 if (!ship->nav->order.has_value() || ship->nav->seg.kind == NavSegKind::Idle) {
                     orient_broadside(bpos);
                 }
+                // Enforce 1.0s (500-tick) bombardment reload cooldown via unused ship transport.wait
+                // so rapid clicking cannot fire unbounded instant volleys.
+                const std::uint32_t now_tick32 = static_cast<std::uint32_t>(w.clock_.tick());
+                if (ship->transport.wait != 0u &&
+                    static_cast<std::uint32_t>(now_tick32 - (ship->transport.wait - 1u)) < 500u) {
+                    return res;
+                }
+                ship->transport.wait = (now_tick32 + 1u == 0u) ? 1u : (now_tick32 + 1u);
                 {
                     SimEvent vev;
                     vev.kind = SimEventKind::CombatVfx;
@@ -6491,7 +6629,8 @@ struct EnhancedCommands {
         }
 
         if (raw.type == kWireSetPriceTier) {
-            if (bytes.size() != 1 || cmd.issuer.v != 0u) {
+            const bool is_host = (cmd.issuer.v == 0u) || (cmd.issuer == w.config_.host_player);
+            if (bytes.size() != 1 || !is_host) {
                 res.status = Reject::BadValue;
                 return res;
             }
@@ -6643,6 +6782,10 @@ struct EnhancedCommands {
                     return res;
                 }
                 if (scout != nullptr) {
+                    const Player* spl = w.players_.find(scout->owner);
+                    if (scout->hp == 0u) {
+                        scout->hp = compute_land_unit_max_hp(scout->kind, spl);
+                    }
                     scout->parent = FigureId{};
                     scout->crew_slot.reset();
                     scout->job = kJobScoutPatrol;
@@ -6654,6 +6797,9 @@ struct EnhancedCommands {
                     scout->transport.next = 0u;
                     scout->transport.along = 0u;
                     if (mule != nullptr) {
+                        if (mule->hp == 0u) {
+                            mule->hp = compute_land_unit_max_hp(mule->kind, spl);
+                        }
                         mule->parent = FigureId{};
                         mule->job = kJobScoutMule;
                         mule->home = BuildingId{};
@@ -6708,6 +6854,9 @@ struct EnhancedCommands {
                     const std::int32_t ox = ((sub % 2) * 64) - 32;
                     const std::int32_t oy = (((sub / 2) % 2) * 64) - 32;
                     ++spread;
+                    if (sold->hp == 0u) {
+                        sold->hp = compute_land_unit_max_hp(sold->kind, w.players_.find(sold->owner));
+                    }
                     sold->parent = FigureId{};
                     sold->crew_slot.reset();
                     sold->job = kJobSoldierPatrol;
@@ -6849,7 +6998,8 @@ struct EnhancedCommands {
                 res.status = Reject::OutOfIsland;
                 return res;
             }
-            auto route = find_land_unit_path(*isl, *w.types_, w.config_, unit.pos, tx, ty);
+            auto route = find_land_unit_path(*isl, *w.types_, w.config_, unit.pos, tx, ty,
+                                             &w.land_paths_.for_island(isl->index));
             if (route.size() < 2u) {
                 res.status = Reject::TerrainRefused;
                 return res;
@@ -8464,8 +8614,9 @@ namespace ai_detail {
 
 std::optional<TileXY> land_unit_path_end(const Island& isl, const TypeRegistry& types,
                                          const SimConfig& cfg, FixedPos start_pos,
-                                         std::int32_t tx, std::int32_t ty) {
-    const auto route = find_land_unit_path(isl, types, cfg, start_pos, tx, ty);
+                                         std::int32_t tx, std::int32_t ty,
+                                         LandPathCache* cache) {
+    const auto route = find_land_unit_path(isl, types, cfg, start_pos, tx, ty, cache);
     if (route.size() < 2u) {
         return std::nullopt;
     }

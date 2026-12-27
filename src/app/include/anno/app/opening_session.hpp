@@ -8,6 +8,7 @@
 #include <condition_variable>
 #include <deque>
 #include <filesystem>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -39,16 +40,20 @@ class OpeningSaver {
                                                 const std::vector<std::uint8_t>& bytes);
 
   private:
+    struct SharedState {
+        mutable std::mutex mu;
+        std::condition_variable cv;
+        std::deque<WorldCapture> jobs;
+        std::string status;
+        bool stop = false;
+        bool pending = false;
+    };
     void work();
 
     PlayRunner& runner_;
     OpeningIdentity identity_;
     std::filesystem::path dir_, target_;
-    mutable std::mutex mu_;
-    std::condition_variable cv_;
-    std::deque<WorldCapture> jobs_;
-    std::string status_;
-    bool stop_ = false, pending_ = false;
+    std::shared_ptr<SharedState> state_;
     std::thread worker_;
 };
 

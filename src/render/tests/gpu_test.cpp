@@ -1974,13 +1974,12 @@ TEST_CASE("the WGSL source declares the river bindings the compositor binds") {
         CHECK_MESSAGE(found, "gpu.wgsl lacks: " << text);
         return found;
     };
-    // Group 1: the three planes of the flow lattice, by the numbers gpu.cpp binds.
+    // Group 1: the flow lattice planes packed to stay within WebGPU's 16 fragment-texture limit
+    // (flow_uv RGBA16Sint carries ux, uy, and shear in .z).
     has("@group(1) @binding(" + std::to_string(gpu::kFlowVelocityBinding) +
         ") var flow_uv: texture_2d<i32>;");
     has("@group(1) @binding(" + std::to_string(gpu::kFlowAuxBinding) +
         ") var flow_aux: texture_2d<u32>;");
-    has("@group(1) @binding(" + std::to_string(gpu::kFlowShearBinding) +
-        ") var flow_shear: texture_2d<u32>;");
     // Group 0: the layer table, and its size is iso::kMaxRiverLayers.
     has("@group(0) @binding(" + std::to_string(gpu::kRiverParamsBinding) +
         ") var<uniform> river: RiverParams;");
@@ -3186,7 +3185,20 @@ TEST_CASE("every pass of a frame is timed, and the timed frame is the untimed pi
     REQUIRE(plain);
     REQUIRE(timed);
     render::FrameRenderer frames(1, false);
-    frames.insert_chunk({1, 0, 0}, synthetic_river(4, true).chunk);
+    {
+        auto syn = synthetic_river(4, true);
+        // Populate ground + objects planes so TimedPass::Under and TimedPass::Objects execute real
+        // fragment work (on fast GPUs a 0-draw pass can finish within one 1024 ns timestamp tick).
+        const auto n = static_cast<std::size_t>(render::kChunk);
+        syn.chunk.ground.assign(n * n, 0x00203040u);
+        syn.chunk.objects.assign(n * n, render::Px{0, 0, 0, 0});
+        for (std::size_t y = 64; y < 192; ++y) {
+            for (std::size_t x = 64; x < 192; ++x) {
+                syn.chunk.objects[y * n + x] = render::Px{120, 100, 80, 255};
+            }
+        }
+        frames.insert_chunk({1, 0, 0}, std::move(syn.chunk));
+    }
     // A continuous-zoom frame (the resample pass runs) with the wave simulation on: the
     // grid of 512 x 512 at scale 0.5 onto 256 x 256.
     const auto rv = gpu::resampled_view(256.0, 256.0, 256, 256, 0.5, gpu::ResampleFilter::Box);
@@ -6692,7 +6704,8 @@ TEST_CASE("offscreen targets shrink after the views have been small for offscree
     render::FrameRenderer fr(1, false);
     run(g, fr, 2000, 1200);
     const std::size_t big = g.offscreen_bytes();
-    CHECK(big == std::size_t{2500} * 1500 * 6);
+    // RGBA8 under (4) + R16Uint terrain (2) + R16Uint obj_depth (2) = 8 B/px.
+    CHECK(big == std::size_t{2500} * 1500 * 8);
     run(g, fr, 1000, 600);
     CHECK(g.offscreen_bytes() == big); // the timer has only started
     const auto start = std::chrono::steady_clock::now();
@@ -6701,7 +6714,7 @@ TEST_CASE("offscreen targets shrink after the views have been small for offscree
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
         run(g, fr, 1000, 600);
     }
-    CHECK(g.offscreen_bytes() == std::size_t{1250} * 750 * 6);
+    CHECK(g.offscreen_bytes() == std::size_t{1250} * 750 * 8);
     CHECK(g.errors() == 0);
     // Off: the target is kept however long the views stay small.
     limits.offscreen_shrink_ms = 0;
@@ -6750,7 +6763,7 @@ TEST_CASE("the scene grid is kept at the window floor when idle, never dropped")
     const std::size_t big = g.offscreen_bytes();
     CHECK(big > std::size_t{win_w} * win_h * 10); // a grid larger than the window, both targets
     // Window-only frames: the grid shrinks after the timer, but only to the window floor (+25 %).
-    const std::size_t floor = std::size_t{win_w} * 5 / 4 * (win_h * 5 / 4) * (6 + 4);
+    const std::size_t floor = std::size_t{win_w} * 5 / 4 * (win_h * 5 / 4) * (8 + 4);
     const auto start = std::chrono::steady_clock::now();
     while (g.offscreen_bytes() != floor &&
            std::chrono::steady_clock::now() - start < std::chrono::seconds(10)) {

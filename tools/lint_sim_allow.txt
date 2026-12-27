@@ -210,3 +210,17 @@ src/sim/include/anno/sim/wildlife_index.hpp:(?:kCell|herd_agents_)\b  # derived 
 src/sim/src/wildlife.cpp:kRim\b  # how far around a tile its walkability is read, not a limit
 src/sim/src/island.cpp:constexpr std::uint64_t kBlock = 32;  # digest chunks per job of an Executor, not a game count
 src/sim/include/anno/sim/wildlife_index.hpp:std::size_t last_agent_ = 0;  # where the last lookup ended, never saved or hashed
+
+# --- Enhanced gameplay bit-packing layout masks/shifts, tag 7, and fire/warehouse tuning
+src/sim/include/anno/sim/enhanced_gameplay.hpp:kPirateLastSpawnSecMask  # bitmask for 20-bit pirate spawn timestamp packed in Player::flags_a0, not a count
+src/sim/include/anno/sim/enhanced_gameplay.hpp:kPirateTypShift  # bit shift for pirate TYP packed in Player::flags_a0, not a count
+src/sim/include/anno/sim/enhanced_gameplay.hpp:kPirateTypMask  # bitmask for pirate TYP packed in Player::flags_a0, not a count
+src/sim/include/anno/sim/enhanced_gameplay.hpp:kVenToolsPoolShift  # bit shift for Venetian tools pool packed in Player::flags_a0, not a count
+src/sim/include/anno/sim/enhanced_gameplay.hpp:kVenIronPoolShift  # bit shift for Venetian iron pool packed in Player::flags_a0, not a count
+src/sim/include/anno/sim/enhanced_gameplay.hpp:kVenNonHumanVisitsShift  # bit shift for Venetian visit counter packed in Player::flags_a0, not a count
+src/sim/include/anno/sim/enhanced_gameplay.hpp:kFireBrigadeServiceRadius  # fire brigade station coverage radius in tiles, tuning of enhanced rules
+src/sim/include/anno/sim/extension_context.hpp:static constexpr std::uint16_t tag = 7;  # state.md §9.8 permanent fires (islands) tag
+src/sim/src/enhanced_gameplay.cpp:kMaxWarehouseCap  # enhanced warehouse upgrade ceiling (500 t), tuning of enhanced rules
+# Thread-safe atomic diagnostic counter (never read by sim logic) and per-player AI scratch
+src/sim/include/anno/sim/route_world.hpp:mutable std::atomic<std::uint64_t> entries_examined_  # atomic diagnostic counter only, thread-safe and never read by sim logic
+src/sim/src/ai_internal.hpp:mutable (?:std::vector<RoadReach> dirt_reaches|bool dirt_reach_read|std::vector<std::int8_t> road_pass|std::uint32_t road_pass_type|std::optional<bool> growth_funded)  # per-player CityCensus scratch constructed inside plan_one_player, never shared across threads

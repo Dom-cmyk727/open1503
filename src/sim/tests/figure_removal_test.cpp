@@ -434,6 +434,7 @@ TEST_CASE("check_invariants counts the figures that still have the home") {
     f.home = sim::BuildingId{};
     f.expiry_stamp = std::uint16_t{0};
     sim::WorldTestAccess::figures(w).expiry.push_back(a);
+    sim::rebuild_figure_index(sim::WorldTestAccess::figures(w));
     const std::string problem = w.check_invariants();
     CHECK(problem.find("counter 0 of figures out is 1 but 0 figures refer to it") !=
           std::string::npos);
@@ -442,6 +443,7 @@ TEST_CASE("check_invariants counts the figures that still have the home") {
     CHECK(w.check_invariants() == "");
     // An ended figure that kept its home is refused by validate_figures.
     f.home = bid(0, kWeaver);
+    sim::rebuild_figure_index(sim::WorldTestAccess::figures(w));
     payload<sim::Workshop>(w, 0, kWeaver).carriers_out = 1;
     CHECK(w.check_invariants().find("has ended (it has an expiry_stamp) but still holds") !=
           std::string::npos);

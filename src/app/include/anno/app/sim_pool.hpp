@@ -2,8 +2,10 @@
 // pass's placement scans run on it. The calling thread takes jobs too; run() returns after the last.
 #pragma once
 
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <exception>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -24,14 +26,17 @@ class SimPool final : public sim::Executor {
 
   private:
     void work();
-    /// Takes and runs jobs of the current batch until none is left (lock held on entry/exit).
-    void drain(std::unique_lock<std::mutex>& lock) const;
+    /// Claims and runs jobs of the current batch lock-free, returning when none are left.
+    void drain(std::uint64_t n, Body body, void* ctx) const;
 
+    mutable std::mutex caller_mutex_;
     mutable std::mutex mutex_;
     mutable std::condition_variable wake_, done_;
-    mutable std::uint64_t n_ = 0, next_ = 0, running_ = 0, batch_ = 0;
+    mutable std::atomic<std::uint64_t> next_{0};
+    mutable std::uint64_t n_ = 0, running_ = 0, batch_ = 0;
     mutable Body body_ = nullptr;
     mutable void* ctx_ = nullptr;
+    mutable std::exception_ptr err_;
     bool stop_ = false;
     std::vector<std::thread> threads_;
 };

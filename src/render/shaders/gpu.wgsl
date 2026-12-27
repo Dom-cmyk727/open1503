@@ -129,12 +129,12 @@ struct Chunk {
 // (255 = none or no ground contact; Canvas::base).
 @group(1) @binding(5) var base_tex: texture_2d<u32>;
 // The baked river flow of the chunk (river::FlowPlane; rivers.md 3.3): texel
-// (i, j) lies at chunk pixel (i, j) * stride. uv: velocity along the tile
-// axes in 1/4096 tiles/s; aux: valid, turbulence, wake (0-255) and the river
-// surface level in 1/2 HEIGHT units; shear: |grad u| in 1/32 1/s.
+// (i, j) lies at chunk pixel (i, j) * stride. flow_uv (RGBA16Sint): xy = velocity
+// along the tile axes in 1/4096 tiles/s, z = shear |grad u| in 1/32 1/s (packed
+// into flow_uv so chunk_pl stays within the WebGPU core 16 sampled-texture limit);
+// flow_aux: valid, turbulence, wake (0-255) and the river surface level in 1/2 HEIGHT units.
 @group(1) @binding(6) var flow_uv: texture_2d<i32>;
 @group(1) @binding(7) var flow_aux: texture_2d<u32>;
-@group(1) @binding(8) var flow_shear: texture_2d<u32>;
 // frame::Chunk::submerged: 1 where the object pixel lies behind the sea plane
 // (chunk flag bit 6).
 @group(1) @binding(9) var submerged_tex: texture_2d<u32>;
@@ -668,7 +668,7 @@ fn flow_at(local: vec2<i32>) -> FlowSample {
             let t = i0 + vec2<i32>(dx, dy);
             let aux = textureLoad(flow_aux, t, 0);
             let uv = textureLoad(flow_uv, t, 0);
-            let sh = textureLoad(flow_shear, t, 0).r;
+            let sh = u32(max(uv.z, 0));
             let v = f32(aux.r) / 255.0;
             let wx = select(1.0 - a, a, dx != 0);
             let wy = select(1.0 - b, b, dy != 0);
@@ -1893,6 +1893,8 @@ struct SpriteOut {
     @location(6) @interpolate(flat) opacity: f32,
     // Drawn smaller than it is; frame_size is the frame's size (see sprite_scaled).
     @location(7) @interpolate(flat) scaled: u32,
+    // Hoisted per-ship water elevation & pitch slope (lift, slope) computed once per vertex.
+    @location(8) @interpolate(flat) ship_wave: vec2<f32>,
 }
 
 @vertex
@@ -1922,6 +1924,23 @@ fn sprite_vs(
     out.size = dsize;
     out.frame_size = size >> vec2<u32>(16u, 16u);
     out.off = src >> vec2<u32>(16u, 16u);
+    var lift = 0.0;
+    var slope = 0.0;
+    if (layer_shadow.y & 0x20000u) != 0u && frame.enhanced != 0u && frame.ship_water != 0.0 {
+        let s = frame.tile_h / 42.0;
+        let anchor_y = f32(layer_shadow.y >> 18u);
+        let half = f32(dsize.x) / 3.0;
+        let centre = vec2<f32>(f32(dst.x) + f32(dsize.x) * 0.5, f32(dst.y) + anchor_y);
+        if frame.fluid_on != 0u {
+            let a = surface_px(centre - vec2<f32>(half, 0.0));
+            let b = surface_px(centre + vec2<f32>(half, 0.0));
+            lift = surface_px(centre);
+            slope = (b - a) / max(2.0 * half, 1.0);
+        } else {
+            lift = 1.0 * s * sin(frame.time_ms * 6.2831853 / PERIOD_MS + centre.x * 0.013 + centre.y * 0.021);
+        }
+    }
+    out.ship_wave = vec2<f32>(lift, slope);
     return out;
 }
 
@@ -1995,19 +2014,10 @@ fn ship_in_water(c: vec4<f32>, in: SpriteOut, local: vec2<i32>) -> vec4<f32> {
     }
     let above_keel = f32(keel - local.y);
     let t = frame.time_ms;
-    // Bow and stern a third of the frame width either side of the anchor.
+    // Bow and stern a third of the frame width either side of the anchor (sampled once in sprite_vs).
     let half = f32(in.size.x) / 3.0;
-    let centre = vec2<f32>(f32(in.dst.x) + f32(in.size.x) * 0.5, f32(in.dst.y) + anchor_y);
-    var lift = 0.0;
-    var slope = 0.0;
-    if frame.fluid_on != 0u {
-        let a = surface_px(centre - vec2<f32>(half, 0.0));
-        let b = surface_px(centre + vec2<f32>(half, 0.0));
-        lift = surface_px(centre);
-        slope = (b - a) / (2.0 * half);
-    } else {
-        lift = 1.0 * s * sin(t * 6.2831853 / PERIOD_MS + centre.x * 0.013 + centre.y * 0.021);
-    }
+    let lift = in.ship_wave.x;
+    let slope = in.ship_wave.y;
     let fx = f32(local.x);
     let x = fx - f32(in.size.x) * 0.5;
     let ripple = s * (0.5 * sin(fx * 0.35 / s + t * 0.0021) + 0.3 * sin(fx * 0.9 / s - t * 0.0033));
@@ -2416,23 +2426,30 @@ fn scale_bicubic(src: vec2<f32>) -> vec4<f32> {
     let wx = catmull_weights(t.x);
     let wy = catmull_weights(t.y);
     var sum = vec4<f32>(0.0);
+    var c00 = vec4<f32>(0.0);
+    var c10 = vec4<f32>(0.0);
+    var c01 = vec4<f32>(0.0);
+    var c11 = vec4<f32>(0.0);
     for (var j = -1; j <= 2; j = j + 1) {
-        let row = scale_texel(i0 + vec2<i32>(-1, j)) * wx.x +
-                  scale_texel(i0 + vec2<i32>(0, j)) * wx.y +
-                  scale_texel(i0 + vec2<i32>(1, j)) * wx.z +
-                  scale_texel(i0 + vec2<i32>(2, j)) * wx.w;
+        let t0 = scale_texel(i0 + vec2<i32>(-1, j));
+        let t1 = scale_texel(i0 + vec2<i32>(0, j));
+        let t2 = scale_texel(i0 + vec2<i32>(1, j));
+        let t3 = scale_texel(i0 + vec2<i32>(2, j));
+        if j == 0 {
+            c00 = t1;
+            c10 = t2;
+        } else if j == 1 {
+            c01 = t1;
+            c11 = t2;
+        }
+        let row = t0 * wx.x + t1 * wx.y + t2 * wx.z + t3 * wx.w;
         var wj = wy.w;
         if j == -1 { wj = wy.x; }
         else if j == 0 { wj = wy.y; }
         else if j == 1 { wj = wy.z; }
         sum = sum + row * wj;
     }
-    // Gentle anti-ringing clamp against the 2x2 neighborhood prevents pixel-art halos while
-    // keeping crisp edges uniform across integer and half-pixel phases.
-    let c00 = scale_texel(i0);
-    let c10 = scale_texel(i0 + vec2<i32>(1, 0));
-    let c01 = scale_texel(i0 + vec2<i32>(0, 1));
-    let c11 = scale_texel(i0 + vec2<i32>(1, 1));
+    // Gentle anti-ringing clamp against the already-fetched 2x2 neighborhood (16 taps total).
     let lo = min(min(c00.rgb, c10.rgb), min(c01.rgb, c11.rgb)) - vec3<f32>(0.04);
     let hi = max(max(c00.rgb, c10.rgb), max(c01.rgb, c11.rgb)) + vec3<f32>(0.04);
     return vec4<f32>(clamp(sum.rgb, max(lo, vec3<f32>(0.0)), min(hi, vec3<f32>(1.0))),
@@ -2448,18 +2465,18 @@ fn scale_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         return scale_sample(src);
     }
     // Interactive fractional zoom path:
-    // - Near-unity and upscaling (>= 0.78): anti-ringed Catmull-Rom bicubic (zero expanding
-    //   concentric blur/sharpness beat wave and zero mismatched Area-vs-bilerp CAS ringing!).
-    // - Strong minification (< 0.78): exact coverage-weighted Area/Box with matched CAS taps.
+    // - Near-unity and upscaling (>= 0.78): anti-ringed Catmull-Rom bicubic (16 taps).
+    // - Strong minification (< 0.78): exact coverage-weighted Area center + fast 4-tap bilinear
+    //   CAS neighbors (cuts 45-80+ taps/px down to ~25-32 taps/px for weaker GPUs).
     if scale_u.scale >= 0.78 {
         return scale_bicubic(src);
     }
     let col = scale_sample(src);
     let step = 1.0 / scale_u.scale;
-    let n = scale_sample(src + vec2<f32>(0.0, -step)).rgb;
-    let s = scale_sample(src + vec2<f32>(0.0, step)).rgb;
-    let w = scale_sample(src + vec2<f32>(-step, 0.0)).rgb;
-    let e = scale_sample(src + vec2<f32>(step, 0.0)).rgb;
+    let n = scale_bilerp(src + vec2<f32>(0.0, -step)).rgb;
+    let s = scale_bilerp(src + vec2<f32>(0.0, step)).rgb;
+    let w = scale_bilerp(src + vec2<f32>(-step, 0.0)).rgb;
+    let e = scale_bilerp(src + vec2<f32>(step, 0.0)).rgb;
     let mn = min(col.rgb, min(min(n, s), min(w, e)));
     let mx = max(col.rgb, max(max(n, s), max(w, e)));
     let amp = sqrt(clamp(min(mn, vec3<f32>(1.0) - mx) / max(mx, vec3<f32>(1e-4)),
@@ -2704,14 +2721,17 @@ fn range_is_lit(t: vec2<i32>) -> bool {
     return textureLoad(range_terr_tex, t, 0).r != 0u;
 }
 
-fn range_tile_at(vp: vec2<i32>, pos_xy: vec2<f32>) -> vec4<f32> {
-    let th = textureLoad(terrain_view, vp, 0).r;
+fn range_tile_from_th(th: u32, pos_xy: vec2<f32>) -> vec4<f32> {
     let z = select(max(f32(th) / 64.0, 32.0), 32.0, th == 0xFFFFu);
     let sp = vec2<f32>(frame.view_origin) + pos_xy;
     let p0 = vec2<f32>(sp.x, sp.y + z * frame.river_lambda);
     let ft = tile_pos(p0);
     let fl = floor(ft);
     return vec4<f32>(fl.x, fl.y, ft.x - fl.x, ft.y - fl.y);
+}
+
+fn range_tile_at(vp: vec2<i32>, pos_xy: vec2<f32>) -> vec4<f32> {
+    return range_tile_from_th(textureLoad(terrain_view, vp, 0).r, pos_xy);
 }
 
 fn range_depth_at_f(vp_y: i32, h64: i32) -> f32 {
@@ -2723,7 +2743,8 @@ fn range_depth_at_f(vp_y: i32, h64: i32) -> f32 {
 @fragment
 fn range_veil_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let vp = vec2<i32>(floor(pos.xy));
-    let rt = range_tile_at(vp, pos.xy);
+    let th_here = textureLoad(terrain_view, vp, 0).r;
+    let rt = range_tile_from_th(th_here, pos.xy);
     let ti = vec2<i32>(i32(rt.x), i32(rt.y));
     let tf = rt.zw;
     if frame.world_size.x > 0.0 && frame.world_size.y > 0.0 {
@@ -2738,7 +2759,6 @@ fn range_veil_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     // and lower building walls/fences (4 * 16 = 64 D256 units above terrain).
     let stroke_occluded = range_u.depth_on != 0u && textureLoad(obj_depth_view, vp, 0).r > 4u;
     let has_world = frame.world_size.x > 0.0 && frame.world_size.y > 0.0;
-    let th_here = textureLoad(terrain_view, vp, 0).r;
     let is_water_here = has_world && (th_here == 0xFFFFu || th_here <= 2048u);
 
     if !stroke_occluded && range_u.door_count > 0u {
@@ -2819,13 +2839,13 @@ fn range_veil_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
                 let th_u = textureLoad(terrain_view, vp_u, 0).r;
                 let th_d = textureLoad(terrain_view, vp_d, 0).r;
                 let in_l = !(has_world && (th_l == 0xFFFFu || th_l <= 2048u)) &&
-                           range_in_disc(vec2<i32>(range_tile_at(vp_l, vec2<f32>(f32(vp_l.x) + 0.5, f32(vp_l.y) + 0.5)).xy));
+                           range_in_disc(vec2<i32>(range_tile_from_th(th_l, vec2<f32>(f32(vp_l.x) + 0.5, f32(vp_l.y) + 0.5)).xy));
                 let in_r = !(has_world && (th_r == 0xFFFFu || th_r <= 2048u)) &&
-                           range_in_disc(vec2<i32>(range_tile_at(vp_r, vec2<f32>(f32(vp_r.x) + 0.5, f32(vp_r.y) + 0.5)).xy));
+                           range_in_disc(vec2<i32>(range_tile_from_th(th_r, vec2<f32>(f32(vp_r.x) + 0.5, f32(vp_r.y) + 0.5)).xy));
                 let in_u = !(has_world && (th_u == 0xFFFFu || th_u <= 2048u)) &&
-                           range_in_disc(vec2<i32>(range_tile_at(vp_u, vec2<f32>(f32(vp_u.x) + 0.5, f32(vp_u.y) + 0.5)).xy));
+                           range_in_disc(vec2<i32>(range_tile_from_th(th_u, vec2<f32>(f32(vp_u.x) + 0.5, f32(vp_u.y) + 0.5)).xy));
                 let in_d = !(has_world && (th_d == 0xFFFFu || th_d <= 2048u)) &&
-                           range_in_disc(vec2<i32>(range_tile_at(vp_d, vec2<f32>(f32(vp_d.x) + 0.5, f32(vp_d.y) + 0.5)).xy));
+                           range_in_disc(vec2<i32>(range_tile_from_th(th_d, vec2<f32>(f32(vp_d.x) + 0.5, f32(vp_d.y) + 0.5)).xy));
                 if id && (!in_l || !in_r || !in_u || !in_d) {
                     return vec4<f32>(0.659, 1.0, 1.0, 0.93);
                 }

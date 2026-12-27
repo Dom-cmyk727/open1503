@@ -167,7 +167,10 @@ ByteBuffer FrameSet::to_bytes() const {
     return out;
 }
 
-Result<GfxSet, std::string> GfxSet::parse(Bytes payload, std::size_t prefix_len) {
+namespace {
+
+Result<GfxSet, std::string> parse_gfx_set(Bytes payload, std::size_t prefix_len,
+                                          bool allow_shadow) {
     if (payload.size() < prefix_len) {
         return std::string("sprite set prefix");
     }
@@ -186,10 +189,13 @@ Result<GfxSet, std::string> GfxSet::parse(Bytes payload, std::size_t prefix_len)
             }
             g.frame_sets.push_back(std::move(s).value());
         } else if (r.name() == "SHADOW") {
+            if (!allow_shadow) {
+                return std::string("nested SHADOW record");
+            }
             if (g.shadow) {
                 return std::string("two SHADOW records");
             }
-            auto s = GfxSet::parse(r.payload, kShadowPrefixLen);
+            auto s = parse_gfx_set(r.payload, kShadowPrefixLen, false);
             if (!s) {
                 return s.error();
             }
@@ -197,6 +203,12 @@ Result<GfxSet, std::string> GfxSet::parse(Bytes payload, std::size_t prefix_len)
         }
     }
     return g;
+}
+
+} // namespace
+
+Result<GfxSet, std::string> GfxSet::parse(Bytes payload, std::size_t prefix_len) {
+    return parse_gfx_set(payload, prefix_len, true);
 }
 
 ByteBuffer GfxSet::to_bytes() const {
@@ -472,6 +484,10 @@ Result<Decoded, std::string> decode(FrameFormat f, Bytes data, std::size_t width
             return Decoded{{}, 0, 0};
         }
         return Decoded{Pixels(width * height), 0, width};
+    }
+    constexpr std::size_t kMaxFramePixels = 16u * 1024u * 1024u;
+    if (width > 16384u || height > 16384u || (height > 0u && width > kMaxFramePixels / height)) {
+        return std::string("frame dimensions exceed limit");
     }
     Decoded d{Pixels(width * height), 0, width};
     const std::size_t bpp = bytes_per_pixel(f);

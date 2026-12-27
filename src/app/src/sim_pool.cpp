@@ -29,19 +29,22 @@ SimPool::~SimPool() {
     }
 }
 
-void SimPool::drain(std::unique_lock<std::mutex>& lock) const {
-    while (next_ < n_) {
-        const std::uint64_t i = next_++;
-        ++running_;
-        const Body body = body_;
-        void* ctx = ctx_;
-        lock.unlock();
-        body(ctx, i);
-        lock.lock();
-        --running_;
-    }
-    if (running_ == 0) {
-        done_.notify_all();
+void SimPool::drain(std::uint64_t n, Body body, void* ctx) const {
+    for (;;) {
+        const std::uint64_t i = next_.fetch_add(1, std::memory_order_relaxed);
+        if (i >= n) {
+            break;
+        }
+        try {
+            body(ctx, i);
+        } catch (...) {
+            const std::lock_guard lock(mutex_);
+            if (!err_) {
+                err_ = std::current_exception();
+            }
+            next_.store(n, std::memory_order_relaxed);
+            break;
+        }
     }
 }
 
@@ -52,17 +55,31 @@ void SimPool::run(std::uint64_t n, Body body, void* ctx) const {
         }
         return;
     }
+    const std::lock_guard caller_lock(caller_mutex_);
     const SimPoolScope scope;
-    std::unique_lock lock(mutex_);
-    n_ = n;
-    next_ = 0;
-    body_ = body;
-    ctx_ = ctx;
-    ++batch_;
+    {
+        const std::lock_guard lock(mutex_);
+        n_ = n;
+        next_.store(0, std::memory_order_relaxed);
+        body_ = body;
+        ctx_ = ctx;
+        err_ = nullptr;
+        running_ = threads_.size();
+        ++batch_;
+    }
     wake_.notify_all();
-    drain(lock);
-    done_.wait(lock, [this] { return next_ >= n_ && running_ == 0; });
-    n_ = next_ = 0;
+    drain(n, body, ctx);
+    std::exception_ptr rethrow;
+    {
+        std::unique_lock lock(mutex_);
+        done_.wait(lock, [this] { return running_ == 0; });
+        n_ = 0;
+        next_.store(0, std::memory_order_relaxed);
+        rethrow = std::exchange(err_, nullptr);
+    }
+    if (rethrow) {
+        std::rethrow_exception(rethrow);
+    }
 }
 
 void SimPool::work() {
@@ -70,12 +87,20 @@ void SimPool::work() {
     std::unique_lock lock(mutex_);
     std::uint64_t seen = 0;
     for (;;) {
-        wake_.wait(lock, [&] { return stop_ || (batch_ != seen && next_ < n_); });
+        wake_.wait(lock, [&] { return stop_ || batch_ != seen; });
         if (stop_) {
             return;
         }
         seen = batch_;
-        drain(lock);
+        const std::uint64_t n = n_;
+        const Body body = body_;
+        void* ctx = ctx_;
+        lock.unlock();
+        drain(n, body, ctx);
+        lock.lock();
+        if (--running_ == 0) {
+            done_.notify_all();
+        }
     }
 }
 

@@ -181,6 +181,9 @@ struct GpuBackend {
     }
 
     void configure(std::uint32_t w, std::uint32_t h) {
+        if (w == 0 || h == 0) {
+            return;
+        }
         WGPUSurfaceConfiguration c = WGPU_SURFACE_CONFIGURATION_INIT;
         c.device = ctx.device.get();
         c.format = format;
@@ -1245,7 +1248,10 @@ std::string Viewer::run() {
 #endif
     struct ClearWatch {
         Viewer* self;
-        ~ClearWatch() {
+        void release() {
+            if (self == nullptr) {
+                return;
+            }
             SDL_RemoveEventWatch(&Viewer::live_resize_watch, self);
 #ifdef _WIN32
             if (live_resize_trace()) {
@@ -1260,7 +1266,9 @@ std::string Viewer::run() {
                              "window thread were skipped\n",
                              static_cast<unsigned long long>(off));
             }
+            self = nullptr;
         }
+        ~ClearWatch() { release(); }
     } clear_watch{this};
     // Test hook (not documented for players): ANNO_VIEW_SIZE=<w>x<h> asks for a drawable of that
     // many pixels (the window's size in points is that over the pixel density). The size the
@@ -1361,6 +1369,7 @@ std::string Viewer::run() {
             }
         } else if (renderer_choice_ == Renderer::Gpu) {
             const std::string err = "GPU renderer: " + g.error();
+            clear_watch.release();
             SDL_DestroyWindow(window_);
             SDL_Quit();
             return err;
@@ -1371,6 +1380,7 @@ std::string Viewer::run() {
     }
 #else
     if (renderer_choice_ == Renderer::Gpu) {
+        clear_watch.release();
         SDL_DestroyWindow(window_);
         SDL_Quit();
         return "--renderer gpu: built without the GPU compositor (ANNO_BUILD_GPU)";
@@ -1395,6 +1405,7 @@ std::string Viewer::run() {
         }
 #endif
         if (!on_gpu()) {
+            clear_watch.release();
             SDL_DestroyWindow(window_);
             SDL_Quit();
             return "the window trace (ANNO_VIEW_TRACE) needs the GPU renderer";
@@ -1404,6 +1415,7 @@ std::string Viewer::run() {
         renderer_ = SDL_CreateRenderer(window_, nullptr);
         if (renderer_ == nullptr) {
             const std::string err = std::string("SDL_CreateRenderer: ") + SDL_GetError();
+            clear_watch.release();
             SDL_DestroyWindow(window_);
             SDL_Quit();
             return err;
@@ -1646,6 +1658,7 @@ std::string Viewer::run() {
     if (renderer_ != nullptr) {
         SDL_DestroyRenderer(renderer_);
     }
+    clear_watch.release();
     SDL_DestroyWindow(window_);
     SDL_Quit();
     if (!stat_road_shape_us_.empty()) {

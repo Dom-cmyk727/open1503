@@ -253,22 +253,33 @@ void draw_world_preview_panel(UiCanvas& c, Rect panel, const sim::EndlessGenPara
     c.draw_text(ix, iy, tr("Dots=Ships | N=Polar S=Desert"), theme::kInkMuted);
 }
 
+// Cached menu backdrop released on entering InGame (saves ~33 MB at 4K).
+assets::Rgba g_cached_menu_bg;
+std::string g_cached_menu_edition;
+bool g_cached_menu_german = false;
+
+void release_menu_backdrop_cache() {
+    if (!g_cached_menu_bg.pixels.empty()) {
+        g_cached_menu_bg = {};
+        g_cached_menu_bg.pixels.shrink_to_fit();
+        g_cached_menu_edition.clear();
+    }
+}
+
 void draw_maritime_backdrop(UiCanvas& c, std::uint64_t now_ms, std::string_view edition_label) {
     const int W = c.width();
     const int H = c.height();
-    // Cache static full-screen ocean gradient + footer bar keyed by size, edition, AND locale (U14).
-    static assets::Rgba cached_bg;
-    static std::string cached_edition;
-    static bool cached_german = false;
     const bool de = is_german();
-    if (static_cast<int>(cached_bg.width) != W || static_cast<int>(cached_bg.height) != H ||
-        cached_edition != edition_label || cached_german != de) {
-        cached_bg.width = static_cast<std::uint16_t>(W);
-        cached_bg.height = static_cast<std::uint16_t>(H);
-        cached_bg.pixels.resize(static_cast<std::size_t>(W) * static_cast<std::size_t>(H) * 4u);
-        cached_edition = std::string(edition_label);
-        cached_german = de;
-        UiCanvas bc(cached_bg);
+    if (static_cast<int>(g_cached_menu_bg.width) != W ||
+        static_cast<int>(g_cached_menu_bg.height) != H ||
+        g_cached_menu_edition != edition_label || g_cached_menu_german != de) {
+        g_cached_menu_bg.width = static_cast<std::uint16_t>(W);
+        g_cached_menu_bg.height = static_cast<std::uint16_t>(H);
+        g_cached_menu_bg.pixels.resize(static_cast<std::size_t>(W) * static_cast<std::size_t>(H) *
+                                       4u);
+        g_cached_menu_edition = std::string(edition_label);
+        g_cached_menu_german = de;
+        UiCanvas bc(g_cached_menu_bg);
         bc.fill_gradient_v(Rect{0, 0, W, H}, theme::kMenuBgTop, theme::kMenuBgBot);
         const int sea_y = H * 2 / 3;
         bc.fill_gradient_v(Rect{0, sea_y, W, H - sea_y}, Color{18, 48, 76, 255},
@@ -279,14 +290,14 @@ void draw_maritime_backdrop(UiCanvas& c, std::uint64_t now_ms, std::string_view 
         bc.fill_rect(Rect{0, H - 28, W, 1}, theme::kGoldBorder);
         bc.draw_text(16, H - 21,
                      std::string("OPEN1503 ") + kAppVersion + std::string(tr("  |  Source: ")) +
-                         cached_edition,
+                         g_cached_menu_edition,
                      theme::kGoldBorder, 1, false);
         const std::string_view right_lbl = tr("Enhanced Water + Lockstep MP");
         const int right_w = UiCanvas::measure_text(right_lbl, 1);
         bc.draw_text(std::max(16, W - right_w - 16), H - 21, right_lbl, theme::kCreamText, 1,
                      false);
     }
-    c.copy_opaque_rgba(cached_bg);
+    c.copy_opaque_rgba(g_cached_menu_bg);
     // Subtle animated sun-sparkle shimmer bands along the bottom sea band
     const int sea_y = H * 2 / 3;
     const double t = static_cast<double>(now_ms) * 0.0012;
@@ -357,7 +368,8 @@ void render_main_menu(UiCanvas& c, UiState& st, const GameHudView& game, const U
     constexpr int bh = 38;
     constexpr int gap = 10;
 
-    const bool menu_enabled = !st.startup_name_prompt;
+    const bool menu_enabled =
+        !st.startup_name_prompt && st.overlay == InGameOverlay::None;
     // Editable Player Name right on the Main Menu (persists across sessions; gated behind modal)
     c.draw_text(bx, by + 7, tr("Governor:"), theme::kInk);
     if (!menu_enabled) {
@@ -699,9 +711,17 @@ void render_load_screen(UiCanvas& c, UiState& st, const GameHudView& game, const
     if (st.saves.empty()) {
         c.draw_text_centered(list_box, "No saved games in saves/ folder yet.", theme::kInkMuted);
     } else {
+        constexpr int kRowH = 38;
+        const int vis = std::max(1, (list_box.h - 12) / kRowH);
+        const int max_scroll = std::max(0, static_cast<int>(st.saves.size()) - vis);
+        if (list_box.contains(in.mouse_x, in.mouse_y) && in.wheel_y != 0) {
+            st.load_screen_scroll = std::clamp(st.load_screen_scroll - in.wheel_y, 0, max_scroll);
+        }
+        st.load_screen_scroll = std::clamp(st.load_screen_scroll, 0, max_scroll);
         int y = list_box.y + 8;
-        for (std::size_t i = 0; i < st.saves.size() && y + 34 < list_box.bottom(); ++i) {
-            const auto& s = st.saves[i];
+        for (int idx = st.load_screen_scroll;
+             idx < static_cast<int>(st.saves.size()) && y + 34 <= list_box.bottom(); ++idx) {
+            const auto& s = st.saves[static_cast<std::size_t>(idx)];
             const Rect row{list_box.x + 8, y, list_box.w - 16, 32};
             c.fill_rect(row, theme::kParchment);
             c.stroke_rect(row, theme::kTimberLight, 1);
@@ -714,7 +734,22 @@ void render_load_screen(UiCanvas& c, UiState& st, const GameHudView& game, const
                          theme::kAccentGreen)) {
                 out.actions.push_back(ActLoadSave{s.path});
             }
-            y += 38;
+            y += kRowH;
+        }
+        if (max_scroll > 0) {
+            if (c.button(Rect{p.right() - 190, p.bottom() - 52, 74, 36}, "Prev", in,
+                         st.load_screen_scroll > 0)) {
+                st.load_screen_scroll = std::max(0, st.load_screen_scroll - vis);
+            }
+            if (c.button(Rect{p.right() - 108, p.bottom() - 52, 84, 36}, "Next", in,
+                         st.load_screen_scroll < max_scroll)) {
+                st.load_screen_scroll = std::min(max_scroll, st.load_screen_scroll + vis);
+            }
+            char pg[32];
+            std::snprintf(pg, sizeof(pg), "%d-%d / %zu", st.load_screen_scroll + 1,
+                          std::min(static_cast<int>(st.saves.size()), st.load_screen_scroll + vis),
+                          st.saves.size());
+            c.draw_text(p.x + 186, p.bottom() - 40, pg, theme::kInkMuted);
         }
     }
 
@@ -3912,7 +3947,14 @@ void render_trade_route_panel(UiCanvas& c, UiState& st, const GameHudView& game,
                 break;
             }
             auto& stop = st.route_draft_stops[si];
-            const Rect card{x, y, inner_w, 72};
+            const int chips_per_row = std::max(1, (inner_w - 12) / 124);
+            const int chip_rows =
+                stop.actions.empty()
+                    ? 1
+                    : static_cast<int>((stop.actions.size() + static_cast<std::size_t>(chips_per_row) - 1u) /
+                                       static_cast<std::size_t>(chips_per_row));
+            const int card_h = 44 + chip_rows * 28;
+            const Rect card{x, y, inner_w, card_h};
             c.fill_rect(card, theme::kParchmentDark);
             c.stroke_rect(card, theme::kTimberLight, 1);
 
@@ -3950,13 +3992,16 @@ void render_trade_route_panel(UiCanvas& c, UiState& st, const GameHudView& game,
                 break;
             }
 
-            // Action chips row (click chip to delete action)
+            // Action chips rows (wrapped cleanly inside panel width; click chip to delete)
             if (stop.actions.empty()) {
                 c.draw_text(card.x + 10, card.y + 40, "(No cargo orders yet - click +Load/+Unload)",
                             theme::kInkMuted);
             } else {
-                int ax = card.x + 8;
                 for (std::size_t ai = 0; ai < stop.actions.size(); ++ai) {
+                    const int col_idx = static_cast<int>(ai) % chips_per_row;
+                    const int row_idx = static_cast<int>(ai) / chips_per_row;
+                    const int ax = card.x + 8 + col_idx * 124;
+                    const int ay = card.y + 36 + row_idx * 28;
                     const auto& act = stop.actions[ai];
                     const std::string chip =
                         std::string(act.direction == sim::FreightDirection::LoadTarget ? "L:" : "U:") +
@@ -3965,14 +4010,13 @@ void render_trade_route_panel(UiCanvas& c, UiState& st, const GameHudView& game,
                     const Color col = act.direction == sim::FreightDirection::LoadTarget
                                           ? theme::kAccentGreen
                                           : theme::kAccentAmber;
-                    if (c.button(Rect{ax, card.y + 36, 120, 24}, chip, in, true, col)) {
+                    if (c.button(Rect{ax, ay, 120, 24}, chip, in, true, col)) {
                         stop.actions.erase(stop.actions.begin() + static_cast<std::ptrdiff_t>(ai));
                         break;
                     }
-                    ax += 124;
                 }
             }
-            y += 78;
+            y += card_h + 6;
         }
 
         // Apply Route button (emits real AssignFreightRouteCmd)
@@ -5634,9 +5678,11 @@ void render_ingame_hud(UiCanvas& c, UiState& st, const GameHudView& game, const 
         render_bottom_status_bar(c, game);
     }
 
+    Rect mp_pill_rect{0, 0, 0, 0};
     if (mp.active) {
         const Rect mp_pill{st.use_he_hud ? 12 : (bar.right() + 8), 8, mp.speed_governed ? 226 : 162,
                            28};
+        mp_pill_rect = mp_pill;
         c.draw_timber_bar(mp_pill);
         const char* status = "OK";
         Color scol = theme::kAccentGreen;
@@ -5680,6 +5726,7 @@ void render_ingame_hud(UiCanvas& c, UiState& st, const GameHudView& game, const 
     }
 
     // Bottom-left MP Chat feed & input bar (multiplayer only — never shown in singleplayer)
+    Rect chat_input_rect{0, 0, 0, 0};
     if (mp.active) {
         const int chat_w = 420;
         // In 1:1 HE HUD mode the selection panel sits on the right column, so keep chat anchored
@@ -5712,6 +5759,7 @@ void render_ingame_hud(UiCanvas& c, UiState& st, const GameHudView& game, const 
         if (st.in_game_chat_open) {
             st.mp_chat_focused = true;
             const Rect ib{16, chat_y + static_cast<int>(show_n) * 18 + 16, chat_w, 28};
+            chat_input_rect = ib;
             c.text_field(ib, st.mp_chat_input, "Chat (Enter to send, Esc to cancel)...",
                          st.mp_chat_focused, in, 120);
             if (in.key_enter) {
@@ -5819,7 +5867,10 @@ void render_ingame_hud(UiCanvas& c, UiState& st, const GameHudView& game, const 
                     construction_drawer_rect(c).contains(in.mouse_x, in.mouse_y);
             }
         }
-        out.captures_mouse = out.captures_mouse || panel_input || over_panel(st.overlay);
+        out.captures_mouse = out.captures_mouse || panel_input || over_panel(st.overlay) ||
+                             (mp_pill_rect.w > 0 && mp_pill_rect.contains(in.mouse_x, in.mouse_y)) ||
+                             (chat_input_rect.w > 0 &&
+                              chat_input_rect.contains(in.mouse_x, in.mouse_y));
         if (show_ship_panel) {
             const bool docked =
                 game.selected_ship->is_own && game.selected_ship->nearby_kontor.has_value();
@@ -5864,24 +5915,25 @@ UiRenderResult render_and_handle_ui(assets::Rgba& target, UiState& state, const 
         res.captures_mouse = true;
         res.captures_keyboard = true;
         res.any_drawn = true;
+        const UiInput bg_in = (state.overlay != InGameOverlay::None) ? UiInput{} : input;
         switch (state.screen) {
         case AppScreen::MainMenu:
-            render_main_menu(canvas, state, game, input, now_ms, res);
+            render_main_menu(canvas, state, game, bg_in, now_ms, res);
             break;
         case AppScreen::SingleplayerSetup:
-            render_sp_setup(canvas, state, game, input, now_ms, res);
+            render_sp_setup(canvas, state, game, bg_in, now_ms, res);
             break;
         case AppScreen::ScenarioBrowser:
-            render_scenario_browser(canvas, state, game, input, now_ms, res);
+            render_scenario_browser(canvas, state, game, bg_in, now_ms, res);
             break;
         case AppScreen::LoadGame:
-            render_load_screen(canvas, state, game, input, now_ms, res);
+            render_load_screen(canvas, state, game, bg_in, now_ms, res);
             break;
         case AppScreen::MultiplayerHome:
-            render_mp_home(canvas, state, game, mp, input, now_ms, res);
+            render_mp_home(canvas, state, game, mp, bg_in, now_ms, res);
             break;
         case AppScreen::MultiplayerLobby:
-            render_mp_lobby(canvas, state, game, mp, input, now_ms, res);
+            render_mp_lobby(canvas, state, game, mp, bg_in, now_ms, res);
             break;
         case AppScreen::InGame:
             break;
@@ -5899,6 +5951,7 @@ UiRenderResult render_and_handle_ui(assets::Rgba& target, UiState& state, const 
             canvas.draw_text_centered(fp, fbuf, theme::kGoldBright, 1, true);
         }
     } else {
+        release_menu_backdrop_cache();
         res.any_drawn = true;
         render_ingame_hud(canvas, state, game, mp, input, now_ms, res, icons);
     }

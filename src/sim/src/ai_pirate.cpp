@@ -157,8 +157,9 @@ void run_pirate_ai(const TickContext& tc, const SerialWorld& sw, const WorldTile
     const std::uint32_t roll_bucket = now_sec / 300u; // 5-minute deterministic roll window
     const std::uint64_t spawn_roll =
         det_mix(pl.index.v, roll_bucket, world_entropy ^ 0x51A79E37ULL);
+    const std::uint32_t spawn_elapsed = (now_sec - last_spawn_sec) & kPirateLastSpawnSecMask;
     if (citizens_unlocked && pirate_ships < max_ships && now_sec >= min_sec &&
-        now_sec >= last_spawn_sec + cd_sec && (spawn_roll % 100u) < tcfg.window_chance_pct) {
+        spawn_elapsed >= cd_sec && (spawn_roll % 100u) < tcfg.window_chance_pct) {
         const std::uint32_t edge =
             static_cast<std::uint32_t>(det_mix(pl.index.v, tc.tick, 0x51A7u) & 7u);
         out.push_back(Command{
@@ -169,18 +170,32 @@ void run_pirate_ai(const TickContext& tc, const SerialWorld& sw, const WorldTile
     }
 
     // 3. Per-ship FSM: white-flag plunder, 60s pursuit timeout, 41-tile cargo-gated hunting, patrol.
-    constexpr std::int32_t kPirateScanRadius = 41;
-    constexpr std::int32_t kPiratePlunderRadius = 11;
-    constexpr std::uint32_t kPursuitActiveBit = 0x100000u;
-    constexpr std::uint32_t kPursuitSecMask = 0x0FFFFFu;
+    // Collect live ships once from ship_cells in deterministic slot order (avoids O(F^2) scans).
+    std::vector<std::pair<Slot, const Figure*>> live_ships;
+    for (const auto& [ck, ids] : sw.figures().ship_cells) {
+        for (const FigureId fid : ids) {
+            const auto sit = sw.figures().by_id.find(fid);
+            if (sit == sw.figures().by_id.end()) {
+                continue;
+            }
+            const Slot sl = sit->second;
+            if (sl < sw.figures().list.slots.size() && sw.figures().list.slots[sl].has_value()) {
+                const Figure& f = *sw.figures().list.slots[sl];
+                if (!f.expiry_stamp.has_value() && !f.parent.valid() && f.nav.has_value()) {
+                    live_ships.emplace_back(sl, &f);
+                }
+            }
+        }
+    }
+    std::sort(live_ships.begin(), live_ships.end(),
+              [](const auto& a, const auto& b) { return a.first < b.first; });
 
-    for (const auto& pslot : sw.figures().list.slots) {
-        if (!pslot.has_value() || pslot->expiry_stamp.has_value() || pslot->parent.valid() ||
-            !pslot->nav.has_value() || pslot->owner != pl.index ||
-            (pslot->state_word & tc.rules.nav.move_blocked_mask) != 0u) {
+    for (const auto& [psl, pship_ptr] : live_ships) {
+        const Figure& pship = *pship_ptr;
+        if (pship.owner != pl.index ||
+            (pship.state_word & tc.rules.nav.move_blocked_mask) != 0u) {
             continue;
         }
-        const Figure& pship = *pslot;
         const std::int32_t px0 = pship.pos.x >> kAiFixedPosTileShift;
         const std::int32_t py0 = pship.pos.y >> kAiFixedPosTileShift;
         const bool is_pursuing = (pship.home_counter & kPursuitActiveBit) != 0u;
@@ -190,21 +205,18 @@ void run_pirate_ai(const TickContext& tc, const SerialWorld& sw, const WorldTile
         //    surrendered ship ((state_word & 0x0103) == 0x0100) within 11 tiles.
         if (!pship.nav->order.has_value()) {
             const Figure* surrender = nullptr;
-            for (const auto& tslot : sw.figures().list.slots) {
-                if (!tslot.has_value() || tslot->expiry_stamp.has_value() ||
-                    tslot->parent.valid() || !tslot->nav.has_value() || tslot->owner == pl.index) {
+            for (const auto& [tsl, tptr] : live_ships) {
+                const Figure& tslot = *tptr;
+                if (tslot.owner == pl.index || (tslot.state_word & 0x0103u) != 0x0100u) {
                     continue;
                 }
-                if ((tslot->state_word & 0x0103u) != 0x0100u) {
-                    continue;
-                }
-                const std::int32_t tx = tslot->pos.x >> kAiFixedPosTileShift;
-                const std::int32_t ty = tslot->pos.y >> kAiFixedPosTileShift;
+                const std::int32_t tx = tslot.pos.x >> kAiFixedPosTileShift;
+                const std::int32_t ty = tslot.pos.y >> kAiFixedPosTileShift;
                 if (anno_approx_dist(px0, py0, tx, ty) > kPiratePlunderRadius) {
                     continue;
                 }
-                if (ship_cargo_gold(tc.types, *tslot) > 0) {
-                    surrender = &*tslot;
+                if (ship_cargo_gold(tc.types, tslot) > 0) {
+                    surrender = &tslot;
                     break;
                 }
             }
@@ -219,8 +231,8 @@ void run_pirate_ai(const TickContext& tc, const SerialWorld& sw, const WorldTile
             }
         }
 
-        // B. 60s (30,000-tick) pursuit abort timeout (HE state 39 @ f).
-        if (is_pursuing && now_sec >= pursuit_sec + 60u) {
+        // B. 60s (30,000-tick) pursuit abort timeout, modular 20-bit.
+        if (is_pursuing && ((now_sec - pursuit_sec) & kPursuitSecMask) >= 60u) {
             out.push_back(Command{pl.index, make_pirate_action_cmd(PirateActionPayload{
                                                 PirateActionPayload::Kind::SetPursuit, pship.id, {},
                                                 0u})});
@@ -234,30 +246,30 @@ void run_pirate_ai(const TickContext& tc, const SerialWorld& sw, const WorldTile
         //    Venetians), cargo gold strictly > min_cargo_gold[TYP].
         const Figure* prey = nullptr;
         std::int32_t best_dist = 1024;
-        for (const auto& tslot : sw.figures().list.slots) {
-            if (!tslot.has_value() || tslot->expiry_stamp.has_value() || tslot->parent.valid() ||
-                !tslot->nav.has_value() || tslot->owner == pl.index ||
-                (tslot->state_word & 0x0002u) != 0u) {
+        for (const auto& [tsl, tptr] : live_ships) {
+            const Figure& tslot = *tptr;
+            if (tslot.owner == pl.index || (tslot.state_word & 0x0002u) != 0u ||
+                (tslot.state_word & kShipOnStocksState) != 0u) {
                 continue;
             }
-            const Player* op = sw.players().find(tslot->owner);
+            const Player* op = sw.players().find(tslot.owner);
             if (op == nullptr || op->kind == 15u || op->kind == 16u) {
                 continue; // Never attack pirates or Venetians
             }
-            if (!players_at_war(sw.players(), pl.index, tslot->owner)) {
+            if (!players_at_war(sw.players(), pl.index, tslot.owner)) {
                 continue;
             }
-            const std::int32_t tx = tslot->pos.x >> kAiFixedPosTileShift;
-            const std::int32_t ty = tslot->pos.y >> kAiFixedPosTileShift;
+            const std::int32_t tx = tslot.pos.x >> kAiFixedPosTileShift;
+            const std::int32_t ty = tslot.pos.y >> kAiFixedPosTileShift;
             const std::int32_t dist = anno_approx_dist(px0, py0, tx, ty);
             if (dist > kPirateScanRadius || dist >= best_dist) {
                 continue;
             }
-            if (ship_cargo_gold(tc.types, *tslot) <= min_cargo) {
+            if (ship_cargo_gold(tc.types, tslot) <= min_cargo) {
                 continue; // Strict > required: empty/low-cargo ships are NEVER targeted!
             }
             best_dist = dist;
-            prey = &*tslot;
+            prey = &tslot;
         }
 
         if (prey != nullptr) {
@@ -293,15 +305,15 @@ void run_pirate_ai(const TickContext& tc, const SerialWorld& sw, const WorldTile
         //    Hold station to fight broadside if an armed hostile warship is already in cannon range.
         if (!pship.nav->order.has_value()) {
             bool under_fire = false;
-            for (const auto& tslot : sw.figures().list.slots) {
-                if (!tslot.has_value() || tslot->expiry_stamp.has_value() ||
-                    tslot->parent.valid() || !tslot->nav.has_value() ||
-                    tslot->owner == pl.index || tslot->cargo_88 == 0u ||
-                    !players_at_war(sw.players(), pl.index, tslot->owner)) {
+            for (const auto& [tsl, tptr] : live_ships) {
+                const Figure& tslot = *tptr;
+                if (tslot.owner == pl.index || tslot.cargo_88 == 0u ||
+                    (tslot.state_word & kShipOnStocksState) != 0u ||
+                    !players_at_war(sw.players(), pl.index, tslot.owner)) {
                     continue;
                 }
-                const std::int32_t tx = tslot->pos.x >> kAiFixedPosTileShift;
-                const std::int32_t ty = tslot->pos.y >> kAiFixedPosTileShift;
+                const std::int32_t tx = tslot.pos.x >> kAiFixedPosTileShift;
+                const std::int32_t ty = tslot.pos.y >> kAiFixedPosTileShift;
                 if (anno_approx_dist(px0, py0, tx, ty) <= 9) {
                     under_fire = true;
                     break;

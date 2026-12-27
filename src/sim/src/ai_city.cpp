@@ -299,7 +299,7 @@ bool run_city_build_waterfall(const TickContext& tc, const SerialWorld& sw, cons
         (!cc.is_capital || house_cnt >= 8u || cc.tier >= 1u)) {
         out.push_back(Command{pl.index, make_prospect_ore_cmd({cc.island->index, 0, 0})});
         emit_trace(trace, tc.tick, pl.index, cc.ref, "prospect_ore", cc.island->index.v,
-                   cc.kontor->x, cc.kontor->y, "discover_ores");
+                   harbour.x, harbour.y, "discover_ores");
         return true;
     }
 
@@ -495,7 +495,7 @@ bool run_city_build_waterfall(const TickContext& tc, const SerialWorld& sw, cons
                               "p2_first_hunter", out, trace)) {
                 return true;
             }
-            if (try_build_one(cc, tc, sw, pl, kTypeFisher, TileXY{cc.kontor->x, cc.kontor->y},
+            if (try_build_one(cc, tc, sw, pl, kTypeFisher, harbour,
                               PlaceZone::Coast, 0, 0, 0, "p2_first_fisher", out, trace)) {
                 return true;
             }
@@ -850,8 +850,7 @@ bool run_city_build_waterfall(const TickContext& tc, const SerialWorld& sw, cons
                     return true;
                 }
                 if (cc.fishers < std::min<std::uint32_t>(3u, 1u + house_cnt / 10u) &&
-                    try_build_one(cc, tc, sw, pl, kTypeFisher,
-                                  TileXY{cc.kontor->x, cc.kontor->y}, PlaceZone::Coast, gold_res,
+                    try_build_one(cc, tc, sw, pl, kTypeFisher, harbour, PlaceZone::Coast, gold_res,
                                   up_wood_res, up_tools_res, "p6_fisher", out, trace)) {
                     return true;
                 }
@@ -1086,9 +1085,8 @@ bool run_city_build_waterfall(const TickContext& tc, const SerialWorld& sw, cons
         case kGoodsLampOil: {
             if (cc.tier >= 2u && cc.island->climate <= 2u) {
                 if (cc.whalers < 1u &&
-                    try_build_one(cc, tc, sw, pl, kTypeWhaler, TileXY{cc.kontor->x, cc.kontor->y},
-                                  PlaceZone::Coast, gold_res, up_wood_res, up_tools_res,
-                                  "p6_whaler", out, trace)) {
+                    try_build_one(cc, tc, sw, pl, kTypeWhaler, harbour, PlaceZone::Coast, gold_res,
+                                  up_wood_res, up_tools_res, "p6_whaler", out, trace)) {
                     return true;
                 }
                 if (cc.whalers > 0u && cc.whale_oil_factories < 1u &&

@@ -1557,6 +1557,29 @@ struct HeHudShell {
     void mark_dirty() { dirty = true; }
 
     anno::app::UiTransform transform(int win_w, int win_h, float ui_scale_pref) const {
+        // On wide sub-768p windows (e.g. 1280x720 or 1366x705 windowed), widen ui_w to match the
+        // window's aspect ratio at ref_h (768) so the right sidebar stays flush with the window
+        // edge instead of floating inward behind 40px letterbox margins.
+        if (win_w > 0 && win_h > 0 && win_h < scale_rule.ref_h &&
+            win_w * scale_rule.ref_h > win_h * scale_rule.ref_w) {
+            anno::app::UiTransform t;
+            t.client_w = win_w;
+            t.client_h = win_h;
+            t.ui_h = scale_rule.ref_h;
+            t.ui_w = std::max(
+                scale_rule.ref_w,
+                static_cast<int>(std::lround(static_cast<double>(win_w) * scale_rule.ref_h /
+                                             static_cast<double>(win_h))));
+            t.s = 1.0f;
+            t.k = static_cast<float>(win_h) / static_cast<float>(t.ui_h);
+            t.off_x = 0;
+            t.off_y = 0;
+            t.draw_x0 = 0;
+            t.draw_y0 = 0;
+            t.draw_x1 = win_w;
+            t.draw_y1 = win_h;
+            return t;
+        }
         // Match Anno 1503 History Edition: crisp 1:1 native pixel HUD at 1080p & 1440p (no 1.5x blur!);
         // only auto-scale to clean integer 2.0x on true 4K (>= 2100px tall) unless overridden.
         float setting = ui_scale_pref;
@@ -2035,7 +2058,10 @@ struct HeHudShell {
         // Subtle bronze top-left Stats (F2) & Pause (P) pills drawn into the cached HE HUD layer
         // (visible from Frame 1 with zero per-frame overlay copy cost).
         {
-            const int qx = driver.is_multiplayer() ? 180 : 12;
+            const bool mp_gov =
+                driver.is_multiplayer() && driver.mp_session() != nullptr &&
+                driver.mp_session()->speed_governed();
+            const int qx = driver.is_multiplayer() ? (mp_gov ? 246 : 182) : 12;
             anno::ui::UiCanvas qc(base_canvas);
             const std::string stats_lbl(anno::ui::tr("Stats (F2)"));
             const std::string pause_lbl(anno::ui::tr(driver.is_paused() ? "Paused" : "Pause (P)"));
@@ -2191,7 +2217,7 @@ struct WindowGpu {
     }
 
     std::size_t prewarm_budget_mb() const {
-        return (ctx.adapter_type == WGPUAdapterType_DiscreteGPU) ? 1024u : 256u;
+        return (ctx.adapter_type == WGPUAdapterType_DiscreteGPU) ? 256u : 128u;
     }
 
     void configure(std::uint32_t w, std::uint32_t h) {
@@ -2255,6 +2281,7 @@ struct WindowGpu {
         lim.zoom_prefetch_per_frame = 24;
         lim.prefetch_budget_ms = 1.0;
         lim.chunk_fade_ms = headless ? 0 : 60;
+        lim.offscreen_shrink_ms = 5000;
         const std::size_t budget_mb = prewarm_budget_mb();
         lim.idle_plane_budget_mb = budget_mb;
         lim.prewarm_world = true;
@@ -3793,6 +3820,18 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
             };
             ui_state.graphics.ragdolls = saved("ragdolls", ui_state.graphics.ragdolls);
             ui_state.graphics.blood = saved("blood", ui_state.graphics.blood);
+            if (const auto saved_us = anno::app::load_profile_value(driver.saves_dir(), "ui_scale")) {
+                const float v = static_cast<float>(std::atof(saved_us->c_str()));
+                if (std::isfinite(v) && v >= 1.0f && v <= 2.0f) {
+                    ui_state.graphics.ui_scale = v;
+                }
+            } else if (!opt.headless && win_h > 1200) {
+                const float dscale = SDL_GetWindowDisplayScale(window);
+                if (std::isfinite(dscale) && dscale >= 1.25f) {
+                    ui_state.graphics.ui_scale =
+                        std::clamp(std::round(dscale * 10.0f) / 10.0f, 1.0f, 2.0f);
+                }
+            }
         }
         (void)figures.set_ragdolls(ui_state.graphics.ragdolls, ui_state.graphics.blood);
     }
@@ -4487,6 +4526,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
         bool is_attack = false;
     };
     std::map<anno::sim::FigureId, std::deque<QueuedWaypoint>> waypoint_queues;
+    std::map<anno::sim::FigureId, std::uint64_t> waypoint_dispatch_ms;
     const auto standing_tiles = [&](const std::vector<anno::sim::FigureId>& ids) {
         std::vector<anno::sim::TileXY> out;
         for (const auto id : ids) {
@@ -5243,6 +5283,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
             rot_world_gen = loaded_scene_gen;
             he_hud.reset_for_new_world();
             waypoint_queues.clear();
+            waypoint_dispatch_ms.clear();
             audio.clear_speech_queue();
             figures.clear_ambient_cache();
             world_fig_discovered =
@@ -6347,13 +6388,22 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
         }
         (void)ghost_blink.advance(dt_ms);
 
+        bool window_minimized = false;
         if (!opt.headless) {
-            SDL_GetWindowSizeInPixels(window, &win_w, &win_h);
+            int raw_w = 0, raw_h = 0;
+            SDL_GetWindowSizeInPixels(window, &raw_w, &raw_h);
+            window_minimized =
+                ((SDL_GetWindowFlags(window) & SDL_WINDOW_MINIMIZED) != 0) ||
+                raw_w == 0 || raw_h == 0;
+            if (!window_minimized) {
+                win_w = raw_w;
+                win_h = raw_h;
+            }
         }
         win_w = std::max(320, win_w);
         win_h = std::max(240, win_h);
-        if (static_cast<int>(ui_overlay.width) != win_w ||
-            static_cast<int>(ui_overlay.height) != win_h) {
+        if (!window_minimized && (static_cast<int>(ui_overlay.width) != win_w ||
+                                  static_cast<int>(ui_overlay.height) != win_h)) {
             ui_overlay.width = static_cast<std::uint16_t>(win_w);
             ui_overlay.height = static_cast<std::uint16_t>(win_h);
             ui_overlay.pixels.assign(
@@ -6480,6 +6530,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                     field_dragging = false;
                     house_dragging = false;
                     demolish_dragging = false;
+                    box_dragging = false;
                     left_down = false;
                 }
             } else if (ev.type == SDL_EVENT_MOUSE_MOTION) {
@@ -6568,11 +6619,25 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                         house_dragging = false;
                         demolish_dragging = false;
                     }
-                    const bool over_he_chrome =
+                    bool over_he_chrome =
                         (he_hud.ok && ui_state.screen == anno::ui::AppScreen::InGame &&
                          he_hud.hit_test(win_w, win_h, ui_state.graphics.ui_scale, mouse_x, mouse_y,
                                          driver.is_paused())
                              .chrome);
+                    if (!over_he_chrome && he_hud.ok &&
+                        ui_state.screen == anno::ui::AppScreen::InGame) {
+                        const auto ht_rmb =
+                            he_hud.transform(win_w, win_h, ui_state.graphics.ui_scale);
+                        if (const auto hu = ht_rmb.to_ui(mouse_x, mouse_y)) {
+                            const bool on_sel_tabs =
+                                (he_hud.construction_open || he_hud.is_info_view() ||
+                                 selected_building.has_value() || selected_ship.has_value()) &&
+                                hu->first >= ht_rmb.ui_w - 265 && hu->second >= 300 &&
+                                hu->second < 674;
+                            over_he_chrome =
+                                (hu->first >= ht_rmb.ui_w - 247) || on_sel_tabs;
+                        }
+                    }
                     if (!prev_ui_captures_mouse && !is_modal_overlay(ui_state.overlay)) {
                         if (over_he_chrome) {
                             // U2: track chrome RMB separately so short right-click over the build
@@ -7131,14 +7196,14 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                             ui_state.push_toast("Sandbox grant is singleplayer only.", now_ms,
                                                 true);
                         }
-                    } else if (k == SDLK_F10) {
+                    } else if (k == SDLK_F10 && !ev.key.repeat) {
                         if (auto sr = driver.save_game_file("QuickSave"); sr.ok()) {
                             refresh_saves();
                             ui_state.push_toast("Quick Saved -> QuickSave.o153save", now_ms);
                         } else {
                             ui_state.push_toast("Save failed: " + sr.error(), now_ms, true);
                         }
-                    } else if (k == SDLK_F9 && !driver.is_multiplayer()) {
+                    } else if (k == SDLK_F9 && !ev.key.repeat && !driver.is_multiplayer()) {
                         if (auto lr = driver.load_save_file(driver.saves_dir() /
                                                             "QuickSave.o153save");
                             lr.ok()) {
@@ -7409,9 +7474,27 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                     ui_state.screen = anno::ui::AppScreen::MultiplayerHome;
                     ui_state.push_toast(msg, now_ms, true, 12000);
                 } else if (ui_state.screen == anno::ui::AppScreen::InGame) {
+                    cam_rot = 0;
+                    clear_rot_cache();
                     driver.leave_multiplayer();
                     driver.stop_world();
+                    frames.reset();
+                    selected_ship.reset();
+                    selected_units.clear();
+                    selected_building.reset();
+                    disarm_tools();
+                    ui_state.build_drawer_open = false;
+                    ui_state.match_result_dismissed = false;
+                    prev_own_city_init = false;
+                    prev_own_city_count = 0;
+                    he_hud.reset_for_new_world();
+                    waypoint_queues.clear();
+                    waypoint_dispatch_ms.clear();
+                    audio.clear_speech_queue();
+                    figures.clear_ambient_cache();
+                    ui_state.overlay = anno::ui::InGameOverlay::None;
                     ui_state.screen = anno::ui::AppScreen::MultiplayerHome;
+                    audio.set_music_mood(anno::audio::MusicMood::Menu);
                     ui_state.push_toast(msg, now_ms, true, 12000);
                 }
             }
@@ -7602,6 +7685,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                 const auto* wf = anno::sim::find_figure(wref.figures(), it->first);
                 if (wf == nullptr || wf->expiry_stamp.has_value() ||
                     wf->owner != driver.local_player() || it->second.empty()) {
+                    waypoint_dispatch_ms.erase(it->first);
                     it = waypoint_queues.erase(it);
                     continue;
                 }
@@ -7612,6 +7696,18 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                 } else if (!next_wp.is_ship && !wf->nav.has_value()) {
                     ready_for_next = (wf->transport.step != anno::sim::TransportStep::ToSource ||
                                       wf->transport.route.empty());
+                }
+                if (!ready_for_next) {
+                    // Previous order has taken effect in sim; clear MP in-flight dispatch guard.
+                    waypoint_dispatch_ms.erase(it->first);
+                } else {
+                    // In MP, commands have a 100-300 ms lockstep delay before sim sets nav->order;
+                    // wait up to 1500 ms for the previous dispatch to land so Shift+RMB doesn't
+                    // drain the entire queue on consecutive frames.
+                    const auto dit = waypoint_dispatch_ms.find(it->first);
+                    if (dit != waypoint_dispatch_ms.end() && now_ms < dit->second + 1500u) {
+                        ready_for_next = false;
+                    }
                 }
                 if (ready_for_next) {
                     if (next_wp.is_ship) {
@@ -7633,8 +7729,12 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                         driver.submit_command(anno::sim::make_move_land_unit_cmd(mp));
                     }
                     it->second.pop_front();
+                    if (driver.is_multiplayer()) {
+                        waypoint_dispatch_ms[it->first] = now_ms;
+                    }
                 }
                 if (it->second.empty()) {
+                    waypoint_dispatch_ms.erase(it->first);
                     it = waypoint_queues.erase(it);
                 } else {
                     ++it;
@@ -7970,10 +8070,10 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
 
         perf.mark(FramePerf::HudCompose);
         ui_state.prune_toasts(now_ms);
-        // Check if any OPEN1503 floating modal / chat / toast needs compositing over HE HUD
+        // Check if any OPEN1503 floating modal / MP HUD pill / chat / toast needs compositing over HE HUD
         const bool has_floating_ui =
             !in_game_he || ui_state.overlay != anno::ui::InGameOverlay::None ||
-            ui_state.in_game_chat_open || (mp_hud.active && !mp_hud.chat_log.empty()) ||
+            ui_state.in_game_chat_open || mp_hud.active ||
             !ui_state.toasts.empty() ||
             ((game_hud.local_player_victorious || game_hud.local_player_defeated) &&
              !ui_state.match_result_dismissed);
@@ -8348,6 +8448,12 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                 (void)anno::app::save_profile_value(
                     driver.saves_dir(), "show_road_markers",
                     act_gfx->settings.show_road_markers ? "1" : "0");
+                {
+                    char us_buf[16];
+                    std::snprintf(us_buf, sizeof(us_buf), "%.2f",
+                                  std::clamp(act_gfx->settings.ui_scale, 1.0f, 2.0f));
+                    (void)anno::app::save_profile_value(driver.saves_dir(), "ui_scale", us_buf);
+                }
                 (void)anno::app::save_profile_value(
                     driver.saves_dir(), "any_side_road_access",
                     act_gfx->settings.any_side_road_access ? "1" : "0");
@@ -8486,7 +8592,10 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                 frame_pf.reset();
                 hover_pick.reset();
                 he_hud.reset_for_new_world();
+                waypoint_queues.clear();
+                waypoint_dispatch_ms.clear();
                 audio.clear_speech_queue();
+                figures.clear_ambient_cache();
                 ui_state.overlay = anno::ui::InGameOverlay::None;
                 ui_state.screen = anno::ui::AppScreen::MainMenu;
                 refresh_saves();
@@ -8614,9 +8723,21 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                     const bool on_right_panel = hu->first >= ht_tr.ui_w - 247;
                     const bool on_tab_strip =
                         (he_hud.construction_open || he_hud.is_info_view() ||
-                         (game_hud.selected_building && !he_hud.construction_open)) &&
+                         ((game_hud.selected_building || game_hud.selected_ship) &&
+                          !he_hud.construction_open)) &&
                         hu->first >= ht_tr.ui_w - 265 && hu->second >= 300 && hu->second < 674;
-                    hover_on_hud_seam = on_right_panel || on_tab_strip;
+                    const int qx = driver.is_multiplayer() ? (mp_hud.speed_governed ? 246 : 182)
+                                                           : 12;
+                    const int sw = std::max(
+                        96, anno::ui::UiCanvas::measure_text(anno::ui::tr("Stats (F2)")) + 18);
+                    const int pw = std::max(
+                        80, anno::ui::UiCanvas::measure_text(
+                                anno::ui::tr(driver.is_paused() ? "Paused" : "Pause (P)")) +
+                                18);
+                    const bool on_top_pills =
+                        hu->second >= 8 && hu->second < 34 && hu->first >= qx &&
+                        hu->first < qx + sw + 6 + pw;
+                    hover_on_hud_seam = on_right_panel || on_tab_strip || on_top_pills;
                 }
             }
             const bool pointer_on_ui = ui_res.captures_mouse || hover_hit.chrome ||
@@ -8646,7 +8767,9 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                 {
                     const auto ht = he_hud.transform(win_w, win_h, ui_state.graphics.ui_scale);
                     if (const auto hu = ht.to_ui(static_cast<double>(px), static_cast<double>(py))) {
-                        const int qx = driver.is_multiplayer() ? 180 : 12;
+                        const int qx = driver.is_multiplayer()
+                                           ? (mp_hud.speed_governed ? 246 : 182)
+                                           : 12;
                         const int sw = std::max(
                             96, anno::ui::UiCanvas::measure_text(anno::ui::tr("Stats (F2)")) + 18);
                         const int pw = std::max(
@@ -9928,12 +10051,16 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                             max_q_len = std::max(max_q_len, q.size());
                                         } else {
                                             waypoint_queues.erase(uid);
+                                            waypoint_dispatch_ms.erase(uid);
                                             anno::sim::MoveLandUnitPayload mp;
                                             mp.unit = uid;
                                             mp.target_x = tx;
                                             mp.target_y = ty;
                                             driver.submit_command(
                                                 anno::sim::make_move_land_unit_cmd(mp));
+                                            if (driver.is_multiplayer()) {
+                                                waypoint_dispatch_ms[uid] = now_ms;
+                                            }
                                         }
                                     }
                                     if (max_q_len > 0u) {
@@ -9973,6 +10100,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                         return;
                                     }
                                     waypoint_queues.erase(ship);
+                                    waypoint_dispatch_ms.erase(ship);
                                     if (wp.is_attack) {
                                         driver.submit_command(anno::sim::make_attack_move_cmd(
                                             {ship, wp.tile_x, wp.tile_y, 0u}));
@@ -9982,6 +10110,9 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                         mc.target_x_q8 = wp.x_q8;
                                         mc.target_y_q8 = wp.y_q8;
                                         driver.submit_command(mc);
+                                    }
+                                    if (driver.is_multiplayer()) {
+                                        waypoint_dispatch_ms[ship] = now_ms;
                                     }
                                 };
                                 // Right-clicking a hostile ship or coastal building sends the armed
@@ -11992,6 +12123,30 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                 // next steps run meanwhile. From here to the end of the frame, no `driver`.
                 driver.step_ahead(now_ms + static_cast<std::uint64_t>(std::min(dt_ms_d, 40.0)));
             }
+            if (window_minimized) {
+                // Skip swapchain acquire/reconfigure while minimized so we don't spin at 100% CPU,
+                // while keeping simulation and MP lockstep pumping smoothly.
+                SDL_Delay(16);
+                continue;
+            }
+            if (!gpu->headless && gpu->ctx.device_lost &&
+                gpu->ctx.device_lost->load(std::memory_order_acquire)) {
+                std::fprintf(stderr, "GPU device lost detected; attempting recovery...\n");
+                gpu.reset();
+                gpu = create_window_gpu(window, win_w, win_h, ui_state.graphics);
+                if (gpu && gpu->frame) {
+                    gpu->frame->reset_chunks();
+                    ovl_cpu_rev = 0;
+                    he_hud.mark_dirty();
+                } else {
+                    std::fprintf(stderr,
+                                 "GPU recovery failed; falling back to CPU renderer.\n");
+                    if (sdl_ren == nullptr) {
+                        sdl_ren = SDL_CreateRenderer(window, nullptr);
+                    }
+                    continue;
+                }
+            }
             bool acquired = false;
             WGPUSurfaceTexture stex = WGPU_SURFACE_TEXTURE_INIT;
             anno::render::gpu::TextureView owned_tview;
@@ -12358,8 +12513,11 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
             } else if (!gpu->headless &&
                        (stex.status == WGPUSurfaceGetCurrentTextureStatus_Outdated ||
                         stex.status == WGPUSurfaceGetCurrentTextureStatus_Lost)) {
-                gpu->configure(static_cast<std::uint32_t>(win_w),
-                               static_cast<std::uint32_t>(win_h));
+                if (!window_minimized) {
+                    gpu->configure(static_cast<std::uint32_t>(win_w),
+                                   static_cast<std::uint32_t>(win_h));
+                }
+                SDL_Delay(16);
             }
         } else
 #endif

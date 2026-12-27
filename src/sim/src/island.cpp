@@ -934,6 +934,29 @@ void City::rect_query(const Island& island, const ListLayout& layout, const Tile
     island.rect_query(layout, number, rect, list_mask, out);
 }
 
+std::uint64_t
+IslandGrid::compute_fingerprint(const std::vector<std::optional<Island>>& islands) {
+    std::uint64_t h = 14695981039346656037ULL;
+    auto mix = [&](std::uint64_t v) {
+        h ^= v;
+        h *= 1099511628211ULL;
+    };
+    mix(islands.size());
+    for (const auto& opt : islands) {
+        if (!opt.has_value()) {
+            mix(0u);
+            continue;
+        }
+        const TileRect r = opt->rect();
+        mix(1u);
+        mix(static_cast<std::uint64_t>(static_cast<std::uint32_t>(r.x0)));
+        mix(static_cast<std::uint64_t>(static_cast<std::uint32_t>(r.y0)));
+        mix(r.w);
+        mix(r.h);
+    }
+    return h;
+}
+
 void IslandGrid::rebuild(const std::vector<std::optional<Island>>& islands, std::uint32_t world_w,
                          std::uint32_t world_h) {
     clear();
@@ -965,14 +988,7 @@ void IslandGrid::rebuild(const std::vector<std::optional<Island>>& islands, std:
     cols = static_cast<std::uint32_t>(c);
     rows = static_cast<std::uint32_t>(r);
     island_count = static_cast<std::uint32_t>(islands.size());
-    first_present = islands[0].has_value();
-    if (first_present) {
-        const TileRect r0 = islands[0]->rect();
-        first_x0 = r0.x0;
-        first_y0 = r0.y0;
-        first_w = r0.w;
-        first_h = r0.h;
-    }
+    fingerprint = compute_fingerprint(islands);
     cells.assign(static_cast<std::size_t>(cols) * rows, std::uint16_t{0xFFFFu});
     for (std::size_t i = 0; i < islands.size(); ++i) {
         if (!islands[i].has_value() || i >= 0xFFFEu) {

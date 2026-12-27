@@ -385,6 +385,7 @@ struct GpuFrame::Impl {
     struct CachedScaleBind {
         WGPUBuffer uniform = nullptr;
         WGPUTextureView scene = nullptr;
+        std::uint64_t scene_gen = 0;
         BindGroup bind;
     } scale_bind_cache;
     struct FrameBindKey {
@@ -398,6 +399,8 @@ struct GpuFrame::Impl {
         WGPUBuffer river_u = nullptr;
         WGPUBuffer dyn_buf = nullptr;
         WGPUTextureView obj_depth = nullptr;
+        std::uint64_t under_gen = 0;
+        std::uint64_t sea_gen = 0;
         bool operator==(const FrameBindKey&) const = default;
     };
     struct CachedFrameBind {
@@ -413,12 +416,33 @@ struct GpuFrame::Impl {
         WGPUTextureView sprite = nullptr;
         WGPUBuffer river_u = nullptr;
         WGPUBuffer dyn_buf = nullptr;
+        std::uint64_t under_gen = 0;
+        std::uint64_t sea_gen = 0;
         bool operator==(const PatchFrameBindKey&) const = default;
     };
     struct CachedPatchFrameBind {
         PatchFrameBindKey key{};
         BindGroup bind;
     } patch_frame_bind_cache;
+    std::uint64_t next_res_gen = 1;
+    std::uint64_t under_gen = 0;
+    std::uint64_t scene_gen = 0;
+    std::uint64_t sea_gen = 0;
+    std::uint32_t max_tex_2d = 8192u;
+    mutable std::mutex device_scope_mu;
+
+    void invalidate_frame_bind_caches() {
+        for (auto& slot : frame_bind_cache) {
+            slot.bind.reset();
+            slot.key = {};
+        }
+        patch_frame_bind_cache.bind.reset();
+        patch_frame_bind_cache.key = {};
+        scale_bind_cache.bind.reset();
+        scale_bind_cache.uniform = nullptr;
+        scale_bind_cache.scene = nullptr;
+        scale_bind_cache.scene_gen = 0;
+    }
     struct FrameDraw {
         WGPUBindGroup bind;
         std::uint32_t piece_offset;
@@ -751,13 +775,15 @@ struct GpuFrame::Impl {
         if (limits.parked_chunk_cap > 0U) {
             return limits.parked_chunk_cap;
         }
-        const std::size_t base = adapter_type == WGPUAdapterType_DiscreteGPU ? 512U
-                                 : adapter_type == WGPUAdapterType_CPU       ? 40U
-                                                                             : 160U;
-        // Budget for zoomed-out source views (e.g. 4K at 11/20 scale touches ~112 chunks/view):
-        // reserve room for current + prepared neighbors without evicting the active turn target.
+        if (adapter_type == WGPUAdapterType_CPU) {
+            return 40U;
+        }
+        if (adapter_type != WGPUAdapterType_DiscreteGPU) {
+            // Keep iGPU shared-RAM footprint bounded even on 4K displays.
+            return 128U;
+        }
         const std::size_t zoomed_view = (view_chunks * 5U + 2U) / 3U;
-        return adapter_type == WGPUAdapterType_CPU ? base : std::max(base, 3U * zoomed_view);
+        return std::min<std::size_t>(std::max<std::size_t>(256U, 3U * zoomed_view), 512U);
     }
     [[nodiscard]] std::uint64_t rot_byte_cap() const {
         return std::uint64_t{rot_chunk_cap()} * std::uint64_t{kChunkPlaneBytes};
@@ -1039,17 +1065,20 @@ struct GpuFrame::Impl {
                 // meanwhile, from either thread, ends the pre-creation: the plane
                 // is dropped and the window thread creates textures itself, as
                 // before this thread existed.
-                const std::uint64_t errors_before = ref->errors->load();
-                // ZOOM-SMOOTH-3c item 3 / 3d item 3: begin/end of this build, so render() can
-                // report whether a slow finish_ms overlapped it (the comment above this struct:
-                // texture creation takes wgpu-hal's shared device allocator lock).
-                const auto warm_slot = prewarm_ring.begin(Clock::now().time_since_epoch().count());
-                p.texture = make_texture(dev(), "upload", p.format, n, n, 1,
-                                         WGPUTextureUsage_TextureBinding |
-                                             WGPUTextureUsage_CopyDst | WGPUTextureUsage_CopySrc);
-                p.view = make_view(p.texture.get(), false);
-                prewarm_ring.end(warm_slot, Clock::now().time_since_epoch().count());
-                const bool refused = !p.texture || !p.view || ref->errors->load() != errors_before;
+                bool refused = false;
+                {
+                    const std::lock_guard scope_lock(device_scope_mu);
+                    const std::uint64_t errors_before = ref->errors->load();
+                    const auto warm_slot =
+                        prewarm_ring.begin(Clock::now().time_since_epoch().count());
+                    p.texture = make_texture(dev(), "upload", p.format, n, n, 1,
+                                             WGPUTextureUsage_TextureBinding |
+                                                 WGPUTextureUsage_CopyDst |
+                                                 WGPUTextureUsage_CopySrc);
+                    p.view = make_view(p.texture.get(), false);
+                    prewarm_ring.end(warm_slot, Clock::now().time_since_epoch().count());
+                    refused = !p.texture || !p.view || ref->errors->load() != errors_before;
+                }
                 lock.lock();
                 if (refused) {
                     return;
@@ -1347,7 +1376,7 @@ struct GpuFrame::Impl {
     /// caller's own hitch-line-is-on decision - false skips the CPU read below entirely, rather
     /// than reading it every frame and discarding the result when nothing gets printed.
     bool submit(WGPUCommandEncoder enc, const char* what, bool measure_cpu,
-                SubmitTimes* times = nullptr) const {
+                SubmitTimes* times = nullptr, bool check_scope = true) const {
         WGPUCommandBufferDescriptor cd = WGPU_COMMAND_BUFFER_DESCRIPTOR_INIT;
         auto t = Clock::now();
         if (times != nullptr) {
@@ -1359,27 +1388,37 @@ struct GpuFrame::Impl {
 #else
         const double cpu_before = measure ? thread_cpu_time_ms() : 0.0;
 #endif
-        wgpuDevicePushErrorScope(dev(), WGPUErrorFilter_Validation);
-        CommandBuffer cmd(wgpuCommandEncoderFinish(enc, &cd));
-        if (times != nullptr) {
-            times->finish = ms_since(t);
-            if (measure) {
+        CommandBuffer cmd;
+        if (check_scope) {
+            const std::lock_guard scope_lock(device_scope_mu);
+            wgpuDevicePushErrorScope(dev(), WGPUErrorFilter_Validation);
+            cmd = CommandBuffer(wgpuCommandEncoderFinish(enc, &cd));
+            if (times != nullptr) {
+                times->finish = ms_since(t);
+                if (measure) {
 #if defined(_WIN32)
-                const std::uint64_t cycles_after = thread_cpu_cycles();
-                times->finish_cpu_cycles =
-                    cycles_after > cycles_before ? cycles_after - cycles_before : 0;
+                    const std::uint64_t cycles_after = thread_cpu_cycles();
+                    times->finish_cpu_cycles =
+                        cycles_after > cycles_before ? cycles_after - cycles_before : 0;
 #else
-                const double cpu_after = thread_cpu_time_ms();
-                times->finish_cpu_ms =
-                    cpu_before < 0.0 || cpu_after < 0.0 ? -1.0 : cpu_after - cpu_before;
+                    const double cpu_after = thread_cpu_time_ms();
+                    times->finish_cpu_ms =
+                        cpu_before < 0.0 || cpu_after < 0.0 ? -1.0 : cpu_after - cpu_before;
 #endif
+                }
+                t = Clock::now();
             }
-            t = Clock::now();
-        }
-        if (const std::string err = pop_error_scope(ref->instance.get(), dev()); !err.empty()) {
-            std::fprintf(stderr, "%s not submitted: %s\n", what, err.c_str());
-            ref->errors->fetch_add(1);
-            return false;
+            if (const std::string err = pop_error_scope(ref->instance.get(), dev()); !err.empty()) {
+                std::fprintf(stderr, "%s not submitted: %s\n", what, err.c_str());
+                ref->errors->fetch_add(1);
+                return false;
+            }
+        } else {
+            cmd = CommandBuffer(wgpuCommandEncoderFinish(enc, &cd));
+            if (times != nullptr) {
+                times->finish = ms_since(t);
+                t = Clock::now();
+            }
         }
         if (times != nullptr) {
             times->scope = ms_since(t);
@@ -1449,16 +1488,16 @@ struct GpuFrame::Impl {
     }
 
     void ensure_under(std::uint32_t w, std::uint32_t h) {
-        w = std::min<std::uint32_t>(8192u, w);
-        h = std::min<std::uint32_t>(8192u, h);
+        w = std::min<std::uint32_t>(max_tex_2d, std::max<std::uint32_t>(1u, w));
+        h = std::min<std::uint32_t>(max_tex_2d, std::max<std::uint32_t>(1u, h));
         if (under_t && fits(under_size, w, h) && !shrink_due(under_size, w, h, under_small)) {
             return;
         }
         under_small.reset();
-        // Room to grow: a quarter more than asked, capped at WebGPU's 8192 floor so wide 4K zoom-out
-        // never triggers a maxTextureDimension2D validation error.
-        w = std::min<std::uint32_t>(8192u, w + w / 4);
-        h = std::min<std::uint32_t>(8192u, h + h / 4);
+        invalidate_frame_bind_caches();
+        // Room to grow: a quarter more than asked, capped at device maxTextureDimension2D.
+        w = std::min<std::uint32_t>(max_tex_2d, w + w / 4);
+        h = std::min<std::uint32_t>(max_tex_2d, h + h / 4);
         under_t = make_texture(dev(), "under", format, w, h, 1,
                                WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding);
         under_v = make_view(under_t.get(), false);
@@ -1471,6 +1510,7 @@ struct GpuFrame::Impl {
                          WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding);
         obj_depth_v = make_view(obj_depth_t.get(), false);
         under_size = {w, h};
+        under_gen = ++next_res_gen;
     }
 
     /// The offscreen scene grid of a resampled frame, `w` x `h` in the frame's
@@ -1478,25 +1518,29 @@ struct GpuFrame::Impl {
     /// Keeps the resample's scene grid: `need` is the composed grid when resampling (0 when
     /// not), `win` the window's output size. The grid grows at once to hold `need`; once made it
     /// is never dropped, only shrunk, and never below `win` (+25%), so the first zoom-out after
-    /// an idle spell re-grows the grid from the window and not from nothing (OQ-099; the re-grow
-    /// cost is in). A shrink waits for GpuLimits::offscreen_shrink_ms of the
-    /// grid sitting above three times the needed area.
+    /// an idle spell re-grows the grid from the window and not from nothing (OQ-099). A shrink
+    /// waits for GpuLimits::offscreen_shrink_ms of the grid sitting above three times the needed
+    /// area.
     void ensure_scene(std::uint32_t need_w, std::uint32_t need_h, std::uint32_t win_w,
                       std::uint32_t win_h) {
-        need_w = std::min<std::uint32_t>(8192u, need_w);
-        need_h = std::min<std::uint32_t>(8192u, need_h);
-        win_w = std::min<std::uint32_t>(8192u, win_w);
-        win_h = std::min<std::uint32_t>(8192u, win_h);
+        need_w = std::min<std::uint32_t>(max_tex_2d, need_w);
+        need_h = std::min<std::uint32_t>(max_tex_2d, need_h);
+        win_w = std::min<std::uint32_t>(max_tex_2d, std::max<std::uint32_t>(1u, win_w));
+        win_h = std::min<std::uint32_t>(max_tex_2d, std::max<std::uint32_t>(1u, win_h));
         if (need_w > scene_size.first || need_h > scene_size.second) {
             // Too small for this frame's grid: grow now (a quarter more, room for a wider zoom).
             scene_small.reset();
-            const std::uint32_t gw = std::min<std::uint32_t>(8192u, std::max(need_w, win_w) * 5 / 4);
-            const std::uint32_t gh = std::min<std::uint32_t>(8192u, std::max(need_h, win_h) * 5 / 4);
+            invalidate_frame_bind_caches();
+            const std::uint32_t gw =
+                std::min<std::uint32_t>(max_tex_2d, std::max(need_w, win_w) * 5 / 4);
+            const std::uint32_t gh =
+                std::min<std::uint32_t>(max_tex_2d, std::max(need_h, win_h) * 5 / 4);
             scene_t =
                 make_texture(dev(), "scene grid", format, gw, gh, 1,
                              WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding);
             scene_v = make_view(scene_t.get(), false);
             scene_size = {gw, gh};
+            scene_gen = ++next_res_gen;
             return;
         }
         if (!scene_t) {
@@ -1508,12 +1552,14 @@ struct GpuFrame::Impl {
         if (!shrink_due(scene_size, want_w, want_h, scene_small)) {
             return;
         }
-        const std::uint32_t sw = std::min<std::uint32_t>(8192u, want_w * 5 / 4);
-        const std::uint32_t sh = std::min<std::uint32_t>(8192u, want_h * 5 / 4);
+        invalidate_frame_bind_caches();
+        const std::uint32_t sw = std::min<std::uint32_t>(max_tex_2d, want_w * 5 / 4);
+        const std::uint32_t sh = std::min<std::uint32_t>(max_tex_2d, want_h * 5 / 4);
         scene_t = make_texture(dev(), "scene grid", format, sw, sh, 1,
                                WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding);
         scene_v = make_view(scene_t.get(), false);
         scene_size = {sw, sh};
+        scene_gen = ++next_res_gen;
     }
 
     /// Uploads up to `max` missing animation steps of `p` as the pattern of
@@ -1543,6 +1589,7 @@ struct GpuFrame::Impl {
             s.sprite_v = make_view(s.sprite_t.get(), true);
             s.filled_v = make_view(s.filled_t.get(), true);
             it = seas.emplace(group, std::move(s)).first;
+            sea_gen = ++next_res_gen;
         }
         Sea& s = it->second;
         std::size_t n = 0;
@@ -1914,8 +1961,15 @@ struct GpuFrame::Impl {
         case 5:
             if (st.has_flow) {
                 const river::FlowPlane& fl = c.flow;
-                st.views[5] = stage_view(st, WGPUTextureFormat_RG16Sint, 4, fl.uv.data(),
-                                         fl.uv.size() * 2, 0, st.views[5], fl.nx, fl.ny);
+                const std::size_t texels = std::size_t{fl.nx} * fl.ny;
+                std::vector<std::int16_t> packed(texels * 4u, 0);
+                for (std::size_t ti = 0; ti < texels; ++ti) {
+                    packed[ti * 4u + 0u] = fl.uv[ti * 2u + 0u];
+                    packed[ti * 4u + 1u] = fl.uv[ti * 2u + 1u];
+                    packed[ti * 4u + 2u] = static_cast<std::int16_t>(fl.shear[ti]);
+                }
+                st.views[5] = stage_view(st, WGPUTextureFormat_RGBA16Sint, 8, packed.data(),
+                                         packed.size() * 2u, 0, st.views[5], fl.nx, fl.ny);
             }
             break;
         case 6:
@@ -1923,15 +1977,11 @@ struct GpuFrame::Impl {
                 const river::FlowPlane& fl = c.flow;
                 st.views[6] = stage_view(st, WGPUTextureFormat_RGBA8Uint, 4, fl.aux.data(),
                                          fl.aux.size(), 0, st.views[6], fl.nx, fl.ny);
+                st.flags |= kChunkFlagFlow | fl.stride_px << kChunkStrideShift;
             }
             break;
         case 7:
-            if (st.has_flow) {
-                const river::FlowPlane& fl = c.flow;
-                st.views[7] = stage_view(st, WGPUTextureFormat_R8Uint, 1, fl.shear.data(),
-                                         fl.shear.size(), 0, st.views[7], fl.nx, fl.ny);
-                st.flags |= kChunkFlagFlow | fl.stride_px << kChunkStrideShift;
-            }
+            // Shear is packed into flow_uv.z (RGBA16Sint) to stay within 16 fragment textures.
             break;
         case 8: {
             const auto [p, b] = plane(c.submerged);
@@ -2040,7 +2090,8 @@ struct GpuFrame::Impl {
         SubmitTimes timing;
         if (genc.get() != nullptr) {
             const auto sub0 = Clock::now();
-            submit(genc.get(), "gpu-list chunk", false, trace_chunks ? &timing : nullptr);
+            submit(genc.get(), "gpu-list chunk", false, trace_chunks ? &timing : nullptr,
+                   /*check_scope=*/false);
             cb.encode_ms += ms_since(sub0);
             if (trace_chunks) {
                 ground_ms = std::chrono::duration<double, std::milli>(sub0 - started).count() -
@@ -2059,7 +2110,6 @@ struct GpuFrame::Impl {
                                     view_entry(5, st.views[4]),
                                     view_entry(kFlowVelocityBinding, st.views[5]),
                                     view_entry(kFlowAuxBinding, st.views[6]),
-                                    view_entry(kFlowShearBinding, st.views[7]),
                                     view_entry(kSubmergedBinding, st.views[8]),
                                     view_entry(kObjDepthBinding, st.views[9])};
         WGPUBindGroupDescriptor desc = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
@@ -2264,7 +2314,7 @@ struct GpuFrame::Impl {
                 dst.texture = to;
                 wgpuCommandEncoderCopyTextureToTexture(enc.get(), &src, &dst, &ext);
             }
-            submit(enc.get(), "chunk-atlas grow", false);
+            submit(enc.get(), "chunk-atlas grow", false, nullptr, /*check_scope=*/false);
             ++cb.grows;
             ++cb.grows_total;
             cb.copied_bytes_total += std::uint64_t{cb.atlas_layers} * cb_layer_bytes();
@@ -2882,7 +2932,7 @@ struct GpuFrame::Impl {
                 CommandEncoder enc(wgpuDeviceCreateCommandEncoder(dev(), &ed));
                 wgpuCommandEncoderCopyBufferToBuffer(enc.get(), gg.idata.get(), 0, grown.get(), 0,
                                                      gg.idata_words * 4);
-                submit(enc.get(), "gg-idata grow", false);
+                submit(enc.get(), "gg-idata grow", false, nullptr, /*check_scope=*/false);
             }
             gg.idata = std::move(grown);
             gg.idata_cap = cap;
@@ -3144,7 +3194,7 @@ struct GpuFrame::Impl {
         }
         wgpuRenderPassEncoderEnd(p);
         wgpuRenderPassEncoderRelease(p);
-        if (!submit(enc.get(), "reduce", false)) {
+        if (!submit(enc.get(), "reduce", false, nullptr, /*check_scope=*/false)) {
             return std::nullopt;
         }
         // The chunk's bind group: the planes a source had, dummies for the rest
@@ -3169,7 +3219,6 @@ struct GpuFrame::Impl {
                                     view_entry(5, dummy_base.second.get()),
                                     view_entry(kFlowVelocityBinding, dummy_flow_uv.second.get()),
                                     view_entry(kFlowAuxBinding, dummy_flow_aux.second.get()),
-                                    view_entry(kFlowShearBinding, dummy_flow_shear.second.get()),
                                     view_entry(kSubmergedBinding, dummy_base.second.get()),
                                     view_entry(kObjDepthBinding, odv)};
         WGPUBindGroupDescriptor desc = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
@@ -3688,7 +3737,7 @@ struct GpuFrame::Impl {
                 dst.texture = a.z_texture.get();
                 wgpuCommandEncoderCopyTextureToTexture(enc.get(), &src, &dst, &ext);
             }
-            submit(enc.get(), "atlas copy", false);
+            submit(enc.get(), "atlas copy", false, nullptr, /*check_scope=*/false);
             unit_atlas_copied_bytes_total += std::uint64_t{old->layers} * hot_layer_bytes();
             a.place = std::move(old->place);
             a.bad_sprites = std::move(old->bad_sprites);
@@ -5163,7 +5212,8 @@ struct GpuFrame::Impl {
         const WGPUTextureView od_view =
             obj_depth != nullptr ? obj_depth : dummy_obj_depth.second.get();
         const FrameBindKey key{frame_uniform.get(), u_view, sprite, filled, t_view,
-                               f_state, f_depth, river_uniform.get(), dyn_buf, od_view};
+                               f_state, f_depth, river_uniform.get(), dyn_buf, od_view,
+                               under_gen, sea_gen};
         auto& slot = frame_bind_cache[under != nullptr ? 1u : 0u];
         if (!slot.bind || !(slot.key == key)) {
             const std::array entries = {
@@ -5195,7 +5245,7 @@ struct GpuFrame::Impl {
         const WGPUTextureView sprite = s != nullptr ? s->sprite_v.get() : dummy_array.second.get();
         const WGPUBuffer dyn_buf = use_dynamics ? dynamics->buffer() : dry_river.get();
         const PatchFrameBindKey key{frame_uniform.get(), u_view, sprite, river_uniform.get(),
-                                    dyn_buf};
+                                    dyn_buf, under_gen, sea_gen};
         if (!patch_frame_bind_cache.bind || !(patch_frame_bind_cache.key == key)) {
             const std::array entries = {
                 buffer_entry(0, key.frame_u, kFrameUniformBytes),
@@ -5217,7 +5267,7 @@ struct GpuFrame::Impl {
 
     WGPUBindGroup scale_bind_cached() {
         if (!scale_bind_cache.bind || scale_bind_cache.uniform != scale_uniform.get() ||
-            scale_bind_cache.scene != scene_v.get()) {
+            scale_bind_cache.scene != scene_v.get() || scale_bind_cache.scene_gen != scene_gen) {
             const std::array entries = {buffer_entry(0, scale_uniform.get(), kScaleBytes),
                                         view_entry(1, scene_v.get())};
             WGPUBindGroupDescriptor bd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
@@ -5228,6 +5278,7 @@ struct GpuFrame::Impl {
             scale_bind_cache.bind = BindGroup(wgpuDeviceCreateBindGroup(dev(), &bd));
             scale_bind_cache.uniform = scale_uniform.get();
             scale_bind_cache.scene = scene_v.get();
+            scale_bind_cache.scene_gen = scene_gen;
         }
         return scale_bind_cache.bind.get();
     }
@@ -5358,16 +5409,34 @@ GpuFrame::create(const Context& c, WGPUTextureFormat format, GpuLimits limits) {
     if (limits.uploads_per_frame == 0) {
         return std::string("uploads_per_frame must be at least 1");
     }
+    if (device_limits.maxSampledTexturesPerShaderStage < 16u) {
+        return "GPU adapter supports only " +
+               std::to_string(device_limits.maxSampledTexturesPerShaderStage) +
+               " sampled textures per shader stage (need at least 16)";
+    }
+    if (device_limits.maxBindGroups < 4u) {
+        return "GPU adapter supports only " + std::to_string(device_limits.maxBindGroups) +
+               " bind groups (need at least 4)";
+    }
+    if (device_limits.maxColorAttachments < 5u) {
+        return "GPU adapter supports only " + std::to_string(device_limits.maxColorAttachments) +
+               " color attachments (need at least 5)";
+    }
+    if (device_limits.maxStorageBuffersPerShaderStage < 1u) {
+        return std::string("GPU adapter lacks fragment storage buffer support");
+    }
     std::unique_ptr<GpuFrame> f(new GpuFrame());
     f->impl_ = std::make_unique<Impl>();
     Impl& m = *f->impl_;
     m.ref = std::make_unique<DeviceRef>(c);
     m.limits = limits;
     m.adapter_type = c.adapter_type;
+    m.max_tex_2d = std::max<std::uint32_t>(device_limits.maxTextureDimension2D, 1u);
     if (m.limits.active_chunk_limit == 0) {
-        m.limits.active_chunk_limit = c.adapter_type == WGPUAdapterType_DiscreteGPU ? 1536U
-                                      : c.adapter_type == WGPUAdapterType_CPU       ? 128U
-                                                                                     : 256U;
+        // Bounded VRAM footprint: ~2.3 GiB max on discrete (4-8 GB safe), ~864 MiB on iGPU.
+        m.limits.active_chunk_limit = c.adapter_type == WGPUAdapterType_DiscreteGPU ? 512U
+                                      : c.adapter_type == WGPUAdapterType_CPU       ? 96U
+                                                                                     : 192U;
         m.empty_history_allowance = m.limits.active_chunk_limit / 4;
     }
     // The wave window's bound (GpuLimits::fluid_max_cells_per_px), the same on every
@@ -5388,15 +5457,18 @@ GpuFrame::create(const Context& c, WGPUTextureFormat format, GpuLimits limits) {
     const WGPUDevice d = c.device.get();
     auto dynamic_field = storage_entry(9, false);
     dynamic_field.visibility = WGPUShaderStage_Fragment;
+    auto fluid_state_entry = texture_entry(5, kFloat, WGPUTextureViewDimension_2D);
+    fluid_state_entry.visibility = WGPUShaderStage_Vertex | WGPUShaderStage_Fragment;
+    auto fluid_depth_entry = texture_entry(6, kFloat, WGPUTextureViewDimension_2D);
+    fluid_depth_entry.visibility = WGPUShaderStage_Vertex | WGPUShaderStage_Fragment;
     m.frame_layout =
         layout(d, "frame",
                {uniform_entry(0), texture_entry(1, kFloat, WGPUTextureViewDimension_2D),
                 texture_entry(2, kFloat, WGPUTextureViewDimension_2DArray),
                 texture_entry(3, kFloat, WGPUTextureViewDimension_2DArray),
                 texture_entry(4, WGPUTextureSampleType_Uint, WGPUTextureViewDimension_2D),
-                texture_entry(5, kFloat, WGPUTextureViewDimension_2D),
-                texture_entry(6, kFloat, WGPUTextureViewDimension_2D),
-                uniform_entry(kRiverParamsBinding), dynamic_field,
+                fluid_state_entry, fluid_depth_entry, uniform_entry(kRiverParamsBinding),
+                dynamic_field,
                 texture_entry(kObjDepthViewBinding, WGPUTextureSampleType_Uint,
                               WGPUTextureViewDimension_2D)});
     m.chunk_layout = layout(
@@ -5409,7 +5481,6 @@ GpuFrame::create(const Context& c, WGPUTextureFormat format, GpuLimits limits) {
          texture_entry(kFlowVelocityBinding, WGPUTextureSampleType_Sint,
                        WGPUTextureViewDimension_2D),
          texture_entry(kFlowAuxBinding, WGPUTextureSampleType_Uint, WGPUTextureViewDimension_2D),
-         texture_entry(kFlowShearBinding, WGPUTextureSampleType_Uint, WGPUTextureViewDimension_2D),
          texture_entry(kSubmergedBinding, WGPUTextureSampleType_Uint, WGPUTextureViewDimension_2D),
          texture_entry(kObjDepthBinding, WGPUTextureSampleType_Uint, WGPUTextureViewDimension_2D)});
     m.atlas_layout = layout(
@@ -5787,8 +5858,8 @@ GpuFrame::create(const Context& c, WGPUTextureFormat format, GpuLimits limits) {
     m.dummy_fluid = upload_texture(d, q, WGPUTextureFormat_RGBA32Float, 1, 1, 16,
                                    std::vector<std::uint8_t>(16, 0), false);
     m.dummy_array = upload_texture(d, q, WGPUTextureFormat_RGBA8Unorm, 1, 1, 4, {0, 0, 0, 0}, true);
-    m.dummy_flow_uv =
-        upload_texture(d, q, WGPUTextureFormat_RG16Sint, 1, 1, 4, {0, 0, 0, 0}, false);
+    m.dummy_flow_uv = upload_texture(d, q, WGPUTextureFormat_RGBA16Sint, 1, 1, 8,
+                                     {0, 0, 0, 0, 0, 0, 0, 0}, false);
     m.dummy_flow_aux =
         upload_texture(d, q, WGPUTextureFormat_RGBA8Uint, 1, 1, 4, {0, 0, 0, 0}, false);
     m.dummy_flow_shear = upload_texture(d, q, WGPUTextureFormat_R8Uint, 1, 1, 1, {0}, false);
@@ -5847,14 +5918,15 @@ GpuFrame::create(const Context& c, WGPUTextureFormat format, GpuLimits limits) {
         // A tour across zoom levels crosses eight static layers and four
         // dynamic ones. Avoid copying both atlases on a first visit. Only
         // reserve when both fit the combined budget, including depth.
+        const std::uint32_t hot_reserve = std::min<std::uint32_t>(8u, m.hot_atlas_max_layers());
         const bool reserve = m.limits.prewarm_world && m.adapter_type == WGPUAdapterType_DiscreteGPU &&
                              m.cb.residency->max_layers() >= 16 && m.max_layers >= 16 &&
-                             m.hot_atlas_max_layers() >= 8 &&
-                             16 * m.cb_layer_bytes() + 8 * m.hot_layer_bytes() <=
+                             hot_reserve >= 4u &&
+                             16 * m.cb_layer_bytes() + hot_reserve * m.hot_layer_bytes() <=
                                  m.cb_atlas_budget_bytes();
         m.cb_grow_atlas(reserve ? 16u : 1u);
         if (reserve) {
-            m.atlas = m.new_atlas(8u, std::nullopt);
+            m.atlas = m.new_atlas(hot_reserve, std::nullopt);
         }
     }
     m.open_sea = m.upload_chunk({0, 0, 0}, nullptr);
@@ -5900,8 +5972,8 @@ void GpuFrame::set_prewarm_chunks(std::size_t chunks) {
 
 std::size_t GpuFrame::offscreen_bytes() const {
     const Impl& m = *impl_;
-    // RGBA8 targets and the R16Uint terrain (4 + 2 bytes per texel under; 4 for the grid).
-    return m.under_size.first * m.under_size.second * (4 + 2) +
+    // RGBA8 under + R16Uint terrain + R16Uint obj_depth (4 + 2 + 2 B/px); RGBA8 scene grid (4 B/px).
+    return m.under_size.first * m.under_size.second * (4 + 2 + 2) +
            m.scene_size.first * m.scene_size.second * 4;
 }
 
@@ -6734,10 +6806,12 @@ GpuStats GpuFrame::render(FrameRenderer& frames, const Scene& scene, Rect view, 
         rpd.colorAttachmentCount = ca.size();
         rpd.colorAttachments = ca.data();
         rpd.timestampWrites = stamp(TimedPass::Terrain);
+        const std::uint32_t vp0_w = std::min(w, m.under_size.first);
+        const std::uint32_t vp0_h = std::min(h, m.under_size.second);
         WGPURenderPassEncoder p = wgpuCommandEncoderBeginRenderPass(enc.get(), &rpd);
-        wgpuRenderPassEncoderSetViewport(p, 0.0F, 0.0F, static_cast<float>(w),
-                                         static_cast<float>(h), 0.0F, 1.0F);
-        wgpuRenderPassEncoderSetScissorRect(p, 0, 0, w, h);
+        wgpuRenderPassEncoderSetViewport(p, 0.0F, 0.0F, static_cast<float>(vp0_w),
+                                         static_cast<float>(vp0_h), 0.0F, 1.0F);
+        wgpuRenderPassEncoderSetScissorRect(p, 0, 0, vp0_w, vp0_h);
         wgpuRenderPassEncoderSetBindGroup(p, 0, pass1, 0, nullptr);
         wgpuRenderPassEncoderSetPipeline(p, m.terrain_pipe.get());
         draw_chunks(p, 8u | kChunkFlagObjDepth);
@@ -6755,10 +6829,12 @@ GpuStats GpuFrame::render(FrameRenderer& frames, const Scene& scene, Rect view, 
         wgpuRenderPassEncoderRelease(p);
     }
     {
+        const std::uint32_t vp1_w = std::min(w, m.under_size.first);
+        const std::uint32_t vp1_h = std::min(h, m.under_size.second);
         WGPURenderPassEncoder p = begin(enc.get(), m.under_v.get(), clear, stamp(TimedPass::Under));
-        wgpuRenderPassEncoderSetViewport(p, 0.0F, 0.0F, static_cast<float>(w),
-                                         static_cast<float>(h), 0.0F, 1.0F);
-        wgpuRenderPassEncoderSetScissorRect(p, 0, 0, w, h);
+        wgpuRenderPassEncoderSetViewport(p, 0.0F, 0.0F, static_cast<float>(vp1_w),
+                                         static_cast<float>(vp1_h), 0.0F, 1.0F);
+        wgpuRenderPassEncoderSetScissorRect(p, 0, 0, vp1_w, vp1_h);
         wgpuRenderPassEncoderSetBindGroup(p, 0, pass1, 0, nullptr);
         wgpuRenderPassEncoderSetPipeline(p, m.ground_pipe.get());
         draw_chunks(p, 1u, m.ground_fade_pipe.get());
@@ -6778,11 +6854,13 @@ GpuStats GpuFrame::render(FrameRenderer& frames, const Scene& scene, Rect view, 
         // Pass 2 writes the target itself, or the scene grid a resample reads.
         // Always clear with open-ocean color so outer map corners never flash black.
         WGPUTextureView out = resampling ? m.scene_v.get() : target;
+        const std::uint32_t vp2_w = resampling ? std::min(w, m.scene_size.first) : w;
+        const std::uint32_t vp2_h = resampling ? std::min(h, m.scene_size.second) : h;
         WGPURenderPassEncoder p = begin(enc.get(), out, clear, stamp(TimedPass::Sea));
         auto setup = [&] {
-            wgpuRenderPassEncoderSetViewport(p, 0.0F, 0.0F, static_cast<float>(w),
-                                             static_cast<float>(h), 0.0F, 1.0F);
-            wgpuRenderPassEncoderSetScissorRect(p, 0, 0, w, h);
+            wgpuRenderPassEncoderSetViewport(p, 0.0F, 0.0F, static_cast<float>(vp2_w),
+                                             static_cast<float>(vp2_h), 0.0F, 1.0F);
+            wgpuRenderPassEncoderSetScissorRect(p, 0, 0, vp2_w, vp2_h);
             wgpuRenderPassEncoderSetBindGroup(p, 0, pass2, 0, nullptr);
         };
         setup();
@@ -7247,6 +7325,7 @@ void GpuFrame::reset_chunks() {
     m.fading.clear();
     m.released_holds.clear();
     m.uploads_pending = false;
+    m.invalidate_frame_bind_caches();
     m.patch_serial = 0;
     m.dim_veil_rev = 0;
     m.dim_veil_src = nullptr;
@@ -7361,6 +7440,7 @@ void GpuFrame::switch_rotation_slot(std::uint8_t slot) {
         m.pool_planes.store(m.plane_pool.size());
     }
     m.uploads_pending = false;
+    m.invalidate_frame_bind_caches();
     m.patch_serial = 0;
     m.dim_veil_rev = 0;
     m.dim_veil_src = nullptr;
@@ -7601,13 +7681,13 @@ void GpuFrame::warm_zoom_targets(std::uint32_t win_w, std::uint32_t win_h) {
     if (win_w == 0 || win_h == 0) {
         return;
     }
-    // ensure_under/ensure_scene multiply by 5/4; cap input so allocated texture stays <= 8192
-    // (guaranteed WebGPU maxTextureDimension2D floor even on 5K ultrawide displays).
-    constexpr std::uint32_t kMaxPrewarmAxis = 6552u;
-    const std::uint32_t zw = std::min(kMaxPrewarmAxis, std::max(win_w, win_w * 3 / 2));
-    const std::uint32_t zh = std::min(kMaxPrewarmAxis, std::max(win_h, win_h * 3 / 2));
+    // ensure_under/ensure_scene multiply by 5/4; cap input so allocated texture stays <= max_tex_2d.
+    const std::uint32_t max_prewarm_axis = std::max<std::uint32_t>(1u, (impl_->max_tex_2d * 4u) / 5u);
+    const std::uint32_t zw = std::min(max_prewarm_axis, std::max(win_w, win_w * 3 / 2));
+    const std::uint32_t zh = std::min(max_prewarm_axis, std::max(win_h, win_h * 3 / 2));
     impl_->ensure_under(zw, zh);
-    impl_->ensure_scene(zw, zh, std::min(win_w, kMaxPrewarmAxis), std::min(win_h, kMaxPrewarmAxis));
+    impl_->ensure_scene(zw, zh, std::min(win_w, max_prewarm_axis),
+                        std::min(win_h, max_prewarm_axis));
 }
 
 bool GpuFrame::group_ready(const Scene& scene, std::size_t group) const {

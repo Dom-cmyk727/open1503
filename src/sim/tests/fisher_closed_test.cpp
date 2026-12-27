@@ -128,6 +128,7 @@ TEST_CASE(
         const auto id = f->id;
         f->pos = num(args, "inside") ? sim::entrance_position(b, *types->find(b.type), 0)
                                      : sim::tile_centre({120, 120});
+        sim::rebuild_figure_index(sim::WorldTestAccess::figures(w));
         const auto position = f->pos;
         f->cargo_goods = num(args, "goods");
         f->cargo_88 = num(args, "cargo");

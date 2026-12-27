@@ -158,8 +158,8 @@ std::vector<std::uint32_t> house_satisfaction(std::uint8_t version, std::uint32_
     if (version == 0) {
         return out; // : no need bytes, the stocks keep SetGroup's values.
     }
-    const bool pairs = version == 1; // : 2 bytes per need, the SECOND is s_j.
-    out.reserve(n);
+    const bool pairs = version == 1; // 2 bytes per need, the SECOND is s_j.
+    out.reserve(std::min<std::size_t>(n, 4096u));
     for (std::uint32_t j = 0; j < n; ++j) {
         const std::size_t at = pairs ? std::size_t{2} * j + 1 : std::size_t{j};
         out.push_back(at < need_bytes.size() ? need_bytes[at] : 0U);

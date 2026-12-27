@@ -328,8 +328,11 @@ void run_ai_pass(AiTraceSink* trace, const TickContext& tc, const SerialWorld& s
         if (fleet_due && tc.ai_improved && cities.size() > 1u) {
             prepare_colony_projects(cities, tc, sw, *pl, memory);
         }
+        // Task-local land A* scratch for scout prospecting (never shared across parallel AI tasks).
+        LandPathCache ai_land_paths;
         const bool fleet_spent = fleet_due &&
-            run_ai_fleet_and_colonies(tc, sw, wts, *pl, prof, cities, memory, dst_out, trace);
+            run_ai_fleet_and_colonies(tc, sw, wts, *pl, prof, cities, memory, dst_out, trace,
+                                      &ai_land_paths);
 
         if (cities.empty()) {
             return;

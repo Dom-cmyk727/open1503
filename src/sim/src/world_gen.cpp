@@ -601,6 +601,7 @@ generate_endless_world(const EndlessGenParams& params, const TypeRegistry& types
                 scout.dir16 = static_cast<std::uint8_t>((p * 2) % 16);
                 scout.parent = ship_idx;
                 scout.crew_slot = 0u;
+                scout.hp = land_unit_max_hp(717u, nullptr);
                 const auto scout_idx = static_cast<std::uint32_t>(spec.figures.size());
                 spec.figures.push_back(std::move(scout));
                 if (types.find_figure_type(718u) != nullptr) {
@@ -610,6 +611,7 @@ generate_endless_world(const EndlessGenParams& params, const TypeRegistry& types
                     mule.pos = FixedPos{start.x * 256 + 128, start.y * 256 + 128};
                     mule.dir16 = static_cast<std::uint8_t>((p * 2) % 16);
                     mule.parent = scout_idx;
+                    mule.hp = land_unit_max_hp(718u, nullptr);
                     spec.figures.push_back(std::move(mule));
                 }
             }

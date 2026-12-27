@@ -3,6 +3,7 @@
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <system_error>
 
 #include <anno/formats/game_source.hpp>
@@ -40,6 +41,11 @@ fs::path detail::match_component(const fs::path& directory, const fs::path& name
 }
 
 namespace {
+
+std::string path_utf8(const fs::path& p) {
+    const auto u8 = p.u8string();
+    return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
+}
 
 std::string ascii_lower(std::string_view s) {
     std::string out(s);
@@ -89,7 +95,7 @@ fs::path resolve_ci(const fs::path& base, std::string_view rel) {
         const std::string_view seg =
             (slash == std::string_view::npos) ? rel.substr(pos) : rel.substr(pos, slash - pos);
         pos = (slash == std::string_view::npos) ? rel.size() : slash + 1;
-        if (seg.empty() || seg == ".") {
+        if (seg.empty() || seg == "." || seg == "..") {
             continue;
         }
         const fs::path direct = cur / fs::path(seg);
@@ -199,13 +205,11 @@ std::vector<fs::path> unix_game_dir_candidates(const fs::path& home) {
         if (!fs::is_regular_file(p, ec)) {
             return text;
         }
-        if (std::FILE* f = std::fopen(p.string().c_str(), "rb")) {
+        if (std::ifstream f(p, std::ios::binary); f) {
             char buf[4096];
-            std::size_t n = 0;
-            while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) {
-                text.append(buf, n);
+            while (f.read(buf, sizeof buf) || f.gcount() > 0) {
+                text.append(buf, static_cast<std::size_t>(f.gcount()));
             }
-            std::fclose(f);
         }
         return text;
     };
@@ -273,7 +277,7 @@ std::optional<fs::path> first_game_dir(const std::vector<fs::path>& candidates) 
 
 Result<GameSource, std::string> GameSource::open(const fs::path& dir, std::string language) {
     if (!is_dir(dir)) {
-        return std::string("game directory does not exist: ") + dir.string();
+        return std::string("game directory does not exist: ") + path_utf8(dir);
     }
     if (language.empty()) {
         if (const char* env_lang = std::getenv("OPEN1503_LANG");
@@ -299,8 +303,10 @@ Result<GameSource, std::string> GameSource::open(const fs::path& dir, std::strin
         if (!language.empty() && is_dir(resolve_ci(languages, language))) {
             gs.language = std::move(language);
         } else {
-            gs.language = history_language_dir(dir).filename().string();
+            gs.language = path_utf8(history_language_dir(dir).filename());
         }
+        gs.he_fenster_localized =
+            exists_non_empty_file(resolve_ci(dir, "Languages/" + gs.language + "/ToolGfx/fenster.tex"));
         return gs;
     }
     if (is_regular(resolve_ci(dir, "Anlagen.dat"))) {
@@ -312,7 +318,7 @@ Result<GameSource, std::string> GameSource::open(const fs::path& dir, std::strin
     }
     return std::string("unrecognised Anno 1503 directory (expected Anlagen.addon + Languages/ "
                        "for History Edition, or Anlagen.dat for GOG): ") +
-           dir.string();
+           path_utf8(dir);
 }
 
 std::optional<fs::path> GameSource::detect_default_game_dir() {
@@ -550,9 +556,9 @@ int GameSource::remap_gog_ui_tex_id(std::string_view rel_path, int gog_id) const
     if (low.ends_with("fenster.tex")) {
         // Languages/<lang>/ToolGfx/fenster.tex carries the unshifted 218-name / 1606-texture
         // layout (identical IDs to GOG 2.0.0.5); only root ToolGfx/fenster.tex inserts 6 extra
-        // widescreen textures (+5 / +4 / +6).
-        const std::string resolved_low = ascii_lower(resolve_relative(rel_path).generic_string());
-        if (resolved_low.find("/languages/") != std::string::npos) {
+        // widescreen textures (+5 / +4 / +6). Checked once in open() against relative path so
+        // parent install folders named "Languages" never false-match and no per-ID stat() runs.
+        if (he_fenster_localized || low.find("languages/") != std::string::npos) {
             return gog_id;
         }
         // Verified root HE ToolGfx/fenster.tex shift table:

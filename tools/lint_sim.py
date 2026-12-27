@@ -100,6 +100,7 @@ TOKEN_RULES = [
     ("thread", re.compile(r"\bstd::(?:thread|jthread|async)\b")),
     ("hash", re.compile(r"\bstd::hash\b")),
     ("pointer_key", re.compile(r"\b(?:multi)?(?:set|map)\s*<\s*[^,<>]*\*")),
+    ("mutable", re.compile(r"\bmutable\b")),
     (
         "file_io",
         re.compile(

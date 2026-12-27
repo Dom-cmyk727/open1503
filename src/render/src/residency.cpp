@@ -44,6 +44,9 @@ void AtlasResidency::evict(std::size_t index) {
 
 std::optional<AtlasPlace> AtlasResidency::allocate(AtlasClass cls, std::uint32_t w,
                                                    std::uint32_t h) {
+    if (max_layers_ == 0) {
+        return std::nullopt;
+    }
     auto place_in = [&](std::size_t index) -> std::optional<AtlasPlace> {
         auto p = shelf_fit(layers_[index], size_, w, h);
         if (p) {
@@ -52,7 +55,8 @@ std::optional<AtlasPlace> AtlasResidency::allocate(AtlasClass cls, std::uint32_t
         }
         return p;
     };
-    for (std::size_t i = 0; i < layers_.size(); ++i) {
+    const std::size_t scan_limit = std::min(layers_.size(), max_layers_);
+    for (std::size_t i = 0; i < scan_limit; ++i) {
         if (layers_[i].cls == cls) {
             if (const auto p = place_in(i)) {
                 return p;
@@ -63,9 +67,9 @@ std::optional<AtlasPlace> AtlasResidency::allocate(AtlasClass cls, std::uint32_t
         layers_.push_back(Layer{cls, frame_, 0, 0, 0, {}});
         return place_in(layers_.size() - 1);
     }
-    // The least recently used layer of the class that nothing this frame reads.
+    // The least recently used layer of the class within the active budget that nothing this frame reads.
     std::optional<std::size_t> victim;
-    for (std::size_t i = 0; i < layers_.size(); ++i) {
+    for (std::size_t i = 0; i < scan_limit; ++i) {
         const Layer& l = layers_[i];
         if (l.cls == cls && l.last_used < frame_ &&
             (!victim || l.last_used < layers_[*victim].last_used)) {

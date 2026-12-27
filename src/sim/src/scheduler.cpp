@@ -1126,6 +1126,10 @@ void Scheduler::merge(World& w, Effects& fx, std::uint64_t tick, std::uint32_t t
                         }
                     }
                 }
+                if (!end_fx.releases.empty() || !end_fx.tile_edits.empty() ||
+                    !end_fx.quarry_claims.empty()) {
+                    merge(w, end_fx, tick, t);
+                }
             } else {
                 tf->hp -= ce.amount;
             }
@@ -1180,6 +1184,10 @@ void Scheduler::merge(World& w, Effects& fx, std::uint64_t tick, std::uint32_t t
                 w.host_events_.push(sev);
                 Effects end_fx;
                 end_figure(w.figures_, *sf, t, end_fx);
+                if (!end_fx.releases.empty() || !end_fx.tile_edits.empty() ||
+                    !end_fx.quarry_claims.empty()) {
+                    merge(w, end_fx, tick, t);
+                }
             } else {
                 *sf->nav->health -= ce.amount;
             }
@@ -1222,7 +1230,7 @@ void Scheduler::merge(World& w, Effects& fx, std::uint64_t tick, std::uint32_t t
                     w.extensions_.fires.extinguish(ce.target_building);
                     const bool removed =
                         remove_building(w.config_, w.rules_, *w.types_, w.players_, *iopt, key,
-                                        std::nullopt, false);
+                                        std::nullopt, w.fisher_enabled());
                     if (removed && w.extensions_.storage_rules.enabled &&
                         key.list == w.config_.layout.roles.market_list) {
                         if (City* c_upd = iopt->city(key.city.city); c_upd != nullptr) {
@@ -1759,35 +1767,29 @@ std::uint64_t Scheduler::advance(World& w, std::uint32_t game_ms) {
             present_islands.push_back(i);
         }
     }
-    if (ctx.executor != nullptr && present_islands.size() > 1u) {
+    if (!present_islands.empty()) {
         std::vector<Effects> pre_fx(present_islands.size());
         std::vector<std::uint8_t> did_fauna(present_islands.size(), 0u);
-        parallel_for(*ctx.executor, present_islands.size(), [&](std::uint64_t k) {
+        auto run_pre = [&](std::uint64_t k) {
             const std::size_t idx = present_islands[static_cast<std::size_t>(k)];
             did_fauna[static_cast<std::size_t>(k)] =
                 island_tick_parallel_pre(ctx, *w.islands_[idx],
                                          pre_fx[static_cast<std::size_t>(k)])
                     ? 1u
                     : 0u;
-        });
+        };
+        if (ctx.executor != nullptr && present_islands.size() > 1u) {
+            parallel_for(*ctx.executor, present_islands.size(), run_pre);
+        } else {
+            for (std::uint64_t k = 0; k < present_islands.size(); ++k) {
+                run_pre(k);
+            }
+        }
         for (std::size_t k = 0; k < present_islands.size(); ++k) {
             const std::size_t i = present_islands[k];
             Effects fx = std::move(pre_fx[k]);
             const auto before = draw.counts;
             island_tick_serial_post(ctx, *w.islands_[i], fx, did_fauna[k] != 0u);
-            fx.draws = draw_records_between(before, draw.counts);
-            merge(w, fx, tick, t);
-            if (w.faulted_) {
-                w.clock_.end();
-                w.out_.rng_cursor_after = w.rng_.cursor();
-                return tick;
-            }
-        }
-    } else {
-        for (const std::size_t i : present_islands) {
-            Effects fx;
-            const auto before = draw.counts;
-            island_tick(ctx, *w.islands_[i], fx);
             fx.draws = draw_records_between(before, draw.counts);
             merge(w, fx, tick, t);
             if (w.faulted_) {
@@ -1806,6 +1808,7 @@ std::uint64_t Scheduler::advance(World& w, std::uint32_t game_ms) {
     // 3. The figure registry ( via world +0x114, slot +0x20).
     TickContext figure_ctx = ctx;
     figure_ctx.wildlife_index = &w.wildlife_index_;
+    figure_ctx.land_paths = &w.land_paths_;
     run_figures(w, figure_ctx, draw);
     phase(4);
     if (w.faulted_) {

@@ -469,7 +469,8 @@ std::uint32_t wanted_garrison(const AiProfile& prof, const CityCensus& capital);
 bool run_ai_fleet_and_colonies(const TickContext& tc, const SerialWorld& sw,
                                const WorldTileSource& wts, const Player& pl, const AiProfile& prof,
                                const std::vector<CityCensus>& cities, AiMemoryTurn& memory,
-                               std::vector<Command>& out, AiTraceSink* trace);
+                               std::vector<Command>& out, AiTraceSink* trace,
+                               LandPathCache* land_paths = nullptr);
 
 // ai_city.cpp
 std::int64_t run_ai_research(const TickContext& tc, const Player& pl,
@@ -646,7 +647,8 @@ void run_ai_trade_buffers(const TickContext& tc, const Player& pl, const CityCen
 /// `find_land_unit_path` when a route of >= 2 waypoints exists, else nullopt.
 std::optional<TileXY> land_unit_path_end(const Island& isl, const TypeRegistry& types,
                                          const SimConfig& cfg, FixedPos start_pos,
-                                         std::int32_t tx, std::int32_t ty);
+                                         std::int32_t tx, std::int32_t ty,
+                                         LandPathCache* cache = nullptr);
 
 // ai_memory.cpp
 /// One computer player's turn in the improved mode: holds its memory (AiPlayerState) for the

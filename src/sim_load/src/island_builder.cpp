@@ -599,7 +599,17 @@ std::optional<std::vector<u8>> build_island(const IslandRequest& req, const Libr
     return finish(cv, req, types);
 }
 
+std::mutex g_island_builder_mu;
+std::map<IslandRequest, std::vector<u8>> g_island_builder_kept;
+std::filesystem::path g_island_builder_kept_from;
+
 } // namespace
+
+void clear_island_builder_cache() {
+    const std::scoped_lock lock(g_island_builder_mu);
+    g_island_builder_kept.clear();
+    g_island_builder_kept_from.clear();
+}
 
 formats::Result<std::vector<std::vector<std::uint8_t>>, std::string>
 build_islands(const std::filesystem::path& game_dir, const IslandTemplates& templates,
@@ -608,15 +618,18 @@ build_islands(const std::filesystem::path& game_dir, const IslandTemplates& temp
     std::vector<std::vector<u8>> out(requests.size());
     if (requests.empty())
         return out;
-    static std::mutex one_at_a_time;
-    static std::map<IslandRequest, std::vector<u8>> kept;
-    static std::filesystem::path kept_from;
-    const std::scoped_lock lock(one_at_a_time);
-    if (std::exchange(kept_from, game_dir) != game_dir)
-        kept.clear();
+    const auto stopped = [&] { return stop != nullptr && stop->load(); };
+    if (stopped())
+        return std::string("not wanted any more");
+    const std::scoped_lock lock(g_island_builder_mu);
+    if (stopped())
+        return std::string("not wanted any more");
+    if (std::exchange(g_island_builder_kept_from, game_dir) != game_dir)
+        g_island_builder_kept.clear();
     std::vector<std::size_t> order; // of the islands to build
     for (std::size_t i = 0; i < requests.size(); ++i) {
-        if (const auto it = kept.find(requests[i]); it != kept.end())
+        if (const auto it = g_island_builder_kept.find(requests[i]);
+            it != g_island_builder_kept.end())
             out[i] = it->second;
         else
             order.push_back(i);
@@ -646,6 +659,8 @@ build_islands(const std::filesystem::path& game_dir, const IslandTemplates& temp
     };
     std::vector<Original> originals(std::min(templates.summaries.size(), templates.files.size()));
     on_all_cores(originals.size(), [&](std::size_t i) {
+        if (stopped())
+            return;
         const auto& s = templates.summaries[i];
         const u8 climate = s.info[0];
         if (climate >= 6 || s.w != s.h || s.w < 64 || s.w > 256 || s.w % 4 != 0 ||
@@ -661,11 +676,15 @@ build_islands(const std::filesystem::path& game_dir, const IslandTemplates& temp
             o.sources.push_back(make_source(*t, half_turn, climate >= 3, types, *gc));
         o.heights = std::move(t->heights);
     });
+    if (stopped())
+        return std::string("not wanted any more");
     std::array<Library, 6> libraries;
     on_all_cores(6, [&](std::size_t c) {
-        if (wanted[c])
+        if (wanted[c] && !stopped())
             libraries[c] = build_library(originals, u8(c));
     });
+    if (stopped())
+        return std::string("not wanted any more");
     for (std::size_t c = 0; c < 6; ++c)
         if (wanted[c] && (libraries[c].own == 0 || libraries[c].spots[15].empty()))
             return "no original islands of climate " + std::to_string(c);
@@ -674,7 +693,6 @@ build_islands(const std::filesystem::path& game_dir, const IslandTemplates& temp
     std::stable_sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
         return requests[a].size > requests[b].size;
     });
-    const auto stopped = [&] { return stop != nullptr && stop->load(); };
     on_all_cores(
         order.size(),
         [&](std::size_t k) {
@@ -690,9 +708,9 @@ build_islands(const std::filesystem::path& game_dir, const IslandTemplates& temp
     for (const auto& bytes : out)
         if (bytes.empty())
             return std::string("an island could not be written");
-    kept.clear();
+    g_island_builder_kept.clear();
     for (std::size_t i = 0; i < requests.size(); ++i)
-        kept.emplace(requests[i], out[i]);
+        g_island_builder_kept.emplace(requests[i], out[i]);
     return out;
 }
 

@@ -216,8 +216,9 @@ void blend_units(std::span<const render::UnitSprite> units, const render::Scene&
         return;
     }
     std::vector<const render::UnitSprite*> order;
+    order.reserve(units.size());
     for (const render::UnitSprite& u : units) {
-        if (!u.z && group < u.frames.size() && u.frames[group] && u.frames[group]->image) {
+        if (group < u.frames.size() && u.frames[group] && u.frames[group]->image) {
             order.push_back(&u);
         }
     }
@@ -225,6 +226,7 @@ void blend_units(std::span<const render::UnitSprite> units, const render::Scene&
                      [](const render::UnitSprite* a, const render::UnitSprite* b) {
                          return render::total_less(a->x + a->y, b->x + b->y);
                      });
+    render::Canvas local;
     for (const render::UnitSprite* u : order) {
         const auto a = u->anchor(group, scene.lift);
         // The rectangle of the frame and of its shadow, in scene pixels.
@@ -242,7 +244,6 @@ void blend_units(std::span<const render::UnitSprite> units, const render::Scene&
         if (!clipped) {
             continue;
         }
-        render::Canvas local;
         local.width = static_cast<std::size_t>(clipped->w);
         local.height = static_cast<std::size_t>(clipped->h);
         local.origin = {clipped->x, clipped->y};

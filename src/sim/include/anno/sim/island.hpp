@@ -430,7 +430,10 @@ struct LandRouteEntry {
 };
 
 struct LandPathCache {
-    std::uint64_t terrain_stamp = 0;
+    std::uint32_t island_id = kNoSlot;
+    std::uint64_t walk_writes = 0;
+    std::uint64_t building_revision = 0;
+    std::uint64_t types_count = 0;
     std::uint32_t grid_w = 0;
     std::uint32_t grid_h = 0;
     std::uint32_t search_gen = 0;
@@ -440,12 +443,40 @@ struct LandPathCache {
     std::vector<std::uint32_t> visited_gen;
     std::vector<std::uint32_t> closed_gen;
     std::vector<std::int8_t> walk_kind; // -1 unknown, 0 blocked, 1 open, 2 road
+    std::vector<std::uint64_t> chunk_walk_stamps;
     std::vector<LandRouteEntry> routes; // 64-entry direct-mapped cache
 };
 
+/// DERIVED, never saved or hashed: per-island reusable land A* scratch + route cache owned by
+/// World (for serial ticks/commands) or a task-local instance in parallel AI planning. Copying or
+/// moving resets to empty so World copies never duplicate derived A* grids.
+struct LandPathPool {
+    std::vector<LandPathCache> by_island;
+
+    LandPathPool() = default;
+    LandPathPool(const LandPathPool&) {}
+    LandPathPool& operator=(const LandPathPool&) {
+        by_island.clear();
+        return *this;
+    }
+    LandPathPool(LandPathPool&& other) noexcept : by_island(std::move(other.by_island)) {}
+    LandPathPool& operator=(LandPathPool&& other) noexcept {
+        by_island = std::move(other.by_island);
+        return *this;
+    }
+
+    LandPathCache& for_island(IslandId id) {
+        const std::size_t idx = id.valid() ? static_cast<std::size_t>(id.v) : 0u;
+        if (idx >= by_island.size()) {
+            by_island.resize(idx + 1u);
+        }
+        return by_island[idx];
+    }
+};
+
 /// DERIVED, never saved or hashed: per-tile well irrigation & pasture graze masks, per-city
-/// library counts, defensive-tower keys, and land pathfinding cache, rebuilt lazily whenever
-/// IslandIndexCache::building_revision advances.
+/// library counts, and defensive-tower keys, rebuilt lazily whenever
+/// IslandIndexCache::building_revision advances. Resets on copy so World copies stay light.
 struct IslandAuraCache {
     bool valid = false;
     std::uint64_t revision = 0;
@@ -460,8 +491,23 @@ struct IslandAuraCache {
     std::vector<BuildingKey> towers;
     /// Library count per city slot on this island (O(1) knowledge cap computation).
     std::vector<std::uint32_t> city_libraries;
-    /// Derived generational land A* scratch + route memoization cache.
-    mutable LandPathCache land_paths;
+
+    IslandAuraCache() = default;
+    IslandAuraCache(const IslandAuraCache&) {}
+    IslandAuraCache& operator=(const IslandAuraCache&) {
+        valid = false;
+        revision = 0;
+        w = 0;
+        h = 0;
+        has_wells = false;
+        has_pastures = false;
+        mask.clear();
+        towers.clear();
+        city_libraries.clear();
+        return *this;
+    }
+    IslandAuraCache(IslandAuraCache&&) noexcept = default;
+    IslandAuraCache& operator=(IslandAuraCache&&) noexcept = default;
 };
 
 /// DERIVED, never saved or hashed: rebuilt by
@@ -613,42 +659,25 @@ struct IslandGrid {
     std::uint32_t cols = 0;
     std::uint32_t rows = 0;
     std::uint32_t island_count = 0;
-    bool first_present = false;
-    std::int32_t first_x0 = 0;
-    std::int32_t first_y0 = 0;
-    std::uint32_t first_w = 0;
-    std::uint32_t first_h = 0;
+    std::uint64_t fingerprint = 0;
     std::vector<std::uint16_t> cells;
 
     void clear() {
         cols = 0;
         rows = 0;
         island_count = 0;
-        first_present = false;
-        first_x0 = 0;
-        first_y0 = 0;
-        first_w = 0;
-        first_h = 0;
+        fingerprint = 0;
         cells.clear();
     }
+    [[nodiscard]] static std::uint64_t
+    compute_fingerprint(const std::vector<std::optional<Island>>& islands);
     void rebuild(const std::vector<std::optional<Island>>& islands, std::uint32_t world_w,
                  std::uint32_t world_h);
     [[nodiscard]] bool matches(const std::vector<std::optional<Island>>& islands) const {
         if (cols == 0u || islands.size() != island_count) {
             return false;
         }
-        if (island_count == 0u) {
-            return true;
-        }
-        const bool p0 = islands[0].has_value();
-        if (p0 != first_present) {
-            return false;
-        }
-        if (!p0) {
-            return true;
-        }
-        const TileRect r0 = islands[0]->rect();
-        return r0.x0 == first_x0 && r0.y0 == first_y0 && r0.w == first_w && r0.h == first_h;
+        return fingerprint == compute_fingerprint(islands);
     }
     [[nodiscard]] std::uint16_t cell_at(std::int32_t x, std::int32_t y) const {
         if (cols == 0u || rows == 0u || x < 0 || y < 0) {

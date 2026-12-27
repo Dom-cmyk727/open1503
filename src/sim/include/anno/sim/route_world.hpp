@@ -27,6 +27,7 @@
 // The source reads the World; the World must not change while a CoastIndex built on it is planning.
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -107,7 +108,9 @@ class WorldTileSource final : public TileSource {
                                    std::uint8_t& max_half) const override;
     /// Island rectangles examined by tile lookups so far (diagnostic: 0 for open sea, at most the
     /// islands touching a partly covered cell otherwise).
-    [[nodiscard]] std::uint64_t entries_examined() const { return entries_examined_; }
+    [[nodiscard]] std::uint64_t entries_examined() const {
+        return entries_examined_.load(std::memory_order_relaxed);
+    }
     /// Whether classify_cell answers this cell from the block shortcut (else from its tiles).
     [[nodiscard]] bool cell_uses_shortcut(std::int32_t cx, std::int32_t cz) const;
 
@@ -133,7 +136,7 @@ class WorldTileSource final : public TileSource {
     std::vector<std::int32_t> cell_entry_;
     /// For a partly covered cell: the islands (slot order) whose rectangle touches it.
     std::map<std::uint64_t, std::vector<std::int32_t>> partial_;
-    mutable std::uint64_t entries_examined_ = 0;
+    mutable std::atomic<std::uint64_t> entries_examined_{0};
     std::int32_t cells_x_ = 0, cells_z_ = 0;
 };
 

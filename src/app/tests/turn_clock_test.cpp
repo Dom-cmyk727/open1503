@@ -77,3 +77,26 @@ TEST_CASE("turn clock: time to spare after a pause is given back") {
     CHECK(steps[49u] > arrival[9] + 70u);              // the pause itself
     CHECK(steps[99u * 5u] <= arrival[99] + 30u);       // later orders act without delay
 }
+
+TEST_CASE("turn clock: 4x 5ms step period still trims surplus instead of truncating to zero") {
+    anno::app::TurnClock clock;
+    std::uint64_t now = 1000;
+    std::uint32_t period = clock.begin(now, 5u);
+    CHECK(period == 5u);
+    bool trimmed = false;
+    for (int t = 0; t < 45; ++t) {
+        // Next turn arrives 35 ms early (after 3 of 10 substeps) -> builds > 20 ms kept spare.
+        for (int s = 0; s < 10; ++s) {
+            if (s == 3) {
+                clock.ready(now);
+            }
+            now += period;
+            clock.stepped(now, period);
+        }
+        period = clock.begin(now, 5u);
+        if (period < 5u) {
+            trimmed = true;
+        }
+    }
+    CHECK(trimmed);
+}
