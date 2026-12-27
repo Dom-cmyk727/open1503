@@ -257,6 +257,7 @@ struct FramePerf {
         Sprites,
         GpuRender,
         Present,
+        Limit, ///< waiting for the frame limit
         Other,
         // Breakdowns inside `sim` (added with add(), not part of the mark chain).
         SimAdvance,
@@ -276,13 +277,13 @@ struct FramePerf {
     static constexpr std::array<const char*, kCount> kNames = {
         "rotate",      "input",      "sim",        "scene",      "figs",       "hudview",
         "hudcomp",     "ui",         "overlay",    "ghostpatch", "acquire",    "figprep",
-        "render",      "present",    "other",      "sim.adv",    "sim.dirty",  "hud.minimap",
+        "render",      "present",    "limit",      "other",      "sim.adv",    "sim.dirty",  "hud.minimap",
         "hud.draw",    "hud.scale",  "fig.filter", "fig.live",   "fig.status", "fig.prewarm"};
     void add(Phase p, double ms) { cur[p] += ms; }
 
     struct Window {
         std::vector<double> frame_ms;
-        std::vector<double> work_ms; ///< without the wait for the display
+        std::vector<double> work_ms; ///< without the waits for the display and the limit
         std::array<double, kCount> sum{};
         std::array<double, kCount> max{};
         void clear() {
@@ -305,6 +306,17 @@ struct FramePerf {
     double slow_ms = 1e9; // --perf-bench: frames above this print their stage split
     double last_frame_ms = 16.0;
     Clock::time_point report_start = frame_start;
+    Clock::duration report_every = std::chrono::seconds(2);
+    bool resting = false; ///< this frame waited on purpose (paused, no input): not counted
+    /// Turns the log on or off while playing (the graphics options on Android).
+    void set_log(bool on, Clock::duration every) {
+        if (on != log) {
+            report.clear();
+            report_start = Clock::now();
+        }
+        log = on;
+        report_every = every;
+    }
     /// --perf-bench --headless with OPEN1503_BENCH_HZ: waits as a display of that rate would.
     void wait_for_display() {
         static const char* const env = std::getenv("OPEN1503_BENCH_HZ");
@@ -335,18 +347,19 @@ struct FramePerf {
         cur[Other] += std::chrono::duration<double, std::milli>(now - last).count();
         const double total = std::chrono::duration<double, std::milli>(now - frame_start).count();
         last_frame_ms = total;
+        const bool calm = std::exchange(resting, false);
         for (Window* w : {log ? &report : nullptr, bench ? &segment : nullptr}) {
-            if (w == nullptr) {
+            if (w == nullptr || calm) {
                 continue;
             }
             w->frame_ms.push_back(total);
-            w->work_ms.push_back(total - cur[Acquire]);
+            w->work_ms.push_back(total - cur[Acquire] - cur[Limit]);
             for (std::size_t i = 0; i < kCount; ++i) {
                 w->sum[i] += cur[i];
                 w->max[i] = std::max(w->max[i], cur[i]);
             }
         }
-        if ((bench || log) && total > slow_ms) {
+        if ((bench || log) && !calm && total > slow_ms) {
             std::string line;
             char b[48];
             for (std::size_t i = 0; i < kCount; ++i) {
@@ -361,8 +374,10 @@ struct FramePerf {
         cur.fill(0.0);
         frame_start = now;
         last = now;
-        if (log && now - report_start >= std::chrono::seconds(2)) {
-            std::fprintf(stderr, "[perf] %s\n", summary(report).c_str());
+        if (log && now - report_start >= report_every) {
+            if (!report.frame_ms.empty()) {
+                std::fprintf(stderr, "[perf] %s\n", summary(report).c_str());
+            }
             report.clear();
             report_start = now;
         }
@@ -2299,6 +2314,7 @@ struct WindowGpu {
 #ifdef __ANDROID__
         lim.smooth_original_sea = true;
         lim.original_programs = true;
+        lim.tile_gpu = true;
 #else
         lim.smooth_original_sea = std::getenv("OPEN1503_SMOOTH_SEA") != nullptr;
 #endif
@@ -5583,6 +5599,8 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
     double fps_span_s = 0.0;
     double fps_longest_s = 0.0;
     std::uint64_t own_commands_seen = 0;
+    std::uint64_t active_ms = 0; // the last input or movement of the view
+    std::array<double, 5> active_view{};
     auto prev_frame_tp = Clock::now();
     std::uint64_t last_commit_bldg_gen = 0;
     anno::render::RiverClock river_clock;
@@ -6042,6 +6060,9 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
     } hud_cache;
 
     while (running) {
+#ifdef __ANDROID__
+        perf.set_log(ui_state.graphics.log_gpu_times, std::chrono::seconds(20));
+#endif
         perf.begin_frame();
         driver.join_steps(); // begun while the last frame was drawn
         perf.mark(FramePerf::Sim);
@@ -6698,6 +6719,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                 if (!SDL_PollEvent(&e)) {
                     return false;
                 }
+                active_ms = now_ms;
                 if (e.type == SDL_EVENT_WINDOW_FOCUS_LOST) {
                     touch.cancel();
                 }
@@ -12860,8 +12882,42 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
             const auto period = std::chrono::duration_cast<Clock::duration>(
                 std::chrono::duration<double>(1.0 / ui_state.graphics.fps_limit));
             // One millisecond early: the display's own wait then lands on the wanted refresh.
+            perf.mark(FramePerf::Other);
             std::this_thread::sleep_until(frame_tp + period - std::chrono::milliseconds(1));
+            perf.mark(FramePerf::Limit);
         }
+#ifdef __ANDROID__
+        // Paused and left alone, the picture stands still: ten frames a second save the battery,
+        // and any input ends the wait. Not in multiplayer, whose messages need every frame.
+        {
+            const std::array<double, 5> view_now{cam_cx, cam_cy, zoom_now, zoom_target,
+                                                 static_cast<double>(cam_rot)};
+            const bool loading = (frames && frames->busy())
+#ifdef ANNO_VIEWER_GPU
+                                 || (gpu && gpu->frame && gpu->frame->work_pending())
+#endif
+                ;
+            if (view_now != active_view || loading || !touch.idle() || left_down ||
+                right_dragging) {
+                active_view = view_now;
+                active_ms = now_ms;
+            }
+            if (ui_state.screen == anno::ui::AppScreen::InGame && driver.is_paused() &&
+                !driver.is_multiplayer() && !smoke.active && !opt.perf_bench_out &&
+                now_ms > active_ms + 1000u) {
+                driver.join_steps(); // the events may save the game (see `autosave`)
+                perf.resting = true;
+                const auto until = frame_tp + std::chrono::milliseconds(100);
+                while (Clock::now() < until) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                    SDL_PumpEvents();
+                    if (SDL_HasEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST)) {
+                        break;
+                    }
+                }
+            }
+        }
+#endif
 
         // 7. Live Interactive Smoke Driver (real SDL_PushEvent mouse/keyboard through SDL_PollEvent)
         if (smoke.active) {

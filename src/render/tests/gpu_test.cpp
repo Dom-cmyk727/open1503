@@ -6930,6 +6930,117 @@ TEST_CASE("offscreen targets shrink after the views have been small for offscree
     CHECK(k.offscreen_bytes() == kept_bytes);
 }
 
+TEST_CASE("tile_gpu: the same picture with targets of the window's size and one last pass") {
+    auto ctx = device_or_skip();
+    if (!ctx) {
+        return;
+    }
+    constexpr std::uint32_t kW = 300, kH = 200;
+    const EmptyScene es = empty_scene();
+    std::vector<std::uint8_t> mask(std::size_t{kW / 4} * (kH / 4));
+    for (std::size_t i = 0; i < mask.size(); ++i) {
+        mask[i] = i % (kW / 4) < kW / 8 ? 0 : 255;
+    }
+    const gpu::TerritoryVeil veil{mask.data(), kW / 4, kH / 4, 1u};
+    anno::assets::Rgba ui;
+    ui.width = static_cast<std::uint16_t>(kW);
+    ui.height = static_cast<std::uint16_t>(kH);
+    ui.pixels.assign(std::size_t{kW} * kH * 4, 0);
+    for (std::size_t i = 0; i < std::size_t{kW} * 40; ++i) { // a half transparent bar on top
+        ui.pixels[i * 4] = 220;
+        ui.pixels[i * 4 + 1] = static_cast<std::uint8_t>(i % 200);
+        ui.pixels[i * 4 + 3] = static_cast<std::uint8_t>(i % kW < 100 ? 255 : 128);
+    }
+    // 1:1, a grid larger than the window (reduced), one drawn at the window's size, a smaller one.
+    struct Case {
+        double scale;
+        bool direct;
+    };
+    for (const Case c : {Case{1.0, false}, Case{0.85, false}, Case{0.6, true}, Case{1.4, false}}) {
+        CAPTURE(c.scale);
+        auto rv = gpu::resampled_view(400.0, 300.0, kW, kH, c.scale, gpu::ResampleFilter::Area);
+        rv.resample.direct = c.direct;
+        const auto shoot = [&](bool tile) {
+            gpu::GpuLimits limits;
+            limits.uploads_per_frame = SIZE_MAX;
+            limits.tile_gpu = tile;
+            auto g = gpu::GpuFrame::create(*ctx, WGPUTextureFormat_RGBA8Unorm, limits);
+            REQUIRE(g);
+            render::FrameRenderer fr(1, false);
+            for (int cy = 0; cy * render::kChunk < 1000; ++cy) {
+                for (int cx = 0; cx * render::kChunk < 1000; ++cx) {
+                    render::Chunk ch; // land in stripes
+                    const std::size_t n = std::size_t{render::kChunk} * render::kChunk;
+                    ch.ground.resize(n);
+                    for (std::size_t i = 0; i < n; ++i) {
+                        ch.ground[i] = 0x008060A0u + static_cast<std::uint32_t>(i % 7) * 0x030201u;
+                    }
+                    ch.field.assign(n * 4, 0u);
+                    fr.insert_chunk({2, cx, cy}, std::move(ch));
+                }
+            }
+            const auto target = g.value()->offscreen_target(kW, kH);
+            const render::Rect plain{250, 200, static_cast<int>(kW), static_cast<int>(kH)};
+            render::Marker mk;
+            mk.x = 60;
+            mk.y = 90;
+            mk.w = 50;
+            mk.h = 30;
+            mk.colour = {255, 40, 20, 255};
+            g.value()->set_markers({mk});
+            (void)g.value()->render(fr, *es.scene, c.scale == 1.0 ? plain : rv.view, 2, 1000,
+                                    render::WaterStyle::Original, target.second.get(),
+                                    c.scale == 1.0 ? nullptr : &rv.resample, {}, {}, &ui, false, 0u,
+                                    &veil);
+            CHECK(g.value()->errors() == 0);
+            return g.value()->read_back(target.first.get(), kW, kH);
+        };
+        const auto apart = shoot(false), together = shoot(true);
+        REQUIRE(apart.size() == std::size_t{kW} * kH * 4);
+        CHECK(apart == together);
+        const auto px = [&](std::size_t x, std::size_t y) { return apart[(y * kW + x) * 4]; };
+        CHECK(px(10, 10) == 220);            // the interface
+        CHECK(px(60, 100) == 255);           // the marker's edge
+        CHECK(apart[(150 * kW + 20) * 4 + 2] < apart[(150 * kW + 280) * 4 + 2]); // the veil
+    }
+
+    // The targets: the window's size, a quarter more than a larger grid, and back a second later.
+    gpu::GpuLimits limits;
+    limits.tile_gpu = true;
+    auto made = gpu::GpuFrame::create(*ctx, WGPUTextureFormat_RGBA8Unorm, limits);
+    REQUIRE(made);
+    gpu::GpuFrame& g = *made.value();
+    render::FrameRenderer fr(1, false);
+    constexpr std::uint32_t kBigW = 1200, kBigH = 800;
+    const auto target = g.offscreen_target(kBigW, kBigH);
+    const auto draw = [&](double scale) {
+        const auto rv =
+            gpu::resampled_view(400.0, 300.0, kBigW, kBigH, scale, gpu::ResampleFilter::Area);
+        const render::Rect plain{0, 0, static_cast<int>(kBigW), static_cast<int>(kBigH)};
+        (void)g.render(fr, *es.scene, scale == 1.0 ? plain : rv.view, 2, 0,
+                       render::WaterStyle::Original, target.second.get(),
+                       scale == 1.0 ? nullptr : &rv.resample);
+    };
+    g.warm_zoom_targets(kBigW, kBigH);
+    // A river cost measurement may have made larger ones, which wait for their second.
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    draw(1.0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    draw(1.0);
+    CHECK(g.offscreen_bytes() == std::size_t{kBigW} * kBigH * (6 + 4));
+    draw(0.85);
+    const std::size_t zoomed = g.offscreen_bytes();
+    CHECK(zoomed > std::size_t{kBigW} * kBigH * (6 + 4));
+    draw(0.86); // the next step of a zoom fits
+    CHECK(g.offscreen_bytes() == zoomed);
+    draw(1.4);
+    CHECK(g.offscreen_bytes() == zoomed);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    draw(1.4);
+    CHECK(g.offscreen_bytes() == std::size_t{kBigW} * kBigH * (6 + 4));
+    CHECK(g.errors() == 0);
+}
+
 TEST_CASE("the scene grid is kept at the window floor when idle, never dropped") {
     auto ctx = device_or_skip();
     if (!ctx) {

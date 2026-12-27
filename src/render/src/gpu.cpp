@@ -1455,17 +1455,55 @@ struct GpuFrame::Impl {
         return ms_since(*small) >= static_cast<double>(limits.offscreen_shrink_ms);
     }
 
-    void ensure_under(std::uint32_t w, std::uint32_t h) {
+    /// GpuLimits::tile_gpu: the size an offscreen target of size `have` is to be made at for a pass
+    /// of w x h, or nothing to keep it. The window's size is exact; a pass beyond it (a zoom
+    /// between two levels) gets a quarter more. A target larger than that is replaced once it has
+    /// been so for kTightAfterMs, not in the middle of a zoom.
+    static std::optional<std::pair<std::uint32_t, std::uint32_t>>
+    tight_size(std::pair<std::uint32_t, std::uint32_t> have, std::uint32_t w, std::uint32_t h,
+               std::uint32_t win_w, std::uint32_t win_h, std::optional<Clock::time_point>& large) {
+        constexpr double kTightAfterMs = 1000.0;
+        const auto axis = [](std::uint32_t need, std::uint32_t win) {
+            return std::min<std::uint32_t>(8192u, need > win ? need + need / 4 : win);
+        };
+        const std::pair want{axis(w, win_w), axis(h, win_h)};
+        if (have.first >= w && have.second >= h) {
+            if (have.first <= want.first && have.second <= want.second) {
+                large.reset();
+                return std::nullopt;
+            }
+            if (!large) {
+                large = Clock::now();
+            }
+            if (ms_since(*large) < kTightAfterMs) {
+                return std::nullopt;
+            }
+        }
+        large.reset();
+        return want;
+    }
+
+    /// `win_w` x `win_h`: the window's output size (GpuLimits::tile_gpu).
+    void ensure_under(std::uint32_t w, std::uint32_t h, std::uint32_t win_w, std::uint32_t win_h) {
         w = std::min<std::uint32_t>(8192u, w);
         h = std::min<std::uint32_t>(8192u, h);
+        if (limits.tile_gpu) {
+            if (const auto size = tight_size(under_size, w, h, win_w, win_h, under_small)) {
+                make_under(size->first, size->second);
+            }
+            return;
+        }
         if (under_t && fits(under_size, w, h) && !shrink_due(under_size, w, h, under_small)) {
             return;
         }
         under_small.reset();
         // Room to grow: a quarter more than asked, capped at WebGPU's 8192 floor so wide 4K zoom-out
         // never triggers a maxTextureDimension2D validation error.
-        w = std::min<std::uint32_t>(8192u, w + w / 4);
-        h = std::min<std::uint32_t>(8192u, h + h / 4);
+        make_under(std::min<std::uint32_t>(8192u, w + w / 4),
+                   std::min<std::uint32_t>(8192u, h + h / 4));
+    }
+
+    void make_under(std::uint32_t w, std::uint32_t h) {
         under_t = make_texture(dev(), "under", format, w, h, 1,
                                WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding);
         under_v = make_view(under_t.get(), false);
@@ -1494,6 +1532,20 @@ struct GpuFrame::Impl {
         need_h = std::min<std::uint32_t>(8192u, need_h);
         win_w = std::min<std::uint32_t>(8192u, win_w);
         win_h = std::min<std::uint32_t>(8192u, win_h);
+        if (limits.tile_gpu) {
+            if (need_w == 0 || need_h == 0) {
+                return; // no pass writes it in this frame
+            }
+            if (const auto size =
+                    tight_size(scene_size, need_w, need_h, win_w, win_h, scene_small)) {
+                scene_t = make_texture(
+                    dev(), "scene grid", format, size->first, size->second, 1,
+                    WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding);
+                scene_v = make_view(scene_t.get(), false);
+                scene_size = *size;
+            }
+            return;
+        }
         if (need_w > scene_size.first || need_h > scene_size.second) {
             // Too small for this frame's grid: grow now (a quarter more, room for a wider zoom).
             scene_small.reset();
@@ -6137,7 +6189,7 @@ GpuStats GpuFrame::render(FrameRenderer& frames, const Scene& scene, Rect view, 
     // The passes' size: the scene grid, or with Resample::direct the output.
     const std::uint32_t pass_w = direct ? win_w : w;
     const std::uint32_t pass_h = direct ? win_h : h;
-    m.ensure_under(pass_w, pass_h);
+    m.ensure_under(pass_w, pass_h, win_w, win_h);
     const bool compose_grid = resampling && !direct;
     m.ensure_scene(compose_grid ? w : 0, compose_grid ? h : 0, win_w, win_h);
     stats.under_ms = lap();
@@ -6768,6 +6820,21 @@ GpuStats GpuFrame::render(FrameRenderer& frames, const Scene& scene, Rect view, 
         m.ts_mark(pass);
         return m.ts_writes(pass);
     };
+    // The pass that draws on the target after the map. GpuLimits::tile_gpu: the map's own last
+    // pass, left open; otherwise each step loads the target into a pass of its own.
+    WGPURenderPassEncoder open_pass = nullptr;
+    const auto end_pass = [](WGPURenderPassEncoder p) {
+        wgpuRenderPassEncoderEnd(p);
+        wgpuRenderPassEncoderRelease(p);
+    };
+    const auto begin_final = [&] {
+        return open_pass != nullptr ? open_pass : begin(enc.get(), target, clear, nullptr, true);
+    };
+    const auto end_final = [&](WGPURenderPassEncoder p) {
+        if (p != open_pass) {
+            end_pass(p);
+        }
+    };
     {
         std::array<WGPURenderPassColorAttachment, 2> ca;
         ca[0] = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
@@ -6991,8 +7058,11 @@ GpuStats GpuFrame::render(FrameRenderer& frames, const Scene& scene, Rect view, 
             ++draw_calls;
             bind_group_sets += 2;
         }
-        wgpuRenderPassEncoderEnd(p);
-        wgpuRenderPassEncoderRelease(p);
+        if (m.limits.tile_gpu && !compose_grid) {
+            open_pass = p;
+        } else {
+            end_pass(p);
+        }
     }
     if (compose_grid) {
         // The composed grid onto the target (struct Scale in gpu.wgsl).
@@ -7017,8 +7087,11 @@ GpuStats GpuFrame::render(FrameRenderer& frames, const Scene& scene, Rect view, 
         wgpuRenderPassEncoderDraw(p, 3, 1, 0, 0);
         ++draw_calls;
         bind_group_sets += 4;
-        wgpuRenderPassEncoderEnd(p);
-        wgpuRenderPassEncoderRelease(p);
+        if (m.limits.tile_gpu) {
+            open_pass = p;
+        } else {
+            end_pass(p);
+        }
     }
     if (territory_veil != nullptr && territory_veil->mask != nullptr &&
         territory_veil->width > 0 && territory_veil->height > 0 && m.dim_veil_pipe) {
@@ -7049,7 +7122,7 @@ GpuStats GpuFrame::render(FrameRenderer& frames, const Scene& scene, Rect view, 
             m.dim_veil_rev = territory_veil->revision;
             m.dim_veil_src = territory_veil->mask;
         }
-        WGPURenderPassEncoder p = begin(enc.get(), target, clear, nullptr, true); // load, not clear
+        WGPURenderPassEncoder p = begin_final();
         wgpuRenderPassEncoderSetPipeline(p, m.dim_veil_pipe.get());
         wgpuRenderPassEncoderSetBindGroup(p, 0, m.empty_bind.get(), 0, nullptr);
         wgpuRenderPassEncoderSetBindGroup(p, 1, m.empty_bind.get(), 0, nullptr);
@@ -7058,8 +7131,7 @@ GpuStats GpuFrame::render(FrameRenderer& frames, const Scene& scene, Rect view, 
         wgpuRenderPassEncoderDraw(p, 3, 1, 0, 0);
         ++draw_calls;
         bind_group_sets += 4;
-        wgpuRenderPassEncoderEnd(p);
-        wgpuRenderPassEncoderRelease(p);
+        end_final(p);
     }
     if (const std::uint32_t n =
             resample != nullptr && resample->out_w > 0 && resample->out_h > 0
@@ -7067,7 +7139,7 @@ GpuStats GpuFrame::render(FrameRenderer& frames, const Scene& scene, Rect view, 
                 : m.upload_markers(static_cast<std::uint32_t>(view.w),
                                    static_cast<std::uint32_t>(view.h));
         n > 0) {
-        WGPURenderPassEncoder p = begin(enc.get(), target, clear, nullptr, true); // load, not clear
+        WGPURenderPassEncoder p = begin_final();
         wgpuRenderPassEncoderSetPipeline(p, m.marker_pipe.get());
         wgpuRenderPassEncoderSetBindGroup(p, 0, m.empty_bind.get(), 0, nullptr);
         wgpuRenderPassEncoderSetBindGroup(p, 1, m.empty_bind.get(), 0, nullptr);
@@ -7077,8 +7149,7 @@ GpuStats GpuFrame::render(FrameRenderer& frames, const Scene& scene, Rect view, 
         wgpuRenderPassEncoderDraw(p, 6, n, 0, 0);
         ++draw_calls;
         bind_group_sets += 4;
-        wgpuRenderPassEncoderEnd(p);
-        wgpuRenderPassEncoderRelease(p);
+        end_final(p);
     }
     if (ui_overlay != nullptr && ui_overlay->width > 0 && ui_overlay->height > 0) {
         // ADR 0004 R1: drawn last of all (after the resample pass too, so it always lands on the
@@ -7127,7 +7198,7 @@ GpuStats GpuFrame::render(FrameRenderer& frames, const Scene& scene, Rect view, 
         }
         // Skip full-screen PCIe upload when caller supplies a matching non-zero revision.
         m.upload_overlay(*ui_overlay, ui_overlay_revision, recreated);
-        WGPURenderPassEncoder p = begin(enc.get(), target, clear, nullptr, true); // load, not clear
+        WGPURenderPassEncoder p = begin_final();
         wgpuRenderPassEncoderSetPipeline(p,
                                          scaled ? m.ui_scaled_pipe.get() : m.ui_overlay_pipe.get());
         wgpuRenderPassEncoderSetBindGroup(p, 0, m.empty_bind.get(), 0, nullptr);
@@ -7138,8 +7209,10 @@ GpuStats GpuFrame::render(FrameRenderer& frames, const Scene& scene, Rect view, 
         wgpuRenderPassEncoderDraw(p, 3, 1, 0, 0);
         ++draw_calls;
         bind_group_sets += 4;
-        wgpuRenderPassEncoderEnd(p);
-        wgpuRenderPassEncoderRelease(p);
+        end_final(p);
+    }
+    if (open_pass != nullptr) {
+        end_pass(open_pass);
     }
     if (timed) {
         m.resolve_timestamps(enc.get());
@@ -7654,12 +7727,17 @@ void GpuFrame::warm_zoom_targets(std::uint32_t win_w, std::uint32_t win_h) {
     if (win_w == 0 || win_h == 0) {
         return;
     }
+    if (impl_->limits.tile_gpu) {
+        impl_->ensure_under(win_w, win_h, win_w, win_h);
+        impl_->ensure_scene(win_w, win_h, win_w, win_h);
+        return;
+    }
     // ensure_under/ensure_scene multiply by 5/4; cap input so allocated texture stays <= 8192
     // (guaranteed WebGPU maxTextureDimension2D floor even on 5K ultrawide displays).
     constexpr std::uint32_t kMaxPrewarmAxis = 6552u;
     const std::uint32_t zw = std::min(kMaxPrewarmAxis, std::max(win_w, win_w * 3 / 2));
     const std::uint32_t zh = std::min(kMaxPrewarmAxis, std::max(win_h, win_h * 3 / 2));
-    impl_->ensure_under(zw, zh);
+    impl_->ensure_under(zw, zh, win_w, win_h);
     impl_->ensure_scene(zw, zh, std::min(win_w, kMaxPrewarmAxis), std::min(win_h, kMaxPrewarmAxis));
 }
 
@@ -7767,7 +7845,7 @@ std::vector<RiverCost> GpuFrame::measure_river_cost(std::size_t repeats,
             quad.push_back(m.upload_chunk({kGroup, cx, cy}, &syn));
         }
     }
-    m.ensure_under(kSide, kSide);
+    m.ensure_under(kSide, kSide, kSide, kSide);
     const auto target = offscreen_target(kSide, kSide);
     const WGPUBindGroup frame_bind = m.frame_bind_cached(m.under_v.get(), m.terrain_v.get());
     const bool stamps = m.ensure_timestamps();

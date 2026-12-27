@@ -380,6 +380,12 @@ struct GpuLimits {
     /// Draw the original water with programs of its own instead of the shared ones, which carry
     /// the wave and river simulation: the same picture, much cheaper on phones and tablets.
     bool original_programs = false;
+    /// For GPUs that draw in tiles (phones, tablets), where every pass loads, clears and stores its
+    /// whole attachment, however little of it is drawn: the offscreen targets are as large as the
+    /// window (larger only while a resampled frame needs it), and the dim veil, the markers and the
+    /// interface are drawn in the last pass of the map instead of one pass each. The same picture.
+    /// The target must have the size of the picture (the view, or the resample's output).
+    bool tile_gpu = false;
     /// How long an offscreen target (`under`, terrain, the resample's `scene` grid) may sit above
     /// three times the needed area before it is made again at that size (+25 %). The `scene` grid
     /// is never freed below the window (+25 %), only shrunk toward it, so the first zoom-out after
