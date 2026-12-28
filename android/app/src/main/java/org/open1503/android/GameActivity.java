@@ -212,10 +212,10 @@ public class GameActivity extends SDLActivity {
 
     // On-screen buttons. The game says which to show; each one sends a key it already handles.
     private static final int MESSAGE_BUTTONS = 0x8001, MESSAGE_RESOLUTION = 0x8002, MESSAGE_STARTED = 0x8003, MESSAGE_REFRESH = 0x8004;
-    private static final int SHOW_MAP = 1, SHOW_PLACE = 2, SHOW_TOOL = 4, SELECTING = 8, SHOW_BOARD = 16, SHOW_MARKET = 32, SHOW_CONFIRM = 64;
-    // Pause and speed are in the row the game draws at the top left.
-    private LinearLayout side, tools;
-    private View place, rotate, select, board, market;
+    private static final int SHOW_MAP = 1, SELECTING = 8, SHOW_BOARD = 16, SHOW_MARKET = 32;
+    // The game itself draws pause and speed (top left) and the buttons beside a building being placed.
+    private LinearLayout side;
+    private View select, board, market;
 
     private void addButtons() {
         side = new LinearLayout(this);
@@ -226,14 +226,9 @@ public class GameActivity extends SDLActivity {
         button(side, "⛵", R.string.next_ship, KeyEvent.KEYCODE_F4);
         board = button(side, "⚓", R.string.board, KeyEvent.KEYCODE_G);
         market = button(side, "⌂", R.string.market, KeyEvent.KEYCODE_M);
-        tools = new LinearLayout(this);
-        button(tools, "✕", R.string.cancel, KeyEvent.KEYCODE_ESCAPE);
-        rotate = button(tools, "↻", R.string.rotate, KeyEvent.KEYCODE_R);
-        place = button(tools, "✓", R.string.place, KeyEvent.KEYCODE_BREAK);
         FrameLayout frame = new FrameLayout(this);
         int wrap = ViewGroup.LayoutParams.WRAP_CONTENT;
         frame.addView(side, new FrameLayout.LayoutParams(wrap, wrap, Gravity.START | Gravity.CENTER_VERTICAL));
-        frame.addView(tools, new FrameLayout.LayoutParams(wrap, wrap, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL));
         frame.setOnApplyWindowInsetsListener((v, insets) -> { // keep clear of a camera cutout
             if (insets.getDisplayCutout() != null) {
                 v.setPadding(insets.getDisplayCutout().getSafeInsetLeft(), 0, insets.getDisplayCutout().getSafeInsetRight(), dp(12));
@@ -279,9 +274,6 @@ public class GameActivity extends SDLActivity {
 
     private void showButtons(int bits) {
         show(side, (bits & SHOW_MAP) != 0);
-        show(tools, (bits & SHOW_TOOL) != 0);
-        show(place, (bits & (SHOW_PLACE | SHOW_CONFIRM)) != 0);
-        show(rotate, (bits & SHOW_PLACE) != 0);
         show(board, (bits & SHOW_BOARD) != 0);
         show(market, (bits & SHOW_MARKET) != 0);
         paint(select, (bits & SELECTING) != 0 ? 0xE0B36A1E : 0xB0123F4B);

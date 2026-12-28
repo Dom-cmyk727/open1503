@@ -99,6 +99,11 @@ public:
     [[nodiscard]] bool idle() const { return fingers_.empty() && out_.empty(); }
 
     [[nodiscard]] bool finger_down() const { return !fingers_.empty(); }
+    /// A finger is moving the map, a preview or a mark.
+    [[nodiscard]] bool moving() const {
+        return mode_ == Mode::Left || mode_ == Mode::Pan || mode_ == Mode::Hover ||
+               mode_ == Mode::Pinch;
+    }
     /// A long press on the interface is being held.
     [[nodiscard]] bool explaining() const { return mode_ == Mode::Explain; }
 

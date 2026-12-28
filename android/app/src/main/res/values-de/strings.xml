@@ -13,9 +13,6 @@
     <string name="next_ship">Nächstes Schiff</string>
     <string name="board">An Land oder an Bord gehen</string>
     <string name="market">Markthaus bauen</string>
-    <string name="cancel">Abbrechen</string>
-    <string name="rotate">Gebäude drehen</string>
-    <string name="place">Hier bauen</string>
     <string name="report">Fehlerbericht teilen</string>
     <string name="crashed">Das Spiel wurde beim letzten Mal durch einen Fehler beendet. Du kannst einen Bericht mit dem Protokoll teilen; er nennt auch das Gerätemodell und die Android-Version.</string>
     <string name="report_failed">Der Bericht konnte nicht erstellt werden: %1$s</string>

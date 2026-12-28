@@ -87,6 +87,7 @@ void release_vulkan_spare();
 #include "gpu_surface.hpp"
 #endif
 #include "touch_input.hpp"
+#include "touch_tools.hpp"
 #ifdef __ANDROID__
 #include "crash_log.hpp"
 #endif
@@ -6070,6 +6071,10 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
     bool tip_names_buttons = true;
     bool touch_used = false;       // a finger has been seen: mouse play is left alone until then
     bool touch_demolish_go = false;
+    // Cancel, rotate and accept beside the preview, as last drawn, and the finger on one of them.
+    std::vector<anno::app::TouchToolButton> touch_tools;
+    int touch_tools_gap = 0;
+    std::optional<std::pair<SDL_FingerID, anno::app::TouchTool>> touch_tool_held;
     bool touch_box_select = false; // the next one-finger drag on the map selects units
     std::optional<std::uint32_t> touch_tool; // the tool whose preview `touch` holds
 #ifdef __ANDROID__
@@ -6192,6 +6197,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
         anno::sim::TileXY forest_end{0, 0};
         anno::sim::TileXY house_tile{0, 0};
         anno::sim::TileXY forester_tile{0, 0};
+        std::uint8_t saved_rot = 0;
         anno::sim::TileXY fortress_tile{0, 0};
         anno::sim::TileXY palace_tile{0, 0};
         anno::sim::TileXY battle_tile{0, 0};
@@ -7290,6 +7296,11 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                    u->first < he_hud.row.right() + 3 &&
                    u->second < he_hud.row.stats.bottom() + 6;
         };
+        const auto touch_tool_under = [&](const SDL_Event& e) {
+            return anno::app::touch_tool_at(touch_tools, touch_tools_gap,
+                                            static_cast<int>(e.tfinger.x * static_cast<float>(win_w)),
+                                            static_cast<int>(e.tfinger.y * static_cast<float>(win_h)));
+        };
         const auto touch_on_map = [&](float x, float y) {
             return !on_top_row(x, y) && ui_state.screen == anno::ui::AppScreen::InGame &&
                    !is_modal_overlay(ui_state.overlay) && !prev_ui_captures_mouse &&
@@ -7373,8 +7384,34 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                     touch_used = true;
                     tip_until_ms = now_ms + kTouchTipMs;
                     tip_names_buttons = false;
+                    if (const auto tool = touch_tool_under(e); tool && !touch.finger_down()) {
+                        touch_tool_held = std::pair{e.tfinger.fingerID, *tool};
+                        continue;
+                    }
                 }
-                // Keys of the on-screen buttons (GameActivity) that no keyboard shortcut covers.
+                if (touch_tool_held &&
+                    (e.type == SDL_EVENT_WINDOW_FOCUS_LOST || e.type == SDL_EVENT_FINGER_CANCELED)) {
+                    touch_tool_held.reset();
+                }
+                // A button acts when the finger leaves it, as the key a keyboard has for it.
+                if (touch_tool_held &&
+                    (e.type == SDL_EVENT_FINGER_MOTION || e.type == SDL_EVENT_FINGER_UP) &&
+                    e.tfinger.fingerID == touch_tool_held->first) {
+                    if (e.type == SDL_EVENT_FINGER_MOTION) {
+                        continue;
+                    }
+                    const auto tool = std::exchange(touch_tool_held, std::nullopt)->second;
+                    if (touch_tool_under(e) != tool) {
+                        continue;
+                    }
+                    e = SDL_Event{};
+                    e.type = SDL_EVENT_KEY_DOWN;
+                    e.key.down = true;
+                    e.key.key = tool == anno::app::TouchTool::Cancel   ? SDLK_ESCAPE
+                                : tool == anno::app::TouchTool::Rotate ? SDLK_R
+                                                                       : SDLK_PAUSE;
+                }
+                // Accept, which no keyboard shortcut covers.
                 if (e.type == SDL_EVENT_KEY_DOWN && e.key.key == SDLK_PAUSE) {
                     if (touch_demolish) {
                         touch_demolish_go = true;
@@ -9053,6 +9090,25 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
         bool overlay_copied = false;
         std::optional<std::pair<std::uint32_t, std::uint32_t>> overlay_rows;
         [[maybe_unused]] std::uint64_t scaled_delta_from = 0;
+        // What is being placed or marked, in window pixels, for the buttons beside it.
+        std::optional<anno::ui::Rect> tool_target;
+        bool tool_able = true;
+        const auto target_tool = [&](const auto& vr, const anno::app::OutlineProjection& proj,
+                                     bool able) {
+            double x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
+            for (const int c : {0, 1, 2, 3}) {
+                const auto [px, py] = anno::app::project_corner(
+                    proj, static_cast<double>(vr.x) + ((c & 1) != 0 ? static_cast<double>(vr.w) : 0.0),
+                    static_cast<double>(vr.y) + ((c & 2) != 0 ? static_cast<double>(vr.h) : 0.0));
+                x0 = std::min(x0, px);
+                y0 = std::min(y0, py);
+                x1 = std::max(x1, px);
+                y1 = std::max(y1, py);
+            }
+            tool_target = anno::ui::Rect{static_cast<int>(x0), static_cast<int>(y0),
+                                         static_cast<int>(x1 - x0), static_cast<int>(y1 - y0)};
+            tool_able = able;
+        };
         auto ensure_overlay_copied = [&]() {
             // Any additional writer invalidates the toast-only bounds.
             overlay_rows.reset();
@@ -9254,13 +9310,10 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
             // Which on-screen buttons GameActivity shows (its BUTTONS_* bits).
             const bool playing = ui_state.screen == anno::ui::AppScreen::InGame &&
                                  !is_modal_overlay(ui_state.overlay) && !driver.is_paused() && !typing;
-            const bool tool = armed_build_type || demolish_armed || founding_armed_ship;
             const int buttons = !playing ? 0
-                                         : 1 | (touch_placing ? 2 : 0) | (tool ? 4 : 0) |
-                                               (touch_box_select ? 8 : 0) |
+                                         : 1 | (touch_box_select ? 8 : 0) |
                                                (selected_ship || !selected_units.empty() ? 16 : 0) |
-                                               (!selected_units.empty() ? 32 : 0) |
-                                               (touch_demolish ? 64 : 0);
+                                               (!selected_units.empty() ? 32 : 0);
             if (buttons != touch_buttons_sent && SDL_SendAndroidMessage(0x8001, buttons)) {
                 touch_buttons_sent = buttons;
             }
@@ -11762,6 +11815,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                                    fp.footprint_h);
                         const auto proj =
                             make_outline_projection(pf, vht, !hover_pick->ground);
+                        target_tool(vr, proj, fp.valid);
                         ensure_overlay_copied();
                         if (fp.valid) {
                             emit_view_ghost(fp.placement.type, fp.resolved_rotation,
@@ -12215,6 +12269,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                 gi.pointer_on_chrome = false;
                                 gi.verdict = bp.verdict;
                                 const auto gs = anno::app::ghost_state(gi, prev_ghost_state);
+                                target_tool(vr, proj, gs == anno::app::GhostState::Valid);
                                 prev_ghost_state = gs;
                                 const auto* rbt = driver.registry()
                                                       ? driver.registry()->find(rec.type)
@@ -12391,6 +12446,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                 std::pair{demolish_drag_start, ht});
                             const auto dr =
                                 anno::app::field_drag_rect(mark.first, mark.second, 24u);
+                            target_tool(to_view_fp(dr.x0, dr.y0, dr.w, dr.h), proj, true);
                             const bool single_click = (dr.w == 1u && dr.h == 1u);
                             bool any_in_range = false;
                             std::vector<anno::sim::TileXY> preview_vtiles;
@@ -12842,6 +12898,44 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
             }
         }
 
+        // Not while a finger moves something: it is where they would be.
+        touch_tools.clear();
+        if (finger_row && touch_used && ui_state.screen == anno::ui::AppScreen::InGame &&
+            !is_modal_overlay(ui_state.overlay) && !driver.is_paused() && !touch.moving() &&
+            (armed_build_type || demolish_armed || founding_armed_ship)) {
+            using anno::app::TouchTool;
+            std::vector<TouchTool> tools{TouchTool::Cancel};
+            if (touch_placing) {
+                tools.push_back(TouchTool::Rotate);
+            }
+            if (touch_placing || touch_demolish) {
+                tools.push_back(TouchTool::Accept);
+            } else {
+                tool_target.reset();
+            }
+            const auto px = [](float v) { return static_cast<int>(std::lround(v)); };
+            if (touch_placing && !tool_target) { // nothing can stand there, not even refused
+                const int r = px(24.0f * per_dp * dpi);
+                tool_target = anno::ui::Rect{mouse_x - r, mouse_y - r, 2 * r, 2 * r};
+                tool_able = false;
+            }
+            const auto ht = he_hud.transform(win_w, win_h, ui_state.graphics.ui_scale);
+            const float hud = he_hud.ok ? ht.k : 0.0f, dp = per_dp * dpi;
+            touch_tools_gap = px(8.0f * dp);
+            // The map without the row above, GameActivity's buttons, the sidebar and the bottom bar.
+            const int left = px(60.0f * dp);
+            const int top = px(static_cast<float>(he_hud.row.stats.bottom() + 6) * hud);
+            const anno::ui::Rect map{left, top, win_w - px(268.0f * hud) - touch_tools_gap - left,
+                                     win_h - px(38.0f * hud) - touch_tools_gap - top};
+            touch_tools = anno::app::place_touch_tools(tools, tool_target, map, px(48.0f * dp),
+                                                       touch_tools_gap);
+            ensure_overlay_copied();
+            anno::ui::UiCanvas canvas(ui_overlay);
+            for (const auto& b : touch_tools) {
+                anno::app::draw_touch_tool(canvas, b, b.tool != TouchTool::Accept || tool_able,
+                                           touch_tool_held && touch_tool_held->second == b.tool);
+            }
+        }
         perf.mark(FramePerf::Overlays);
         // Final rotation consistency guard before objects patch / Present (covers any late rot).
         if (cam_rot != frame_start_rot) {
@@ -14089,6 +14183,17 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                 e.tfinger.y = static_cast<float>(py) / static_cast<float>(win_h);
                 SDL_PushEvent(&e);
             };
+            auto tap_tool = [&](anno::app::TouchTool tool) {
+                for (const auto& b : touch_tools) {
+                    if (b.tool == tool) {
+                        const int x = b.rect.x + b.rect.w / 2, y = b.rect.y + b.rect.h / 2;
+                        push_finger(SDL_EVENT_FINGER_DOWN, 1, x, y);
+                        push_finger(SDL_EVENT_FINGER_UP, 1, x, y);
+                        return true;
+                    }
+                }
+                return false;
+            };
             auto push_wheel = [&](float wy) {
                 SDL_Event e{};
                 e.type = SDL_EVENT_MOUSE_WHEEL;
@@ -15096,7 +15201,8 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                     break;
                 }
                 case 9002: {
-                    push_key(SDLK_PAUSE);
+                    smoke.check(tap_tool(anno::app::TouchTool::Accept),
+                                "Touch: the mark has an accept button");
                     smoke.wait_frames = 25;
                     smoke.phase = 9003;
                     break;
@@ -15180,11 +15286,38 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                     smoke.check(p && std::abs(mouse_x - p->first) <= 2 &&
                                     std::abs(mouse_y - p->second) <= 2,
                                 "Touch: a dragged preview stays above the finger");
+                    const bool clear =
+                        tool_target && touch_tools.size() == 3 &&
+                        std::all_of(touch_tools.begin(), touch_tools.end(), [&](const auto& b) {
+                            const auto& r = b.rect;
+                            const auto& t = *tool_target;
+                            const bool apart = r.x >= t.right() || r.right() <= t.x ||
+                                               r.y >= t.bottom() || r.bottom() <= t.y;
+                            return apart && touch_on_map(static_cast<float>(r.x) / dpi,
+                                                         static_cast<float>(r.bottom()) / dpi) &&
+                                   touch_on_map(static_cast<float>(r.right()) / dpi,
+                                                static_cast<float>(r.y) / dpi);
+                        });
+                    smoke.check(clear, "Touch: the buttons are beside the preview, on the map");
+                    smoke.saved_rot = build_rot;
+                    (void)tap_tool(anno::app::TouchTool::Rotate);
+                    smoke.wait_frames = 10;
+                    smoke.phase = 9094;
+                    break;
+                }
+                case 9094: {
+                    smoke.check(build_rot != smoke.saved_rot, "Touch: the rotate button turns it");
+                    const auto p = tile_to_win(smoke.forester_tile);
+                    smoke.check(p && std::abs(mouse_x - p->first) <= 2 &&
+                                    std::abs(mouse_y - p->second) <= 2,
+                                "Touch: a button leaves the preview where it is");
+                    build_rot = smoke.saved_rot;
+                    smoke.wait_frames = 5;
                     smoke.phase = 9006;
                     break;
                 }
                 case 9006: {
-                    push_key(SDLK_PAUSE);
+                    (void)tap_tool(anno::app::TouchTool::Accept);
                     smoke.wait_frames = 25;
                     smoke.phase = 9007;
                     break;
@@ -15193,6 +15326,14 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                     smoke.check(count_own_tile_objects(kTouchSmokeType, kTouchSmokeType) >
                                     smoke.saved_bldg_count,
                                 "Touch: confirming builds");
+                    smoke.check(tap_tool(anno::app::TouchTool::Cancel),
+                                "Touch: the tool has a cancel button");
+                    smoke.wait_frames = 10;
+                    smoke.phase = 9095;
+                    break;
+                }
+                case 9095: {
+                    smoke.check(!armed_build_type, "Touch: the cancel button puts the tool away");
                     disarm_tools();
                     he_hud.construction_open = false;
                     smoke.saved_zoom = zoom_target;

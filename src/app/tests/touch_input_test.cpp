@@ -2,6 +2,7 @@
 
 #include "anno/app/zoom.hpp"
 #include "../src/touch_input.hpp"
+#include "../src/touch_tools.hpp"
 
 #include <vector>
 
@@ -223,4 +224,38 @@ TEST_CASE("a long press on the interface explains: the pointer moves there and n
     CHECK(count(all, SDL_EVENT_MOUSE_BUTTON_UP) == 0);
     send(t, SDL_EVENT_FINGER_DOWN, 1, 300, 100, 3000); // on the map it stays an order
     CHECK(count(frame(t, 3450), SDL_EVENT_MOUSE_BUTTON_DOWN, SDL_BUTTON_RIGHT) == 1);
+}
+
+TEST_CASE("the buttons of a building stand below it, beside it at the edge, and never on it") {
+    using anno::app::TouchTool;
+    using anno::ui::Rect;
+    const std::vector<TouchTool> tools{TouchTool::Cancel, TouchTool::Rotate, TouchTool::Accept};
+    const Rect map{60, 40, 740, 460};
+    const auto at = [&](std::optional<Rect> target) {
+        return anno::app::place_touch_tools(tools, target, map, 48, 8);
+    };
+    const auto below = at(Rect{300, 200, 100, 60});
+    REQUIRE(below.size() == 3);
+    CHECK(below[0].rect.y == 268);
+    CHECK(below[0].rect.x == 270);
+    CHECK(below[2].rect.right() == 430);
+    CHECK(below[2].tool == TouchTool::Accept);
+    CHECK(at(Rect{300, 420, 100, 60})[0].rect.x == 408);       // no room below: at its right
+    CHECK(at(Rect{690, 420, 100, 60})[2].rect.right() == 682); // nor there: at its left
+    CHECK(at(std::nullopt)[2].rect.right() == map.right());
+    CHECK(at(std::nullopt)[0].rect.bottom() == map.bottom());
+    for (int x = 0; x < 800; x += 7) {
+        for (int y = 0; y < 560; y += 7) {
+            const Rect target{x, y, 100, 60};
+            for (const auto& b : at(target)) {
+                const Rect& r = b.rect;
+                CHECK((r.x >= map.x && r.y >= map.y && r.right() <= map.right() &&
+                       r.bottom() <= map.bottom()));
+                CHECK((r.x >= target.right() || r.right() <= target.x || r.y >= target.bottom() ||
+                       r.bottom() <= target.y));
+            }
+        }
+    }
+    CHECK(anno::app::touch_tool_at(below, 8, 272, 266) == TouchTool::Cancel); // just above it
+    CHECK_FALSE(anno::app::touch_tool_at(below, 8, 272, 250).has_value());
 }
