@@ -101,6 +101,8 @@ class WorldTileSource final : public TileSource {
     [[nodiscard]] std::int32_t height() const override { return h_; }
     [[nodiscard]] bool tile_is_water(std::int32_t x, std::int32_t z) const override;
     [[nodiscard]] CellClass classify_cell(std::int32_t cx, std::int32_t cz) const override;
+    [[nodiscard]] std::optional<CellClass> classify_cell_fast(std::int32_t cx,
+                                                              std::int32_t cz) const override;
 
     /// The block record of an aligned island block (min and max halved, the max raised by the
     /// anchor object tops): the record classify_cell tests and the shore band is derived from.

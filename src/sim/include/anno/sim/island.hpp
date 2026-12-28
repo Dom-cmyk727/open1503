@@ -429,6 +429,34 @@ struct LandRouteEntry {
     std::vector<TileXY> waypoints;
 };
 
+struct CachedAiTownPlan {
+    std::shared_ptr<const Terrain> terrain;
+    std::int32_t anchor_x = 0;
+    std::int32_t anchor_y = 0;
+    std::int32_t civic_x = 0;
+    std::int32_t civic_y = 0;
+    TileRect plaza{0, 0, 0, 0};
+    std::int32_t north_y0 = 0, north_y1 = 0;
+    std::int32_t core_y0 = 0, core_y1 = 0;
+    std::int32_t south_y0 = 0, south_y1 = 0;
+    bool valid = false;
+};
+
+struct CachedAiCityTiles {
+    std::shared_ptr<const Terrain> terrain;
+    std::uint64_t walk_writes = 0;
+    std::uint64_t owner_writes = 0;
+    std::uint64_t building_revision = 0;
+    std::uint32_t city_no = kNoSlot;
+    std::uint32_t roads = 0;
+    std::uint32_t owned_flat = 0;
+    std::uint32_t free_flat = 0;
+    std::int64_t sum_x = 0;
+    std::int64_t sum_y = 0;
+    std::int64_t flat_cnt = 0;
+    bool valid = false;
+};
+
 struct LandPathCache {
     std::uint32_t island_id = kNoSlot;
     std::uint64_t walk_writes = 0;
@@ -445,6 +473,8 @@ struct LandPathCache {
     std::vector<std::int8_t> walk_kind; // -1 unknown, 0 blocked, 1 open, 2 road
     std::vector<std::uint64_t> chunk_walk_stamps;
     std::vector<LandRouteEntry> routes; // 64-entry direct-mapped cache
+    CachedAiTownPlan town_plan;
+    CachedAiCityTiles city_tiles;
 };
 
 /// DERIVED, never saved or hashed: per-island reusable land A* scratch + route cache owned by
@@ -491,6 +521,18 @@ struct IslandAuraCache {
     std::vector<BuildingKey> towers;
     /// Library count per city slot on this island (O(1) knowledge cap computation).
     std::vector<std::uint32_t> city_libraries;
+    /// Well & Deep Well locations on this island for O(wells) firefighter lookup.
+    struct WellInfo {
+        PlayerId owner;
+        std::int32_t x = 0;
+        std::int32_t y = 0;
+        bool deep = false;
+    };
+    std::vector<WellInfo> wells;
+    /// Fire Brigade building keys on this island (city/list/slot order).
+    std::vector<BuildingKey> fire_brigades;
+    /// Whaler building keys on this island (city/list/slot order).
+    std::vector<BuildingKey> whalers;
 
     IslandAuraCache() = default;
     IslandAuraCache(const IslandAuraCache&) {}
@@ -504,6 +546,9 @@ struct IslandAuraCache {
         mask.clear();
         towers.clear();
         city_libraries.clear();
+        wells.clear();
+        fire_brigades.clear();
+        whalers.clear();
         return *this;
     }
     IslandAuraCache(IslandAuraCache&&) noexcept = default;

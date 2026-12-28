@@ -289,8 +289,9 @@ bool run_city_build_waterfall(const TickContext& tc, const SerialWorld& sw, cons
     // falls back here on original scenarios (e.g. Marquess) that give AI players no scout figure.
     const bool has_live_scout =
         tc.ai_improved &&
-        std::any_of(sw.figures().list.slots.begin(), sw.figures().list.slots.end(),
-                    [&](const auto& sl) {
+        std::any_of(sw.figures().non_wildlife_slots.begin(), sw.figures().non_wildlife_slots.end(),
+                    [&](const Slot si) {
+                        const auto& sl = sw.figures().list.slots[si];
                         return sl.has_value() && !sl->expiry_stamp.has_value() &&
                                sl->owner == pl.index && sl->kind == kFigScout;
                     });
@@ -323,8 +324,11 @@ bool run_city_build_waterfall(const TickContext& tc, const SerialWorld& sw, cons
                 return true;
             }
             const bool need_ter = cc.memory != nullptr && cc.memory->has_build_lock(cc, tc.tick);
-            if (cc.markets.size() < kAiColonyMaxMarkets &&
-                (cc.markets.size() < kAiColonyBaseMarkets || need_ter) &&
+            const bool need_ore_mkt = colony_needs_ore_market(cc, tc, pl.index);
+            const std::uint32_t mkt_cap =
+                need_ore_mkt ? kAiColonyOreMaxMarkets : kAiColonyMaxMarkets;
+            if (cc.markets.size() < mkt_cap &&
+                (cc.markets.size() < kAiColonyBaseMarkets || need_ter || need_ore_mkt) &&
                 try_build_one(cc, tc, sw, pl, kTypeMarket, cc.hub, PlaceZone::MarketExpand,
                               gold_res, 0, 0, "p6i_colony_market", out, trace)) {
                 return true;
@@ -729,6 +733,14 @@ bool run_city_build_waterfall(const TickContext& tc, const SerialWorld& sw, cons
                               trace)) {
                 return true;
             }
+        }
+        // Once a second city exists, prioritize the capital's first Small Shipyard ahead of extra
+        // houses so multi-island empires unlock Ropemakers and a 2nd freight ship promptly.
+        if (cc.is_capital && cc.shipyards == 0u && all_cities.size() >= kAiSupplyRouteStops &&
+            cc.tier >= kAiSettlerTier &&
+            try_build_one(cc, tc, sw, pl, kTypeSmallShipyard, harbour, PlaceZone::Coast, gold_res,
+                          0u, 0u, "p7_shipyard", out, trace)) {
+            return true;
         }
         // Damp endless Pioneer house rebuild churn when Settler forced needs (Salt/Alcohol) are
         // completely empty so production chains & territory expansion run instead of rebuilding ruins.
@@ -1172,7 +1184,23 @@ bool run_city_build_waterfall(const TickContext& tc, const SerialWorld& sw, cons
                       trace)) {
         return true;
     }
-    if ((prof.kampftyp & 0x0Fu) != 0u && house_cnt >= 14u &&
+    bool peacetime_mil_austerity = false;
+    if (tc.ai_improved && cc.memory != nullptr && cc.memory->budget().net_per_minute < 0 &&
+        (pl.money < kAiAusterityWeighGold || ai_debt_step(pl.money) >= AiDebtStep::Weigh)) {
+        bool at_war_rival = false;
+        for (const Relation& r : pl.relations) {
+            if (r.war != 0) {
+                const Player* op = sw.players().find(r.other);
+                if (op != nullptr && op->state == PlayerState::Alive &&
+                    is_human_or_ai_kind(op->kind)) {
+                    at_war_rival = true;
+                    break;
+                }
+            }
+        }
+        peacetime_mil_austerity = !at_war_rival;
+    }
+    if ((prof.kampftyp & 0x0Fu) != 0u && house_cnt >= 14u && !peacetime_mil_austerity &&
         (!tc.ai_improved || (cc.tier >= kAiSettlerTier && bricks_t >= up_bricks_res))) {
         if (cc.fortresses < 1u && (prof.kampftyp >= 5u || cc.tier >= 2u) &&
             try_build_one(cc, tc, sw, pl, kTypeSmallFortress, cc.hub, PlaceZone::Defense, 600,

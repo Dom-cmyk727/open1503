@@ -189,6 +189,14 @@ std::vector<Px> SeaPattern::smoothed_image(std::span<const Px> img) const {
         img.size() != static_cast<std::size_t>(width) * static_cast<std::size_t>(height)) {
         return {};
     }
+    // Precompute exact IEEE-754 byte/255.0F table (bit-identical to per-pixel division, 0 divs).
+    static const std::array<float, 256> kByteToUnit = [] {
+        std::array<float, 256> lut{};
+        for (std::size_t i = 0; i < 256; ++i) {
+            lut[i] = static_cast<float>(i) / 255.0F;
+        }
+        return lut;
+    }();
     // Reuse each premultiplied pixel across the four samples that need it.
     // One extra column wraps the pattern without divisions in the inner loop.
     const auto w = static_cast<std::size_t>(width);
@@ -197,8 +205,8 @@ std::vector<Px> SeaPattern::smoothed_image(std::span<const Px> img) const {
     auto expand = [&](std::vector<Sample>& row, std::size_t start) {
         for (std::size_t x = 0; x < w; ++x) {
             const auto& p = img[start + x];
-            const float a = static_cast<float>(p[3]) / 255.0F;
-            row[x] = {p[0] / 255.0F * a, p[1] / 255.0F * a, p[2] / 255.0F * a, a};
+            const float a = kByteToUnit[p[3]];
+            row[x] = {kByteToUnit[p[0]] * a, kByteToUnit[p[1]] * a, kByteToUnit[p[2]] * a, a};
         }
         row[w] = row[0];
     };

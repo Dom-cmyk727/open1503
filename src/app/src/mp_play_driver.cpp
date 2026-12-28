@@ -1021,13 +1021,21 @@ bool GameSessionDriver::rebuild_scene() {
     loaded.value().scene->river_cfg.reference =
         render::river::RiverConfig::Reference::MedianCell;
     scene_ = std::move(loaded.value().scene);
+    const std::size_t pic_workers = std::clamp<std::size_t>(
+        std::max<unsigned>(1u, std::thread::hardware_concurrency()) / 4u, 2u, 4u);
     picture_ = std::make_unique<ScenePicture>(scene_, buildings, std::move(tile_objs), is_bldg,
-                                               is_tile, 2, PictureLimits{}, std::move(templates),
-                                               is_removable);
-    prev_buildings_ = std::move(buildings);
+                                               is_tile, pic_workers, PictureLimits{},
+                                               std::move(templates), is_removable);
+    prev_island_buildings_.clear();
     seen_building_rev_.clear();
     seen_owner_writes_.clear();
     if (world_) {
+        prev_island_buildings_.resize(world_->islands().size());
+        for (const auto& b : buildings) {
+            if (b.island < prev_island_buildings_.size()) {
+                prev_island_buildings_[b.island].push_back(b);
+            }
+        }
         seen_building_rev_.resize(world_->islands().size(), 0u);
         seen_owner_writes_.resize(world_->islands().size(), 0u);
         for (std::size_t i = 0; i < world_->islands().size(); ++i) {
@@ -1074,14 +1082,17 @@ void GameSessionDriver::check_scene_dirty() {
     }
     const auto& islands = world_->islands();
     bool owners_changed = seen_owner_writes_.size() != islands.size();
-    bool buildings_changed = seen_building_rev_.size() != islands.size();
+    bool buildings_changed = seen_building_rev_.size() != islands.size() ||
+                             prev_island_buildings_.size() != islands.size();
     if (owners_changed) {
         seen_owner_writes_.assign(islands.size(), 0u);
     }
     if (buildings_changed) {
         seen_building_rev_.assign(islands.size(), 0u);
+        prev_island_buildings_.resize(islands.size());
     }
     std::vector<bool> look(islands.size(), owners_changed || buildings_changed);
+    std::vector<bool> bldg_dirty(islands.size(), owners_changed || buildings_changed);
     std::uint64_t disc_hash = 14695981039346656037ULL;
     for (std::size_t i = 0; i < islands.size(); ++i) {
         const std::uint64_t ow = islands[i].has_value() ? islands[i]->tiles.owner_writes() : 0u;
@@ -1106,11 +1117,11 @@ void GameSessionDriver::check_scene_dirty() {
         }
         if (seen_owner_writes_[i] != ow) {
             seen_owner_writes_[i] = ow;
-            owners_changed = look[i] = true;
+            owners_changed = look[i] = bldg_dirty[i] = true;
         }
         if (seen_building_rev_[i] != br) {
             seen_building_rev_[i] = br;
-            buildings_changed = look[i] = true;
+            buildings_changed = look[i] = bldg_dirty[i] = true;
         }
     }
     if (owners_changed || disc_hash != seen_discovery_hash_) {
@@ -1123,16 +1134,32 @@ void GameSessionDriver::check_scene_dirty() {
     // Periodic equivalence cross-check every 2048 calls (F3) catches any unexpected non-indexed change.
     const bool periodic_verify = (++scene_dirty_checks_ & 2047u) == 0u;
     std::vector<BuildingDelta> b_deltas;
-    std::vector<SceneBuilding> cur_b;
     if (buildings_changed || owners_changed || periodic_verify) {
-        cur_b = play_buildings(*world_, /*with_player_colours=*/true);
-        sort_buildings(cur_b);
-        b_deltas = diff_sorted_buildings(prev_buildings_, cur_b);
+        std::vector<SceneBuilding> cur_isl;
+        for (std::size_t i = 0; i < islands.size(); ++i) {
+            if (!periodic_verify && !bldg_dirty[i]) {
+                continue;
+            }
+            cur_isl.clear();
+            play_buildings_for_island(*world_, i, /*with_player_colours=*/true, cur_isl);
+            sort_buildings(cur_isl);
+            auto isl_deltas = diff_sorted_buildings(prev_island_buildings_[i], cur_isl);
+            if (!isl_deltas.empty()) {
+                b_deltas.insert(b_deltas.end(), isl_deltas.begin(), isl_deltas.end());
+            }
+            prev_island_buildings_[i] = std::move(cur_isl);
+        }
     }
     // Plants grow somewhere in every step, and each change copies its island's plant list: growth
-    // shows on one island after the other, everything that is built or ordered at once.
+    // shows on one island after the other, while command-mutated islands update immediately without
+    // forcing clean islands to scan.
     if (std::exchange(applied_commands_, false)) {
-        look.assign(look.size(), true);
+        for (std::size_t i = 0; i < look.size(); ++i) {
+            if (islands[i] && i < tile_scan_.size() &&
+                islands[i]->tiles.writes() != tile_scan_[i].seen) {
+                look[i] = true;
+            }
+        }
     }
     const auto now = std::chrono::steady_clock::now();
     if (!look.empty() && now - growth_shown_at_ >= std::chrono::milliseconds(50)) {
@@ -1155,14 +1182,11 @@ void GameSessionDriver::check_scene_dirty() {
     batch->deltas = std::move(b_deltas);
     batch->tile_deltas = std::move(t_deltas);
     (void)picture_->apply({batch});
-    if (!cur_b.empty() || buildings_changed || owners_changed || periodic_verify) {
-        prev_buildings_ = std::move(cur_b);
-    }
 }
 
 void GameSessionDriver::reset_world_caches() {
     picture_.reset();
-    prev_buildings_.clear();
+    prev_island_buildings_.clear();
     seen_building_rev_.clear();
     seen_owner_writes_.clear();
     tile_scan_.clear();
@@ -1290,6 +1314,7 @@ GameSessionDriver::start_endless(const sim::EndlessGenParams& params, bool with_
     sp_menu_paused_ = false;
     sp_speed_ = 100;
     sp_last_turn_ms_ = 0;
+    sp_pending_substeps_ = 0;
     last_pop_milestone_ = 0;
     last_stage_mask_ = 0;
     last_highest_house_tier_ = 0;
@@ -1299,9 +1324,24 @@ GameSessionDriver::start_endless(const sim::EndlessGenParams& params, bool with_
     last_shortage_notice_wall_ = {};
     last_shortage_good_.clear();
     refresh_initial_camera();
-    if (with_scene_ && !rebuild_scene()) {
-        sim_load::clear_island_builder_cache();
-        return std::string("failed to build render scene for endless world");
+    if (with_scene_) {
+        bool scene_ok = false;
+        if (wait_hook_) {
+            auto scene_job = std::async(std::launch::async, [&] { return rebuild_scene(); });
+            while (scene_job.wait_for(std::chrono::milliseconds(15)) != std::future_status::ready) {
+                const std::uint64_t now_ms = wait_hook_();
+                if (mp_) {
+                    mp_->tick(now_ms);
+                }
+            }
+            scene_ok = scene_job.get();
+        } else {
+            scene_ok = rebuild_scene();
+        }
+        if (!scene_ok) {
+            sim_load::clear_island_builder_cache();
+            return std::string("failed to build render scene for endless world");
+        }
     }
     sim_load::clear_island_builder_cache();
     return true;
@@ -1375,6 +1415,7 @@ GameSessionDriver::start_scenario(const std::filesystem::path& scenario_file, bo
     sp_menu_paused_ = false;
     sp_speed_ = 100;
     sp_last_turn_ms_ = 0;
+    sp_pending_substeps_ = 0;
     seed_milestone_and_stage_baselines();
     last_shortage_notice_sec_ = 0;
     last_shortage_notice_wall_ = {};
@@ -1564,6 +1605,7 @@ GameSessionDriver::load_save_file(const std::filesystem::path& save_path, bool w
     sp_menu_paused_ = false;
     sp_speed_ = world_->settings().speed_percent;
     sp_last_turn_ms_ = 0;
+    sp_pending_substeps_ = 0;
     seed_milestone_and_stage_baselines();
     refresh_initial_camera();
     if (with_scene_ && !rebuild_scene()) {
@@ -1633,6 +1675,75 @@ GameSessionDriver::start_world_from_lobby(const net::LobbyConfig& cfg,
     local_player_ = sim::PlayerId{static_cast<std::uint32_t>(local_seat + 1)};
     refresh_initial_camera();
     mp_world_started_ = true;
+    return true;
+}
+
+formats::Result<bool, std::string>
+GameSessionDriver::prepare_jip_metadata_from_lobby(const net::LobbyConfig& cfg,
+                                                   const std::vector<net::LobbySeat>& seats) {
+    if (cfg.map_mode == net::MapMode::AuthoredScenario && !cfg.scenario_rel.empty()) {
+        return start_world_from_lobby(cfg, seats, mp_ ? mp_->local_seat() : 0u,
+                                      /*with_scene=*/false,
+                                      /*preserve_scene_policy=*/true);
+    }
+    sim_fault_.clear();
+    enhanced_rules_ = cfg.enhanced_rules;
+    sandbox_mode_ = cfg.sandbox_mode;
+    const sim::EndlessGenParams ep = lobby_to_endless_params(cfg, seats);
+    auto job = std::async(std::launch::async,
+                          [&] { return sim_load::resolve_endless_layout(game_dir_, ep); });
+    while (wait_hook_ && job.wait_for(std::chrono::milliseconds(15)) != std::future_status::ready) {
+        const std::uint64_t now_ms = wait_hook_();
+        if (mp_) {
+            mp_->tick(now_ms);
+        }
+    }
+    auto res = job.get();
+    if (!res) {
+        return res.error();
+    }
+    auto rl = std::move(res).value();
+    registry_ = std::move(rl.types);
+    map_origin_ = MapOrigin::Endless;
+    map_name_ = "Endless Archipelago (Seed " + std::to_string(ep.seed) + ")";
+    placed_islands_.clear();
+    for (const auto& [num, path] : rl.island_template_paths) {
+        for (const auto& link : rl.links) {
+            if (link.number == num) {
+                PlacedIsland pi;
+                pi.number = num;
+                pi.x = static_cast<std::int32_t>(link.x);
+                pi.y = static_cast<std::int32_t>(link.y);
+                pi.file = path;
+                for (auto& [inum, ibytes] : rl.island_inline_bytes) {
+                    if (inum == num) {
+                        pi.inline_bytes = std::move(ibytes);
+                        break;
+                    }
+                }
+                placed_islands_.push_back(std::move(pi));
+                break;
+            }
+        }
+    }
+    scenario_links_.clear();
+    scenario_path_.clear();
+    seat_to_player_.clear();
+    sp_paused_ = false;
+    sp_menu_paused_ = false;
+    sp_speed_ = 100;
+    sp_last_turn_ms_ = 0;
+    sp_pending_substeps_ = 0;
+    last_pop_milestone_ = 0;
+    last_stage_mask_ = 0;
+    last_highest_house_tier_ = 0;
+    seen_unlocked_types_.clear();
+    auto_plant_cache_.valid = false;
+    last_shortage_notice_sec_ = 0;
+    last_shortage_notice_wall_ = {};
+    last_shortage_good_.clear();
+    mp_world_started_ = true;
+    sim_load::clear_island_builder_cache();
     return true;
 }
 
@@ -1824,11 +1935,10 @@ void GameSessionDriver::drain_client_staged_snapshot(std::string& out_notice, bo
             world_.reset();
         }
 
-        // Fresh late join (N1): prepare island/scenario metadata WITHOUT clobbering `with_scene_`!
+        // Fresh late join (N1): resolve island placement metadata WITHOUT throwaway World::create()
+        // and WITHOUT clobbering `with_scene_`!
         if (!had_world && !mp_->seats().empty()) {
-            auto meta = start_world_from_lobby(mp_->config(), mp_->seats(), mp_->local_seat(),
-                                               /*with_scene=*/false,
-                                               /*preserve_scene_policy=*/true);
+            auto meta = prepare_jip_metadata_from_lobby(mp_->config(), mp_->seats());
             if (!meta) {
                 world_.reset();
                 mp_->reject_snapshot(staged.snapshot_id, "metadata prep failed: " + meta.error());
@@ -1848,16 +1958,42 @@ void GameSessionDriver::drain_client_staged_snapshot(std::string& out_notice, bo
         refresh_initial_camera();
         with_scene_ = want_scene;
 
+        auto rebuild_scene_pumped = [&]() -> bool {
+            if (!wait_hook_) {
+                return rebuild_scene();
+            }
+            auto scene_job = std::async(std::launch::async, [&] { return rebuild_scene(); });
+            while (scene_job.wait_for(std::chrono::milliseconds(15)) != std::future_status::ready) {
+                const std::uint64_t now_ms = wait_hook_();
+                if (mp_) {
+                    mp_->tick(now_ms);
+                }
+            }
+            return scene_job.get();
+        };
+
         bool scene_ok = true;
         if (want_scene) {
-            scene_ok = rebuild_scene() && scene() != nullptr;
+            scene_ok = rebuild_scene_pumped() && scene() != nullptr;
+        }
+        // Re-check snapshot currency in case a retry or host migration arrived while pumping
+        // network ticks during the asynchronous scene build.
+        if (!mp_->is_snapshot_current(staged.snapshot_id)) {
+            world_.reset();
+            if (previous_world) {
+                world_.emplace(std::move(*previous_world));
+                if (want_scene) {
+                    (void)rebuild_scene_pumped();
+                }
+            }
+            return;
         }
         if (!scene_ok) {
             world_.reset();
             if (previous_world) {
                 world_.emplace(std::move(*previous_world));
                 if (want_scene) {
-                    (void)rebuild_scene();
+                    (void)rebuild_scene_pumped();
                 }
             }
             mp_->reject_snapshot(staged.snapshot_id, "failed to build render scene for snapshot");
@@ -1871,7 +2007,7 @@ void GameSessionDriver::drain_client_staged_snapshot(std::string& out_notice, bo
             if (previous_world) {
                 world_.emplace(std::move(*previous_world));
                 if (want_scene) {
-                    (void)rebuild_scene();
+                    (void)rebuild_scene_pumped();
                 }
             }
             out_notice = "Snapshot commit rejected: " + mp_->last_error();
@@ -2088,6 +2224,7 @@ void GameSessionDriver::stop_world() {
     mp_world_started_ = false;
     sandbox_mode_ = false;
     sp_last_turn_ms_ = 0;
+    sp_pending_substeps_ = 0;
 }
 
 void GameSessionDriver::step_mp(std::uint64_t now_ms) {
@@ -2163,12 +2300,14 @@ void GameSessionDriver::step_mp(std::uint64_t now_ms) {
     };
 
     world_->set_host_hooks(&host_hooks_);
+    const double spent_before_ms = pump_times_.advance_ms;
     while (substep_budget > 0 && sim_fault_.empty()) {
-        if (pump_times_.advances > before &&
-            std::chrono::duration<double, std::milli>(PumpClock::now() - adv0).count() >=
+        if (pump_times_.advances > 0 &&
+            spent_before_ms +
+                    std::chrono::duration<double, std::milli>(PumpClock::now() - adv0).count() >=
                 max_pump_ms) {
             hit_time_slice = true;
-            break; // F3: time-slice strictly between indivisible deterministic advances
+            break; // F3: shared single-frame budget across step_ahead() and pump()
         }
         if (!mp_active_turn_) {
             if (!begin_next_turn()) {
@@ -2253,7 +2392,7 @@ void GameSessionDriver::step_sp(std::uint64_t now_ms) {
     if (sp_last_turn_ms_ == 0 || sp_paused_ || sp_menu_paused_) {
         sp_last_turn_ms_ = now_ms;
     } else {
-        if (now_ms > sp_last_turn_ms_ + 200u) {
+        if (now_ms > sp_last_turn_ms_ + 100u) {
             sp_last_turn_ms_ = now_ms - 20u;
         }
         // Game-time 20 ms advances per 20 ms of real time (0.5x: one 10 ms advance; 8x: two
@@ -2262,10 +2401,18 @@ void GameSessionDriver::step_sp(std::uint64_t now_ms) {
         const std::uint32_t substeps = sp_speed_ >= 800u ? 2u : 1u;
         const std::uint32_t period = sp_period_ms();
         const std::uint32_t step_ms = sp_speed_ <= 50u ? 10u : 20u;
-        int max_steps = static_cast<int>(160u / period); // catch-up bound: 160 ms real
+        int max_steps = static_cast<int>(100u / period); // catch-up bound: 100 ms real
+        constexpr double kMaxSpFrameSimMs = 6.5;
         using PumpClock = std::chrono::steady_clock;
         const auto adv0 = PumpClock::now();
-        const int before = pump_times_.advances;
+        const double spent_before_ms = pump_times_.advance_ms;
+        auto budget_exhausted = [&]() {
+            return pump_times_.advances > 0 &&
+                   spent_before_ms +
+                           std::chrono::duration<double, std::milli>(PumpClock::now() - adv0)
+                               .count() >=
+                       kMaxSpFrameSimMs;
+        };
         world_->set_host_hooks(&host_hooks_);
         auto advance = [&](std::uint32_t ms) -> bool {
             const auto a0 = PumpClock::now();
@@ -2287,21 +2434,41 @@ void GameSessionDriver::step_sp(std::uint64_t now_ms) {
             }
             return true;
         };
-        while (now_ms >= sp_last_turn_ms_ + period && max_steps-- > 0 && sim_fault_.empty()) {
-            if (pump_times_.advances > before &&
-                std::chrono::duration<double, std::milli>(PumpClock::now() - adv0).count() >=
-                    8.0) {
-                break; // F3: time-slice catch-up strictly between indivisible advances
+        // Finish any substep deferred from the previous frame's time-slice cap first.
+        while (sp_pending_substeps_ > 0u && sim_fault_.empty()) {
+            if (budget_exhausted()) {
+                break;
             }
-            sp_last_turn_ms_ += period;
-            for (std::uint32_t sub = 0; sub < substeps; ++sub) {
-                if (!advance(step_ms)) {
-                    break;
-                }
+            --sp_pending_substeps_;
+            if (!advance(sp_pending_step_ms_)) {
+                sp_pending_substeps_ = 0u;
+                break;
             }
             ++sim_step_gen_;
             last_step_real_ms_ = period;
             stepped_ = turn_done_ = true;
+        }
+        while (sp_pending_substeps_ == 0u && now_ms >= sp_last_turn_ms_ + period &&
+               max_steps-- > 0 && sim_fault_.empty()) {
+            if (budget_exhausted()) {
+                break; // Shared single-frame cap across step_ahead() + pump(); no double-budget
+            }
+            sp_last_turn_ms_ += period;
+            sp_pending_substeps_ = substeps;
+            sp_pending_step_ms_ = step_ms;
+            while (sp_pending_substeps_ > 0u && sim_fault_.empty()) {
+                if (budget_exhausted()) {
+                    break;
+                }
+                --sp_pending_substeps_;
+                if (!advance(sp_pending_step_ms_)) {
+                    sp_pending_substeps_ = 0u;
+                    break;
+                }
+                ++sim_step_gen_;
+                last_step_real_ms_ = period;
+                stepped_ = turn_done_ = true;
+            }
         }
         pump_times_.advance_ms +=
             std::chrono::duration<double, std::milli>(PumpClock::now() - adv0).count();
@@ -2320,7 +2487,13 @@ void GameSessionDriver::step_worker_loop() {
         std::exception_ptr err;
         try {
             if (mp_) {
-                step_mp(until_ms);
+                mp_->tick(until_ms);
+                last_mp_worker_tick_ms_ = until_ms;
+                if (world_ && sim_fault_.empty() && !client_snap_busy_ &&
+                    !pending_lobby_start_cfg_) {
+                    step_mp(until_ms);
+                    drain_async_snapshots();
+                }
             } else {
                 step_sp(until_ms);
             }
@@ -2339,12 +2512,17 @@ void GameSessionDriver::step_ahead(std::uint64_t until_ms) {
         return;
     }
     if (mp_) {
+        if (client_snap_busy_ || pending_lobby_start_cfg_) {
+            return;
+        }
         const std::uint32_t period = mp_active_turn_ ? mp_active_turn_->substep_period_ms : 1u;
-        if (!mp_clock_.due(until_ms, period) || client_snap_busy_ || pending_lobby_start_cfg_) {
+        const bool net_due =
+            last_mp_worker_tick_ms_ == 0u || until_ms >= last_mp_worker_tick_ms_ + 15u;
+        if (!mp_clock_.due(until_ms, period) && pending_async_snap_reqs_.empty() && !net_due) {
             return;
         }
     } else if (is_paused() || sp_menu_paused_ || sp_last_turn_ms_ == 0 ||
-               until_ms < sp_last_turn_ms_ + sp_period_ms()) {
+               (sp_pending_substeps_ == 0u && until_ms < sp_last_turn_ms_ + sp_period_ms())) {
         return;
     }
     std::unique_lock<std::mutex> lk(step_mu_);
@@ -2382,6 +2560,18 @@ void GameSessionDriver::join_steps_nothrow() noexcept {
         step_done_cv_.wait(lk, [&] { return !step_busy_; });
     }
     step_err_ = nullptr;
+}
+
+void GameSessionDriver::pump_net_keepalive(std::uint64_t now_ms) {
+    if (!mp_) {
+        return;
+    }
+    if (last_net_keepalive_ms_ != 0u && now_ms < last_net_keepalive_ms_ + 50u) {
+        return;
+    }
+    join_steps_nothrow();
+    last_net_keepalive_ms_ = now_ms;
+    mp_->tick(now_ms);
 }
 
 void GameSessionDriver::settle_steps(std::string& out_notice) {
@@ -2572,11 +2762,12 @@ void GameSessionDriver::set_speed(std::uint32_t percent) {
 
 std::vector<LiveFigureSnapshot>
 GameSessionDriver::figure_snapshots(std::optional<std::array<double, 4>> world_box,
-                                    std::span<const sim::FigureId> keep_ids) const {
+                                    std::span<const sim::FigureId> keep_ids,
+                                    bool include_wildlife) const {
     if (!world_) {
         return {};
     }
-    return FigureLayer::snapshot_world(*world_, world_box, keep_ids);
+    return FigureLayer::snapshot_world(*world_, world_box, keep_ids, include_wildlife);
 }
 
 std::vector<StatusIconView> GameSessionDriver::status_icon_views() const {
@@ -5294,7 +5485,9 @@ std::vector<MapFigure> GameSessionDriver::build_map_figures() const {
     if (!world_) {
         return out;
     }
-    for (const auto& slot : world_->figures().list.slots) {
+    const auto& slots = world_->figures().list.slots;
+    for (const sim::Slot si : world_->figures().non_wildlife_slots) {
+        const auto& slot = slots[si];
         if (!slot.has_value() || slot->expiry_stamp.has_value() || slot->parent.valid()) {
             continue;
         }
@@ -8056,9 +8249,11 @@ ui::GameHudView GameSessionDriver::build_game_hud_view(
                 hr.tons = static_cast<std::uint32_t>(slot->holds[hi].amount_88 / sim::kTon);
                 sh.holds.push_back(std::move(hr));
             }
-            // Check nearby island (for Prospect Ore) and own OR trade-partner Kontor (within 12 tiles)
+            // Check nearby island (actual land within 12 tiles, not just bounding box) and own OR
+            // trade-partner Kontor (within 12 tiles).
             const sim::Player* ship_lpl = w.players().find(local_player_);
             int best_kontor_d2 = 145;
+            int best_land_d2 = 145;
             for (const auto& isl : w.islands()) {
                 if (!isl.has_value()) {
                     continue;
@@ -8066,7 +8261,34 @@ ui::GameHudView GameSessionDriver::build_game_hud_view(
                 const auto ir = isl->rect();
                 if (stx >= ir.x0 - 12 && stx <= ir.x0 + static_cast<std::int32_t>(ir.w) + 12 &&
                     sty >= ir.y0 - 12 && sty <= ir.y0 + static_cast<std::int32_t>(ir.h) + 12) {
-                    sh.nearby_island = isl->index;
+                    const auto grid = sim::VertexGrid::of(*isl);
+                    if (!grid.ok()) {
+                        if (best_land_d2 > 144) {
+                            best_land_d2 = 144;
+                            sh.nearby_island = isl->index;
+                        }
+                    } else {
+                        const std::int32_t x0 = std::max(ir.x0, stx - 12);
+                        const std::int32_t y0 = std::max(ir.y0, sty - 12);
+                        const std::int32_t x1 =
+                            std::min(ir.x0 + static_cast<std::int32_t>(ir.w) - 1, stx + 12);
+                        const std::int32_t y1 =
+                            std::min(ir.y0 + static_cast<std::int32_t>(ir.h) - 1, sty + 12);
+                        for (std::int32_t wy = y0; wy <= y1; ++wy) {
+                            const int dy = wy - sty;
+                            for (std::int32_t wx = x0; wx <= x1; ++wx) {
+                                const int dx = wx - stx;
+                                const int d2 = dx * dx + dy * dy;
+                                if (d2 >= best_land_d2) {
+                                    continue;
+                                }
+                                if (grid.at(wx, wy).value_or(0u) > 0u) {
+                                    best_land_d2 = d2;
+                                    sh.nearby_island = isl->index;
+                                }
+                            }
+                        }
+                    }
                 }
                 for (const auto& city : isl->cities) {
                     if (!city.has_value()) {

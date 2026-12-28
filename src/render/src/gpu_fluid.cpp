@@ -3,8 +3,10 @@
 #include <bit>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <tuple>
@@ -706,11 +708,12 @@ struct FluidGpu::Job {
     bool whole = false;
     /// Simulation time (s) the cells are initialised at.
     float t = 0.0F;
+    std::size_t workers = 1;
     std::vector<fluid::CellRect> rects;
     std::vector<Piece> pieces;
     std::atomic<bool> done{false}, cancel{false};
-    std::thread thread;
     /// Upload progress of a whole grid or a large pan staged across frames.
+    /// Touched exclusively on the window thread (never accessed by Worker).
     std::optional<Grid> grid;
     std::size_t next_piece = 0;
     std::uint32_t next_row = 0;
@@ -718,23 +721,110 @@ struct FluidGpu::Job {
     Job() = default;
     Job(const Job&) = delete;
     Job& operator=(const Job&) = delete;
-    ~Job() {
-        cancel.store(true);
+};
+
+struct FluidGpu::Worker {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::shared_ptr<Job> pending;
+    std::vector<std::shared_ptr<Job>> garbage;
+    bool stop = false;
+    std::thread thread;
+
+    void start_if_needed() {
+        if (thread.joinable()) {
+            return;
+        }
+        thread = std::thread([this] { run(); });
+    }
+
+    void submit(std::shared_ptr<Job> j) {
+        std::lock_guard<std::mutex> lk(mu);
+        start_if_needed();
+        if (pending) {
+            pending->cancel.store(true, std::memory_order_release);
+            pending->done.store(true, std::memory_order_release);
+            garbage.push_back(std::move(pending));
+        }
+        pending = std::move(j);
+        cv.notify_one();
+    }
+
+    void discard(std::shared_ptr<Job> j) {
+        if (!j) {
+            return;
+        }
+        j->cancel.store(true, std::memory_order_release);
+        std::lock_guard<std::mutex> lk(mu);
+        if (pending.get() == j.get()) {
+            pending.reset();
+            j->done.store(true, std::memory_order_release);
+        }
+        if (thread.joinable()) {
+            garbage.push_back(std::move(j));
+            cv.notify_one();
+        }
+    }
+
+    void shutdown() {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            stop = true;
+            if (pending) {
+                pending->cancel.store(true, std::memory_order_release);
+                pending.reset();
+            }
+        }
+        cv.notify_one();
         if (thread.joinable()) {
             thread.join();
         }
+        garbage.clear();
     }
+
+    void run() {
+        lower_thread_priority();
+        for (;;) {
+            std::shared_ptr<Job> j;
+            std::vector<std::shared_ptr<Job>> to_free;
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                cv.wait(lk, [this] { return stop || pending != nullptr || !garbage.empty(); });
+                to_free.swap(garbage);
+                if (pending) {
+                    j = std::move(pending);
+                } else if (stop) {
+                    break;
+                }
+            }
+            to_free.clear();
+            if (j) {
+                if (!j->cancel.load(std::memory_order_acquire)) {
+                    j->pieces = compute_pieces(j->cfg, j->comps, j->window, j->rects, j->depth,
+                                               j->t, j->workers, &j->cancel);
+                }
+                if (j->cancel.load(std::memory_order_acquire)) {
+                    j->pieces.clear();
+                    j->pieces.shrink_to_fit();
+                }
+                j->done.store(true, std::memory_order_release);
+                j.reset();
+            }
+        }
+    }
+
+    ~Worker() { shutdown(); }
 };
 
-FluidGpu::FluidGpu() = default;
+FluidGpu::FluidGpu() : worker_(std::make_shared<Worker>()) {}
 FluidGpu::~FluidGpu() {
-    // The background frees join their job threads, which may use this object. A moved-from
-    // object has no counter (the defaulted move constructor moves it).
-    if (!freeing_) {
-        return;
+    if (job_) {
+        job_->cancel.store(true, std::memory_order_release);
+        job_->grid.reset();
+        job_.reset();
     }
-    for (int n = freeing_->load(); n != 0; n = freeing_->load()) {
-        freeing_->wait(n);
+    if (worker_) {
+        worker_->shutdown();
     }
 }
 FluidGpu::FluidGpu(FluidGpu&&) noexcept = default;
@@ -749,13 +839,13 @@ void FluidGpu::set_background(bool on) {
     background_ = on;
 }
 
-void FluidGpu::free_job_in_background(std::unique_ptr<Job> job) {
+void FluidGpu::free_job_in_background(std::shared_ptr<Job> job) {
     if (!job) {
         return;
     }
-    // Keep all GPU resource release/reuse on the window thread (never on a detached worker racing
-    // wgpuQueueSubmit or wgpu-hal's Vulkan allocator): recycle the grid into spare_ when possible,
-    // else release it here while the detached thread only joins j->thread and frees CPU pieces.
+    // Keep all GPU resource release/reuse strictly on the window thread (never on a worker
+    // racing wgpuQueueSubmit or wgpu-hal's Vulkan allocator): recycle the grid into spare_ when
+    // possible, else release it here, then let the persistent worker free the CPU piece buffers.
     if (job->grid) {
         if (!spare_) {
             spare_ = std::move(job->grid);
@@ -767,13 +857,9 @@ void FluidGpu::free_job_in_background(std::unique_ptr<Job> job) {
             release_ring_->end(slot, std::chrono::steady_clock::now().time_since_epoch().count());
         }
     }
-    const auto count = freeing_;
-    count->fetch_add(1);
-    std::thread([j = std::move(job), count]() mutable {
-        j.reset(); // joins the job's CPU worker thread
-        count->fetch_sub(1);
-        count->notify_all();
-    }).detach();
+    if (worker_) {
+        worker_->discard(std::move(job));
+    }
 }
 
 void FluidGpu::drop_window() {
@@ -790,31 +876,13 @@ void FluidGpu::retire_job() {
     if (!job_) {
         return;
     }
-    // j->thread only runs CPU compute_pieces and never touches j->grid; recycle j->grid into
-    // spare_ immediately so repeated rotations reuse the same GPU grid with zero allocations.
-    if (job_->grid && !spare_) {
-        spare_ = std::move(job_->grid);
-        job_->grid.reset();
-    }
-    // Cancelled, and joined later: a thread may be in the middle of
-    // allocating tens of megabytes, which the window thread must not wait for.
-    job_->cancel.store(true);
-    retired_.push_back(std::move(job_));
+    free_job_in_background(std::move(job_));
 }
 
 void FluidGpu::prepare_window(WGPUCommandEncoder encoder, std::uint32_t cells_per_tile,
                               std::pair<float, float> centre,
                               std::uint32_t size, double target, const fluid::DepthFn& depth,
                               std::size_t threads) {
-    // Cancelled jobs are freed once their threads have stopped.
-    for (auto it = retired_.begin(); it != retired_.end();) {
-        if (!(*it)->done.load(std::memory_order_acquire)) {
-            ++it;
-            continue;
-        }
-        free_job_in_background(std::move(*it));
-        it = retired_.erase(it);
-    }
     // On a continuous zoom the required span can shrink by one 64-cell
     // step per frame. Finish an already large enough grid before allocating
     // another. Apply the same rule to a spare grid on a scale change, but
@@ -864,7 +932,7 @@ void FluidGpu::prepare_window(WGPUCommandEncoder encoder, std::uint32_t cells_pe
             return;
         }
     }
-    auto job = std::make_unique<Job>();
+    auto job = std::make_shared<Job>();
     job->cfg = cfg_;
     job->comps = comps_;
     job->depth = depth;
@@ -874,35 +942,32 @@ void FluidGpu::prepare_window(WGPUCommandEncoder encoder, std::uint32_t cells_pe
     job->rects = std::move(rects);
     job->whole = job->rects.size() == 1 && job->rects.front() == moved.rect();
     job->t = static_cast<float>(job->whole ? target : sim_t_);
-    const std::size_t workers = std::clamp<std::size_t>(threads / 2, 1, 8);
-    Job* j = job.get();
+    job->workers = std::clamp<std::size_t>(threads / 2, 1, 8);
     // Allocate or reuse the whole GPU grid on the window thread before starting the CPU worker:
     // creating Vulkan textures/bind groups at lowered priority off-thread contends with wgpu-hal's
     // device allocator lock during rotation bursts and triggers priority inversion / device loss.
     std::size_t cells = 0;
-    for (const auto& r : j->rects) {
+    for (const auto& r : job->rects) {
         cells += static_cast<std::size_t>((r.x1 - r.x0) * (r.y1 - r.y0));
     }
     // A diagonal move just short of a full jump can still expose nearly
     // the whole window. Stage large strips with the same budget as a jump.
-    if (j->whole || cells * 20 > std::min<std::size_t>(upload_bytes_per_frame, 8u << 20)) {
-        if (spare_ && spare_->n == j->size) {
-            j->grid = std::move(spare_);
+    if (job->whole || cells * 20 > std::min<std::size_t>(upload_bytes_per_frame, 8u << 20)) {
+        if (spare_ && spare_->n == job->size) {
+            job->grid = std::move(spare_);
             spare_.reset();
         } else {
             const auto slot =
                 build_ring_->begin(std::chrono::steady_clock::now().time_since_epoch().count());
-            j->grid = make_grid(j->size);
+            job->grid = make_grid(job->size);
             build_ring_->end(slot, std::chrono::steady_clock::now().time_since_epoch().count());
         }
     }
-    j->thread = std::thread([j, workers] {
-        lower_thread_priority();
-        j->pieces = compute_pieces(j->cfg, j->comps, j->window, j->rects, j->depth, j->t,
-                                   workers, &j->cancel);
-        j->done.store(true, std::memory_order_release);
-    });
-    job_ = std::move(job);
+    if (!worker_) {
+        worker_ = std::make_shared<Worker>();
+    }
+    job_ = job;
+    worker_->submit(std::move(job));
 }
 
 bool FluidGpu::apply_job(WGPUCommandEncoder encoder, Job& j) {

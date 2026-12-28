@@ -1133,6 +1133,58 @@ TEST_CASE("a scaled ui overlay (set_ui_overlay_rect) stretches cleanly onto a ta
     CHECK(frame.value()->errors() == 0);
 }
 
+TEST_CASE("dual-layer ui floating overlay composites 1:1 over a GPU-scaled ui overlay") {
+    auto ctx = device_or_skip();
+    if (!ctx) {
+        return;
+    }
+    auto frame = gpu::GpuFrame::create(*ctx, WGPUTextureFormat_RGBA8Unorm);
+    REQUIRE(frame);
+    constexpr int kW = 16, kH = 12;
+    // Base HUD layer (4x4 solid red) stretched onto [4,2)-(12,10).
+    anno::assets::Rgba base;
+    base.width = 4;
+    base.height = 4;
+    base.pixels.assign(4 * 4 * 4, 0);
+    for (std::size_t i = 0; i < 16; ++i) {
+        base.pixels[i * 4 + 0] = 200;
+        base.pixels[i * 4 + 1] = 20;
+        base.pixels[i * 4 + 2] = 20;
+        base.pixels[i * 4 + 3] = 255;
+    }
+    // Floating 1:1 layer (16x12): opaque green pixel at (1,1) outside HUD rect and at (6,5) over HUD.
+    anno::assets::Rgba flt;
+    flt.width = kW;
+    flt.height = kH;
+    flt.pixels.assign(std::size_t{kW} * kH * 4, 0);
+    auto set_green = [&](int x, int y) {
+        auto* p = &flt.pixels[(static_cast<std::size_t>(y) * kW + static_cast<std::size_t>(x)) * 4];
+        p[0] = 20;
+        p[1] = 220;
+        p[2] = 40;
+        p[3] = 255;
+    };
+    set_green(1, 1);
+    set_green(6, 5);
+
+    const auto tgt = frame.value()->offscreen_target(kW, kH);
+    frame.value()->set_ui_overlay_rect(4, 2, 12, 10);
+    frame.value()->set_ui_floating_overlay(&flt, 1u, std::pair<std::uint32_t, std::uint32_t>{1u, 6u});
+    frame.value()->present_overlay(tgt.second.get(), base, 1u);
+    const auto px = frame.value()->read_back(tgt.first.get(), kW, kH);
+    REQUIRE(px.size() == std::size_t{kW} * kH * 4);
+    // (1,1): floating green visible outside base HUD rect
+    CHECK(px[(1 * kW + 1) * 4 + 1] == 220);
+    // (6,5): floating green composites cleanly over stretched base HUD
+    CHECK(px[(5 * kW + 6) * 4 + 1] == 220);
+    // (8,5): stretched base red remains untouched where floating layer is transparent
+    CHECK(px[(5 * kW + 8) * 4 + 0] == 200);
+    // (0,0): outside both stays black
+    CHECK(px[(0 * kW + 0) * 4 + 0] == 0);
+    CHECK(px[(0 * kW + 0) * 4 + 1] == 0);
+    CHECK(frame.value()->errors() == 0);
+}
+
 TEST_CASE("atlas growth keeps earlier sprites, first frame at a late sea step (game files)") {
     const auto dir = anno::test::game_dir();
     auto ctx = device_or_skip();

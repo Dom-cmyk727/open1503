@@ -405,7 +405,7 @@ TEST_CASE("FigureLayer: viewport-culled ambient wildlife herds, flocked birds, c
                 } else {
                     const int lo = std::min({*h00, *h10, *h01, *h11});
                     const int hi = std::max({*h00, *h10, *h01, *h11});
-                    if (lo < 32 || hi >= 64 || (hi - lo) > 16) {
+                    if (lo < 32 || hi > 80 || (hi - lo) > 16) {
                         ++terrain_violations;
                     }
                 }

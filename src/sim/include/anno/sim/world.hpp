@@ -489,9 +489,9 @@ class World {
     /// outside hash and save.
     static constexpr void field_list_canary(const World& w) {
         // host_events_, out_, transport_stats_, host_hooks_, fault_message_, route_cache_,
-        // wildlife_index_, island_grid_ and land_paths_ are host-facing or derived,
-        // freight_work_ is a host counter. All are diagnostic or derived, deliberately not in the
-        // field list (not state).
+        // wildlife_index_, island_grid_, land_paths_ and parallel_land_paths_ are host-facing or
+        // derived, freight_work_ is a host counter. All are diagnostic or derived, deliberately
+        // not in the field list (not state).
         [[maybe_unused]] const auto& [clock_member, rng_member, settings_member, config_member,
                                       rules_member, seams_member, script_member, extensions_member,
                                       types_member, ids_member, players_member, islands_member,
@@ -501,7 +501,7 @@ class World {
                                       host_hooks_member, freight_work_member,
                                       route_cache_member, shipyard_orders_member,
                                       wildlife_index_member, island_grid_member,
-                                      land_paths_member] = w;
+                                      land_paths_member, parallel_land_paths_member] = w;
     }
 
     /// Advances the world by `game_ms` (original order, D: AnnoWelt.dll
@@ -598,6 +598,18 @@ class World {
     IslandGrid island_grid_;
     // Not state (derived, never hashed or saved): reusable serial land A* scratch + route cache.
     LandPathPool land_paths_;
+    // Not state (derived, never hashed or saved): per-worker land A* scratch for parallel AI.
+    struct ParallelLandPaths {
+        std::vector<LandPathPool> pools;
+        ParallelLandPaths() = default;
+        ParallelLandPaths(const ParallelLandPaths&) {}
+        ParallelLandPaths& operator=(const ParallelLandPaths&) {
+            pools.clear();
+            return *this;
+        }
+        ParallelLandPaths(ParallelLandPaths&&) noexcept = default;
+        ParallelLandPaths& operator=(ParallelLandPaths&&) noexcept = default;
+    } parallel_land_paths_;
 };
 
 } // namespace anno::sim

@@ -175,6 +175,7 @@ class FluidGpu {
     };
 
     struct Job;
+    struct Worker;
 
     FluidGpu();
     [[nodiscard]] Grid make_grid(std::uint32_t n) const;
@@ -189,12 +190,11 @@ class FluidGpu {
                         std::size_t threads);
     /// Uploads (part of) a finished job; true when the window was switched.
     bool apply_job(WGPUCommandEncoder encoder, Job& j);
-    /// Cancels the job in flight; its thread is joined later (retired_).
+    /// Cancels the job in flight and hands its CPU pieces to the persistent worker.
     void retire_job();
-    /// Frees a finished job on a background thread: its grid is tens of megabytes of
-    /// textures, and releasing them on the window thread takes ~1 ms (the zoom sweep's
-    /// `fluid` step). The destructor waits for those threads.
-    void free_job_in_background(std::unique_ptr<Job> job);
+    /// Recycles/releases a job's GPU grid on the window thread and drops its CPU pieces
+    /// on the persistent background worker (zero detached threads, zero render-thread dealloc).
+    void free_job_in_background(std::shared_ptr<Job> job);
 
     std::unique_ptr<DeviceRef> ref_;
     fluid::FluidConfig cfg_;
@@ -231,11 +231,9 @@ class FluidGpu {
     double sim_t_ = 0.0;
     std::uint32_t last_steps_ = 0;
     bool background_ = false;
-    std::unique_ptr<Job> job_;
-    /// Cancelled jobs whose threads may still be running.
-    std::vector<std::unique_ptr<Job>> retired_;
-    /// Background frees still running (free_job_in_background); the destructor waits for 0.
-    std::shared_ptr<std::atomic<int>> freeing_ = std::make_shared<std::atomic<int>>(0);
+    std::shared_ptr<Job> job_;
+    /// Persistent background worker (replaces per-recenter and detached reaper OS threads).
+    std::shared_ptr<Worker> worker_;
     /// ZOOM-SMOOTH-3c item 3 / 3d item 3: see the accessors above. Both shared_ptr, not plain
     /// members - SectionRing holds std::atomic, neither copyable nor movable, and FluidGpu's own
     /// move constructor is defaulted (MSVC's own C2280, hit by 3c's own plain atomics);

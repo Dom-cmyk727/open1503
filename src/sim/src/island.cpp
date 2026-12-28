@@ -868,19 +868,12 @@ void Island::rect_query(const ListLayout& layout, CityNo no, const TileRect& rec
     // appended, then that segment is sorted by (y, x, id) in place and made unique;
     // the lists follow in layout.rect_order, so the segments are already in the order
     // of the first key.
-    const auto before = [this](BuildingId a, BuildingId b) {
-        const Building* ba = find_building(a);
-        const Building* bb = find_building(b);
-        if (ba != nullptr && bb != nullptr) {
-            if (ba->y != bb->y) {
-                return ba->y < bb->y;
-            }
-            if (ba->x != bb->x) {
-                return ba->x < bb->x;
-            }
-        }
-        return a < b;
+    struct SortedBuilding {
+        std::int32_t y = 0;
+        std::int32_t x = 0;
+        BuildingId id;
     };
+    std::vector<SortedBuilding> keyed;
     for (const ListId lid : layout.rect_order) {
         if (lid >= layout.lists.size() || lid >= cache.grids.size() ||
             (layout.lists[lid].lookup_mask & list_mask) == 0 || cache.grids[lid].empty()) {
@@ -899,20 +892,43 @@ void Island::rect_query(const ListLayout& layout, CityNo no, const TileRect& rec
                 if (out.size() > static_cast<std::size_t>(segment) && out.back() == id) {
                     continue; // the next tile of the footprint just taken
                 }
-                const auto it = cache.by_id.find(id);
-                if (it == cache.by_id.end() || it->second.city.city != no ||
-                    find_building(id) == nullptr) {
-                    continue;
-                }
                 out.push_back(id);
             }
         }
-        // The same building is met once per footprint tile in the box: the duplicates go
-        // first (by id, no lookup), then the unique ids take the (y, x, id) order.
+        // Deduplicate raw IDs first so every multi-tile building is looked up at most once.
         const auto first = out.begin() + segment;
         std::sort(first, out.end());
         out.erase(std::unique(first, out.end()), out.end());
-        std::sort(out.begin() + segment, out.end(), before);
+        keyed.clear();
+        keyed.reserve(static_cast<std::size_t>(out.end() - first));
+        for (auto it_id = first; it_id != out.end(); ++it_id) {
+            const auto it = cache.by_id.find(*it_id);
+            if (it == cache.by_id.end() || it->second.city.city != no) {
+                continue;
+            }
+            const BuildingKey& key = it->second;
+            const City* c = city(key.city.city);
+            if (c == nullptr || key.list >= c->index.lists.size() ||
+                key.slot >= c->index.lists[key.list].slots.size() ||
+                !c->index.lists[key.list].slots[key.slot].has_value()) {
+                continue;
+            }
+            const Building& b = *c->index.lists[key.list].slots[key.slot];
+            keyed.push_back(SortedBuilding{b.y, b.x, *it_id});
+        }
+        std::sort(keyed.begin(), keyed.end(), [](const SortedBuilding& a, const SortedBuilding& b) {
+            if (a.y != b.y) {
+                return a.y < b.y;
+            }
+            if (a.x != b.x) {
+                return a.x < b.x;
+            }
+            return a.id < b.id;
+        });
+        out.resize(static_cast<std::size_t>(segment));
+        for (const SortedBuilding& sb : keyed) {
+            out.push_back(sb.id);
+        }
     }
 }
 

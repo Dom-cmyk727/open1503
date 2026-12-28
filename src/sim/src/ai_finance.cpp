@@ -199,7 +199,8 @@ bool city_exports_by_route(const SerialWorld& sw, PlayerId owner, const CityCens
     if (cc.kontor == nullptr) {
         return false;
     }
-    for (const auto& sl : sw.figures().list.slots) {
+    for (const Slot si : sw.figures().non_wildlife_slots) {
+        const auto& sl = sw.figures().list.slots[si];
         if (!sl.has_value() || sl->expiry_stamp.has_value() || sl->owner != owner ||
             !sl->freight.has_value() || sl->freight->status != FreightStatus::Running) {
             continue;
@@ -240,7 +241,8 @@ bool city_is_vital_colony(const SerialWorld& sw, PlayerId owner, const CityCensu
         return true;
     }
     if (col.kontor != nullptr && col.city != nullptr) {
-        for (const auto& sl : sw.figures().list.slots) {
+        for (const Slot si : sw.figures().non_wildlife_slots) {
+            const auto& sl = sw.figures().list.slots[si];
             if (!sl.has_value() || sl->expiry_stamp.has_value() || sl->owner != owner ||
                 !sl->freight.has_value() || sl->freight->status != FreightStatus::Running) {
                 continue;
@@ -633,6 +635,9 @@ void run_ai_debt(const TickContext& tc, const SerialWorld& sw, const Player& pl,
                     emit_trace(trace, tc.tick, pl.index, cc.ref, "debt_demolish", b->type.v, b->x,
                                b->y,
                                excess_idle ? "excess_cap" : (needed ? "idle_cost" : "unneeded"));
+                    if (tc.ai_improved) {
+                        memory.hold(cc, kAiHoldDebtDemolish, tc.tick + kAiLockTicks, b->type.v);
+                    }
                     for (const GoodsId og : bt->output_goods) {
                         if (og < ngoods && total_cnt[og] > 0u) {
                             --total_cnt[og];
@@ -651,10 +656,11 @@ void run_ai_debt(const TickContext& tc, const SerialWorld& sw, const Player& pl,
     // Garrison soldiers beyond what the capital keeps go home.
     const std::uint32_t keep = wanted_garrison(prof, cities[0]);
     std::uint32_t soldiers = 0;
-    for (const auto& sl : sw.figures().list.slots) {
+    for (const Slot si : sw.figures().non_wildlife_slots) {
         if (!room()) {
             break;
         }
+        const auto& sl = sw.figures().list.slots[si];
         if (sl.has_value() && !sl->expiry_stamp.has_value() && !sl->nav.has_value() &&
             !sl->parent.valid() && sl->owner == pl.index && sl->job == kJobSoldierPatrol) {
             if (++soldiers > keep) {
@@ -702,6 +708,7 @@ void run_ai_debt(const TickContext& tc, const SerialWorld& sw, const Player& pl,
                             Command{pl.index, DemolishCmd{cc.ref, {{slot->x, slot->y}}}});
                         emit_trace(trace, tc.tick, pl.index, cc.ref, "debt_demolish", tid,
                                    slot->x, slot->y, "peacetime_mil");
+                        memory.hold(cc, kAiHoldDebtDemolish, tc.tick + kAiLockTicks, tid);
                         ++actions;
                         break;
                     }

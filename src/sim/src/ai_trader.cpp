@@ -127,7 +127,8 @@ void run_free_trader_ai(const TickContext& tc, const SerialWorld& sw, const Worl
     // Collect active Venetian ships and their currently targeted port keys (anti-dogpile).
     std::vector<const Figure*> ships;
     std::vector<std::uint16_t> claimed_keys;
-    for (const auto& sl : sw.figures().list.slots) {
+    for (const Slot si : sw.figures().ship_slots) {
+        const auto& sl = sw.figures().list.slots[si];
         if (!sl.has_value() || sl->expiry_stamp.has_value() || sl->parent.valid() ||
             !sl->nav.has_value() || sl->owner != pl.index) {
             continue;

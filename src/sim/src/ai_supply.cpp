@@ -476,14 +476,21 @@ SupplyGraph build_supply_graph(const TickContext& tc, const WorldTileSource& wts
                 }
                 continue;
             }
+            const std::uint32_t backhaul_min =
+                good == kGoodsTools
+                    ? kAiCapitalBackhaulToolsMinTons
+                    : (good == kGoodsBricks ? kAiCapitalBackhaulBricksMinTons
+                                            : kAiCapitalBackhaulSurplusTons);
             if (store_at_least(cc, good, kAiSurplusQuarters) ||
-                (is_build_mat && stock >= kAiCapitalBackhaulSurplusTons)) {
+                (is_build_mat && stock >= backhaul_min)) {
                 // A larger ship must not take the entire capital reserve in one order.
                 auto keep = kAiBufferMinTons;
                 if (good == kGoodsWood) {
                     keep = kAiColonyHomeKeepWood;
                 } else if (good == kGoodsTools) {
                     keep = kAiColonyHomeKeepTools;
+                } else if (good == kGoodsBricks) {
+                    keep = kAiColonyHomeKeepBricks;
                 } else if (good == kGoodsFood) {
                     keep = kAiFoodEmergencyTons;
                 }

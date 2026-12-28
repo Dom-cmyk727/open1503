@@ -202,13 +202,85 @@ inline UnitFrame to_unit_frame(const assets::unit::DecodedFrame& f, std::uint16_
     return {f.frame, f.image, UnitFrameId{true, figure, f.index, colour}};
 }
 
+/// Zero-allocation inline container for per-zoom-group UnitFrames (kGroups = 3, capacity 4).
+/// Eliminates heap allocations when copying UnitSprite entries every frame.
+struct UnitFrameSlots {
+    static constexpr std::size_t kCap = kGroups + 1;
+    std::array<std::optional<UnitFrame>, kCap> items{};
+    std::size_t count = 0;
+
+    UnitFrameSlots() = default;
+    UnitFrameSlots(std::initializer_list<std::optional<UnitFrame>> init) {
+        for (const auto& v : init) {
+            push_back(v);
+        }
+    }
+    [[nodiscard]] std::size_t size() const noexcept { return count; }
+    [[nodiscard]] bool empty() const noexcept { return count == 0; }
+    void clear() noexcept {
+        for (std::size_t i = 0; i < count; ++i) {
+            items[i].reset();
+        }
+        count = 0;
+    }
+    void resize(std::size_t n) {
+        if (n > kCap) {
+            n = kCap;
+        }
+        for (std::size_t i = n; i < count; ++i) {
+            items[i].reset();
+        }
+        for (std::size_t i = count; i < n; ++i) {
+            items[i].reset();
+        }
+        count = n;
+    }
+    void reserve(std::size_t) noexcept {}
+    void push_back(const std::optional<UnitFrame>& v) {
+        if (count < kCap) {
+            items[count++] = v;
+        }
+    }
+    void push_back(std::optional<UnitFrame>&& v) {
+        if (count < kCap) {
+            items[count++] = std::move(v);
+        }
+    }
+    template <class... Args> std::optional<UnitFrame>& emplace_back(Args&&... args) {
+        if (count < kCap) {
+            items[count].emplace(std::forward<Args>(args)...);
+            return items[count++];
+        }
+        return items[kCap - 1];
+    }
+    std::optional<UnitFrame>& emplace_back() {
+        if (count < kCap) {
+            items[count].reset();
+            return items[count++];
+        }
+        return items[kCap - 1];
+    }
+    std::optional<UnitFrame>& operator[](std::size_t i) noexcept { return items[i]; }
+    const std::optional<UnitFrame>& operator[](std::size_t i) const noexcept { return items[i]; }
+    std::optional<UnitFrame>& at(std::size_t i) { return items.at(i); }
+    const std::optional<UnitFrame>& at(std::size_t i) const { return items.at(i); }
+    std::optional<UnitFrame>& front() noexcept { return items[0]; }
+    const std::optional<UnitFrame>& front() const noexcept { return items[0]; }
+    std::optional<UnitFrame>& back() noexcept { return items[count - 1]; }
+    const std::optional<UnitFrame>& back() const noexcept { return items[count - 1]; }
+    auto begin() noexcept { return items.begin(); }
+    auto end() noexcept { return items.begin() + static_cast<std::ptrdiff_t>(count); }
+    auto begin() const noexcept { return items.begin(); }
+    auto end() const noexcept { return items.begin() + static_cast<std::ptrdiff_t>(count); }
+};
+
 /// A unit to draw: world position in tiles, the ground height it stands on
 /// (nullopt = on the sea surface), its frame and shadow per zoom group.
 struct UnitSprite {
     float x = 0, y = 0;
     std::optional<float> z;
-    std::vector<std::optional<UnitFrame>> frames;
-    std::vector<std::optional<UnitFrame>> shadows;
+    UnitFrameSlots frames;
+    UnitFrameSlots shadows;
     /// When true (and `z` is set), the GPU compositor depth-tests this grounded land figure
     /// against static 3D building/tree pixels so walkers hide behind tall roofs and steeples.
     bool depth_test = false;
@@ -223,7 +295,7 @@ struct UnitSprite {
     /// depths of its own images, as the building itself is.
     bool on_building = false;
     /// Lies flat on the ground, which has this HEIGHT under it: drawn before the other units.
-    std::optional<float> lies_on;
+    std::optional<float> lies_on = std::nullopt;
     /// For live units, on the GPU: how opaque the pictures are, and how many times their size they
     /// are drawn (at most 1; their anchors then count in drawn pixels).
     float opacity = 1.0F, scale = 1.0F;
@@ -459,6 +531,8 @@ class Scene : public std::enable_shared_from_this<Scene> {
         formats::anlagen::AnlagenFile anlagen;
         /// The bytes the islands' records and Anlagen.dat view (see Scene::Backing).
         Backing backing;
+        /// Optional shared process-cached backing (e.g. cached Anlagen.addon bytes).
+        Backing shared_backing;
     };
     struct SceneCaches;
     struct WaterSlot;
@@ -477,14 +551,14 @@ class Scene : public std::enable_shared_from_this<Scene> {
     /// already set in `textures`.
     Scene(std::string name, std::vector<formats::insel::Island> islands,
           assets::island::GroundTextures textures, formats::anlagen::AnlagenFile anlagen, Lift lift,
-          Backing backing = {});
+          Backing backing = {}, Backing shared_backing = {});
     /// The same scene as a generation: its last owner's release hands the destruction to
     /// SceneReclaimer. Every generation of a play picture is made this way (the base included).
     static std::shared_ptr<Scene> create(std::string name,
                                          std::vector<formats::insel::Island> islands,
                                          assets::island::GroundTextures textures,
                                          formats::anlagen::AnlagenFile anlagen, Lift lift,
-                                         Backing backing = {});
+                                         Backing backing = {}, Backing shared_backing = {});
     /// Builds a rotated/derived view scene with new island geometry while sharing decoded sprite,
     /// frame-table and sea-pattern caches with `cache_source` (eliminating first-rotation re-decode).
     static std::shared_ptr<Scene>

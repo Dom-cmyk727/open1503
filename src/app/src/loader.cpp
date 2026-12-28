@@ -6,6 +6,7 @@
 #include <iterator>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <tuple>
 
@@ -189,7 +190,7 @@ Result<std::vector<render::UnitSprite>, std::string> load_units(const fs::path& 
         render::UnitSprite s{u.x, u.y, z, {}, {}};
         auto convert = [&u](const std::vector<std::optional<assets::unit::DecodedFrame>>& v,
                             bool shadow) {
-            std::vector<std::optional<render::UnitFrame>> r;
+            render::UnitFrameSlots r;
             for (const auto& f : v) {
                 r.push_back(f ? std::optional<render::UnitFrame>(
                                     render::to_unit_frame(*f, u.figure, shadow))
@@ -828,43 +829,60 @@ Result<LoadedScene, std::string> load_scene(const fs::path& dir, const fs::path&
     return complete_scene(dir, to_utf8(file), unit_source, std::move(out), std::move(all), objects);
 }
 
-Result<LoadedScene, std::string> complete_scene(const fs::path& dir, std::string name,
-                                                formats::Bytes unit_source, LoadedScene out,
-                                                std::vector<insel::Island> all,
-                                                const SceneObjects* objects) {
-    auto load = [&](const fs::path& p) -> std::optional<formats::Bytes> {
-        auto b = read_all(p);
-        if (!b) {
-            return std::nullopt;
-        }
-        out.buffers.push_back(std::move(*b));
-        return formats::Bytes(out.buffers.back());
-    };
+namespace {
+
+struct CachedStaticSceneAssets {
+    fs::path anl_path;
+    std::uint64_t anl_size = 0;
+    fs::file_time_type anl_mtime{};
+    fs::path felder_path;
+    std::uint64_t felder_size = 0;
+    fs::file_time_type felder_mtime{};
+    render::Scene::Backing anl_backing;
+    formats::anlagen::AnlagenFile anlagen;
+    assets::island::GroundTextures textures;
+};
+
+Result<std::shared_ptr<const CachedStaticSceneAssets>, std::string>
+load_static_scene_assets(const fs::path& dir) {
     const auto gs_res = formats::GameSource::open(dir);
     const fs::path felder_path =
         gs_res ? gs_res.value().textures_path("Felder.tex") : (dir / "Textures" / "Felder.tex");
     const fs::path anl_path = gs_res ? gs_res.value().anlagen_path() : (dir / "Anlagen.dat");
-    const auto felder_bytes = load(felder_path);
-    const auto anl_bytes = load(anl_path);
-    if (!felder_bytes || !anl_bytes) {
-        return std::string("cannot read Textures/Felder.tex or Anlagen (.addon/.dat) in the game directory");
+
+    std::error_code ec1, ec2, ec3, ec4;
+    const auto anl_size = fs::file_size(anl_path, ec1);
+    const auto anl_mtime = fs::last_write_time(anl_path, ec2);
+    const auto felder_size = fs::file_size(felder_path, ec3);
+    const auto felder_mtime = fs::last_write_time(felder_path, ec4);
+    const bool stamp_ok = !ec1 && !ec2 && !ec3 && !ec4;
+
+    static std::mutex cache_mu;
+    static std::shared_ptr<const CachedStaticSceneAssets> cache;
+    if (stamp_ok) {
+        std::lock_guard<std::mutex> lk(cache_mu);
+        if (cache && cache->anl_path == anl_path && cache->anl_size == anl_size &&
+            cache->anl_mtime == anl_mtime && cache->felder_path == felder_path &&
+            cache->felder_size == felder_size && cache->felder_mtime == felder_mtime) {
+            return cache;
+        }
     }
-    auto anlagen = formats::anlagen::AnlagenFile::parse(*anl_bytes);
+
+    auto felder_bytes = read_all(felder_path);
+    auto anl_bytes = read_all(anl_path);
+    if (!felder_bytes || !anl_bytes) {
+        return std::string(
+            "cannot read Textures/Felder.tex or Anlagen (.addon/.dat) in the game directory");
+    }
+    auto anl_vec = std::make_shared<std::vector<std::vector<std::uint8_t>>>();
+    anl_vec->push_back(std::move(*anl_bytes));
+    render::Scene::Backing anl_backing = anl_vec;
+
+    auto anlagen = formats::anlagen::AnlagenFile::parse(formats::Bytes((*anl_backing)[0]));
     if (!anlagen) {
         return "Anlagen.dat: " + anlagen.error();
     }
-    // The buildings go in with Anlagen.dat at hand: the scenery under them is dropped.
-    if (objects != nullptr && objects->is_building) {
-        if (objects->resolve_tile_objects) {
-            const auto resolved = objects->resolve_tile_objects(all);
-            SceneObjects eff = *objects;
-            eff.tile_objects = resolved;
-            apply_world_buildings(all, out, eff, anlagen.value());
-        } else {
-            apply_world_buildings(all, out, *objects, anlagen.value());
-        }
-    }
-    auto felder = formats::tex::TexFile::parse(*felder_bytes);
+    auto felder = formats::tex::TexFile::parse(formats::Bytes(*felder_bytes));
     if (!felder) {
         return "Felder.tex: " + felder.error();
     }
@@ -875,15 +893,57 @@ Result<LoadedScene, std::string> complete_scene(const fs::path& dir, std::string
     if (const auto c = render::water_colour(anlagen.value())) {
         textures.value().set_water(*c);
     }
-    // The scene owns the bytes its islands and Anlagen view (round dv, R3). Moving the outer
-    // vector keeps every buffer at its address, so the spans taken above and the unit source
-    // stay valid.
+
+    auto entry = std::make_shared<CachedStaticSceneAssets>();
+    entry->anl_path = anl_path;
+    entry->anl_size = anl_size;
+    entry->anl_mtime = anl_mtime;
+    entry->felder_path = felder_path;
+    entry->felder_size = felder_size;
+    entry->felder_mtime = felder_mtime;
+    entry->anl_backing = std::move(anl_backing);
+    entry->anlagen = std::move(anlagen).value();
+    entry->textures = std::move(textures).value();
+    if (stamp_ok) {
+        std::lock_guard<std::mutex> lk(cache_mu);
+        cache = entry;
+    }
+    return std::shared_ptr<const CachedStaticSceneAssets>(std::move(entry));
+}
+
+} // namespace
+
+Result<LoadedScene, std::string> complete_scene(const fs::path& dir, std::string name,
+                                                formats::Bytes unit_source, LoadedScene out,
+                                                std::vector<insel::Island> all,
+                                                const SceneObjects* objects) {
+    auto cached_res = load_static_scene_assets(dir);
+    if (!cached_res) {
+        return cached_res.error();
+    }
+    const auto& cached = *cached_res.value();
+    formats::anlagen::AnlagenFile anlagen = cached.anlagen;
+    assets::island::GroundTextures textures = cached.textures;
+
+    // The buildings go in with Anlagen.dat at hand: the scenery under them is dropped.
+    if (objects != nullptr && objects->is_building) {
+        if (objects->resolve_tile_objects) {
+            const auto resolved = objects->resolve_tile_objects(all);
+            SceneObjects eff = *objects;
+            eff.tile_objects = resolved;
+            apply_world_buildings(all, out, eff, anlagen);
+        } else {
+            apply_world_buildings(all, out, *objects, anlagen);
+        }
+    }
+    // The scene owns the bytes its islands view in `backing` and pins the cached Anlagen
+    // bytes in `shared_backing`, so every generation and rotated view keeps all spans valid.
     render::Scene::Backing backing =
         std::make_shared<const std::vector<std::vector<std::uint8_t>>>(std::move(out.buffers));
     out.buffers.clear();
-    out.scene =
-        render::Scene::create(std::move(name), std::move(all), std::move(textures).value(),
-                              std::move(anlagen).value(), render::kHeightLift, std::move(backing));
+    out.scene = render::Scene::create(std::move(name), std::move(all), std::move(textures),
+                                      std::move(anlagen), render::kHeightLift, std::move(backing),
+                                      cached.anl_backing);
     out.scene->drape_roads = true;
     auto units = load_units(dir, unit_source, *out.scene, out.notes);
 

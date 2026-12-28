@@ -278,6 +278,8 @@ struct GpuStats {
     /// per render pass (terrain/under/sea): fixed at 3 a frame, not content-scaling.
     std::size_t draw_calls = 0;
     std::size_t bind_group_sets = 0;
+    /// True when ADR 0007 direct viewport rendering drew this frame without baked 512x512 chunks.
+    bool direct_rendered = false;
 };
 
 /// Tuning of the compositor (Rust constants; data, PLAN §0.1).
@@ -392,8 +394,13 @@ struct GpuLimits {
         l.prefetch_budget_ms = 0.3; // a measured share,
         l.chunk_fade_ms = 50;
         l.wave_fade_ms = 250;
+        l.validate_submits = false;
         return l;
     }
+    /// Wrap main frame/overlay command-buffer finishes in a synchronous WebGPU validation error
+    /// scope (drops invalid frames instead of aborting). Enabled by default for tests; disabled in
+    /// GpuLimits::interactive() so hot frames never contend with warm_thread on device_scope_mu.
+    bool validate_submits = true;
     /// A visible chunk that is not on the GPU yet (still being built, or waiting
     /// for its upload) shows the nearest zoom group's chunks that are, scaled by
     /// the compositor's shader to the tile size shown (frame.hpp, "Stand-in
@@ -448,6 +455,14 @@ struct GpuLimits {
     /// Run the coastal wave simulation for enhanced water (false: the
     /// shader's analytic waves, as the Rust compositor without it).
     bool wave_simulation = true;
+    /// ADR 0007 (RENDER-DIRECT-3b..6): Direct viewport-space rendering without baked 512x512
+    /// chunk textures, stand-in scaling, or chunk dissolves. For built zoom groups (0..2), ground,
+    /// field, and terrain rasterize directly over the viewport on GPU compute and static objects
+    /// render directly from the resident atlas via hardware Depth32Float MRT.
+    bool direct_render = false;
+    /// ADR 0007 Decision 5: keep FluidGpu at a zoom-invariant world-space cell density across
+    /// zoom group transitions (no wave window reset/resample when crossing zoom levels).
+    bool world_space_fluid = false;
     /// The wave simulation's cells per screen pixel (along x) at most
     /// (fluid::bounded_cells_per_tile, T14): its window covers the world area shown, so
     /// at a continuous zoom below scale 1 its cells, and its GPU time, grow with that
@@ -599,6 +614,8 @@ inline constexpr std::uint32_t kFlowVelocityBinding = 6, kFlowAuxBinding = 7, kF
 /// Original water draws the sea once more over those object pixels.
 inline constexpr std::uint32_t kChunkFlagSubmerged = 1U << 6;
 inline constexpr std::uint32_t kChunkFlagObjDepth = 1U << 7;
+/// Viewport-sized direct chunk target (size = frame.view_size, premultiplied objects_tex).
+inline constexpr std::uint32_t kChunkFlagViewport = 1U << 16;
 inline constexpr std::uint32_t kSubmergedBinding = 9;
 inline constexpr std::uint32_t kObjDepthBinding = 10;
 inline constexpr std::uint32_t kRiverParamsBinding = 7;
@@ -700,6 +717,13 @@ class GpuFrame {
     /// app::scale_ui_layer's premultiplied bilinear filter (edges clamped). Without it,
     /// `ui_overlay` is drawn 1:1.
     void set_ui_overlay_rect(int x0, int y0, int x1, int y1);
+
+    /// For the next render() only: a second window-resolution RGBA overlay (floating modals, MP
+    /// HUD pill, chat, toasts) alpha-blended directly above `ui_overlay` inside the same final
+    /// render pass so a GPU-stretched native-size HUD never falls back to CPU bilinear scaling.
+    void set_ui_floating_overlay(
+        const assets::Rgba* overlay, std::uint64_t revision = 0,
+        std::optional<std::pair<std::uint32_t, std::uint32_t>> rows = std::nullopt);
 
     /// The markers of the next render(); replaces the previous list.
     void set_markers(std::vector<Marker> markers);
@@ -934,6 +958,8 @@ class GpuFrame {
     /// Whether this device can run the GPU ground pass (pipelines built, limits met); the
     /// viewer builds ChunkBuilder::GpuGround chunks only then, since they carry no CPU ground.
     [[nodiscard]] bool gpu_ground_ready();
+    /// Whether this device can run ADR 0007 direct viewport rendering (GPU ground + 3a2 MRT).
+    [[nodiscard]] bool direct_render_ready();
     /// GpuGround chunks built by the ground pass, and those it could not build (shown as sea).
     [[nodiscard]] std::pair<std::uint64_t, std::uint64_t> gpu_ground_counts() const;
     /// RENDER-DIRECT-3 3a test entry: draws only `buckets`' instances in `visible_chunks` through
@@ -949,6 +975,18 @@ class GpuFrame {
                              bool depth_test, Rect view, WGPUColor clear,
                              std::uint64_t max_upload_bytes, bool scissor_chunks = true,
                              std::uint32_t track = 0);
+    /// RENDER-DIRECT-3 stage 3a2 entry: full per-pixel depth-tested (`Class::None`, `Class::Z`,
+    /// `Class::V`, `Class::H`) and clip-rect-checked direct instanced draw over optional `terrain`
+    /// (`view.w x view.h` R16Uint heights), using hardware Depth32Float + cached per-chunk
+    /// instance buffers. Returns read-back RGBA pixels, or nullopt on device error.
+    std::optional<std::vector<Px>>
+    draw_direct_objects_depth_test(const Scene& scene, const ChunkInstanceBuckets& buckets,
+                                   std::span<const std::pair<int, int>> visible_chunks,
+                                   std::size_t group, bool depth_test, Rect view, WGPUColor clear,
+                                   std::uint64_t max_upload_bytes,
+                                   std::span<const std::uint16_t> terrain = {},
+                                   std::optional<Rect> clip_rect = std::nullopt,
+                                   bool scissor_chunks = true, std::uint32_t track = 0);
     /// The clock the chunk dissolves run on (GpuLimits::chunk_fade_ms), in
     /// milliseconds: by default a steady clock of the compositor's own, not
     /// render()'s animation time, which the viewer freezes on pause (a chunk

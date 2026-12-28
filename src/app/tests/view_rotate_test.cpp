@@ -690,6 +690,14 @@ TEST_CASE("mp_play_driver: steps taken ahead while drawing are the steps pump() 
     CHECK(ahead.world()->clock().ms > 10000u);
     REQUIRE(ahead.world()->clock().ms == plain.world()->clock().ms);
     CHECK(ahead.world()->state_hash() == plain.world()->state_hash());
+    // Far-zoom wildlife culling flag skips wildlife while keeping all active figures.
+    const auto with_wl = plain.figure_snapshots(std::nullopt, {}, true);
+    const auto no_wl = plain.figure_snapshots(std::nullopt, {}, false);
+    CHECK(no_wl.size() < with_wl.size());
+    CHECK(std::none_of(no_wl.begin(), no_wl.end(),
+                       [](const auto& f) { return f.is_wildlife; }));
+    CHECK(std::any_of(no_wl.begin(), no_wl.end(),
+                      [](const auto& f) { return f.is_ship; }));
 }
 
 TEST_CASE("mp_play_driver: islands built ahead in the setup screen give the same world") {
@@ -1426,9 +1434,63 @@ TEST_CASE("vid0954: sandbox, forest no-overwrite, house drag, auto-plant, produc
     REQUIRE(farm_id.has_value());
     REQUIRE(hunter_id.has_value());
 
-    // Unlock higher tiers so Fur Trapper (824) can be placed and audited cleanly.
+    // Unlock higher tiers so Fur Trapper (824) can be placed near live fur-bearing prey.
     anno::sim::sandbox_grant_resources(*w, driver.local_player(), 1000000, 500, true);
-    const auto trapper_id = place_own(824u);
+    const auto trapper_id = [&]() -> std::optional<anno::sim::BuildingId> {
+        const auto* isl = w->islands()[city_ref->island.v] ? &*w->islands()[city_ref->island.v]
+                                                           : nullptr;
+        std::vector<anno::sim::TileXY> prey_tiles;
+        if (isl != nullptr) {
+            for (const auto si : w->figures().wildlife_slots) {
+                const auto& fopt = w->figures().list.slots[si];
+                if (!fopt.has_value() || fopt->expiry_stamp.has_value() || fopt->hp == 0u ||
+                    (fopt->state_word & anno::sim::kWildlifeDeadStateBit) != 0u) {
+                    continue;
+                }
+                const auto* sp = anno::sim::wildlife_species_info(fopt->kind);
+                if (sp != nullptr && sp->ware == anno::sim::kGoodsPelztier) {
+                    const int wx = anno::sim::tile_of_q8(fopt->pos.x);
+                    const int wy = anno::sim::tile_of_q8(fopt->pos.y);
+                    if (isl->tiles.contains(wx, wy)) {
+                        prey_tiles.push_back(anno::sim::TileXY{wx, wy});
+                    }
+                }
+            }
+        }
+        std::optional<anno::sim::TileXY> best_site;
+        int best_d2 = std::numeric_limits<int>::max();
+        for (int dy = -20; dy <= 20; ++dy) {
+            for (int dx = -20; dx <= 20; ++dx) {
+                const anno::sim::TileXY p{kontor_tile.x + dx, kontor_tile.y + dy};
+                int d2 = std::numeric_limits<int>::max();
+                for (const auto pt : prey_tiles) {
+                    const int px = p.x - pt.x;
+                    const int py = p.y - pt.y;
+                    d2 = std::min(d2, px * px + py * py);
+                }
+                if (d2 >= best_d2) {
+                    continue;
+                }
+                const auto bp = driver.evaluate_build_preview(anno::sim::TypeId{824u}, p, p, 0);
+                if (bp.verdict == anno::sim::Reject::None && !bp.commit_records.empty()) {
+                    best_d2 = d2;
+                    best_site = p;
+                }
+            }
+        }
+        if (best_site.has_value()) {
+            const auto bp =
+                driver.evaluate_build_preview(anno::sim::TypeId{824u}, *best_site, *best_site, 0);
+            if (bp.verdict == anno::sim::Reject::None && !bp.commit_records.empty()) {
+                anno::sim::BuildCmd bc;
+                bc.city = *city_ref;
+                bc.placements = bp.commit_records;
+                driver.submit_command(bc);
+                return driver.building_at_tile({bp.commit_records[0].x, bp.commit_records[0].y});
+            }
+        }
+        return place_own(824u);
+    }();
     REQUIRE(trapper_id.has_value());
 
     // Auto-plant fields for Small Farm (809) and Forester (801)!
@@ -1703,13 +1765,22 @@ TEST_CASE("endless world: no multi-tile scenery duplication, native villages pre
                 const auto fp = sc->anlagen.footprint(o.anlage);
                 if (fp && (fp->first > 1u || fp->second > 1u)) {
                     CHECK(prod_multi.emplace(o.x, o.y).second);
+                    const std::uint32_t rot_fw = (o.rotation & 1u) ? fp->second : fp->first;
+                    const std::uint32_t rot_fh = (o.rotation & 1u) ? fp->first : fp->second;
                     for (const auto& other : prod.value()) {
-                        if (other.anlage == o.anlage &&
-                            ((other.x == o.x + 1u && other.y == o.y) ||
-                             (other.x == o.x && other.y == o.y + 1u))) {
+                        // Flag non-origin footprint stamps (same anlage + same rotation inside
+                        // this footprint); shipped HE templates like Po_128x128_0003_Eskimo.scp
+                        // legitimately place differently rotated native decor (3512 rot 2 & 1)
+                        // on adjacent tiles.
+                        if (other.anlage == o.anlage && other.rotation == o.rotation &&
+                            !(other.x == o.x && other.y == o.y) &&
+                            other.x >= o.x && other.x < o.x + rot_fw &&
+                            other.y >= o.y && other.y < o.y + rot_fh) {
                             FAIL_CHECK("Multi-tile PROD2 object "
-                                       << o.anlage << " duplicated on adjacent tile (" << o.x
-                                       << "," << o.y << ")");
+                                       << o.anlage << " (" << rot_fw << "x" << rot_fh
+                                       << " rot=" << static_cast<unsigned>(o.rotation)
+                                       << ") overlapped on (" << o.x << "," << o.y << ") by ("
+                                       << other.x << "," << other.y << ")");
                         }
                     }
                 }
@@ -4478,13 +4549,19 @@ TEST_CASE("production audit HUD/F2: auto-plant idempotence, climate trees, pastu
             for (int x = ir.x0 + 6; x < ir.x0 + static_cast<int>(ir.w) - 6; ++x) {
                 const auto p_sheep = driver.evaluate_build_preview(anno::sim::TypeId{807u}, {x, y}, {x, y}, 0u);
                 if (p_sheep.valid_count == 0 || !p_sheep.productivity_pct.has_value()) continue;
+                const auto* sheep_bt = w->types().find(anno::sim::TypeId{807u});
+                const int rad = sheep_bt != nullptr && sheep_bt->action_radius > 0u
+                                    ? static_cast<int>(sheep_bt->action_radius) + 2
+                                    : 8;
                 int grass_cnt = 0;
-                for (int dy = -5; dy <= 5; ++dy) {
-                    for (int dx = -5; dx <= 5; ++dx) {
+                for (int dy = -rad; dy <= rad; ++dy) {
+                    for (int dx = -rad; dx <= rad; ++dx) {
                         const auto ti = isl0->tile_index(x + dx, y + dy);
                         if (ti != anno::sim::kNoSlot) {
                             const auto o = isl0->tiles.object(ti);
-                            if (o == 1u || o == 2u) ++grass_cnt;
+                            if (o != 0u && w->types().crop_info(anno::sim::TypeId{o}).is_grass) {
+                                ++grass_cnt;
+                            }
                         }
                     }
                 }
@@ -5150,20 +5227,25 @@ TEST_CASE("package 1A: N_256x256_0015_5B forester at (125,173) plants 82 sapling
         CHECK(icons_miss[0].icon == StatusIcon::MissingInput);
     }
 
-    // Sheaf button hit-test at edges (x=970..1016, y=444..522) and hover tooltip.
+    // Sheaf button hit-test at edges (kAutoPlantBtnX/Y/W/H) and hover tooltip.
     {
         auto hud = driver.build_game_hud_view(std::nullopt, 0, 60.0, true, true, fb->id);
         REQUIRE(hud.selected_building.has_value());
         HeSelectionState st;
-        CHECK(click_he_selection_panel(hud, st, false, false, 970.0, 444.0).kind ==
+        const double x0 = static_cast<double>(kAutoPlantBtnX);
+        const double y0 = static_cast<double>(kAutoPlantBtnY);
+        const double x1 = static_cast<double>(kAutoPlantBtnX + kAutoPlantBtnW - 1);
+        const double y1 = static_cast<double>(kAutoPlantBtnY + kAutoPlantBtnH - 1);
+        const double ym = static_cast<double>(kAutoPlantBtnY + kAutoPlantBtnH / 2);
+        CHECK(click_he_selection_panel(hud, st, false, false, x0, y0).kind ==
               HePanelActionKind::AutoPlantFields);
-        CHECK(click_he_selection_panel(hud, st, false, false, 1016.0, 522.0).kind ==
+        CHECK(click_he_selection_panel(hud, st, false, false, x1, y1).kind ==
               HePanelActionKind::AutoPlantFields);
-        CHECK(click_he_selection_panel(hud, st, false, false, 969.0, 480.0).kind ==
+        CHECK(click_he_selection_panel(hud, st, false, false, x0 - 1.0, ym).kind ==
               HePanelActionKind::None);
-        CHECK(click_he_selection_panel(hud, st, false, false, 1017.0, 480.0).kind ==
+        CHECK(click_he_selection_panel(hud, st, false, false, x1 + 1.0, ym).kind ==
               HePanelActionKind::None);
-        const auto tip = hover_he_selection_panel(hud, st, false, false, 995.0, 480.0);
+        const auto tip = hover_he_selection_panel(hud, st, false, false, (x0 + x1) * 0.5, ym);
         REQUIRE(tip.has_value());
         CHECK(tip->find("[F]") != std::string::npos);
     }

@@ -375,7 +375,8 @@ TEST_CASE("session: 5-player LAN lockstep, Ch0 >1200B fragmentation, live rename
         big.city = anno::sim::CityRef{anno::sim::IslandId{0}, anno::sim::CityNo{0}};
         for (int k = 0; k < 120; ++k) {
             big.placements.push_back(anno::sim::PlacementWire{
-                anno::sim::TypeId{2520}, static_cast<std::int32_t>(i * 20 + k % 20),
+                anno::sim::TypeId{2520},
+                static_cast<std::int32_t>(i * 20u + static_cast<std::size_t>(k % 20)),
                 static_cast<std::int32_t>(k / 20), 0});
         }
         nodes[i]->session->submit_command(std::move(big));
@@ -535,7 +536,7 @@ TEST_CASE("session: 8-player harsh WAN chaos, pause sync, >80KB TurnBundle, 3s s
     cfg.enhanced_rules = true;
     REQUIRE(nodes[0]->session->host(15030, cfg, "Host8", /*advertise_lan=*/false).ok());
     const Endpoint host_ep = nodes[0]->session->local_endpoint();
-    for (int i = 1; i < 7; ++i) {
+    for (std::size_t i = 1; i < 7; ++i) {
         REQUIRE(nodes[i]->session->join(host_ep, "Peer" + std::to_string(i)).ok());
     }
 
@@ -568,7 +569,7 @@ TEST_CASE("session: 8-player harsh WAN chaos, pause sync, >80KB TurnBundle, 3s s
     };
 
     step_all(2500);
-    for (int i = 1; i < 7; ++i) {
+    for (std::size_t i = 1; i < 7; ++i) {
         REQUIRE(nodes[i]->session->phase() == SessionPhase::Lobby);
         nodes[i]->session->set_local_ready(true);
     }
@@ -579,26 +580,28 @@ TEST_CASE("session: 8-player harsh WAN chaos, pause sync, >80KB TurnBundle, 3s s
     // 1. Pause replication reaches all 6 clients cleanly!
     nodes[0]->session->request_pause(true);
     step_all(1500);
-    for (int i = 1; i < 7; ++i) {
+    for (std::size_t i = 1; i < 7; ++i) {
         CHECK(nodes[i]->session->is_paused());
     }
     nodes[0]->session->request_pause(false);
     step_all(1500);
-    for (int i = 1; i < 7; ++i) {
+    for (std::size_t i = 1; i < 7; ++i) {
         CHECK_FALSE(nodes[i]->session->is_paused());
     }
 
     // 2. Massive >80 KiB TurnBundle burst across all 7 players (previously deadlocked >64 KiB!)
-    for (int i = 0; i < 7; ++i) {
+    for (std::size_t i = 0; i < 7; ++i) {
         anno::sim::BuildCmd big;
         big.city = anno::sim::CityRef{anno::sim::IslandId{0}, anno::sim::CityNo{0}};
         for (int k = 0; k < 700; ++k) { // ~14 KB per player -> ~98 KB TurnBundle!
-            big.placements.push_back(anno::sim::PlacementWire{anno::sim::TypeId{501u}, k, i, 0});
+            big.placements.push_back(
+                anno::sim::PlacementWire{anno::sim::TypeId{501u}, k, static_cast<std::int32_t>(i),
+                                         0});
         }
         nodes[i]->session->submit_command(big);
     }
     step_all(4000);
-    for (int i = 0; i < 7; ++i) {
+    for (std::size_t i = 0; i < 7; ++i) {
         CHECK(nodes[i]->world.cmds_applied == 7u);
     }
 
@@ -620,7 +623,7 @@ TEST_CASE("session: 8-player harsh WAN chaos, pause sync, >80KB TurnBundle, 3s s
     // Freeze via pause and verify ALL 8 peers converged to identical state_hash!
     nodes[0]->session->request_pause(true);
     step_all(2500);
-    for (int i = 1; i < 8; ++i) {
+    for (std::size_t i = 1; i < 8; ++i) {
         CHECK(nodes[i]->world.cmds_applied == 8u);
         CHECK(nodes[i]->world.turn == nodes[0]->world.turn);
         CHECK(nodes[i]->world.state_hash() == nodes[0]->world.state_hash());
@@ -1612,7 +1615,7 @@ TEST_CASE("MpSession resync after host migration accepts epoch-fresh recovery_ge
 
     // Desync P3 twice in Epoch 1 so P3's committed_recovery_gen_ advances to 2.
     for (int i = 0; i < 2; ++i) {
-        p3->world.accum ^= 0xDEADBEEF00ULL + static_cast<std::uint64_t>(i);
+        p3->world.accum ^= std::uint64_t{0xDEADBEEF00u} + static_cast<std::uint64_t>(i);
         step(2500, true);
         host->session->request_pause(true);
         step(400, true);
@@ -1961,4 +1964,179 @@ TEST_CASE("MpSession: 4x governor reacts under production 1000ms ping interval v
     CHECK(host.session->speed_governed());
     CHECK(host.session->effective_speed_percent() < 400u);
     CHECK(host.session->effective_speed_percent() >= 40u);
+}
+
+TEST_CASE("MpSession Tier 2: concurrent snapshot cap queues excess JIP peers and HashTree bisect reports diverged subsystem") {
+    SimNetwork net(0x52005200ULL);
+    net.set_conditions(SimNetConditions{15, 2, 0, 0, 0});
+    SessionTuning tuning;
+    tuning.turn_interval_ms = 100;
+    tuning.hash_every_turns = 5;
+    tuning.max_concurrent_snapshot_transfers = 2;
+    ContentIdentity cid{0x11, 0x22, 0x33, kGameplayRevision, 0x44};
+
+    auto make_node = [&](std::uint32_t ip) {
+        auto n = std::make_unique<PeerNode>();
+        n->session = std::make_unique<MpSession>(net.create_endpoint(ip), tuning);
+        n->session->set_content_identity(cid);
+        MpCallbacks cb;
+        cb.capture_save = [raw = n.get()]() { return raw->world.save(); };
+        cb.capture_hash_tree = [raw = n.get()]() {
+            anno::sim::HashTree ht;
+            ht.root.name = "world";
+            ht.root.hash = raw->world.state_hash();
+            ht.root.children.push_back(anno::sim::HashNode{"clock", 0, false, raw->world.turn, {}});
+            ht.root.children.push_back(
+                anno::sim::HashNode{"figures", 0, false, raw->world.accum, {}});
+            return ht;
+        };
+        n->session->set_callbacks(std::move(cb));
+        return n;
+    };
+
+    auto host = make_node(0x0A000001u);
+    LobbyConfig cfg;
+    cfg.max_players = 5;
+    cfg.allow_jip = true;
+    REQUIRE(host->session->host(15070, cfg, "Host", false).ok());
+    REQUIRE(host->session->start_game().ok());
+
+    std::uint64_t now = 1000;
+    for (int i = 0; i < 20; ++i) {
+        now += 25;
+        net.advance_to(now);
+        host->pump(now);
+    }
+
+    // 3 JIP peers join simultaneously while max_concurrent_snapshot_transfers == 2
+    auto j1 = make_node(0x0A000002u);
+    auto j2 = make_node(0x0A000003u);
+    auto j3 = make_node(0x0A000004u);
+    REQUIRE(j1->session->join(host->session->local_endpoint(), "J1").ok());
+    REQUIRE(j2->session->join(host->session->local_endpoint(), "J2").ok());
+    REQUIRE(j3->session->join(host->session->local_endpoint(), "J3").ok());
+
+    std::size_t max_active_seen = 0u;
+    std::size_t max_queued_seen = 0u;
+    for (int i = 0; i < 200; ++i) {
+        now += 25;
+        net.advance_to(now);
+        host->pump(now);
+        j1->pump(now);
+        j2->pump(now);
+        j3->pump(now);
+        max_active_seen = std::max(max_active_seen, host->session->active_snapshot_transfers());
+        max_queued_seen = std::max(max_queued_seen, host->session->queued_snapshot_transfers());
+    }
+    CHECK(max_active_seen <= 2u);
+    CHECK(max_queued_seen >= 1u);
+    CHECK(j1->session->phase() == SessionPhase::Playing);
+    CHECK(j2->session->phase() == SessionPhase::Playing);
+    CHECK(j3->session->phase() == SessionPhase::Playing);
+
+    // Inject a state divergence on j1 (corrupting figures digest) and verify HashTree bisect logs it.
+    j1->world.accum ^= 0xDEADBEEFULL;
+    for (int i = 0; i < 120; ++i) {
+        now += 25;
+        net.advance_to(now);
+        host->pump(now);
+        j1->pump(now);
+        j2->pump(now);
+        j3->pump(now);
+    }
+    CHECK(host->session->resync_count() >= 1u);
+    CHECK(host->session->last_desync_diagnostic().find("figures=") != std::string::npos);
+    CHECK(j1->session->last_desync_diagnostic().find("figures(") != std::string::npos);
+    CHECK(j1->world.state_hash() == host->world.state_hash());
+}
+
+TEST_CASE("MpSession Tier 2: rejoin auth token blocks remote name hijack and preserves ai_takeover until activation") {
+    SimNetwork net(0x53005300ULL);
+    net.set_conditions(SimNetConditions{10, 2, 0, 0, 0});
+    SessionTuning tuning;
+    tuning.turn_interval_ms = 100;
+    tuning.hash_every_turns = 5;
+    ContentIdentity cid{0x55, 0x66, 0x77, kGameplayRevision, 0x88};
+
+    auto make_node = [&](std::uint32_t ip) {
+        auto n = std::make_unique<PeerNode>();
+        n->session = std::make_unique<MpSession>(net.create_endpoint(ip), tuning);
+        n->session->set_content_identity(cid);
+        MpCallbacks cb;
+        cb.capture_save = [raw = n.get()]() { return raw->world.save(); };
+        n->session->set_callbacks(std::move(cb));
+        return n;
+    };
+
+    auto host = make_node(0x0A010001u);
+    auto alice = make_node(0x0A010002u);
+    LobbyConfig cfg;
+    cfg.max_players = 2; // exactly 2 seats: Host + Alice (no Open seat left)
+    cfg.allow_jip = true;
+    REQUIRE(host->session->host(15080, cfg, "Host", false).ok());
+    REQUIRE(alice->session->join(host->session->local_endpoint(), "Alice").ok());
+
+    std::uint64_t now = 1000;
+    auto tick_ha = [&](int n) {
+        for (int i = 0; i < n; ++i) {
+            now += 25;
+            net.advance_to(now);
+            host->pump(now);
+            alice->pump(now);
+        }
+    };
+    tick_ha(20);
+    alice->session->set_local_ready(true);
+    tick_ha(10);
+    REQUIRE(host->session->start_game().ok());
+    tick_ha(25);
+
+    const std::uint8_t alice_seat = alice->session->local_seat();
+    const std::uint64_t alice_token = alice->session->local_auth_token();
+    REQUIRE(alice_token != 0u);
+
+    // Alice disconnects -> seat enters AI takeover.
+    alice->session->disconnect();
+    tick_ha(20);
+    REQUIRE_FALSE(host->session->seats()[alice_seat].connected);
+    REQUIRE(host->session->seats()[alice_seat].ai_takeover);
+
+    // Impersonator from a different IP with the same name "Alice" and no token must be rejected!
+    auto evil = make_node(0x0A010099u);
+    REQUIRE(evil->session->join(host->session->local_endpoint(), "Alice").ok());
+    for (int i = 0; i < 20; ++i) {
+        now += 25;
+        net.advance_to(now);
+        host->pump(now);
+        evil->pump(now);
+    }
+    CHECK(evil->session->phase() == SessionPhase::Disconnected);
+    CHECK(host->session->seats()[alice_seat].ai_takeover);
+    CHECK_FALSE(host->session->seats()[alice_seat].connected);
+
+    // Legitimate Alice reconnects from a new IP (e.g. mobile/NAT switch) using her rejoin token!
+    auto alice2 = make_node(0x0A010077u);
+    alice2->session->set_rejoin_token(alice_token);
+    REQUIRE(alice2->session->join(host->session->local_endpoint(), "AliceNewName").ok());
+    // Right after JoinAccept (before snapshot verify), ai_takeover must STILL be true!
+    for (int i = 0; i < 3; ++i) {
+        now += 25;
+        net.advance_to(now);
+        host->pump(now);
+        alice2->session->tick(now); // do NOT commit snapshot yet
+    }
+    REQUIRE(host->session->seats()[alice_seat].connected);
+    CHECK(host->session->seats()[alice_seat].ai_takeover);
+
+    // Once Alice2 finishes JIP snapshot + hash verification -> seat activates and ai_takeover clears!
+    for (int i = 0; i < 120; ++i) {
+        now += 25;
+        net.advance_to(now);
+        host->pump(now);
+        alice2->pump(now);
+    }
+    CHECK(alice2->session->phase() == SessionPhase::Playing);
+    CHECK(alice2->session->local_seat() == alice_seat);
+    CHECK_FALSE(host->session->seats()[alice_seat].ai_takeover);
+    CHECK(host->session->seats()[alice_seat].synced);
 }

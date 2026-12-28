@@ -104,6 +104,9 @@ load_play(const std::filesystem::path& game_dir, const std::filesystem::path& fi
 /// The world's buildings, in island-slot order then city, list, slot.
 [[nodiscard]] std::vector<SceneBuilding> play_buildings(const sim::World& world,
                                                         bool with_player_colours = false);
+/// Appends the buildings on a single island slot to `out`.
+void play_buildings_for_island(const sim::World& world, std::size_t island_index,
+                               bool with_player_colours, std::vector<SceneBuilding>& out);
 
 /// The scenario loader's split: an Anlagen id whose type has a list in the layout.
 [[nodiscard]] bool anlage_is_building(const sim::World& world, std::uint16_t anlage);

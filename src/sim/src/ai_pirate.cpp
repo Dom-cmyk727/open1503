@@ -132,7 +132,8 @@ void run_pirate_ai(const TickContext& tc, const SerialWorld& sw, const WorldTile
 
     std::int32_t human_ships = 0;
     std::uint32_t pirate_ships = 0u;
-    for (const auto& sl : sw.figures().list.slots) {
+    for (const Slot si : sw.figures().ship_slots) {
+        const auto& sl = sw.figures().list.slots[si];
         if (!sl.has_value() || sl->expiry_stamp.has_value() || sl->parent.valid() ||
             !sl->nav.has_value()) {
             continue;

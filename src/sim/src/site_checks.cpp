@@ -259,6 +259,9 @@ void sync_island_auras(Island& is, const TypeRegistry& types) {
     a.has_pastures = false;
     a.towers.clear();
     a.city_libraries.assign(is.cities.size(), 0u);
+    a.wells.clear();
+    a.fire_brigades.clear();
+    a.whalers.clear();
 
     struct Circle {
         std::int64_t cx = 0;
@@ -293,6 +296,23 @@ void sync_island_auras(Island& is, const TypeRegistry& types) {
                 if (bt->prodtype == 78u ||
                     (!bt->output_goods.empty() && bt->output_goods[0] == 0x56u)) {
                     ++a.city_libraries[ci];
+                }
+                if (bt->cls == RuntimeClass::FireBrigade || slot->type.v == 1350u) {
+                    a.fire_brigades.push_back(BuildingKey{CityRef{is.index, city->number},
+                                                          static_cast<ListId>(li),
+                                                          static_cast<Slot>(si)});
+                }
+                if (bt->cls == RuntimeClass::Whaler) {
+                    a.whalers.push_back(BuildingKey{CityRef{is.index, city->number},
+                                                    static_cast<ListId>(li),
+                                                    static_cast<Slot>(si)});
+                }
+                if (bt->prodtype == 65u || slot->type.v == 1341u || slot->type.v == 1342u) {
+                    const bool is_deep =
+                        slot->type.v == 1342u ||
+                        (bt->prodtype == 65u && bt->research_id == 52u);
+                    a.wells.push_back(
+                        IslandAuraCache::WellInfo{city->owner, slot->x, slot->y, is_deep});
                 }
                 if (bt->prodtype == 65u) {
                     std::int64_t rad = std::max<std::int64_t>(bt->action_radius, 8);

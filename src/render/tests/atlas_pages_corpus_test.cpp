@@ -139,7 +139,7 @@ std::vector<render::UnitSprite> load_units(const std::filesystem::path& dir,
         render::UnitSprite s{u.x, u.y, std::nullopt, {}, {}};
         auto convert = [&](const std::vector<std::optional<anno::assets::unit::DecodedFrame>>& v,
                            bool shadow) {
-            std::vector<std::optional<render::UnitFrame>> r;
+            render::UnitFrameSlots r;
             for (const auto& f : v) {
                 r.push_back(f ? std::optional<render::UnitFrame>(
                                     render::to_unit_frame(*f, u.figure, shadow))
@@ -163,7 +163,7 @@ std::vector<render::AtlasFrameInput> collect_figures(const std::vector<render::U
                                                      render::FrameTable& table) {
     std::vector<render::AtlasFrameInput> out;
     std::map<render::FrameId, bool> already;
-    auto add = [&](const std::vector<std::optional<render::UnitFrame>>& frames, bool shadow) {
+    auto add = [&](const render::UnitFrameSlots& frames, bool shadow) {
         if (group >= frames.size() || !frames[group]) {
             return;
         }

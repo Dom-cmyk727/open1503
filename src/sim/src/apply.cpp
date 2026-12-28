@@ -1069,6 +1069,7 @@ RecordResult place(Env& env, Island& is, City& city, Player& owner, const Checke
                 }
             }
             if (!pre_cleared.empty()) {
+                restore_building_tiles_after_clear(is, env.types, pre_cleared);
                 invalidate_claims(is, env.rules, pre_cleared);
             }
         }
@@ -1733,6 +1734,7 @@ ApplyResult demolish(Env& env, const Command& c, const DemolishCmd& cmd) {
             std::vector<std::uint64_t> cleared;
             clear_object_record(is.tiles, env.types, tile.x, tile.y, &cleared,
                                 env.w.fisher_enabled() ? is.terrain.get() : nullptr);
+            restore_building_tiles_after_clear(is, env.types, cleared);
             invalidate_claims(is, env.rules, cleared); // enhanced only (forestry.md 3.5)
             // Restoring natural pasture grass when agricultural crops (e.g. Small Farm potatoes)
             // are demolished on fertile flat ground lets Small Farms / Cattle / Sheep immediately

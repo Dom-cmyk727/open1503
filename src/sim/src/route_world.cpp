@@ -360,19 +360,81 @@ bool WorldTileSource::block_range(std::int32_t cx, std::int32_t cz, std::uint8_t
     return true;
 }
 
-CellClass WorldTileSource::classify_cell(std::int32_t cx, std::int32_t cz) const {
+std::optional<CellClass> WorldTileSource::classify_cell_fast(std::int32_t cx,
+                                                             std::int32_t cz) const {
     std::uint8_t mn = 0, mx = 0;
-    if (!block_range(cx, cz, mn, mx)) {
-        return classify_cell_by_tiles(*this, cx, cz);
+    if (block_range(cx, cz, mn, mx)) {
+        // The builder tests 19 >= 2 max (all water), then 19 < 2 min (all land) on halved records.
+        if (19 >= 2 * static_cast<std::uint32_t>(mx)) {
+            return CellClass::AllWater;
+        }
+        if (19 < 2 * static_cast<std::uint32_t>(mn)) {
+            return CellClass::AllLand;
+        }
+        return CellClass::Mixed;
     }
-    // The builder tests 19 >= 2 max (all water), then 19 < 2 min (all land) on the halved records.
-    if (19 >= 2 * static_cast<std::uint32_t>(mx)) {
-        return CellClass::AllWater;
+    if (cx >= 0 && cz >= 0 && cx < cells_x_ && cz < cells_z_) {
+        const std::int32_t hit =
+            cell_entry_[static_cast<std::uint64_t>(cz) * static_cast<std::uint64_t>(cells_x_) +
+                        static_cast<std::uint64_t>(cx)];
+        // Fast path 1 (Open Sea): when no island touches this cell (or its 8 cell neighbors
+        // under enhanced 1-tile building clearance) and all 64 tiles are in world bounds, every
+        // tile is open water. Produces bit-identical CoastIndex words to classify_cell_by_tiles.
+        if (hit == -1 && cx * 8 + 8 <= w_ && cz * 8 + 8 <= h_) {
+            bool halo_open_sea = true;
+            if (opt_.enhanced_building_clearance && opt_.objects_block) {
+                for (std::int32_t dz = -1; dz <= 1 && halo_open_sea; ++dz) {
+                    const std::int32_t nz = cz + dz;
+                    if (nz < 0 || nz >= cells_z_) {
+                        continue;
+                    }
+                    for (std::int32_t dx = -1; dx <= 1; ++dx) {
+                        const std::int32_t nx = cx + dx;
+                        if (nx < 0 || nx >= cells_x_) {
+                            continue;
+                        }
+                        if (cell_entry_[static_cast<std::uint64_t>(nz) *
+                                            static_cast<std::uint64_t>(cells_x_) +
+                                        static_cast<std::uint64_t>(nx)] != -1) {
+                            halo_open_sea = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (halo_open_sea) {
+                return CellClass::AllWater;
+            }
+        }
+        // Fast path 2 (Pure Inland): tile_is_water() returns false whenever all 4 tile corners
+        // exceed height 19, regardless of objects or enhanced_building_clearance.
+        if (hit >= 0) {
+            const Entry& e = entries_[static_cast<std::uint64_t>(hit)];
+            if (e.grid.ok()) {
+                bool all_land = true;
+                for (std::int32_t j = 0; j <= 8 && all_land; ++j) {
+                    for (std::int32_t i = 0; i <= 8; ++i) {
+                        const auto v = e.grid.at(cx * 8 + i, cz * 8 + j);
+                        if (!v.has_value() || *v <= 19u) {
+                            all_land = false;
+                            break;
+                        }
+                    }
+                }
+                if (all_land) {
+                    return CellClass::AllLand;
+                }
+            }
+        }
     }
-    if (19 < 2 * static_cast<std::uint32_t>(mn)) {
-        return CellClass::AllLand;
+    return std::nullopt;
+}
+
+CellClass WorldTileSource::classify_cell(std::int32_t cx, std::int32_t cz) const {
+    if (const auto fast = classify_cell_fast(cx, cz); fast.has_value()) {
+        return *fast;
     }
-    return CellClass::Mixed;
+    return classify_cell_by_tiles(*this, cx, cz);
 }
 
 } // namespace anno::sim

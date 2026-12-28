@@ -56,11 +56,13 @@ std::uint16_t start_keys(std::uint16_t mask9, std::uint32_t col, std::uint32_t r
     if (col >= edge || row >= edge) {
         return 0;
     }
-    std::vector<std::uint32_t> pending{col + edge * row};
+    std::array<std::uint32_t, 9> pending{};
+    std::size_t pending_n = 1;
+    pending[0] = col + edge * row;
     std::uint16_t reached = static_cast<std::uint16_t>(
-        1U << pending.front()); // D: seed10, even if formerly blocked
+        1U << pending[0]); // seed10, even if formerly blocked
     std::uint16_t keys = 0;
-    for (std::size_t i = 0; i < pending.size(); ++i) {
+    for (std::size_t i = 0; i < pending_n; ++i) {
         const auto x = pending[i] % edge, y = pending[i] / edge;
         if (x == 0) {
             keys = static_cast<std::uint16_t>(keys | 0x1000);
@@ -86,7 +88,7 @@ std::uint16_t start_keys(std::uint16_t mask9, std::uint32_t col, std::uint32_t r
             const auto bit = static_cast<std::uint32_t>(nx) + edge * static_cast<std::uint32_t>(ny);
             if ((reached & (1U << bit)) == 0 && (mask9 & (1U << bit)) == 0) {
                 reached = static_cast<std::uint16_t>(reached | (1U << bit));
-                pending.push_back(bit);
+                pending[pending_n++] = bit;
             }
         }
     }
@@ -245,9 +247,18 @@ void expand(Open& open, SearchResult& result, WalkCells& cells, const WalkTables
 } // namespace
 
 namespace {
-using GoalMasks = std::map<TileXY, std::uint16_t>;
+struct GoalMasks {
+    std::vector<std::pair<TileXY, std::uint16_t>> entries;
+    [[nodiscard]] std::uint16_t mask_of(TileXY tile) const {
+        const auto it = std::lower_bound(
+            entries.begin(), entries.end(), tile,
+            [](const std::pair<TileXY, std::uint16_t>& a, TileXY b) { return a.first < b; });
+        return (it != entries.end() && it->first == tile) ? it->second : std::uint16_t{0};
+    }
+};
 GoalMasks mark_goals(WalkCells& cells, std::span<const WalkPoint> goals, SearchResult& result) {
     GoalMasks masks;
+    masks.entries.reserve(goals.size());
     for (const auto& point : goals) {
         if (!inside(cells.rect(), point.tile) || point.col >= 3 || point.row >= 3) {
             continue;
@@ -267,9 +278,23 @@ GoalMasks mark_goals(WalkCells& cells, std::span<const WalkPoint> goals, SearchR
         cell.low = static_cast<std::uint16_t>(
             cell.low | start_keys(cells.point_mask(point.tile), point.col, point.row));
         if (cells.set(point.tile, cell)) {
-            masks[point.tile] =
-                static_cast<std::uint16_t>(masks[point.tile] | (1U << (point.col + 3 * point.row)));
+            masks.entries.emplace_back(
+                point.tile, static_cast<std::uint16_t>(1U << (point.col + 3 * point.row)));
         }
+    }
+    if (masks.entries.size() > 1u) {
+        std::sort(masks.entries.begin(), masks.entries.end(),
+                  [](const auto& a, const auto& b) { return a.first < b.first; });
+        std::size_t out = 0;
+        for (std::size_t i = 0; i < masks.entries.size(); ++i) {
+            if (out > 0 && masks.entries[out - 1].first == masks.entries[i].first) {
+                masks.entries[out - 1].second = static_cast<std::uint16_t>(
+                    masks.entries[out - 1].second | masks.entries[i].second);
+            } else {
+                masks.entries[out++] = masks.entries[i];
+            }
+        }
+        masks.entries.resize(out);
     }
     return masks;
 }
@@ -279,15 +304,18 @@ struct GoalReply {
 GoalReply visit_goals(SearchResult& result, const WalkTables& tables, const GoalMasks& goals,
                       Node node, WalkCell cell, const SearchCallback& callback) {
     GoalReply reply;
-    const auto goal = goals.find(node.tile);
-    if ((cell.high & 0x400) == 0 || goal == goals.end() || goal->second == 0) {
+    if ((cell.high & 0x400) == 0) {
+        return reply;
+    }
+    const std::uint16_t mask = goals.mask_of(node.tile);
+    if (mask == 0) {
         return reply;
     }
     const auto code = cell.high & 0x3ffU;
     const std::size_t row = code >= 0x80 && code <= 0x86 && code % 2 == 0 ? (code - 0x80) / 2 : 4;
     // : AND replies, but an explicit stop returns immediately.
     for (const auto& entry : tables.goal_order[row]) {
-        if ((goal->second & entry.mask) == 0) {
+        if ((mask & entry.mask) == 0) {
             continue;
         }
         const SearchVisit visit{WalkPoint{node.tile, entry.col, entry.row}, node.score, cell.high};

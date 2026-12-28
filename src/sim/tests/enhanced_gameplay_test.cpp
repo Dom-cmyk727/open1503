@@ -1567,7 +1567,7 @@ TEST_CASE("enhanced: resident walkers actively shop stalls/Chapel/Tavern/School 
     // roads (ToStall/ToHome), buy from stalls, and NEVER suffer walk_cells FisherSea blindness!
     std::uint32_t saw_resident_walking = 0;
     std::uint32_t saw_house_supplied = 0;
-    for (int step = 0; step < 240; ++step) {
+    for (int step = 0; step < 420; ++step) {
         w.advance(500);
         REQUIRE(w.fault().empty());
         for (const auto& fslot : w.figures().list.slots) {

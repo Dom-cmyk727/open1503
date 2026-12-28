@@ -276,7 +276,8 @@ ApplyResult Founding::apply(World& w, const Command& command, const FoundCmd& f,
         std::vector<veto::NearbyFigure> near;
         std::set<FigureId> parents; // figures with a crewed child, built on the first crew question
         bool parents_built = false;
-        for (const std::optional<Figure>& slot : w.figures_.list.slots) {
+        for (const Slot si : w.figures_.non_wildlife_slots) {
+            const std::optional<Figure>& slot = w.figures_.list.slots[si];
             if (!slot.has_value()) {
                 continue;
             }
@@ -311,7 +312,8 @@ ApplyResult Founding::apply(World& w, const Command& command, const FoundCmd& f,
             n.hull_half_88 = gt->hull_half_88; // absent stays absent: the veto then refuses
             if (gt->bewohntype >= vrules.crew_kind_min && gt->bewohntype <= vrules.crew_kind_max) {
                 if (!parents_built) {
-                    for (const std::optional<Figure>& s2 : w.figures_.list.slots) {
+                    for (const Slot s2i : w.figures_.non_wildlife_slots) {
+                        const std::optional<Figure>& s2 = w.figures_.list.slots[s2i];
                         if (s2.has_value() && s2->parent.valid() && s2->crew_slot.has_value()) {
                             parents.insert(s2->parent);
                         }

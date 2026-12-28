@@ -594,15 +594,24 @@ std::optional<SourceChoice> choose_source(const SerialWorld& world, const TypeRe
         WalkPoint point;
         std::size_t candidate = 0;
     };
+    auto point_less = [](const WalkPoint& a, const WalkPoint& b) {
+        if (!(a.tile == b.tile)) {
+            return a.tile < b.tile;
+        }
+        return a.row != b.row ? a.row < b.row : a.col < b.col;
+    };
     std::vector<Goal> mapped_goals;
     std::vector<WalkPoint> goals;
+    mapped_goals.reserve(candidates.size() * 4u);
+    goals.reserve(candidates.size() * 4u);
     for (std::size_t k = 0; k < candidates.size(); ++k) {
         for (const WalkPoint& p : building_access_points(*island, types, *candidates[k].b,
                                                          *candidates[k].t, any_side_road_access)) {
-            const auto duplicate = std::find_if(mapped_goals.begin(), mapped_goals.end(),
-                                                [&](const Goal& g) { return g.point == p; });
-            if (duplicate == mapped_goals.end()) {
-                mapped_goals.push_back(Goal{p, k});
+            const auto it = std::lower_bound(
+                mapped_goals.begin(), mapped_goals.end(), p,
+                [&](const Goal& g, const WalkPoint& wp) { return point_less(g.point, wp); });
+            if (it == mapped_goals.end() || !(it->point == p)) {
+                mapped_goals.insert(it, Goal{p, k});
                 goals.push_back(p);
             }
         }
@@ -678,9 +687,10 @@ std::optional<SourceChoice> choose_source(const SerialWorld& world, const TypeRe
     };
     auto visit = [&](const SearchVisit& v) {
         reached = true;
-        const auto goal = std::find_if(mapped_goals.begin(), mapped_goals.end(),
-                                       [&](const Goal& g) { return g.point == v.point; });
-        if (goal == mapped_goals.end()) {
+        const auto goal = std::lower_bound(
+            mapped_goals.begin(), mapped_goals.end(), v.point,
+            [&](const Goal& g, const WalkPoint& wp) { return point_less(g.point, wp); });
+        if (goal == mapped_goals.end() || !(goal->point == v.point)) {
             return SearchDecision{};
         }
         const std::size_t k = goal->candidate;

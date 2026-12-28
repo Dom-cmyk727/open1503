@@ -207,7 +207,6 @@ class Planner {
     std::int32_t goal_cells_ = 0;
     std::int64_t score_limit_ = 0;
     const RouteClassCosts* cc_ = nullptr;
-    CandidateTables cand_{};
 
     // per attempt
     std::vector<std::uint8_t> labels_;
@@ -446,7 +445,8 @@ void Planner::goal_test(std::int32_t cell, std::uint32_t label) {
         (label >= 0x80 && label <= 0x87) ? ((label + 0x80u) & 0xffu) >> 1 : 4u;
     const std::int64_t cx0 = ox_ + 8ll * cell_x(cell);
     const std::int64_t cz0 = oz_ + 8ll * cell_z(cell);
-    for (const Candidate& c : cand_[group]) {
+    static const CandidateTables kCandidates = make_candidates();
+    for (const Candidate& c : kCandidates[group]) {
         const std::int64_t tx = cx0 + c.col;
         const std::int64_t tz = cz0 + c.row;
         if (!in_disc(tx, tz) ||
@@ -776,7 +776,6 @@ RouteResult Planner::run() {
     meter_.limit = lim_.memory_bytes;
     stamps_ = std::span<const RouteStamp>(q_.stamps).first(
         std::min<std::size_t>(q_.stamps.size(), lim_.unit_cap));
-    cand_ = make_candidates();
     if (!setup_window()) {
         set_work();
         return res_;

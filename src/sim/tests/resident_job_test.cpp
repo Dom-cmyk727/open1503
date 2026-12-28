@@ -1969,3 +1969,32 @@ TEST_CASE(
         }
     }
 }
+
+TEST_CASE("resident job enhanced: adjacent Inn never hijacks purchase from chosen MarketStall") {
+    const auto types = registry(true);
+    // House at (110, 110) needs kFood (stock 0) and kOther (already saturated -> score < 12).
+    // Place kInn at (113, 110) (tavern_stock == 0) immediately west of kStall at (114, 110) so the
+    // shopper approaches kStall across kInn's tile. Under forestry_claim_hygiene, begin_stall_walk
+    // stops on exterior tile (113, 110) (kInn); Body::purchase() must still resolve r.target
+    // (kStall) instead of kInn!
+    sim::House h = fresh_house(2);
+    h.stock = {0, 10000};
+    Rig r = make_rig();
+    r.place(kHouse, 110, 110, h);
+    r.place(kInn, 113, 110, sim::Inn{0u});
+    r.place(kStall, 114, 110);
+    auto wres = sim::World::create(r.spec, types, syn::population_config(),
+                                   sim::Rules{.forestry_claim_hygiene = true});
+    REQUIRE_MESSAGE(wres.ok(), (wres.ok() ? std::string() : wres.error()));
+    sim::World w = std::move(wres).value();
+    city0(w).stock.stock[kFood] = 5000;
+    sim::TransportStats stats;
+    w.set_transport_stats(&stats);
+    Sender sender;
+    const sim::FigureId id = spawn_one(w, sender);
+    until(w, [&] { return ended(w, id); });
+    CHECK(stats.residents.purchases == 1);
+    CHECK(stats.residents.deliveries == 1);
+    CHECK(city0(w).stock.stock[kFood] < 5000);
+    CHECK(house_of(w, 110, 110).stock[0] > 0);
+}

@@ -150,9 +150,13 @@ GoodsId ai_colony_good(const TickContext& tc, const SerialWorld& sw, const Playe
             return;
         }
         std::uint32_t price = good_price(tc, priced_as, climate);
-        const bool is_strategic = (target_g == kGoodsBricks || target_g == kGoodsTools ||
-                                   target_g == kGoodsIron || target_g == kGoodsMarble ||
-                                   target_g == kGoodsSalt);
+        const bool is_strategic =
+            (target_g == kGoodsBricks || target_g == kGoodsTools || target_g == kGoodsIron ||
+             target_g == kGoodsMarble || target_g == kGoodsSalt || target_g == kGoodsSpices ||
+             target_g == kGoodsTobacco || target_g == kGoodsLampOil || target_g == kGoodsBlubber ||
+             target_g == kGoodsSilkCloth || target_g == kGoodsSilkRaw || target_g == kGoodsIndigo ||
+             target_g == kGoodsClothing || target_g == kGoodsPelts || target_g == kGoodsJewelry ||
+             target_g == kGoodsGold || target_g == kGoodsGems || target_g == kGoodsWine);
         if (price == 0u || is_strategic) {
             price = std::max(price, kAiStrategicMaterialPrice);
         }

@@ -1,13 +1,17 @@
 // The game-directory side of the scenario load.
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <map>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -56,17 +60,79 @@ IslandTemplates scan_island_templates(const fs::path& game_dir) {
         found.emplace_back(sim::ascii_upper(rel), it->path());
     }
     std::sort(found.begin(), found.end());
-    for (auto& [name, path] : found) {
-        const std::optional<std::vector<std::uint8_t>> bytes = read_bytes(path);
-        if (!bytes) {
-            continue;
+    std::uint64_t fp = 14695981039346656037ULL;
+    auto mix = [&](std::uint64_t v) {
+        fp ^= v;
+        fp *= 1099511628211ULL;
+    };
+    for (const auto& [name, path] : found) {
+        for (const char ch : name) {
+            mix(static_cast<unsigned char>(ch));
         }
-        std::optional<sim::TemplateSummary> s = sim::template_summary(*bytes, name);
-        if (!s) {
-            continue;
+        std::error_code fe;
+        const auto sz = fs::file_size(path, fe);
+        mix(fe ? 0u : static_cast<std::uint64_t>(sz));
+        const auto wt = fs::last_write_time(path, fe);
+        mix(fe ? 0u : static_cast<std::uint64_t>(wt.time_since_epoch().count()));
+    }
+    std::error_code cec;
+    const fs::path canon_root = fs::weakly_canonical(root, cec);
+    const std::string cache_key = (cec ? root : canon_root).generic_string();
+    struct CachedTemplates {
+        std::uint64_t fp = 0;
+        IslandTemplates data;
+    };
+    static std::mutex g_tpl_cache_mu;
+    static std::map<std::string, CachedTemplates> g_tpl_cache;
+    {
+        const std::lock_guard lock(g_tpl_cache_mu);
+        if (const auto cit = g_tpl_cache.find(cache_key);
+            cit != g_tpl_cache.end() && cit->second.fp == fp) {
+            return cit->second.data;
         }
-        out.summaries.push_back(std::move(*s));
-        out.files.push_back(path);
+    }
+    const std::size_t n = found.size();
+    std::vector<std::optional<sim::TemplateSummary>> parsed(n);
+    const std::size_t workers =
+        n >= 8u ? std::min<std::size_t>(n, std::max(1u, std::thread::hardware_concurrency())) : 1u;
+    auto parse_idx = [&](std::size_t idx) {
+        const std::optional<std::vector<std::uint8_t>> bytes = read_bytes(found[idx].second);
+        if (bytes) {
+            parsed[idx] = sim::template_summary(*bytes, found[idx].first);
+        }
+    };
+    if (workers <= 1u) {
+        for (std::size_t idx = 0; idx < n; ++idx) {
+            parse_idx(idx);
+        }
+    } else {
+        std::atomic<std::size_t> next{0u};
+        auto run = [&] {
+            for (std::size_t idx; (idx = next.fetch_add(1u, std::memory_order_relaxed)) < n;) {
+                parse_idx(idx);
+            }
+        };
+        std::vector<std::thread> pool;
+        pool.reserve(workers - 1u);
+        for (std::size_t t = 1u; t < workers; ++t) {
+            pool.emplace_back(run);
+        }
+        run();
+        for (auto& th : pool) {
+            th.join();
+        }
+    }
+    out.summaries.reserve(n);
+    out.files.reserve(n);
+    for (std::size_t idx = 0; idx < n; ++idx) {
+        if (parsed[idx]) {
+            out.summaries.push_back(std::move(*parsed[idx]));
+            out.files.push_back(found[idx].second);
+        }
+    }
+    {
+        const std::lock_guard lock(g_tpl_cache_mu);
+        g_tpl_cache[cache_key] = CachedTemplates{fp, out};
     }
     return out;
 }

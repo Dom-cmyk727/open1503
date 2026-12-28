@@ -24,6 +24,7 @@ class SerialWorld;
 struct SimConfig;
 struct TickContext;
 class TypeRegistry;
+class WildlifeIndex;
 
 inline constexpr GoodsId kGoodsFleischtier = 137u;
 inline constexpr GoodsId kGoodsPelztier = 138u;
@@ -45,6 +46,8 @@ inline constexpr std::int32_t kPredatorSightTiles = 7;
 inline constexpr std::uint32_t kPredatorDamage = 170u;
 inline constexpr std::uint64_t kPredatorSatietyTicks = 90000u; // 180 s between predator kills
 inline constexpr std::uint32_t kWildlifeDeadStateBit = 0x02u;
+inline constexpr std::uint64_t kWildlifeSliceTicks = 10u; // 20 ms game time per wildlife slice
+inline constexpr std::uint64_t kWildlifeSlices = 10u;     // 200 ms full cycle (5 Hz)
 
 struct WildlifeSpeciesInfo {
     std::uint32_t kind = 0;
@@ -141,6 +144,9 @@ struct WildlifeState {
     void upsert_mission(const HunterMission& mission);
     void erase_mission(FigureId fig);
     void release_spawn_for_figure(FigureId fig, std::uint64_t ready_tick);
+    /// O(log N) release when the bound spawn's home coordinates are known (falls back to scan).
+    void release_spawn_at(IslandId island, std::int32_t x, std::int32_t y, FigureId fig,
+                          std::uint64_t ready_tick);
 
     [[nodiscard]] std::string validate() const;
     friend bool operator==(const WildlifeState&, const WildlifeState&) = default;
@@ -200,7 +206,7 @@ struct WildlifeOp {
 [[nodiscard]] std::optional<FigureId> find_nearest_huntable_prey(
     const Island& isl, const TypeRegistry& types, const SimConfig& cfg,
     const FigureRegistry& figs, const WildlifeState& ws, FixedPos origin, TileXY start_tile,
-    std::int32_t radius_tiles, GoodsId want_ware);
+    std::int32_t radius_tiles, GoodsId want_ware, WildlifeIndex* idx = nullptr);
 
 /// Seam callback wired into Seams::wildlife_sweep in enhanced_seams().
 void enhanced_wildlife_sweep(void* ctx, const TickContext& tc, Island& island, std::uint32_t cx,
@@ -210,8 +216,10 @@ void enhanced_wildlife_sweep(void* ctx, const TickContext& tc, Island& island, s
 void tick_wildlife_agent(const TickContext& tc, SerialWorld& sw, Figure& fig);
 
 /// The tick of an animal that only goes on resting: true when nothing else was to do. It has no
-/// effects, so most of a large world's animals cost next to nothing (predators look for prey).
-[[nodiscard]] bool rest_wildlife(std::uint32_t t, Figure& fig) noexcept;
+/// effects, so most of a large world's animals cost next to nothing (satiated predators also rest).
+[[nodiscard]] bool rest_wildlife(std::uint64_t tick, std::uint32_t t, Figure& fig,
+                                 const WildlifeState* ws = nullptr,
+                                 WildlifeIndex* idx = nullptr);
 
 /// Authentic tProdJagdhaus (805) 500-tick building step (called from driver.cpp in enhanced mode).
 void tick_hunter_lodge(const TickContext& tc, Island& island, City& city, Building& b,

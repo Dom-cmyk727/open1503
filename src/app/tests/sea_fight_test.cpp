@@ -171,7 +171,7 @@ TEST_CASE("sea fight: shots open holes, repairs close them, a beaten ship blows 
             25, 20 + 60 / 256.0, static_cast<int>(sea.world.settings().world_width),
             static_cast<int>(sea.world.settings().world_height), sea.rot);
         CHECK(std::ranges::any_of(now, [x, y](const auto& s) {
-            return figure(s) == kBattle && !s.lies_on && s.decorative &&
+            return figure(s) == kBattle && !s.lies_on && !s.decorative &&
                    std::hypot(s.x - x, s.y - y) < 1.5;
         }));
         // In the end it has gone down.

@@ -205,7 +205,8 @@ struct SettlementListener {
             return 0.0F;
         }
         float best = 0.0F;
-        for (const auto& slot : world.figures().list.slots) {
+        for (const sim::Slot si : world.figures().non_wildlife_slots) {
+            const auto& slot = world.figures().list.slots[si];
             if (!slot.has_value() || slot->expiry_stamp.has_value() || slot->owner != viewer ||
                 !slot->harvest.has_value() || slot->harvest->step != sim::HarvestStep::Cut) {
                 continue;

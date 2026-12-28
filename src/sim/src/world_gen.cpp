@@ -171,6 +171,7 @@ generate_endless_world(const EndlessGenParams& params, const TypeRegistry& types
     spec.settings.world_width = edge;
     spec.settings.world_height = edge;
     spec.settings.speed_percent = 100;
+    spec.settings.prop2 = 2;  // Generated worlds use default AI difficulty (kAiDefaultDifficulty).
     spec.settings.prop10 = 1; // Start Endless worlds on Normal market prices (matching scenarios).
 
     // 1. Choose target island count and size mix scaled to player count & options.

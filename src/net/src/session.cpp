@@ -736,6 +736,7 @@ void MpSession::tick(std::uint64_t now_ms) {
             WireWriter w;
             w.str(local_name_);
             write_content_id(w, content_id_);
+            w.u64(rejoin_token_ != 0u ? rejoin_token_ : local_auth_token_);
             send_raw(host_endpoint_, Channel::Telemetry, MsgType::JoinRequest, 0, 0, 0, w.data());
         }
         return;
@@ -886,6 +887,7 @@ void MpSession::tick(std::uint64_t now_ms) {
                     }
                 }
             }
+            host_pump_snapshot_queue(now_ms);
             host_check_client_timeouts(now_ms);
         }
     } else if (phase_ == SessionPhase::Playing || phase_ == SessionPhase::CatchingUp ||
@@ -964,6 +966,10 @@ void MpSession::handle_packet(const Endpoint& from, const Packet& pkt, std::uint
         if (!r.ok()) {
             return;
         }
+        const std::uint64_t req_rejoin_token = (r.remaining() >= 8u) ? r.u64() : 0u;
+        if (!r.ok()) {
+            return;
+        }
         // A restarted client may reuse its UDP endpoint before the old peer times out.
         // Validate its revision even when this looks like a retry of an accepted request.
         if (remote_id != content_id_) {
@@ -994,12 +1000,35 @@ void MpSession::handle_packet(const Endpoint& from, const Packet& pkt, std::uint
             return;
         }
 
-        // Find a seat: rejoining dropped seat by name, or Open seat, or AI seat during JIP
+        // Find a seat: rejoining dropped seat (prefer auth token, else same-IP name fallback),
+        // or Open seat, or AI/disconnected seat during JIP.
         std::optional<std::uint8_t> chosen_seat;
-        for (const auto& s : seats_) {
-            if (s.kind == SeatKind::Human && !s.connected && s.name == name) {
-                chosen_seat = s.seat_index;
-                break;
+        bool is_rejoin = false;
+        if (req_rejoin_token != 0u) {
+            for (const auto& s : seats_) {
+                if (s.kind == SeatKind::Human && !s.connected) {
+                    const auto tok_it = seat_rejoin_tokens_.find(s.seat_index);
+                    if (tok_it != seat_rejoin_tokens_.end() && tok_it->second == req_rejoin_token) {
+                        chosen_seat = s.seat_index;
+                        is_rejoin = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!chosen_seat && req_rejoin_token == 0u) {
+            for (const auto& s : seats_) {
+                if (s.kind == SeatKind::Human && !s.connected && s.name == name) {
+                    const auto tok_it = seat_rejoin_tokens_.find(s.seat_index);
+                    const auto ep_it = seat_endpoints_.find(s.seat_index);
+                    const bool no_token = tok_it == seat_rejoin_tokens_.end() || tok_it->second == 0u;
+                    const bool same_ip = ep_it != seat_endpoints_.end() && ep_it->second.ip == from.ip;
+                    if (no_token || same_ip) {
+                        chosen_seat = s.seat_index;
+                        is_rejoin = true;
+                        break;
+                    }
+                }
             }
         }
         if (!chosen_seat) {
@@ -1012,9 +1041,23 @@ void MpSession::handle_packet(const Endpoint& from, const Packet& pkt, std::uint
         }
         if (!chosen_seat && phase_ == SessionPhase::Playing) {
             for (const auto& s : seats_) {
-                if (s.kind == SeatKind::Ai || (s.kind == SeatKind::Human && !s.connected)) {
+                if (s.kind == SeatKind::Ai) {
                     chosen_seat = s.seat_index;
                     break;
+                }
+            }
+        }
+        if (!chosen_seat && phase_ == SessionPhase::Playing) {
+            for (const auto& s : seats_) {
+                if (s.kind == SeatKind::Human && !s.connected) {
+                    const auto tok_it = seat_rejoin_tokens_.find(s.seat_index);
+                    const auto ep_it = seat_endpoints_.find(s.seat_index);
+                    const bool no_token = tok_it == seat_rejoin_tokens_.end() || tok_it->second == 0u;
+                    const bool same_ip = ep_it != seat_endpoints_.end() && ep_it->second.ip == from.ip;
+                    if (no_token || same_ip) {
+                        chosen_seat = s.seat_index;
+                        break;
+                    }
                 }
             }
         }
@@ -1025,9 +1068,6 @@ void MpSession::handle_packet(const Endpoint& from, const Packet& pkt, std::uint
             return;
         }
 
-        const bool is_rejoin =
-            (seats_[*chosen_seat].kind == SeatKind::Human && !seats_[*chosen_seat].connected &&
-             seats_[*chosen_seat].name == name);
         const std::string clean_name = sanitize_name(name);
         const std::string final_name =
             is_rejoin ? seats_[*chosen_seat].name
@@ -1063,8 +1103,11 @@ void MpSession::handle_packet(const Endpoint& from, const Packet& pkt, std::uint
         seat.connected = true;
         seat.ready = (phase_ == SessionPhase::Playing);
         seat.synced = (phase_ != SessionPhase::Playing);
-        seat.ai_takeover = false;
+        if (phase_ != SessionPhase::Playing) {
+            seat.ai_takeover = false;
+        }
         seat_endpoints_[*chosen_seat] = from;
+        seat_rejoin_tokens_[*chosen_seat] = peer.auth_token;
 
         auto [it, inserted] = peers_.emplace(pid, std::move(peer));
         (void)inserted;
@@ -1113,6 +1156,7 @@ void MpSession::handle_packet(const Endpoint& from, const Packet& pkt, std::uint
             local_peer_id_ = pid;
             local_seat_ = assigned_seat;
             local_auth_token_ = auth_tok;
+            rejoin_token_ = auth_tok;
             session_secret_ = secret;
             epoch_ = h.epoch;
             if (auto it = peers_.find(1); it != peers_.end()) {
@@ -1414,6 +1458,10 @@ void MpSession::handle_packet(const Endpoint& from, const Packet& pkt, std::uint
         } else if (h.msg_type == MsgType::LeaveNotice) {
             if (is_host_) {
                 peer->dropped = true;
+                peer->queued_snapshot = false;
+                peer->tx_snapshot.reset();
+                peer->awaiting_capture.reset();
+                peer->awaiting_snapshot_ack.reset();
                 peer->ch0.reset();
                 peer->ch1.reset();
                 peer->rx_ch0_frags.clear();
@@ -1425,6 +1473,7 @@ void MpSession::handle_packet(const Endpoint& from, const Packet& pkt, std::uint
                         seats_[peer->seat].name = "Open";
                         seats_[peer->seat].ready = false;
                         seats_[peer->seat].peer_id = 0;
+                        seat_rejoin_tokens_.erase(peer->seat);
                     } else if (phase_ == SessionPhase::Playing) {
                         seats_[peer->seat].ai_takeover = true;
                         const std::uint64_t target = next_monotonic_schedule_turn();
@@ -1542,7 +1591,8 @@ void MpSession::handle_ch0_message(PeerState* peer, const Endpoint& /*from*/, Ms
             break;
         }
         const std::size_t rem = r.remaining();
-        std::vector<std::uint8_t> part(payload.begin() + (payload.size() - rem), payload.end());
+        std::vector<std::uint8_t> part(
+            payload.begin() + static_cast<std::ptrdiff_t>(payload.size() - rem), payload.end());
         auto& buf = peer->rx_ch0_frags[frag_id];
         if (buf.count == 0) {
             buf.orig_type = orig_type;
@@ -1756,12 +1806,67 @@ void MpSession::handle_ch0_message(PeerState* peer, const Endpoint& /*from*/, Ms
         if (!is_host_) {
             const std::uint64_t turn = r.u64();
             const std::uint32_t rec_gen = (r.remaining() >= 4u) ? r.u32() : 0u;
+            std::vector<std::pair<std::string, std::uint64_t>> host_subs;
+            if (r.remaining() >= 1u) {
+                const std::uint8_t n_sub = r.u8();
+                const std::size_t clamped = std::min<std::size_t>(n_sub, 32u);
+                host_subs.reserve(clamped);
+                for (std::size_t i = 0; i < clamped && r.ok(); ++i) {
+                    std::string sname = r.str(64);
+                    const std::uint64_t shash = r.u64();
+                    if (r.ok()) {
+                        host_subs.emplace_back(std::move(sname), shash);
+                    }
+                }
+            }
             if (r.ok()) {
                 // Ignore late Ch0 DesyncNotice from an already-committed or superseded recovery (N3).
                 if (rec_gen <= committed_recovery_gen_ || rec_gen < local_recovery_gen_) {
                     break;
                 }
+                std::string diag_suffix;
+                if (!host_subs.empty() && cb_.capture_hash_tree) {
+                    const sim::HashTree local_tree = cb_.capture_hash_tree();
+                    std::ostringstream ds;
+                    std::size_t n_diff = 0u;
+                    for (const auto& [hname, hhash] : host_subs) {
+                        bool found = false;
+                        std::uint64_t lhash = 0u;
+                        for (const auto& ch : local_tree.root.children) {
+                            if (ch.name == hname) {
+                                found = true;
+                                lhash = ch.hash;
+                                break;
+                            }
+                        }
+                        if (!found || lhash != hhash) {
+                            if (n_diff > 0u) {
+                                ds << ", ";
+                            }
+                            char buf[96];
+                            std::snprintf(buf, sizeof(buf), "%s(host=0x%016llx,local=0x%016llx)",
+                                          hname.c_str(),
+                                          static_cast<unsigned long long>(hhash),
+                                          static_cast<unsigned long long>(lhash));
+                            ds << buf;
+                            ++n_diff;
+                        }
+                    }
+                    last_desync_diagnostic_ =
+                        "turn=" + std::to_string(turn) +
+                        " local_turn=" + std::to_string(executed_turn_) + " " +
+                        (n_diff > 0u ? ("diverged: " + ds.str()) : std::string("subsystems matched"));
+                    std::fprintf(stderr, "open1503-mp: client desync bisect: %s\n",
+                                 last_desync_diagnostic_.c_str());
+                    if (n_diff > 0u) {
+                        diag_suffix = " [" + ds.str() + "]";
+                    }
+                }
                 if (rec_gen == local_recovery_gen_ && phase_ == SessionPhase::Resyncing) {
+                    if (!diag_suffix.empty()) {
+                        push_system_chat(now_ms, "Desync bisect at turn " + std::to_string(turn) +
+                                                     diag_suffix);
+                    }
                     break; // SnapshotStart already announced this recovery on Ch1.
                 }
                 local_recovery_gen_ = rec_gen;
@@ -1770,6 +1875,7 @@ void MpSession::handle_ch0_message(PeerState* peer, const Endpoint& /*from*/, Ms
                 phase_ = SessionPhase::Resyncing;
                 ++resync_count_;
                 push_system_chat(now_ms, "Desync detected at turn " + std::to_string(turn) +
+                                             diag_suffix +
                                              " — downloading authoritative snapshot...");
             }
         }
@@ -2147,11 +2253,12 @@ void MpSession::host_emit_turn(std::uint64_t /*now_ms*/) {
     if (auto it = scheduled_seat_events_.find(t); it != scheduled_seat_events_.end()) {
         auto& evs = it->second;
         const std::size_t take_ev = std::min(evs.size(), kMaxTurnSeatEvents);
-        tb.seat_events.insert(tb.seat_events.end(), evs.begin(), evs.begin() + take_ev);
+        const auto take_ev_diff = static_cast<std::ptrdiff_t>(take_ev);
+        tb.seat_events.insert(tb.seat_events.end(), evs.begin(), evs.begin() + take_ev_diff);
         approx_bytes += take_ev * 6u;
         if (take_ev < evs.size()) {
             auto& next_evs = scheduled_seat_events_[t + 1u];
-            next_evs.insert(next_evs.begin(), evs.begin() + take_ev, evs.end());
+            next_evs.insert(next_evs.begin(), evs.begin() + take_ev_diff, evs.end());
             last_scheduled_turn_ = std::max(last_scheduled_turn_, t + 1u);
         }
         scheduled_seat_events_.erase(it);
@@ -2330,6 +2437,35 @@ void MpSession::host_check_desync(std::uint64_t turn, std::uint64_t now_ms) {
             WireWriter w;
             w.u64(turn);
             w.u32(peer.recovery_gen);
+            if (cb_.capture_hash_tree) {
+                const sim::HashTree host_tree = cb_.capture_hash_tree();
+                const std::size_t n_sub =
+                    std::min<std::size_t>(host_tree.root.children.size(), 32u);
+                w.u8(static_cast<std::uint8_t>(n_sub));
+                std::ostringstream hs;
+                hs << "turn=" << turn << " peer=" << peer.name;
+                char rbuf[48];
+                std::snprintf(rbuf, sizeof(rbuf), " root=0x%016llx [",
+                              static_cast<unsigned long long>(host_tree.root.hash));
+                hs << rbuf;
+                for (std::size_t i = 0; i < n_sub; ++i) {
+                    const auto& ch = host_tree.root.children[i];
+                    w.str(std::string(ch.name));
+                    w.u64(ch.hash);
+                    if (i > 0u) {
+                        hs << ", ";
+                    }
+                    char sbuf[96];
+                    std::snprintf(sbuf, sizeof(sbuf), "%.*s=0x%016llx",
+                                  static_cast<int>(std::min<std::size_t>(ch.name.size(), 32u)),
+                                  ch.name.data(), static_cast<unsigned long long>(ch.hash));
+                    hs << sbuf;
+                }
+                hs << "]";
+                last_desync_diagnostic_ = hs.str();
+                std::fprintf(stderr, "open1503-mp: host desync bisect: %s\n",
+                             last_desync_diagnostic_.c_str());
+            }
             enqueue_ch0(peer, MsgType::DesyncNotice, w.take());
             push_system_chat(now_ms, "Desync detected for " + peer.name + " at turn " +
                                          std::to_string(turn) + " — sending auto-resync snapshot");
@@ -2375,6 +2511,7 @@ void MpSession::host_try_complete_jip_verify(PeerState& peer, std::uint64_t now_
         if (peer.seat < seats_.size()) {
             seats_[peer.seat].last_verified_turn = peer.last_verified_turn;
             seats_[peer.seat].synced = true;
+            seats_[peer.seat].ai_takeover = false;
         }
         const std::uint64_t act_turn = next_monotonic_schedule_turn();
         scheduled_seat_events_[act_turn].push_back(
@@ -2398,6 +2535,9 @@ void MpSession::host_retry_or_drop_recovery(PeerState& peer, std::string_view re
         return;
     }
     peer.tx_snapshot.reset();
+    peer.awaiting_capture.reset();
+    peer.awaiting_snapshot_ack.reset();
+    peer.queued_snapshot = false;
     peer.pending_jip_verify_turn = 0u;
     if (peer.recovery_retries < tuning_.max_recovery_retries) {
         ++peer.recovery_retries;
@@ -2423,6 +2563,9 @@ void MpSession::host_retry_or_drop_recovery(PeerState& peer, std::string_view re
     peer.dropped = true;
     peer.catching_up = false;
     peer.needs_resync = false;
+    peer.queued_snapshot = false;
+    peer.awaiting_capture.reset();
+    peer.awaiting_snapshot_ack.reset();
     peer.recovery_started_ms = 0;
     peer.ch0.reset();
     peer.ch1.reset();
@@ -2546,14 +2689,82 @@ void MpSession::fail_async_snapshot(std::uint32_t peer_id, std::string reason,
     host_retry_or_drop_recovery(it->second, reason, last_now_ms_);
 }
 
+std::size_t MpSession::active_snapshot_transfers() const {
+    std::size_t active = 0u;
+    for (const auto& [pid, p] : peers_) {
+        if (!p.dropped && (p.awaiting_capture.has_value() || p.tx_snapshot.has_value() ||
+                           p.awaiting_snapshot_ack.has_value())) {
+            ++active;
+        }
+    }
+    return active;
+}
+
+std::size_t MpSession::queued_snapshot_transfers() const {
+    std::size_t queued = 0u;
+    for (const auto& [pid, p] : peers_) {
+        if (!p.dropped && p.queued_snapshot) {
+            ++queued;
+        }
+    }
+    return queued;
+}
+
+void MpSession::host_pump_snapshot_queue(std::uint64_t now_ms) {
+    if (!is_host_) {
+        return;
+    }
+    for (;;) {
+        if (tuning_.max_concurrent_snapshot_transfers > 0u &&
+            active_snapshot_transfers() >= tuning_.max_concurrent_snapshot_transfers) {
+            break;
+        }
+        PeerState* next = nullptr;
+        for (auto& [pid, p] : peers_) {
+            if (p.dropped || !p.queued_snapshot) {
+                continue;
+            }
+            if (next == nullptr ||
+                std::tie(p.queued_snapshot_since_ms, p.peer_id) <
+                    std::tie(next->queued_snapshot_since_ms, next->peer_id)) {
+                next = &p;
+            }
+        }
+        if (next == nullptr) {
+            break;
+        }
+        next->queued_snapshot = false;
+        host_begin_snapshot_transfer(*next, next->queued_snapshot_is_jip, now_ms);
+    }
+    // Keep queued peers' recovery deadlines fresh while waiting for an active transfer slot.
+    for (auto& [pid, p] : peers_) {
+        if (!p.dropped && p.queued_snapshot) {
+            p.recovery_started_ms = now_ms;
+        }
+    }
+}
+
 void MpSession::host_begin_snapshot_transfer(PeerState& peer, bool is_jip,
                                              std::uint64_t now_ms) {
+    peer.queued_snapshot = false;
+    peer.tx_snapshot.reset();
+    peer.awaiting_snapshot_ack.reset();
+    peer.awaiting_capture.reset();
+    if (tuning_.max_concurrent_snapshot_transfers > 0u &&
+        active_snapshot_transfers() >= tuning_.max_concurrent_snapshot_transfers) {
+        peer.queued_snapshot = true;
+        peer.queued_snapshot_is_jip = is_jip;
+        peer.queued_snapshot_since_ms = now_ms;
+        if (peer.recovery_gen == 0u) {
+            peer.recovery_gen = 1u;
+        }
+        peer.recovery_started_ms = now_ms;
+        return;
+    }
     const std::uint64_t snap_turn = executed_turn_;
     const std::uint64_t snap_hash =
         local_hashes_.count(snap_turn) ? local_hashes_[snap_turn] : 0;
     peer.reported_hashes.clear();
-    peer.awaiting_snapshot_ack.reset();
-    peer.awaiting_capture.reset();
     peer.jip_snapshot_turn = snap_turn;
     if (peer.recovery_gen == 0u) {
         peer.recovery_gen = 1u;
@@ -2608,6 +2819,9 @@ void MpSession::host_check_client_timeouts(std::uint64_t now_ms) {
         if (rx_timed_out || lag_timed_out) {
             peer.dropped = true;
             peer.lag_since_ms = 0;
+            peer.queued_snapshot = false;
+            peer.awaiting_capture.reset();
+            peer.awaiting_snapshot_ack.reset();
             peer.tx_snapshot.reset();
             peer.ch0.reset();
             peer.ch1.reset();

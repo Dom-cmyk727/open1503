@@ -634,7 +634,9 @@ void enhanced_on_placed(void* /*ctx*/, const TickContext& tc, Island& island, Ci
             }
             const bool blocking_bush = (obt->flags_word & 0x20u) != 0u && obt->output_goods.empty();
             if (blocking_bush || is_1x1_rock(*obt)) {
-                clear_object_record(island.tiles, tc.types, dt.x, dt.y);
+                std::vector<std::uint64_t> door_cleared;
+                clear_object_record(island.tiles, tc.types, dt.x, dt.y, &door_cleared);
+                restore_building_tiles_after_clear(island, tc.types, door_cleared);
             }
         }
         return;
@@ -1544,7 +1546,9 @@ std::vector<FixedPos> find_land_unit_path(const Island& isl, const TypeRegistry&
         const std::uint32_t adx = static_cast<std::uint32_t>(std::abs(gx - wx));
         const std::uint32_t ady = static_cast<std::uint32_t>(std::abs(gy - wy));
         const std::uint32_t mn = std::min(adx, ady);
-        return 10u * (adx + ady) - 6u * mn;
+        // Scale close to open-ground step cost (20/28) so open meadows expand a thin beam instead
+        // of a 12k-node Dijkstra disc, while roads (10/14) still pull routes strongly onto streets.
+        return 18u * (adx + ady) - 11u * mn;
     };
 
     struct Node {
@@ -2492,28 +2496,48 @@ void enhanced_figure_tick(void* /*ctx*/, const TickContext& tc, SerialWorld& sw,
                     // Fire Brigade or burning building for faster extinguishing.
                     bool near_well = false;
                     bool near_deep_well = false;
-                    for (const auto& city_opt : isl->cities) {
-                        if (!city_opt.has_value() || city_opt->owner != fig.owner) continue;
-                        for (const auto& bl : city_opt->index.lists) {
-                            for (const auto& bsl : bl.slots) {
-                                if (!bsl.has_value()) continue;
-                                const BuildingType* wbt = tc.types.find(bsl->type);
-                                const bool is_dw =
-                                    bsl->type.v == kTypeDeepWell ||
-                                    (wbt != nullptr && wbt->prodtype == 65u &&
-                                     wbt->research_id == kResearchDeepWell);
-                                const bool is_w =
-                                    !is_dw && (bsl->type.v == kTypeWell ||
-                                               (wbt != nullptr && wbt->prodtype == 65u));
-                                if (!is_w && !is_dw) continue;
-                                const std::int64_t d1x = static_cast<std::int64_t>(bsl->x) - hcx;
-                                const std::int64_t d1y = static_cast<std::int64_t>(bsl->y) - hcy;
-                                const std::int64_t d2x = static_cast<std::int64_t>(bsl->x) - tb->x;
-                                const std::int64_t d2y = static_cast<std::int64_t>(bsl->y) - tb->y;
-                                if (d1x * d1x + d1y * d1y <= 14 * 14 ||
-                                    d2x * d2x + d2y * d2y <= 14 * 14) {
-                                    if (is_dw) near_deep_well = true;
-                                    else near_well = true;
+                    const IslandAuraCache& auras = isl->cache.auras;
+                    if (auras.valid && auras.revision == isl->cache.building_revision) {
+                        for (const auto& wi : auras.wells) {
+                            if (wi.owner != fig.owner) continue;
+                            const std::int64_t d1x = static_cast<std::int64_t>(wi.x) - hcx;
+                            const std::int64_t d1y = static_cast<std::int64_t>(wi.y) - hcy;
+                            const std::int64_t d2x = static_cast<std::int64_t>(wi.x) - tb->x;
+                            const std::int64_t d2y = static_cast<std::int64_t>(wi.y) - tb->y;
+                            if (d1x * d1x + d1y * d1y <= 14 * 14 ||
+                                d2x * d2x + d2y * d2y <= 14 * 14) {
+                                if (wi.deep) near_deep_well = true;
+                                else near_well = true;
+                            }
+                        }
+                    } else {
+                        for (const auto& city_opt : isl->cities) {
+                            if (!city_opt.has_value() || city_opt->owner != fig.owner) continue;
+                            for (const auto& bl : city_opt->index.lists) {
+                                for (const auto& bsl : bl.slots) {
+                                    if (!bsl.has_value()) continue;
+                                    const BuildingType* wbt = tc.types.find(bsl->type);
+                                    const bool is_dw =
+                                        bsl->type.v == kTypeDeepWell ||
+                                        (wbt != nullptr && wbt->prodtype == 65u &&
+                                         wbt->research_id == kResearchDeepWell);
+                                    const bool is_w =
+                                        !is_dw && (bsl->type.v == kTypeWell ||
+                                                   (wbt != nullptr && wbt->prodtype == 65u));
+                                    if (!is_w && !is_dw) continue;
+                                    const std::int64_t d1x =
+                                        static_cast<std::int64_t>(bsl->x) - hcx;
+                                    const std::int64_t d1y =
+                                        static_cast<std::int64_t>(bsl->y) - hcy;
+                                    const std::int64_t d2x =
+                                        static_cast<std::int64_t>(bsl->x) - tb->x;
+                                    const std::int64_t d2y =
+                                        static_cast<std::int64_t>(bsl->y) - tb->y;
+                                    if (d1x * d1x + d1y * d1y <= 14 * 14 ||
+                                        d2x * d2x + d2y * d2y <= 14 * 14) {
+                                        if (is_dw) near_deep_well = true;
+                                        else near_well = true;
+                                    }
                                 }
                             }
                         }
@@ -4033,7 +4057,8 @@ void enhanced_wildlife_player_pass(void* /*ctx*/, const TickContext& tc, SerialW
     if (tc.fires != nullptr && !tc.fires->fires.empty()) {
         std::vector<BuildingId> active_ff_homes;
         std::vector<BuildingId> claimed_fires;
-        for (const auto& f : sw.figures().list.slots) {
+        for (const Slot fi : sw.figures().non_wildlife_slots) {
+            const auto& f = sw.figures().list.slots[fi];
             if (!f || f->expiry_stamp || f->job != kJobFirefighter) {
                 continue;
             }
@@ -4093,88 +4118,116 @@ void enhanced_wildlife_player_pass(void* /*ctx*/, const TickContext& tc, SerialW
             }
             return std::nullopt;
         };
-        for (std::uint32_t i = 0; i < tc.islands.count(); ++i) {
+        std::vector<std::uint32_t> fire_islands;
+        fire_islands.reserve(tc.fires->fires.size());
+        for (const BuildingFire& bf : tc.fires->fires) {
+            const IslandId iid = island_of(bf.building);
+            if (iid.valid() && iid.v < tc.islands.count()) {
+                fire_islands.push_back(iid.v);
+            }
+        }
+        std::sort(fire_islands.begin(), fire_islands.end());
+        fire_islands.erase(std::unique(fire_islands.begin(), fire_islands.end()),
+                           fire_islands.end());
+        auto process_brigade = [&](const Island& isl, const City& c, const Building& b) {
+            const BuildingType* bt = tc.types.find(b.type);
+            if (bt == nullptr ||
+                (bt->cls != RuntimeClass::FireBrigade && b.type.v != kTypeFireBrigade)) {
+                return;
+            }
+            if (const auto* in = std::get_if<Inert>(&b.payload);
+                in != nullptr && !in->financial_active.value_or(true)) {
+                return;
+            }
+            // One alone (the original's number) puts houses out more slowly than a
+            // fire in a dense town sets new ones alight.
+            const std::size_t max_ff = 2u;
+            const std::size_t cur_ff = static_cast<std::size_t>(
+                std::count(active_ff_homes.begin(), active_ff_homes.end(), b.id));
+            if (cur_ff >= max_ff) {
+                return;
+            }
+            const auto road_door = find_brigade_road_door(isl, b, *bt);
+            if (!road_door.has_value()) {
+                return; // Authentic rule: Fire Brigade must connect to a road!
+            }
+            const auto [fw, fh] = footprint(*bt, b.rotation);
+            const std::int32_t bcx = b.x + static_cast<std::int32_t>(fw / 2u);
+            const std::int32_t bcy = b.y + static_cast<std::int32_t>(fh / 2u);
+            const std::int32_t brad = static_cast<std::int32_t>(
+                std::max(bt->action_radius, kFireBrigadeServiceRadius));
+            const Building* pick_fire = nullptr;
+            std::int64_t best_d2 = std::numeric_limits<std::int64_t>::max();
+            for (const BuildingFire& bf : tc.fires->fires) {
+                if (island_of(bf.building) != isl.index) {
+                    continue;
+                }
+                const Building* fb = sw.find_building(bf.building);
+                if (fb == nullptr) {
+                    continue;
+                }
+                const BuildingType* fbt = tc.types.find(fb->type);
+                const auto [ffw, ffh] =
+                    fbt != nullptr ? footprint(*fbt, fb->rotation)
+                                   : std::pair<std::uint32_t, std::uint32_t>{2u, 2u};
+                const std::int32_t fcx = fb->x + static_cast<std::int32_t>(ffw / 2u);
+                const std::int32_t fcy = fb->y + static_cast<std::int32_t>(ffh / 2u);
+                const std::int64_t dx = static_cast<std::int64_t>(fcx) - bcx;
+                const std::int64_t dy = static_cast<std::int64_t>(fcy) - bcy;
+                const std::int64_t d2 = dx * dx + dy * dy;
+                if (d2 > static_cast<std::int64_t>(brad) * brad) {
+                    continue;
+                }
+                const bool already_claimed =
+                    std::find(claimed_fires.begin(), claimed_fires.end(), fb->id) !=
+                    claimed_fires.end();
+                const std::int64_t score = d2 + (already_claimed ? 100000LL : 0LL);
+                if (score < best_d2) {
+                    best_d2 = score;
+                    pick_fire = fb;
+                }
+            }
+            if (pick_fire == nullptr) {
+                return;
+            }
+            SpawnRequest s;
+            s.owner = c.owner;
+            s.home = b.id;
+            s.figure_kind = resolve_ff_kind(*bt);
+            s.job = kJobFirefighter;
+            s.patrol_target = pick_fire->id;
+            s.pos = FixedPos{road_door->x * 256 + 128, road_door->y * 256 + 128};
+            sw.fx.spawns.push_back(s);
+            active_ff_homes.push_back(b.id);
+            claimed_fires.push_back(pick_fire->id);
+        };
+        for (const std::uint32_t i : fire_islands) {
             const Island* isl = sw.island(IslandId{i});
             if (isl == nullptr) {
                 continue;
             }
-            for (const auto& c : isl->cities) {
-                if (!c.has_value()) {
-                    continue;
+            const IslandAuraCache& auras = isl->cache.auras;
+            if (auras.valid && auras.revision == isl->cache.building_revision) {
+                for (const BuildingKey& bk : auras.fire_brigades) {
+                    const City* c = isl->city(bk.city.city);
+                    if (c == nullptr || bk.list >= c->index.lists.size() ||
+                        bk.slot >= c->index.lists[bk.list].slots.size() ||
+                        !c->index.lists[bk.list].slots[bk.slot].has_value()) {
+                        continue;
+                    }
+                    process_brigade(*isl, *c, *c->index.lists[bk.list].slots[bk.slot]);
                 }
-                for (const auto& list : c->index.lists) {
-                    for (const auto& bslot : list.slots) {
-                        if (!bslot.has_value()) {
-                            continue;
-                        }
-                        const Building& b = *bslot;
-                        const BuildingType* bt = tc.types.find(b.type);
-                        if (bt == nullptr ||
-                            (bt->cls != RuntimeClass::FireBrigade && b.type.v != kTypeFireBrigade)) {
-                            continue;
-                        }
-                        if (const auto* in = std::get_if<Inert>(&b.payload);
-                            in != nullptr && !in->financial_active.value_or(true)) {
-                            continue;
-                        }
-                        // One alone (the original's number) puts houses out more slowly than a
-                        // fire in a dense town sets new ones alight.
-                        const std::size_t max_ff = 2u;
-                        const std::size_t cur_ff = static_cast<std::size_t>(
-                            std::count(active_ff_homes.begin(), active_ff_homes.end(), b.id));
-                        if (cur_ff >= max_ff) {
-                            continue;
-                        }
-                        const auto road_door = find_brigade_road_door(*isl, b, *bt);
-                        if (!road_door.has_value()) {
-                            continue; // Authentic rule: Fire Brigade must connect to a road!
-                        }
-                        const auto [fw, fh] = footprint(*bt, b.rotation);
-                        const std::int32_t bcx = b.x + static_cast<std::int32_t>(fw / 2u);
-                        const std::int32_t bcy = b.y + static_cast<std::int32_t>(fh / 2u);
-                        const std::int32_t brad = static_cast<std::int32_t>(
-                            std::max(bt->action_radius, kFireBrigadeServiceRadius));
-                        const Building* pick_fire = nullptr;
-                        std::int64_t best_d2 = std::numeric_limits<std::int64_t>::max();
-                        for (const BuildingFire& bf : tc.fires->fires) {
-                            const Building* fb = sw.find_building(bf.building);
-                            if (fb == nullptr) {
-                                continue;
-                            }
-                            const BuildingType* fbt = tc.types.find(fb->type);
-                            const auto [ffw, ffh] =
-                                fbt != nullptr ? footprint(*fbt, fb->rotation)
-                                               : std::pair<std::uint32_t, std::uint32_t>{2u, 2u};
-                            const std::int32_t fcx = fb->x + static_cast<std::int32_t>(ffw / 2u);
-                            const std::int32_t fcy = fb->y + static_cast<std::int32_t>(ffh / 2u);
-                            const std::int64_t dx = static_cast<std::int64_t>(fcx) - bcx;
-                            const std::int64_t dy = static_cast<std::int64_t>(fcy) - bcy;
-                            const std::int64_t d2 = dx * dx + dy * dy;
-                            if (d2 > static_cast<std::int64_t>(brad) * brad) {
-                                continue;
-                            }
-                            const bool already_claimed =
-                                std::find(claimed_fires.begin(), claimed_fires.end(), fb->id) !=
-                                claimed_fires.end();
-                            const std::int64_t score = d2 + (already_claimed ? 100000LL : 0LL);
-                            if (score < best_d2) {
-                                best_d2 = score;
-                                pick_fire = fb;
+            } else {
+                for (const auto& c : isl->cities) {
+                    if (!c.has_value()) {
+                        continue;
+                    }
+                    for (const auto& list : c->index.lists) {
+                        for (const auto& bslot : list.slots) {
+                            if (bslot.has_value()) {
+                                process_brigade(*isl, *c, *bslot);
                             }
                         }
-                        if (pick_fire == nullptr) {
-                            continue;
-                        }
-                        SpawnRequest s;
-                        s.owner = c->owner;
-                        s.home = b.id;
-                        s.figure_kind = resolve_ff_kind(*bt);
-                        s.job = kJobFirefighter;
-                        s.patrol_target = pick_fire->id;
-                        s.pos = FixedPos{road_door->x * 256 + 128, road_door->y * 256 + 128};
-                        sw.fx.spawns.push_back(s);
-                        active_ff_homes.push_back(b.id);
-                        claimed_fires.push_back(pick_fire->id);
                     }
                 }
             }
@@ -4191,7 +4244,8 @@ void enhanced_wildlife_player_pass(void* /*ctx*/, const TickContext& tc, SerialW
     // Hunter (805) & Fur Trapper (824) dispatch their own authentic job 0x0d bow hunters in
     // driver.cpp + scheduler.cpp when live huntable wildlife is in reach.
     std::vector<BuildingId> occupied_whalers;
-    for (const auto& f : sw.figures().list.slots) {
+    for (const Slot fi : sw.figures().non_wildlife_slots) {
+        const auto& f = sw.figures().list.slots[fi];
         if (!f || f->expiry_stamp || !f->transport.target.valid()) {
             continue;
         }
@@ -4200,42 +4254,52 @@ void enhanced_wildlife_player_pass(void* /*ctx*/, const TickContext& tc, SerialW
         }
     }
     std::sort(occupied_whalers.begin(), occupied_whalers.end());
+    auto process_whaler = [&](const City& c, const Building& b) {
+        const BuildingType* bt = tc.types.find(b.type);
+        if (bt == nullptr || bt->cls != RuntimeClass::Whaler) {
+            return;
+        }
+        const std::uint32_t wkind =
+            (bt->has_prod && !bt->prod.figure_ids.empty() && bt->prod.figure_ids[0] != 0u)
+                ? bt->prod.figure_ids[0]
+                : 1511u;
+        if (std::binary_search(occupied_whalers.begin(), occupied_whalers.end(), b.id)) {
+            return;
+        }
+        SpawnRequest s;
+        s.owner = c.owner;
+        s.figure_kind = wkind;
+        s.job = kJobWhalerBoat;
+        s.patrol_target = b.id;
+        s.pos = FixedPos{b.x * 256 + 128, b.y * 256 + 128};
+        sw.fx.spawns.push_back(s);
+    };
     for (std::uint32_t i = 0; i < tc.islands.count(); ++i) {
         const Island* isl = sw.island(IslandId{i});
         if (isl == nullptr) {
             continue;
         }
-        for (const auto& c : isl->cities) {
-            if (!c.has_value()) {
-                continue;
+        const IslandAuraCache& auras = isl->cache.auras;
+        if (auras.valid && auras.revision == isl->cache.building_revision) {
+            for (const BuildingKey& bk : auras.whalers) {
+                const City* c = isl->city(bk.city.city);
+                if (c == nullptr || bk.list >= c->index.lists.size() ||
+                    bk.slot >= c->index.lists[bk.list].slots.size() ||
+                    !c->index.lists[bk.list].slots[bk.slot].has_value()) {
+                    continue;
+                }
+                process_whaler(*c, *c->index.lists[bk.list].slots[bk.slot]);
             }
-            for (const auto& list : c->index.lists) {
-                for (const auto& bslot : list.slots) {
-                    if (!bslot.has_value()) {
-                        continue;
-                    }
-                    const Building& b = *bslot;
-                    const BuildingType* bt = tc.types.find(b.type);
-                    if (bt == nullptr) {
-                        continue;
-                    }
-                    if (bt->cls == RuntimeClass::Whaler) {
-                        const std::uint32_t wkind =
-                            (bt->has_prod && !bt->prod.figure_ids.empty() &&
-                             bt->prod.figure_ids[0] != 0u)
-                                ? bt->prod.figure_ids[0]
-                                : 1511u;
-                        if (std::binary_search(occupied_whalers.begin(), occupied_whalers.end(),
-                                               b.id)) {
-                            continue;
+        } else {
+            for (const auto& c : isl->cities) {
+                if (!c.has_value()) {
+                    continue;
+                }
+                for (const auto& list : c->index.lists) {
+                    for (const auto& bslot : list.slots) {
+                        if (bslot.has_value()) {
+                            process_whaler(*c, *bslot);
                         }
-                        SpawnRequest s;
-                        s.owner = c->owner;
-                        s.figure_kind = wkind;
-                        s.job = kJobWhalerBoat;
-                        s.patrol_target = b.id;
-                        s.pos = FixedPos{b.x * 256 + 128, b.y * 256 + 128};
-                        sw.fx.spawns.push_back(s);
                     }
                 }
             }
@@ -4605,7 +4669,8 @@ struct EnhancedCommands {
                 return ti == kNoSlot || !oi->terrain || oi->terrain->height[ti] == 0u;
             };
             auto near_existing_ship = [&](std::int32_t wx, std::int32_t wy, int min_sep) -> bool {
-                for (const auto& sl : w.figures_.list.slots) {
+                for (const Slot si : w.figures_.non_wildlife_slots) {
+                    const auto& sl = w.figures_.list.slots[si];
                     if (!sl.has_value() || sl->expiry_stamp.has_value() || sl->parent.valid() ||
                         !sl->nav.has_value()) {
                         continue;
@@ -5491,8 +5556,6 @@ struct EnhancedCommands {
                 res.status = Reject::BadValue;
                 return res;
             }
-            const CityRef cref{IslandId{formats::u32_le(bytes, 0)},
-                               CityNo{formats::u32_le(bytes, 4)}};
             const BuildingId sy_id{static_cast<std::uint64_t>(formats::u32_le(bytes, 8)) |
                                    (static_cast<std::uint64_t>(formats::u32_le(bytes, 12)) << 32)};
             auto it = std::find_if(w.shipyard_orders_.begin(), w.shipyard_orders_.end(),
@@ -6696,7 +6759,8 @@ struct EnhancedCommands {
             Figure* scout = nullptr;
             Figure* mule = nullptr;
             std::vector<Figure*> embarked_soldiers;
-            for (auto& slot : w.figures_.list.slots) {
+            for (const Slot si : w.figures_.non_wildlife_slots) {
+                auto& slot = w.figures_.list.slots[si];
                 if (!slot || slot->expiry_stamp.has_value() || slot->owner != cmd.issuer ||
                     slot->parent != ship_id) {
                     continue;
@@ -6709,7 +6773,8 @@ struct EnhancedCommands {
             }
             if (scout != nullptr || !embarked_soldiers.empty()) {
                 if (scout != nullptr) {
-                    for (auto& slot : w.figures_.list.slots) {
+                    for (const Slot si : w.figures_.non_wildlife_slots) {
+                        auto& slot = w.figures_.list.slots[si];
                         if (slot && !slot->expiry_stamp.has_value() && slot->kind == 718u &&
                             slot->parent == scout->id) {
                             mule = &*slot;
@@ -6783,6 +6848,7 @@ struct EnhancedCommands {
                 }
                 if (scout != nullptr) {
                     const Player* spl = w.players_.find(scout->owner);
+                    const FigureIndexKey scout_before = capture_figure_index_key(*scout);
                     if (scout->hp == 0u) {
                         scout->hp = compute_land_unit_max_hp(scout->kind, spl);
                     }
@@ -6796,7 +6862,9 @@ struct EnhancedCommands {
                     scout->transport.route.clear();
                     scout->transport.next = 0u;
                     scout->transport.along = 0u;
+                    sync_figure_index(w.figures_, *scout, scout_before);
                     if (mule != nullptr) {
+                        const FigureIndexKey mule_before = capture_figure_index_key(*mule);
                         if (mule->hp == 0u) {
                             mule->hp = compute_land_unit_max_hp(mule->kind, spl);
                         }
@@ -6811,6 +6879,7 @@ struct EnhancedCommands {
                         mule->transport.route.clear();
                         mule->transport.next = 0u;
                         mule->transport.along = 0u;
+                        sync_figure_index(w.figures_, *mule, mule_before);
                     }
                 }
                 // Collect distinct walkable land tiles around land_spot so >4 disembarked
@@ -6849,6 +6918,7 @@ struct EnhancedCommands {
                 }
                 std::size_t spread = 0u;
                 for (Figure* sold : embarked_soldiers) {
+                    const FigureIndexKey sold_before = capture_figure_index_key(*sold);
                     const TileXY dst = landing_tiles[spread % landing_tiles.size()];
                     const std::int32_t sub = static_cast<std::int32_t>(spread / landing_tiles.size());
                     const std::int32_t ox = ((sub % 2) * 64) - 32;
@@ -6867,8 +6937,8 @@ struct EnhancedCommands {
                     sold->transport.route.clear();
                     sold->transport.next = 0u;
                     sold->transport.along = 0u;
+                    sync_figure_index(w.figures_, *sold, sold_before);
                 }
-                rebuild_figure_index(w.figures_);
                 return res;
             }
             const std::int32_t shx = tile_of_q8(ship.pos.x);
@@ -6876,7 +6946,8 @@ struct EnhancedCommands {
             const std::int64_t board_d2 =
                 static_cast<std::int64_t>(kBoardRangeTiles) * kBoardRangeTiles;
             std::int64_t best_scout_d2 = board_d2 + 1LL;
-            for (auto& slot : w.figures_.list.slots) {
+            for (const Slot si : w.figures_.non_wildlife_slots) {
+                auto& slot = w.figures_.list.slots[si];
                 if (!slot || slot->expiry_stamp.has_value() || slot->owner != cmd.issuer ||
                     slot->parent.valid() || slot->kind != 717u) {
                     continue;
@@ -6890,7 +6961,8 @@ struct EnhancedCommands {
                 }
             }
             std::vector<Figure*> nearby_soldiers;
-            for (auto& slot : w.figures_.list.slots) {
+            for (const Slot si : w.figures_.non_wildlife_slots) {
+                auto& slot = w.figures_.list.slots[si];
                 if (!slot || slot->expiry_stamp.has_value() || slot->owner != cmd.issuer ||
                     slot->parent.valid() || slot->nav.has_value() ||
                     slot->job != kJobSoldierPatrol) {
@@ -6908,7 +6980,8 @@ struct EnhancedCommands {
             }
             std::uint8_t next_slot = 0u;
             if (scout != nullptr) {
-                for (auto& slot : w.figures_.list.slots) {
+                for (const Slot si : w.figures_.non_wildlife_slots) {
+                    auto& slot = w.figures_.list.slots[si];
                     if (slot && !slot->expiry_stamp.has_value() && slot->kind == 718u) {
                         const std::uint64_t linked =
                             static_cast<std::uint64_t>(slot->home_counter) |
@@ -6919,6 +6992,7 @@ struct EnhancedCommands {
                         }
                     }
                 }
+                const FigureIndexKey scout_before = capture_figure_index_key(*scout);
                 scout->parent = ship_id;
                 scout->crew_slot = next_slot++;
                 scout->job = 0u;
@@ -6928,7 +7002,9 @@ struct EnhancedCommands {
                 scout->transport.route.clear();
                 scout->transport.next = 0u;
                 scout->transport.along = 0u;
+                sync_figure_index(w.figures_, *scout, scout_before);
                 if (mule != nullptr) {
+                    const FigureIndexKey mule_before = capture_figure_index_key(*mule);
                     mule->parent = scout->id;
                     mule->job = 0u;
                     mule->home = BuildingId{};
@@ -6940,6 +7016,7 @@ struct EnhancedCommands {
                     mule->transport.route.clear();
                     mule->transport.next = 0u;
                     mule->transport.along = 0u;
+                    sync_figure_index(w.figures_, *mule, mule_before);
                 }
             }
             const auto* ship_ft = w.types_->find_figure_type(ship.kind);
@@ -6951,6 +7028,7 @@ struct EnhancedCommands {
                 if (next_slot >= max_crew_slots) {
                     break;
                 }
+                const FigureIndexKey sold_before = capture_figure_index_key(*sold);
                 sold->parent = ship_id;
                 sold->crew_slot = next_slot++;
                 sold->job = 0u;
@@ -6960,8 +7038,8 @@ struct EnhancedCommands {
                 sold->transport.route.clear();
                 sold->transport.next = 0u;
                 sold->transport.along = 0u;
+                sync_figure_index(w.figures_, *sold, sold_before);
             }
-            rebuild_figure_index(w.figures_);
             return res;
         }
 
@@ -7637,9 +7715,9 @@ struct EnhancedCommands {
                                 (static_cast<std::uint64_t>(te.price) * 100u >= bp * 115u) ? 90u
                                                                                            : 72u;
                             if ((mroll % 100u) < avail_pct) {
-                                onboard = static_cast<std::uint32_t>(
-                                    std::min<std::uint32_t>(ship_free_for(*sh, te.goods),
-                                                            6u + ((mroll >> 8) % 10u)));
+                                onboard = std::min<std::uint32_t>(
+                                    ship_free_for(*sh, te.goods),
+                                    static_cast<std::uint32_t>(6u + ((mroll >> 8) % 10u)));
                                 wholesale_supply = true;
                             }
                         }

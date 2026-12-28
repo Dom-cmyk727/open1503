@@ -91,7 +91,8 @@ class FigureLayer {
     [[nodiscard]] static std::vector<LiveFigureSnapshot>
     snapshot_world(const sim::World& world,
                    std::optional<std::array<double, 4>> world_box = std::nullopt,
-                   std::span<const sim::FigureId> keep_ids = {});
+                   std::span<const sim::FigureId> keep_ids = {},
+                   bool include_wildlife = true);
 
     /// Builds `UnitSprite` draw list for all live figures (with smooth animation frames,
     /// render-frame position interpolation, terrain height lift, selection rings, ship & land-unit
@@ -270,7 +271,7 @@ class FigureLayer {
     using Key = std::tuple<std::uint32_t, std::uint32_t, std::uint8_t>;
     using PoseFallbackKey = std::tuple<std::uint32_t, std::uint8_t, std::uint8_t>; // (kind, lift, col)
     using ShadowKey = std::pair<std::uint32_t, std::uint16_t>; // (kind, gfx_action_code)
-    using SharedShadows = std::shared_ptr<const std::vector<std::vector<std::optional<render::UnitFrame>>>>;
+    using SharedShadows = std::shared_ptr<const std::vector<render::UnitFrameSlots>>;
 
     bool ensure_header_loaded(bool allow_wait = true);
     void ensure_workers_started();
@@ -504,9 +505,9 @@ class FigureLayer {
     std::unordered_map<std::uint32_t, IslandWildlifeCache> wildlife_cache_;
     const sim::TypeRegistry* ground_types_ = nullptr; // ground_of_type_ was read from this one
     std::vector<std::uint8_t> ground_of_type_;        // by type id, 0xFF until asked for
-    std::map<sim::FigureId, InterpTrack> interp_tracks_;
-    std::map<sim::FigureId, ShipHeadingTrack> ship_headings_;
-    std::map<sim::FigureId, ShipWakeTrack> ship_wakes_;
+    std::unordered_map<std::uint64_t, InterpTrack> interp_tracks_;
+    std::unordered_map<std::uint64_t, ShipHeadingTrack> ship_headings_;
+    std::unordered_map<std::uint64_t, ShipWakeTrack> ship_wakes_;
 };
 
 } // namespace anno::app

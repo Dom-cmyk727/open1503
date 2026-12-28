@@ -161,13 +161,14 @@ struct HouseBlocks {
             if ((dx != 0 && dx != kAiHouseFootprint) || (dy != 0 && dy != kAiHouseFootprint)) {
                 continue;
             }
-            ++occupied[y / kAiBlockPeriodY][x / kAiBlockPeriodX];
+            ++occupied[static_cast<std::size_t>(y / kAiBlockPeriodY)]
+                      [static_cast<std::size_t>(x / kAiBlockPeriodX)];
             // Element zero corresponds to the street one tile before the first block.
             const auto sx = dx == 0 ? x : x + kAiHouseFootprint + 1;
             const auto sy = dy == 0 ? y : y + kAiHouseFootprint + 1;
             for (std::int32_t i = 1; i <= kAiHouseFootprint; ++i) {
-                streets[sy][x + i] = true;
-                streets[y + i][sx] = true;
+                streets[static_cast<std::size_t>(sy)][static_cast<std::size_t>(x + i)] = true;
+                streets[static_cast<std::size_t>(y + i)][static_cast<std::size_t>(sx)] = true;
             }
         }
     }
@@ -181,7 +182,7 @@ struct HouseBlocks {
                                  kAiTownBlocksY * kAiBlockPeriodY + 1);
         for (auto sy = std::max(y, 0); sy < y1; ++sy) {
             for (auto sx = std::max(x, 0); sx < x1; ++sx) {
-                if (streets[sy][sx]) {
+                if (streets[static_cast<std::size_t>(sy)][static_cast<std::size_t>(sx)]) {
                     return true;
                 }
             }
@@ -361,14 +362,14 @@ struct DoorRoute {
         }
         const std::int32_t li = rr.lidx(door.x, door.y);
         std::int32_t score = 0;
-        for (auto cur = li; cur >= 0; cur = rr.parent[cur]) {
+        for (auto cur = li; cur >= 0; cur = rr.parent[static_cast<std::size_t>(cur)]) {
             const auto x = rr.ir.x0 + cur % rr.w;
             const auto y = rr.ir.y0 + cur / rr.w;
             if (x >= fp.x0 && x < fp.x0 + static_cast<std::int32_t>(fp.w) &&
                 y >= fp.y0 && y < fp.y0 + static_cast<std::int32_t>(fp.h)) {
                 return false;
             }
-            if (rr.connected[cur] == 0u) {
+            if (rr.connected[static_cast<std::size_t>(cur)] == 0u) {
                 ++score;
                 if (score >= cost) {
                     return false;
@@ -429,8 +430,8 @@ std::optional<RoadReach> road_reach(const CityCensus& cc, const TickContext& tc,
     for (const TileXY& p : rr.market_perim) {
         const std::int32_t li = rr.lidx(p.x, p.y);
         if (li >= 0 && rr.area.contains(p.x, p.y) && tile_is_road(isl, tc.types, p.x, p.y) &&
-            rr.connected[li] == 0u) {
-            rr.connected[li] = 1u;
+            rr.connected[static_cast<std::size_t>(li)] == 0u) {
+            rr.connected[static_cast<std::size_t>(li)] = 1u;
             q.push_back(li);
         }
     }
@@ -439,9 +440,10 @@ std::optional<RoadReach> road_reach(const CityCensus& cc, const TickContext& tc,
         const std::int32_t cy = rr.ir.y0 + (q[qi] / rr.w);
         for (int d = 0; d < 4; ++d) {
             const std::int32_t nli = rr.lidx(cx + kDx[d], cy + kDy[d]);
-            if (nli >= 0 && rr.connected[nli] == 0u && rr.area.contains(cx + kDx[d], cy + kDy[d]) &&
+            if (nli >= 0 && rr.connected[static_cast<std::size_t>(nli)] == 0u &&
+                rr.area.contains(cx + kDx[d], cy + kDy[d]) &&
                 tile_is_road(isl, tc.types, cx + kDx[d], cy + kDy[d])) {
-                rr.connected[nli] = 1u;
+                rr.connected[static_cast<std::size_t>(nli)] = 1u;
                 q.push_back(nli);
             }
         }
@@ -510,13 +512,13 @@ std::optional<RoadReach> road_reach(const CityCensus& cc, const TickContext& tc,
     std::vector<std::int32_t> bfs;
     bfs.reserve(1024u);
     for (const std::int32_t li : q) {
-        rr.parent[li] = -1;
+        rr.parent[static_cast<std::size_t>(li)] = -1;
         bfs.push_back(li);
     }
     for (const TileXY& p : rr.market_perim) {
         const std::int32_t li = rr.lidx(p.x, p.y);
-        if (li >= 0 && rr.parent[li] == -2 && passable(p.x, p.y)) {
-            rr.parent[li] = -1;
+        if (li >= 0 && rr.parent[static_cast<std::size_t>(li)] == -2 && passable(p.x, p.y)) {
+            rr.parent[static_cast<std::size_t>(li)] = -1;
             bfs.push_back(li);
         }
     }
@@ -528,8 +530,8 @@ std::optional<RoadReach> road_reach(const CityCensus& cc, const TickContext& tc,
             const std::int32_t nx = cx + kDx[d];
             const std::int32_t ny = cy + kDy[d];
             const std::int32_t nli = rr.lidx(nx, ny);
-            if (nli >= 0 && rr.parent[nli] == -2 && passable(nx, ny)) {
-                rr.parent[nli] = bfs[bi];
+            if (nli >= 0 && rr.parent[static_cast<std::size_t>(nli)] == -2 && passable(nx, ny)) {
+                rr.parent[static_cast<std::size_t>(nli)] = bfs[bi];
                 bfs.push_back(nli);
             }
         }
@@ -602,11 +604,13 @@ std::optional<PlacementWire> find_best_placement(const CityCensus& cc, const Tic
                             (use_plan && zone == PlaceZone::PublicCenter && bt.width != bt.height));
     const std::uint8_t max_rot = multi_rot ? kAiRotCount : 1u;
 
-    // Improved mode (AI-ECO-4): mines, quarries and coastal buildings go, like the farms and
-    // workshops below, only inside a market's cart disc and where the road connector can join
-    // them, so that a market cart can fetch what they make or bring what they need.
+    // Improved mode (AI-ECO-4): mines, quarries and coastal producers (Fishers/Whalers) go only
+    // inside a market's cart disc where the road connector can join them; shipyards pay directly
+    // from city stock and do not use market carts, so requiring cart reach on 5x5 water footprints
+    // would wrongly lock out valid coastal shipyards.
     const std::vector<RoadReach>* cart_reaches = nullptr;
-    if (tc.ai_improved &&
+    const bool is_shipyard = bt.id.v == kTypeSmallShipyard || bt.id.v == kTypeLargeShipyard;
+    if (tc.ai_improved && !is_shipyard &&
         (zone == PlaceZone::Mine || zone == PlaceZone::Quarry || zone == PlaceZone::Coast)) {
         cart_reaches = &cached_dirt_reaches(cc, tc);
         if (cart_reaches->empty()) {
@@ -822,17 +826,26 @@ std::optional<PlacementWire> find_best_placement(const CityCensus& cc, const Tic
                         }
                     }
                 }
-                // Strong bonus for claiming near an unowned ore deposit
+                // Strong bonus for claiming near an unowned ore deposit, plus a smooth directional
+                // gradient so stepping-stone colony markets walk straight toward distant mountains.
                 for (const OreObject& ore : isl.ore_objects) {
                     if (tc.ai_improved &&
                         !std::binary_search(ore.discovered.begin(), ore.discovered.end(), owner)) {
                         continue;
                     }
+                    const Slot oidx = isl.tile_index(ore.x, ore.y);
+                    if (oidx == kNoSlot || isl.tiles.owner(oidx) != tc.cfg.neutral_owner) {
+                        continue;
+                    }
                     const std::int32_t od = std::max(std::abs(ore.x - wx), std::abs(ore.y - wy));
                     if (od <= 24) {
-                        const Slot oidx = isl.tile_index(ore.x, ore.y);
-                        if (oidx != kNoSlot && isl.tiles.owner(oidx) == tc.cfg.neutral_owner) {
-                            gained += 450;
+                        gained += 450;
+                    }
+                    if (tc.ai_improved) {
+                        const std::int64_t grad =
+                            kAiMarketOreGradBase - std::int64_t{od} * kAiMarketOreGradSlope;
+                        if (grad > 0) {
+                            gained += grad;
                         }
                     }
                 }
@@ -915,7 +928,9 @@ std::optional<PlacementWire> find_best_placement(const CityCensus& cc, const Tic
                 const std::int32_t x0 = gx0 + bx * kAiBlockPeriodX;
                 const std::int32_t y0 = gy0 + by * kAiBlockPeriodY;
                 // Reward finishing already served blocks, without overwhelming food coverage.
-                const auto occupied = blocks.occupied[by + kAiBlockSearchY][bx + kAiBlockSearchX];
+                const auto occupied =
+                    blocks.occupied[static_cast<std::size_t>(by + kAiBlockSearchY)]
+                                   [static_cast<std::size_t>(bx + kAiBlockSearchX)];
                 for (std::int32_t row = 0; row < kAiBlockRows; ++row) {
                     for (std::int32_t col = 0; col < kAiBlockCols; ++col) {
                         const std::int32_t wx = x0 + col * kAiHouseFootprint;
@@ -1182,9 +1197,9 @@ std::optional<PlacementWire> find_best_placement(const CityCensus& cc, const Tic
         !bt.input_goods.empty() && !quarry_input && !cc.markets.empty();
     auto workshop_reaches_market = [&](std::int32_t wx, std::int32_t wy, std::uint32_t fw,
                                        std::uint32_t fh) -> bool {
-        const std::int64_t r =
+        const std::int64_t rad =
             static_cast<std::int64_t>(bt.action_radius - kAiWorkshopCarrierMargin);
-        const std::int64_t r2 = r * r;
+        const std::int64_t r2 = rad * rad;
         const std::int64_t cx = wx + static_cast<std::int64_t>(fw / kAiHouseHalfOffset);
         const std::int64_t cy = wy + static_cast<std::int64_t>(fh / kAiHouseHalfOffset);
         for (const Building* m : cc.markets) {
@@ -1198,6 +1213,8 @@ std::optional<PlacementWire> find_best_placement(const CityCensus& cc, const Tic
     };
 
     const std::int32_t rows = scan_y1 < scan_y0 ? 0 : (scan_y1 - scan_y0) / step + 1;
+    const bool first_forester_fallback =
+        tc.ai_improved && bt.id.v == kTypeForester && cc.foresters == 0u;
     // Coverage precedes the normal plaza, road and distance tie-breaks. Check it at
     // the centre of each legal rotated footprint, not at the original search target.
     using SiteScore = std::pair<std::uint32_t, std::int64_t>;
@@ -1212,7 +1229,8 @@ std::optional<PlacementWire> find_best_placement(const CityCensus& cc, const Tic
                 continue;
             }
             if ((zone == PlaceZone::Farm || zone == PlaceZone::Workshop) &&
-                !within_market_reach(wx, wy, is_quarry_mason ? 22 : 19)) {
+                !within_market_reach(wx, wy,
+                                     (is_quarry_mason || first_forester_fallback) ? 22 : 19)) {
                 continue;
             }
             const std::int64_t dx = wx - target.x;
@@ -1222,10 +1240,12 @@ std::optional<PlacementWire> find_best_placement(const CityCensus& cc, const Tic
                 const auto [fw, fh] = footprint(bt, rot);
                 const bool starter_house_fallback =
                     zone == PlaceZone::HouseGrid && cc.houses.size() < kAiStarterHousesBase;
-                if (use_plan && !is_quarry_mason && !starter_house_fallback &&
+                const bool in_plaza_margin =
+                    use_plan && cc.town_plan.overlaps_plaza(wx, wy, fw, fh, 1);
+                if (in_plaza_margin && !is_quarry_mason && !starter_house_fallback &&
+                    !first_forester_fallback &&
                     (zone == PlaceZone::Farm || zone == PlaceZone::Workshop ||
-                     zone == PlaceZone::HouseGrid) &&
-                    cc.town_plan.overlaps_plaza(wx, wy, fw, fh, 1)) {
+                     zone == PlaceZone::HouseGrid)) {
                     continue;
                 }
                 if (use_plan && already_in_plaza && zone == PlaceZone::PublicCenter &&
@@ -1238,9 +1258,7 @@ std::optional<PlacementWire> find_best_placement(const CityCensus& cc, const Tic
                     continue; // still keep stonemasons out of the North monument strip
                 }
                 const std::int32_t farm_hard_clear =
-                    (tc.ai_improved && bt.id.v == kTypeForester && cc.foresters == 0u)
-                        ? kAiFirstForesterMinClearance
-                        : 5;
+                    first_forester_fallback ? kAiFirstForesterMinClearance : 5;
                 if (zone == PlaceZone::Farm &&
                     !far_enough_from_houses(cc, wx, wy, fw, fh, farm_hard_clear)) {
                     continue;
@@ -1260,7 +1278,8 @@ std::optional<PlacementWire> find_best_placement(const CityCensus& cc, const Tic
                 if (!site_valid_for_build(isl, city, tc, bt, wx, wy, rot)) {
                     continue;
                 }
-                if (use_plan && blocks.blocks_street({wx, wy, fw, fh})) {
+                const bool on_block_street = use_plan && blocks.blocks_street({wx, wy, fw, fh});
+                if (on_block_street && !first_forester_fallback) {
                     continue;
                 }
                 const auto spur = reaches != nullptr ? approach_cost({wx, wy, fw, fh}, rot) : 0;
@@ -1282,6 +1301,9 @@ std::optional<PlacementWire> find_best_placement(const CityCensus& cc, const Tic
                 sc -= kSpurPenalty * spur;
                 if (tc.ai_improved && (zone == PlaceZone::Farm || zone == PlaceZone::Workshop)) {
                     sc -= land_cost(isl, {wx, wy, fw, fh}, zone == PlaceZone::Workshop);
+                }
+                if (first_forester_fallback && (in_plaza_margin || on_block_street)) {
+                    sc -= kAiPlazaIntrudePenalty;
                 }
                 if (zone == PlaceZone::StandCentroid || zone == PlaceZone::PublicCenter ||
                     zone == PlaceZone::Workshop) {
@@ -1561,7 +1583,8 @@ bool validate_road_batch(const Island& isl, const City& city, const TickContext&
         }
         // Conservative nearby-figure veto avoidance (mirrors check_road_figure_veto; neutral
         // wildlife never vetoes road placement).
-        for (const auto& fsl : sw.figures().list.slots) {
+        for (const Slot fsi : sw.figures().non_wildlife_slots) {
+            const auto& fsl = sw.figures().list.slots[fsi];
             if (!fsl.has_value() || fsl->expiry_stamp.has_value() || fsl->parent.valid() ||
                 fsl->job == 0x3Eu) {
                 continue;
@@ -1755,9 +1778,10 @@ bool try_connect_city_roads(const CityCensus& cc, const TickContext& tc, const S
         // Reconstruct path from root -> goal
         std::vector<TileXY> rev;
         // The BFS tree has no cycles: the walk always ends at a root.
-        for (std::int32_t cur = route.goal; cur >= 0; cur = rr.parent[cur]) {
+        for (std::int32_t cur = route.goal; cur >= 0;
+             cur = rr.parent[static_cast<std::size_t>(cur)]) {
             rev.push_back(TileXY{rr.ir.x0 + (cur % rr.w), rr.ir.y0 + (cur / rr.w)});
-            if (rr.parent[cur] == -1) {
+            if (rr.parent[static_cast<std::size_t>(cur)] == -1) {
                 break;
             }
         }
@@ -2026,11 +2050,23 @@ bool try_build_one(const CityCensus& cc, const TickContext& tc, const SerialWorl
     if (!can_ai_build_type(tc, sw, pl, *bt)) {
         return false;
     }
-    // Improved mode: what plans under way reserved is not for this building (AI-FIN-2).
+    const std::string_view tag = reason != nullptr ? std::string_view{reason} : std::string_view{};
+    const bool vital_local_chain =
+        tag == "p2_first_forester" ||
+        (tag == "p6i_chain" &&
+         (bt->cls == RuntimeClass::Mine || bt->cls == RuntimeClass::Quarry ||
+          bt->id.v == kTypeStonemason || bt->id.v == kTypeSaltWorks ||
+          (!bt->output_goods.empty() &&
+           cc.stock_tons(bt->output_goods[0]) < kAiStarvationBypassTons)));
+    // Improved mode: what plans under way reserved is not for this building (AI-FIN-2), except
+    // vital home-island chains (Forester, Quarry, Stonemason, Salt Mine/Works, starving goods)
+    // so an unloaded colony reservation never deadlocks local ascent materials.
     if (cc.memory != nullptr) {
         gold_reserve += cc.memory->reserved_gold();
-        wood_res_t += cc.memory->reserved_wood(cc.ref);
-        tools_res_t += cc.memory->reserved_tools(cc.ref);
+        if (!vital_local_chain) {
+            wood_res_t += cc.memory->reserved_wood(cc.ref);
+            tools_res_t += cc.memory->reserved_tools(cc.ref);
+        }
     }
     if (!can_afford_type(pl, *cc.city, *bt, gold_reserve, wood_res_t, tools_res_t)) {
         return false;
@@ -2038,10 +2074,14 @@ bool try_build_one(const CityCensus& cc, const TickContext& tc, const SerialWorl
     if (cc.memory != nullptr && cc.memory->locked(cc, reason, tid, tc.tick)) {
         return false;
     }
+    if (cc.memory != nullptr && cc.memory->held_type(cc, kAiHoldDebtDemolish, tid, tc.tick) &&
+        (bt->output_goods.empty() ||
+         cc.stock_tons(bt->output_goods[0]) >= kAiStarvationBypassTons)) {
+        return false;
+    }
     // Improved mode: cashflow runway gate (Phase A.5). Houses, markets, stalls, and builds on the
     // ascent path (first-stage survival, tier services, and demand chains) proceed when affordable;
     // military, optional safety/luxury, shipyards, and extra expansion must pass the 30-min runway.
-    const std::string_view tag = reason != nullptr ? std::string_view{reason} : std::string_view{};
     const auto is_staple_good = [](GoodsId g) {
         return g == kGoodsFood || g == kGoodsCloth || g == kGoodsWood || g == kGoodsWool ||
                g == kGoodsGrain || g == kGoodsFlour || g == kGoodsMeat || g == kGoodsHides ||
@@ -2056,17 +2096,29 @@ bool try_build_one(const CityCensus& cc, const TickContext& tc, const SerialWorl
     const bool bleeding_budget =
         cc.memory != nullptr && cc.memory->budget().net_per_minute < 0;
     const bool cash_tight = bleeding_budget && pl.money < kAiChainLuxuryFreeGold;
+    const bool austerity_tight =
+        ai_debt_step(pl.money) != AiDebtStep::None ||
+        (bleeding_budget && pl.money < kAiAusterityWeighGold);
     const auto upkeep = bt->running_cost.size() == kRunningCostValues
                             ? static_cast<std::int64_t>(bt->running_cost[kRunningCostWorking])
                             : std::int64_t{0};
+    const bool first_ascent_producer =
+        !austerity_tight && !bt->output_goods.empty() &&
+        pl.money >= kAiAusterityWeighGold + static_cast<std::int64_t>(bt->cost_gold) &&
+        city_supply(cc, tc, bt->output_goods[0]).buildings == 0u;
     const bool chain_essential =
         tag == "p6i_chain" &&
         (cc.prod_buildings.size() < kAiStarterProdCount ||
-         (!cash_tight && pl.money >= kAiChainLuxuryFreeGold) ||
+         (!cash_tight && pl.money >= kAiChainLuxuryFreeGold) || first_ascent_producer ||
          (primary_staple &&
           ((pl.money >= kAiChainFreeSpendGold && (!bleeding_budget || !staple_stocked)) ||
            (!bt->output_goods.empty() &&
             cc.stock_tons(bt->output_goods[0]) < kAiStarvationBypassTons))));
+    const bool first_monument_ok =
+        !austerity_tight &&
+        pl.money >= kAiAusterityWeighGold + static_cast<std::int64_t>(bt->cost_gold) &&
+        std::none_of(cc.service_buildings.begin(), cc.service_buildings.end(),
+                     [&](const Building* b) { return b->type.v == tid; });
     const bool expensive_monument =
         static_cast<std::int64_t>(bt->cost_gold) >= kAiMonumentGoldThreshold ||
         upkeep >= kAiMonumentHighUpkeep;
@@ -2075,11 +2127,12 @@ bool try_build_one(const CityCensus& cc, const TickContext& tc, const SerialWorl
         ((bt->cls == RuntimeClass::Market || bt->cls == RuntimeClass::MarketCombi) &&
          (!cash_tight || cc.markets.size() <= 1u)) ||
         bt->cls == RuntimeClass::MarketStall || is_kontor_type(tid) ||
-        (tag == "p6i_service" && (!cash_tight || !expensive_monument)) || chain_essential ||
-        (!cash_tight &&
+        (tag == "p6i_service" && (!cash_tight || !expensive_monument || first_monument_ok)) ||
+        chain_essential ||
+        (!austerity_tight &&
          (tag == "p6i_colony_chain" || tag == "p6i_colony_wood" || tag == "p6i_colony_market")) ||
         tag == "p5_aristocrat_house" ||
-        (tag == "p7_shipyard" && cc.shipyards == 0u && !cash_tight) ||
+        (tag == "p7_shipyard" && cc.shipyards == 0u && !austerity_tight) ||
         tag == "p2_first_forester" || tag == "p2_first_hunter" || tag == "p2_first_fisher" ||
         tag == "p3_first_market" || tag == "p5_house" ||
         (tag == "p5_market_for_houses" && !cash_tight);
@@ -2167,8 +2220,8 @@ AiTownPlan ai_compute_town_plan(const Island& isl, const TypeRegistry& types, Ti
         return plan;
     }
     const std::uint32_t plaza_h = north_h + core_h + south_h + kAiPlazaAvenueCount;
-    const std::uint32_t area_w =
-        (total_area * kAiPlazaAreaMarginPercent / kAiPercent + plaza_h - 1u) / plaza_h;
+    const std::uint32_t area_w = static_cast<std::uint32_t>(
+        (total_area * kAiPlazaAreaMarginPercent / kAiPercent + plaza_h - 1u) / plaza_h);
     const std::uint32_t plaza_w = std::max({north_w, south_w, area_w});
 
     // 2D prefix sum of immutable flat terrain inside a bounded window around `anchor`.

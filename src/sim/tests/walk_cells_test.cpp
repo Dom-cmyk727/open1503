@@ -1216,3 +1216,65 @@ TEST_CASE("package 1B S-07: abutting chapel 1320 and tavern 1335 permit legal pe
         CHECK((mask9 & bit) == 0u); // waypoint subcell MUST be open (not blocked by wall)!
     }
 }
+
+TEST_CASE("restore_building_tiles_after_clear repairs overlay footprint exposed by multi-tile rock") {
+    sim::BuildingType rock{};
+    rock.id = sim::TypeId{9001};
+    rock.width = 2;
+    rock.height = 2;
+    rock.flags_word = 0x10U; // overlay scenery boulder
+    rock.walk_mask = {1};
+    sim::BuildingType mine{};
+    mine.id = sim::TypeId{9002};
+    mine.width = 2;
+    mine.height = 2;
+    mine.flags_word = 0x10U; // overlay building (like Ore Mine 1205)
+    mine.walk_mask = {2};
+    const auto types_ptr = registry_of({rock, mine});
+    const sim::TypeRegistry& types = *types_ptr;
+
+    sim::Island isl;
+    isl.index = sim::IslandId{2u};
+    isl.tiles = sim::TileLayer(100, 100, 32, 32, 8u);
+    sim::City city;
+    city.number = sim::CityNo{0u};
+    city.owner = sim::PlayerId{0u};
+    city.index.lists.resize(1);
+    sim::Building b;
+    b.id = sim::make_building_id(isl.index, 7u);
+    b.type = mine.id;
+    b.x = 107;
+    b.y = 107;
+    b.rotation = 0u;
+    b.byte0f = 48u;
+    const auto slot_idx = static_cast<std::uint32_t>(city.index.lists[0].slots.size());
+    city.index.lists[0].slots.push_back(b);
+    isl.cities.push_back(city);
+    isl.cache.by_id[b.id] = sim::BuildingKey{sim::CityRef{isl.index, city.number}, 0u, slot_idx};
+    isl.cache.grids.resize(1);
+    isl.cache.grids[0].assign(static_cast<std::size_t>(isl.tiles.tile_count()), 0u);
+    for (int dy = 0; dy < 2; ++dy) {
+        for (int dx = 0; dx < 2; ++dx) {
+            isl.cache.grids[0][static_cast<std::size_t>(isl.tile_index(107 + dx, 107 + dy))] = 7u;
+        }
+    }
+
+    // Place 2x2 overlay boulder at (108, 108)..(109, 109): tile (108, 108) is block anchor (8-aligned).
+    CHECK(sim::place_object_record(isl.tiles, types, rock, 108, 108, 0, 0, 48u) == 0u);
+    // Place 2x2 overlay mine at (107, 107)..(108, 108): skips (108, 108) because of rock's anchor.
+    CHECK(sim::place_object_record(isl.tiles, types, mine, 107, 107, 0, 0, 48u) == 1u);
+    CHECK(isl.tiles.object(isl.tile_index(108, 108)) == rock.id.v);
+
+    // Clearing the boulder via an adjacent non-building tile (109, 109) wipes (108, 108) too;
+    // restore_building_tiles_after_clear must immediately restore the active mine's tile record.
+    std::vector<std::uint64_t> cleared;
+    sim::clear_object_record(isl.tiles, types, 109, 109, &cleared);
+    CHECK(isl.tiles.object(isl.tile_index(108, 108)) == 0u);
+    sim::restore_building_tiles_after_clear(isl, types, cleared);
+    CHECK(isl.tiles.object(isl.tile_index(109, 109)) == 0u);
+    const sim::Slot overlap = isl.tile_index(108, 108);
+    CHECK(isl.tiles.object(overlap) == mine.id.v);
+    CHECK(isl.tiles.foot_dx(overlap) == 1u);
+    CHECK(isl.tiles.foot_dy(overlap) == 1u);
+    CHECK(isl.tiles.item_height(overlap) == 48u);
+}

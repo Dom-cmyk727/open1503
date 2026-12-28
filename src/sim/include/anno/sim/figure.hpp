@@ -388,7 +388,7 @@ struct FigureRegistry {
     /// DERIVED, never saved or hashed (N1): the sailing ships (a navigating figure without a
     /// parent) by 16 x 16-tile registry cell, key {cell z, cell x} (the order of the original's
     /// scan: z rows outer, x columns inner), the ids of a cell ascending.
-    std::map<std::pair<std::int32_t, std::int32_t>, std::set<FigureId>> ship_cells;
+    std::map<std::pair<std::int32_t, std::int32_t>, std::vector<FigureId>> ship_cells;
     /// DERIVED, never saved or hashed: all non-parented figures by 16 x 16-tile cell (ascending by
     /// id), enabling O(visible) frustum snapshots without scanning the full registry.
     std::map<std::pair<std::int32_t, std::int32_t>, std::vector<FigureId>> figure_cells;
@@ -401,12 +401,22 @@ struct FigureRegistry {
     /// DERIVED, never saved or hashed: live (non-expired) residents grouped by resident->target
     /// BuildingId (ascending by id), eliminating O(N^2) stall sidewalk crowding scans.
     std::map<BuildingId, std::vector<FigureId>> by_resident_target;
+    /// DERIVED, never saved or hashed: occupied slots in ascending slot order split between
+    /// active gameplay figures (ships, units, workers, residents) and ambient wildlife (0x3e),
+    /// plus navigating ships (`nav.has_value()`), eliminating O(population/wildlife) scans.
+    std::vector<Slot> non_wildlife_slots;
+    std::vector<Slot> wildlife_slots;
+    std::vector<Slot> ship_slots;
+    /// DERIVED, never saved or hashed: set when a wildlife figure ends/leaves outside WildlifeOp
+    /// so the 7,500-tick orphan GC skips scanning all agents when nothing can be orphaned.
+    bool wildlife_gc_dirty = false;
 };
 
 /// Compact snapshot of a Figure's derived-index coordinates taken before an in-place mutation so
 /// sync_figure_index() can update only the buckets that actually changed in O(1).
 struct FigureIndexKey {
     std::pair<std::int32_t, std::int32_t> cell{0, 0};
+    FigureId parent;
     BuildingId home;
     BuildingId resident_target;
     bool in_cells = false;

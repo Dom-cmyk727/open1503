@@ -2,10 +2,12 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <cstdint>
 #include <queue>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -382,13 +384,42 @@ AuthenticTemplatePool build_authentic_template_pool(const IslandTemplates& templ
                                                     const sim::TypeRegistry& types) {
     AuthenticTemplatePool pool;
     const std::size_t n = std::min(templates.summaries.size(), templates.files.size());
-    for (std::size_t i = 0; i < n; ++i) {
+    std::vector<std::optional<LoadedScpTemplate>> parsed_all(n);
+    auto parse_one = [&](std::size_t i) {
         const auto& s = templates.summaries[i];
         const std::uint8_t clim = s.info[0];
-        if (clim >= 6u) continue;
-        if (s.w != s.h || (s.w != 80u && s.w != 128u && s.w != 256u)) continue;
-        auto parsed = parse_scp_template(i, templates.files[i], clim, types);
+        if (clim >= 6u) return;
+        if (s.w != s.h || (s.w != 80u && s.w != 128u && s.w != 256u)) return;
+        parsed_all[i] = parse_scp_template(i, templates.files[i], clim, types);
+    };
+    const std::size_t workers =
+        n >= 8u ? std::min<std::size_t>(n, std::max(1u, std::thread::hardware_concurrency())) : 1u;
+    if (workers <= 1u) {
+        for (std::size_t i = 0; i < n; ++i) {
+            parse_one(i);
+        }
+    } else {
+        std::atomic<std::size_t> next{0u};
+        auto run = [&] {
+            for (std::size_t i; (i = next.fetch_add(1u, std::memory_order_relaxed)) < n;) {
+                parse_one(i);
+            }
+        };
+        std::vector<std::thread> pool_threads;
+        pool_threads.reserve(workers - 1u);
+        for (std::size_t t = 1u; t < workers; ++t) {
+            pool_threads.emplace_back(run);
+        }
+        run();
+        for (auto& th : pool_threads) {
+            th.join();
+        }
+    }
+    for (std::size_t i = 0; i < n; ++i) {
+        auto& parsed = parsed_all[i];
         if (!parsed) continue;
+        const auto& s = templates.summaries[i];
+        const std::uint8_t clim = s.info[0];
         if (parsed->has_native_buildings) {
             if (parsed->dry_tiles >= 1000u) {
                 pool.native_std[clim].push_back(NativeTemplateInfo{
@@ -573,7 +604,8 @@ void smooth_and_boost_island_fertility(std::uint16_t w, std::uint16_t h, std::ui
                         ny >= static_cast<int>(h)) {
                         continue;
                     }
-                    const std::size_t ni = static_cast<std::size_t>(ny) * w + nx;
+                    const std::size_t ni =
+                        static_cast<std::size_t>(ny) * w + static_cast<std::size_t>(nx);
                     if (!vis[ni] && flat[ni] && (fertility[ni] & 0x0Fu) < 8u) {
                         vis[ni] = 1u;
                         q.push(static_cast<std::uint32_t>(ni));

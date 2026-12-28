@@ -203,6 +203,7 @@ enum AiHoldKind : std::uint16_t {
     kAiHoldForeignEmpty = 0x8009,   ///< cooldown after a foreign Kontor had no surplus on arrival (A6)
     kAiHoldExploreSector = 0x800A,  ///< advancing spiral sector cursor for fog-blind scouting (A6)
     kAiHoldLuxuryImports = 0x800B,  ///< cool down discretionary purchases after an import shock
+    kAiHoldDebtDemolish = 0x800C,   ///< cooldown against immediately rebuilding a debt-demolished type
 };
 
 /// Holds the decision `k` until `until` (or longer, if it was held longer already).

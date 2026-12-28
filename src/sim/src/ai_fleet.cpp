@@ -119,31 +119,45 @@ bool founding_site_clear_of_figures(const TickContext& tc, const SerialWorld& sw
     const std::int32_t hy0 = oy - kAiFoundHostileClearTiles;
     const std::int32_t hx1 = ox + static_cast<std::int32_t>(fw) + kAiFoundHostileClearTiles;
     const std::int32_t hy1 = oy + static_cast<std::int32_t>(fh) + kAiFoundHostileClearTiles;
-    for (const auto& sl : sw.figures().list.slots) {
-        if (!sl.has_value() || sl->expiry_stamp.has_value() || sl->parent.valid()) {
-            continue;
-        }
-        // Mirror figure_veto.cpp:122: only query_kind_min..query_kind_max (97..128, ships &
-        // land/military units) can veto founding. Wildlife, birds, and civilians never block!
-        if (sl->job == kJobWildlife || wildlife_species_info(sl->kind) != nullptr) {
-            continue;
-        }
-        if ((sl->state_word & vrules.query_excluded_state) != 0u) {
-            continue;
-        }
-        if (const FigureType* ft = tc.types.find_figure_type(sl->kind);
-            ft != nullptr &&
-            (ft->bewohntype < vrules.query_kind_min || ft->bewohntype > vrules.query_kind_max)) {
-            continue;
-        }
-        const std::int32_t fx = tile_of_q8(sl->pos.x);
-        const std::int32_t fy = tile_of_q8(sl->pos.y);
-        if (fx >= x0 && fx <= x1 && fy >= y0 && fy <= y1) {
-            return false;
-        }
-        if (fx >= hx0 && fx <= hx1 && fy >= hy0 && fy <= hy1 && sl->owner != owner &&
-            players_at_war(sw.players(), owner, sl->owner)) {
-            return false;
+    const std::int32_t cx0 = figure_cell_of(std::min(x0, hx0) * 256);
+    const std::int32_t cy0 = figure_cell_of(std::min(y0, hy0) * 256);
+    const std::int32_t cx1 = figure_cell_of(std::max(x1, hx1) * 256 + 255);
+    const std::int32_t cy1 = figure_cell_of(std::max(y1, hy1) * 256 + 255);
+    for (std::int32_t cy = cy0; cy <= cy1; ++cy) {
+        for (std::int32_t cx = cx0; cx <= cx1; ++cx) {
+            const auto cit = sw.figures().figure_cells.find({cy, cx});
+            if (cit == sw.figures().figure_cells.end()) {
+                continue;
+            }
+            for (const FigureId fid : cit->second) {
+                const Figure* sl = sw.find_figure(fid);
+                if (sl == nullptr || sl->expiry_stamp.has_value() || sl->parent.valid()) {
+                    continue;
+                }
+                // Mirror figure_veto.cpp:122: only query_kind_min..query_kind_max (97..128, ships &
+                // land/military units) can veto founding. Wildlife, birds, and civilians never block!
+                if (sl->job == kJobWildlife || wildlife_species_info(sl->kind) != nullptr) {
+                    continue;
+                }
+                if ((sl->state_word & vrules.query_excluded_state) != 0u) {
+                    continue;
+                }
+                if (const FigureType* ft = tc.types.find_figure_type(sl->kind);
+                    ft != nullptr &&
+                    (ft->bewohntype < vrules.query_kind_min ||
+                     ft->bewohntype > vrules.query_kind_max)) {
+                    continue;
+                }
+                const std::int32_t fx = tile_of_q8(sl->pos.x);
+                const std::int32_t fy = tile_of_q8(sl->pos.y);
+                if (fx >= x0 && fx <= x1 && fy >= y0 && fy <= y1) {
+                    return false;
+                }
+                if (fx >= hx0 && fx <= hx1 && fy >= hy0 && fy <= hy1 && sl->owner != owner &&
+                    players_at_war(sw.players(), owner, sl->owner)) {
+                    return false;
+                }
+            }
         }
     }
     return true;
@@ -162,7 +176,8 @@ std::optional<ColonyTarget> select_colony_target(const TickContext& tc, const Se
     // mode uses only its own exploration knowledge (Phase A.9 fair play).
     std::vector<FixedPos> rival_ships;
     if (!tc.ai_improved) {
-        for (const auto& sl : sw.figures().list.slots) {
+        for (const Slot si : sw.figures().ship_slots) {
+            const auto& sl = sw.figures().list.slots[si];
             if (sl.has_value() && !sl->expiry_stamp.has_value() && sl->nav.has_value() &&
                 sl->owner != pl.index) {
                 const Player* op = sw.players().find(sl->owner);
@@ -343,10 +358,36 @@ std::optional<ColonyTarget> select_colony_target(const TickContext& tc, const Se
     if (!vgrid.ok()) {
         return std::nullopt;
     }
-    // The best site is the passing one nearest the ship (first in scan order on ties), so test the
-    // cheap height-filtered candidates in (distance, scan order) and stop at the first that passes.
+    // The best site is the passing one nearest the ship (or nearest visible mountain terrain for
+    // ore/quarry colonies, staying 100% within fog-of-war terrain geometry without peeking ore
+    // positions), testing cheap height-filtered candidates in order and stopping at the first pass.
+    const bool mountain_colony =
+        tc.ai_improved &&
+        (want_good == kGoodsSalt || want_good == kGoodsIron || want_good == kGoodsGold ||
+         want_good == kGoodsGems || want_good == kGoodsBricks || want_good == kGoodsMarble);
+    std::int64_t anchor_x = ship.pos.x >> 8;
+    std::int64_t anchor_y = ship.pos.y >> 8;
+    if (mountain_colony && best_isl->terrain != nullptr &&
+        best_isl->terrain->height.size() >= static_cast<std::size_t>(r.w) * r.h) {
+        std::int64_t mx = 0, my = 0, mc = 0;
+        const auto& hv = best_isl->terrain->height;
+        for (std::uint32_t ly = 0; ly < r.h; ly += 2u) {
+            for (std::uint32_t lx = 0; lx < r.w; lx += 2u) {
+                if (hv[static_cast<std::size_t>(ly) * r.w + lx] >= kAiQuarryMountainHeight) {
+                    mx += r.x0 + static_cast<std::int64_t>(lx);
+                    my += r.y0 + static_cast<std::int64_t>(ly);
+                    ++mc;
+                }
+            }
+        }
+        if (mc > 0) {
+            anchor_x = mx / mc;
+            anchor_y = my / mc;
+        }
+    }
     struct Cand {
         std::int64_t dist;
+        std::int64_t ship_dist;
         std::int32_t wx, wy;
     };
     std::vector<Cand> cands;
@@ -358,12 +399,15 @@ std::optional<ColonyTarget> select_colony_target(const TickContext& tc, const Se
             if (!vh.has_value() || *vh < 8u || *vh > 48u) {
                 continue;
             }
-            cands.push_back(
-                Cand{std::abs(wx - (ship.pos.x >> 8)) + std::abs(wy - (ship.pos.y >> 8)), wx, wy});
+            const std::int64_t sdist =
+                std::abs(wx - (ship.pos.x >> 8)) + std::abs(wy - (ship.pos.y >> 8));
+            const std::int64_t adist = std::abs(wx - anchor_x) + std::abs(wy - anchor_y);
+            cands.push_back(Cand{mountain_colony ? (adist + sdist / 2) : sdist, sdist, wx, wy});
         }
     }
-    std::stable_sort(cands.begin(), cands.end(),
-                     [](const Cand& a, const Cand& b) { return a.dist < b.dist; });
+    std::stable_sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) {
+        return a.dist != b.dist ? (a.dist < b.dist) : (a.ship_dist < b.ship_dist);
+    });
     for (const Cand& c : cands) {
         for (std::uint8_t rot = 0; rot < 4u; ++rot) {
             const auto [fw, fh] = footprint(*ktype, rot);
@@ -463,6 +507,21 @@ bool island_has_undiscovered_ore(const Island& isl, PlayerId owner) {
     return false;
 }
 
+bool island_has_prospectable_ore(const CityCensus& cc, PlayerId owner, const AiMemoryTurn& memory,
+                                 std::uint64_t tick) {
+    if (cc.island == nullptr) {
+        return false;
+    }
+    for (std::size_t oi = 0; oi < cc.island->ore_objects.size(); ++oi) {
+        const OreObject& ore = cc.island->ore_objects[oi];
+        if (!std::binary_search(ore.discovered.begin(), ore.discovered.end(), owner) &&
+            !memory.held_type(cc, kAiHoldScoutOre, static_cast<std::uint32_t>(oi), tick)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool ship_holds_empty(const Figure& ship) {
     for (const auto& h : ship.holds) {
         if (h.goods != 0u && h.amount_88 > 0u) {
@@ -473,9 +532,13 @@ bool ship_holds_empty(const Figure& ship) {
 }
 
 bool ship_has_embarked_crew(const SerialWorld& sw, PlayerId owner, FigureId ship_id) {
-    for (const auto& sl : sw.figures().list.slots) {
-        if (sl.has_value() && !sl->expiry_stamp.has_value() && sl->owner == owner &&
-            sl->parent == ship_id) {
+    const auto it = sw.figures().children.find(ship_id);
+    if (it == sw.figures().children.end()) {
+        return false;
+    }
+    for (const FigureId cid : it->second) {
+        const Figure* sl = sw.find_figure(cid);
+        if (sl != nullptr && !sl->expiry_stamp.has_value() && sl->owner == owner) {
             return true;
         }
     }
@@ -485,15 +548,17 @@ bool ship_has_embarked_crew(const SerialWorld& sw, PlayerId owner, FigureId ship
 /// Phase A.9 fair-play prospecting: disembarks the player's scout at any owned island with
 /// undiscovered mountain deposits, walks the scout along verified `find_land_unit_path` routes to
 /// each reachable mountain (where the 100-tick sim rule auto-prospects within 8 tiles), and
-/// re-boards it to prospect later colonies.
-void run_ai_scout_prospecting(const TickContext& tc, const SerialWorld& sw,
-                              const WorldTileSource& wts, const Player& pl,
-                              const std::vector<CityCensus>& cities,
-                              const std::vector<const Figure*>& ships, AiMemoryTurn& memory,
-                              std::vector<Command>& out, AiTraceSink* trace,
-                              LandPathCache* land_paths) {
+/// re-boards it to prospect later colonies. Returns the ship id reserved for scout ferry duty
+/// this turn (if any) so exploration/freight never overwrites a scout-ferry MoveCmd.
+FigureId run_ai_scout_prospecting(const TickContext& tc, const SerialWorld& sw,
+                                  const WorldTileSource& wts, const Player& pl,
+                                  const std::vector<CityCensus>& cities,
+                                  const std::vector<const Figure*>& ships, AiMemoryTurn& memory,
+                                  std::vector<Command>& out, AiTraceSink* trace,
+                                  LandPathPool* land_paths_pool) {
     const Figure* scout = nullptr;
-    for (const auto& sl : sw.figures().list.slots) {
+    for (const Slot si : sw.figures().non_wildlife_slots) {
+        const auto& sl = sw.figures().list.slots[si];
         if (sl.has_value() && !sl->expiry_stamp.has_value() && sl->owner == pl.index &&
             sl->kind == kFigScout) {
             scout = &*sl;
@@ -501,21 +566,21 @@ void run_ai_scout_prospecting(const TickContext& tc, const SerialWorld& sw,
         }
     }
     if (scout == nullptr) {
-        return;
+        return FigureId{};
     }
 
     // Embarked scout: disembark when its carrier ship is near the first owned island needing
-    // prospecting.
+    // prospecting (skipping cliff-locked deposits held in kAiHoldScoutOre so we never ping-pong).
     if (scout->parent.valid()) {
         const CityCensus* need_city = nullptr;
         for (const CityCensus& cc : cities) {
-            if (cc.island != nullptr && island_has_undiscovered_ore(*cc.island, pl.index)) {
+            if (island_has_prospectable_ore(cc, pl.index, memory, tc.tick)) {
                 need_city = &cc;
                 break;
             }
         }
         if (need_city == nullptr || need_city->kontor == nullptr) {
-            return;
+            return FigureId{};
         }
         const Figure* carrier = nullptr;
         for (const Figure* s : ships) {
@@ -525,17 +590,17 @@ void run_ai_scout_prospecting(const TickContext& tc, const SerialWorld& sw,
             }
         }
         if (carrier == nullptr || carrier->freight.has_value()) {
-            return;
+            return FigureId{};
         }
         const BuildingType* ktype = tc.types.find(need_city->kontor->type);
         if (ktype == nullptr) {
-            return;
+            return FigureId{};
         }
         const auto dock = find_kontor_water_dock(*need_city->island, *need_city->city,
                                                  *need_city->kontor, *ktype, wts, tc, carrier->pos,
                                                  true);
         if (!dock.has_value()) {
-            return;
+            return FigureId{};
         }
         const std::int64_t dx = static_cast<std::int64_t>(tile_of_q8(carrier->pos.x)) - dock->x;
         const std::int64_t dy = static_cast<std::int64_t>(tile_of_q8(carrier->pos.y)) - dock->y;
@@ -543,18 +608,23 @@ void run_ai_scout_prospecting(const TickContext& tc, const SerialWorld& sw,
             out.push_back(Command{pl.index, make_disembark_scout_cmd({carrier->id, 0, 0})});
             emit_trace(trace, tc.tick, pl.index, need_city->ref, "disembark_scout",
                        need_city->island->index.v, dock->x, dock->y, "prospect");
-        } else if (!carrier->nav->order.has_value() && ship_holds_empty(*carrier)) {
-            const FixedPos to = tile_centre(*dock);
-            out.push_back(Command{pl.index, MoveCmd{carrier->id, to.x, to.y}});
-            emit_trace(trace, tc.tick, pl.index, need_city->ref, "sail_scout_prospect",
-                       need_city->island->index.v, dock->x, dock->y, "prospect");
+            return carrier->id;
         }
-        return;
+        if (ship_holds_empty(*carrier)) {
+            if (!carrier->nav->order.has_value()) {
+                const FixedPos to = tile_centre(*dock);
+                out.push_back(Command{pl.index, MoveCmd{carrier->id, to.x, to.y}});
+                emit_trace(trace, tc.tick, pl.index, need_city->ref, "sail_scout_prospect",
+                           need_city->island->index.v, dock->x, dock->y, "prospect");
+            }
+            return carrier->id;
+        }
+        return FigureId{};
     }
 
     // Disembarked scout: wait while walking.
     if (!scout->transport.route.empty() && scout->transport.next < scout->transport.route.size()) {
-        return;
+        return FigureId{};
     }
 
     const std::int32_t sx = tile_of_q8(scout->pos.x);
@@ -572,13 +642,26 @@ void run_ai_scout_prospecting(const TickContext& tc, const SerialWorld& sw,
         }
     }
 
+    LandPathCache local_land_paths;
+    LandPathCache* land_paths =
+        (scout_city != nullptr && land_paths_pool != nullptr)
+            ? &land_paths_pool->for_island(scout_city->island->index)
+            : &local_land_paths;
+
     // If the scout is on an owned island that still has a reachable undiscovered ore, walk to the
-    // nearest one using the exact sim pathfinder (0 TerrainRefused rejects).
-    if (scout_city != nullptr && island_has_undiscovered_ore(*scout_city->island, pl.index)) {
-        const OreObject* best_ore = nullptr;
-        std::optional<TileXY> best_dst;
-        std::int64_t best_d2 = std::numeric_limits<std::int64_t>::max();
+    // nearest one using the exact sim pathfinder (0 TerrainRefused rejects). Sort by distance first
+    // so we stop on the very first reachable ore, and cap failed cliff-locked probes to 1 per turn
+    // so unreachable deposits never cause multi-A* spikes on a single AI tick.
+    if (scout_city != nullptr &&
+        island_has_prospectable_ore(*scout_city, pl.index, memory, tc.tick)) {
         const std::int64_t ore_rad_sq = static_cast<std::int64_t>(kScoutOreRadius) * kScoutOreRadius;
+        struct OreCand {
+            std::int64_t d2 = 0;
+            std::size_t oi = 0;
+            const OreObject* ore = nullptr;
+        };
+        std::vector<OreCand> cands;
+        cands.reserve(scout_city->island->ore_objects.size());
         for (std::size_t oi = 0; oi < scout_city->island->ore_objects.size(); ++oi) {
             const OreObject& ore = scout_city->island->ore_objects[oi];
             if (std::binary_search(ore.discovered.begin(), ore.discovered.end(), pl.index)) {
@@ -590,37 +673,38 @@ void run_ai_scout_prospecting(const TickContext& tc, const SerialWorld& sw,
             }
             const std::int64_t odx = static_cast<std::int64_t>(ore.x) - sx;
             const std::int64_t ody = static_cast<std::int64_t>(ore.y) - sy;
-            if (odx * odx + ody * ody <= ore_rad_sq) {
+            const std::int64_t d2 = odx * odx + ody * ody;
+            if (d2 <= ore_rad_sq) {
                 // Already within auto-prospect range; wait for the 100-tick discovery pass.
-                return;
+                return FigureId{};
             }
+            cands.push_back(OreCand{d2, oi, &ore});
+        }
+        std::sort(cands.begin(), cands.end(), [](const OreCand& a, const OreCand& b) {
+            return a.d2 != b.d2 ? a.d2 < b.d2 : a.oi < b.oi;
+        });
+        for (const OreCand& c : cands) {
+            const OreObject& ore = *c.ore;
+            const auto ore_key = static_cast<std::uint32_t>(c.oi);
             const auto end = land_unit_path_end(*scout_city->island, tc.types, tc.cfg, scout->pos,
                                                 ore.x, ore.y, land_paths);
             if (!end.has_value() || (end->x == sx && end->y == sy)) {
                 memory.hold(*scout_city, kAiHoldScoutOre, tc.tick + kAiAvoidLeftIslandTicks,
                             ore_key);
-                continue;
+                return FigureId{};
             }
             const std::int64_t edx = static_cast<std::int64_t>(end->x) - ore.x;
             const std::int64_t edy = static_cast<std::int64_t>(end->y) - ore.y;
             if (edx * edx + edy * edy > ore_rad_sq) {
                 memory.hold(*scout_city, kAiHoldScoutOre, tc.tick + kAiAvoidLeftIslandTicks,
                             ore_key);
-                continue; // cliff-locked deposit unreachable within prospecting radius
+                return FigureId{}; // cliff-locked deposit; hold and test next deposit on the next AI turn
             }
-            const std::int64_t d2 = odx * odx + ody * ody;
-            if (d2 < best_d2) {
-                best_d2 = d2;
-                best_ore = &ore;
-                best_dst = end;
-            }
-        }
-        if (best_ore != nullptr && best_dst.has_value()) {
             out.push_back(Command{pl.index,
-                                  make_move_land_unit_cmd({scout->id, best_dst->x, best_dst->y})});
+                                  make_move_land_unit_cmd({scout->id, end->x, end->y})});
             emit_trace(trace, tc.tick, pl.index, scout_city->ref, "move_scout_prospect",
-                       best_ore->type, best_dst->x, best_dst->y, "ore");
-            return;
+                       ore.type, end->x, end->y, "ore");
+            return FigureId{};
         }
     }
 
@@ -628,24 +712,23 @@ void run_ai_scout_prospecting(const TickContext& tc, const SerialWorld& sw,
     // still needs prospecting, and if so board an idle empty trader ship at this island's dock.
     bool other_needs_prospect = false;
     for (const CityCensus& cc : cities) {
-        if (&cc != scout_city && cc.island != nullptr &&
-            island_has_undiscovered_ore(*cc.island, pl.index)) {
+        if (&cc != scout_city && island_has_prospectable_ore(cc, pl.index, memory, tc.tick)) {
             other_needs_prospect = true;
             break;
         }
     }
     if (!other_needs_prospect || scout_city == nullptr || scout_city->kontor == nullptr) {
-        return;
+        return FigureId{};
     }
     const BuildingType* ktype = tc.types.find(scout_city->kontor->type);
     if (ktype == nullptr) {
-        return;
+        return FigureId{};
     }
     const auto dock = find_kontor_water_dock(*scout_city->island, *scout_city->city,
                                              *scout_city->kontor, *ktype, wts, tc, scout->pos,
                                              true);
     if (!dock.has_value()) {
-        return;
+        return FigureId{};
     }
     const std::int64_t sdx = static_cast<std::int64_t>(sx) - dock->x;
     const std::int64_t sdy = static_cast<std::int64_t>(sy) - dock->y;
@@ -662,7 +745,7 @@ void run_ai_scout_prospecting(const TickContext& tc, const SerialWorld& sw,
                            scout_city->island->index.v, end->x, end->y, "dock");
             }
         }
-        return;
+        return FigureId{};
     }
     for (const Figure* s : ships) {
         if (is_warship_kind(s->kind) || s->freight.has_value() || !ship_holds_empty(*s) ||
@@ -675,16 +758,17 @@ void run_ai_scout_prospecting(const TickContext& tc, const SerialWorld& sw,
             out.push_back(Command{pl.index, make_disembark_scout_cmd({s->id, 0, 0})});
             emit_trace(trace, tc.tick, pl.index, scout_city->ref, "board_scout",
                        scout_city->island->index.v, sx, sy, "prospect_colony");
-            return;
+            return s->id;
         }
         if (!s->nav->order.has_value()) {
             const FixedPos to = tile_centre(*dock);
             out.push_back(Command{pl.index, MoveCmd{s->id, to.x, to.y}});
             emit_trace(trace, tc.tick, pl.index, scout_city->ref, "sail_board_scout",
                        scout_city->island->index.v, dock->x, dock->y, "prospect_colony");
-            return;
+            return s->id;
         }
     }
+    return FigureId{};
 }
 
 /// Phase D.2: sends an idle empty trader ship to purchase a scarce tier-blocking good from a
@@ -902,14 +986,15 @@ bool run_ai_fleet_and_colonies(const TickContext& tc, const SerialWorld& sw,
                                const WorldTileSource& wts, const Player& pl, const AiProfile& prof,
                                const std::vector<CityCensus>& cities, AiMemoryTurn& memory,
                                std::vector<Command>& out, AiTraceSink* trace,
-                               LandPathCache* land_paths) {
+                               LandPathPool* land_paths) {
     // Gather all live ships belonging to this AI
     std::vector<const Figure*> ships;
     std::uint32_t trader_ships = 0;
     std::uint32_t war_ships = 0;
     std::uint32_t freight_ships = 0;
     std::uint32_t on_stocks = 0;
-    for (const auto& sl : sw.figures().list.slots) {
+    for (const Slot si : sw.figures().non_wildlife_slots) {
+        const auto& sl = sw.figures().list.slots[si];
         if (!sl.has_value() || sl->expiry_stamp.has_value() || sl->parent.valid() ||
             !sl->nav.has_value() || sl->owner != pl.index) {
             continue;
@@ -1007,15 +1092,24 @@ bool run_ai_fleet_and_colonies(const TickContext& tc, const SerialWorld& sw,
     // The warehouse alone is cheap. A further outpost also needs the first working
     // chain and a ship. Apply this check before earmarking cargo, and let an already
     // funded expedition finish even if the capital has since paid for its supplies.
-    const bool defer_colony = tc.ai_improved && cities.size() > 1u && !pl.free_build &&
-                              !tc.rules.free_build_cheat && !memory.reserved(kAiPlanColony) &&
-                              (pl.money < kAiFirstColonyMinGold ||
-                               memory.budget().net_per_minute < 0);
+    // Allow core specialized resource colonies (up to essential_colony_cap: 4 at Settler, 5 at
+    // Citizen+) while solvent above kAiColonyExpeditionMinGold so capitals can secure Salt,
+    // Spices, Tobacco, and Merchant luxuries; extra expansion colonies require profile gold + surplus.
+    const AiProfileWeights pw = ai_profile_weights(prof);
+    const std::size_t essential_colony_cap =
+        capital.tier >= kAiCitizenTier ? kAiCitizenEssentialColonyCap : kAiEssentialColonyCap;
+    const bool past_essential_colonies = cities.size() >= essential_colony_cap;
+    const bool defer_colony =
+        tc.ai_improved && cities.size() > 1u && !pl.free_build && !tc.rules.free_build_cheat &&
+        !memory.reserved(kAiPlanColony) &&
+        (ai_debt_step(pl.money) != AiDebtStep::None ||
+         (past_essential_colonies
+              ? (pl.money < pw.first_colony_min_gold || memory.budget().net_per_minute < 0)
+              : pl.money < kAiColonyExpeditionMinGold));
     const GoodsId need_col = !tc.ai_improved ? find_needed_colony_resource(tc, sw, cities)
                               : defer_colony ? 0u : ai_colony_good(tc, sw, pl, cities, memory);
 
     // --- CASE B: Unload / Repair / Combat / Freight on every live ship ---
-    const AiProfileWeights pw = ai_profile_weights(prof);
     const auto has_attack_water_near = [&](std::int32_t tx, std::int32_t ty) -> bool {
         const std::int32_t ww = static_cast<std::int32_t>(tc.settings.world_width);
         const std::int32_t wh = static_cast<std::int32_t>(tc.settings.world_height);
@@ -1038,6 +1132,7 @@ bool run_ai_fleet_and_colonies(const TickContext& tc, const SerialWorld& sw,
         }
         return false;
     };
+    std::vector<const Figure*> free_traders;
     const Figure* free_colony_ship = nullptr;
     std::uint32_t warship_ord = 0u;
     for (const Figure* ship : ships) {
@@ -1092,7 +1187,8 @@ bool run_ai_fleet_and_colonies(const TickContext& tc, const SerialWorld& sw,
             const Figure* hostile = nullptr;
             std::int64_t best_d2 =
                 (kInterceptRadiusTiles * 256LL) * (kInterceptRadiusTiles * 256LL);
-            for (const auto& osl : sw.figures().list.slots) {
+            for (const Slot osi : sw.figures().non_wildlife_slots) {
+                const auto& osl = sw.figures().list.slots[osi];
                 if (!osl.has_value() || osl->expiry_stamp.has_value() || osl->parent.valid() ||
                     !osl->nav.has_value() || osl->owner == pl.index) {
                     continue;
@@ -1366,13 +1462,19 @@ bool run_ai_fleet_and_colonies(const TickContext& tc, const SerialWorld& sw,
             }
         }
 
-        if (free_colony_ship == nullptr) {
-            free_colony_ship = ship;
-        }
+        free_traders.push_back(ship);
     }
 
-    if (tc.ai_improved) {
-        run_ai_scout_prospecting(tc, sw, wts, pl, cities, ships, memory, out, trace, land_paths);
+    const FigureId scout_ferry_ship =
+        tc.ai_improved
+            ? run_ai_scout_prospecting(tc, sw, wts, pl, cities, ships, memory, out, trace,
+                                       land_paths)
+            : FigureId{};
+    for (const Figure* ft_ship : free_traders) {
+        if (!scout_ferry_ship.valid() || ft_ship->id != scout_ferry_ship) {
+            free_colony_ship = ft_ship;
+            break;
+        }
     }
 
     // --- CASE C: Assign Native Inter-Island Freight Routes for Secondary Colonies! ---
@@ -1488,13 +1590,15 @@ bool run_ai_fleet_and_colonies(const TickContext& tc, const SerialWorld& sw,
         kontor_bt != nullptr && kontor_bt->running_cost.size() == kRunningCostValues
             ? static_cast<std::int64_t>(kontor_bt->running_cost[kRunningCostWorking])
             : 0;
-    const bool first_colony_essential =
-        tc.ai_improved && cities.size() <= 1u && pl.money >= pw.first_colony_min_gold &&
-        (!memory.active() || memory.budget().net_per_minute >= kAiFirstColonyMaxDeficit);
+    const bool ascent_colony_essential =
+        tc.ai_improved &&
+        cities.size() < std::min<std::size_t>(prof.max_stadt, essential_colony_cap) &&
+        ai_debt_step(pl.money) == AiDebtStep::None &&
+        pl.money >= kAiColonyExpeditionMinGold;
     if (free_colony_ship != nullptr && kontor_bt != nullptr && need_col != 0u &&
         cities.size() < prof.max_stadt && (capital.tier >= 1u) &&
         pl.money >= std::max<std::int64_t>(kColonyExpeditionGold, colony_gold) &&
-        (first_colony_essential || memory.reserved(kAiPlanColony) ||
+        (ascent_colony_essential || memory.reserved(kAiPlanColony) ||
          memory.fits(colony_gold, colony_upkeep))) {
         std::uint32_t ship_wood = 0, ship_tools = 0, ship_bricks = 0;
         for (const auto& h : free_colony_ship->holds) {
@@ -1633,9 +1737,26 @@ bool run_ai_fleet_and_colonies(const TickContext& tc, const SerialWorld& sw,
 
     // Improved mode: any genuinely idle empty non-freight ship charts unseen islands right from
     // Pioneer tier (discovers colony/mountain sites and rivals instead of parking idle at dock).
-    if (tc.ai_improved && free_colony_ship != nullptr && free_ship_empty &&
-        !free_colony_ship->nav->order.has_value()) {
-        (void)run_exploration(tc, sw, wts, pl, *free_colony_ship, cities, memory, out, trace);
+    // Do not send the expedition vessel off to explore across the map while kAiPlanColony is
+    // reserved waiting for loading materials at the capital (use a 2nd idle trader if available).
+    const Figure* explore_ship = free_colony_ship;
+    if (tc.ai_improved && memory.reserved(kAiPlanColony)) {
+        explore_ship = nullptr;
+        for (const Figure* ft_ship : free_traders) {
+            if (ft_ship != free_colony_ship &&
+                (!scout_ferry_ship.valid() || ft_ship->id != scout_ferry_ship) &&
+                !ft_ship->nav->order.has_value() &&
+                std::all_of(ft_ship->holds.begin(), ft_ship->holds.end(),
+                            [](const auto& h) { return h.goods == 0u || h.amount_88 == 0u; })) {
+                explore_ship = ft_ship;
+                break;
+            }
+        }
+    }
+    if (tc.ai_improved && explore_ship != nullptr &&
+        (explore_ship != free_colony_ship || free_ship_empty) &&
+        !explore_ship->nav->order.has_value()) {
+        (void)run_exploration(tc, sw, wts, pl, *explore_ship, cities, memory, out, trace);
     }
 
     // --- CASE E: Shipbuilding & Garrison Recruitment (when Shipyard / Fortress exists!) ---
@@ -1655,28 +1776,40 @@ bool run_ai_fleet_and_colonies(const TickContext& tc, const SerialWorld& sw,
         std::uint32_t needed_routes = 0u;
         if (tc.ai_improved) {
             // Phase D.1 & E.1: derive fleet targets from the supply graph + profile weights.
+            // Keep warships gated on kAiAusteritySwitchGold while bleeding, but allow trading ships
+            // down to kAiAusterityWeighGold + SmallTrader cost so 1-ship empires can add a 2nd
+            // freight/colony vessel instead of stalling permanently with their sole ship on 1 route.
             needed_routes = count_needed_supply_routes(tc, wts, pl, cities, ships);
-            const bool fleet_austerity =
+            const bool bleeding = memory.active() && memory.budget().net_per_minute < 0;
+            const bool trader_austerity =
                 ai_debt_step(pl.money) != AiDebtStep::None ||
-                (memory.active() && memory.budget().net_per_minute < 0 &&
-                 pl.money < kAiAusteritySwitchGold);
+                (bleeding && pl.money < kAiAusterityWeighGold + kAiSmallTraderGold);
+            const bool warship_austerity =
+                ai_debt_step(pl.money) != AiDebtStep::None ||
+                (bleeding && pl.money < kAiAusteritySwitchGold);
             const AiFleetTarget target =
                 ai_fleet_target(static_cast<std::uint32_t>(cities.size()),
-                                std::max(freight_ships, needed_routes), pw.want_warships,
-                                fleet_austerity, pw.spare_traders,
-                                trader_limit(cities, tc), kAiMaxGuardShips);
+                                std::max(freight_ships, needed_routes),
+                                warship_austerity ? 0u : pw.want_warships, trader_austerity,
+                                pw.spare_traders, trader_limit(cities, tc), kAiMaxGuardShips);
             want_traders = target.traders;
             want_warships = target.warships;
         }
-        const bool essential_trader = tc.ai_improved && trader_ships == 0u;
+        const bool emergency_replace = tc.ai_improved && trader_ships == 0u;
+        const bool essential_trader =
+            emergency_replace ||
+            (tc.ai_improved && trader_ships < want_traders &&
+             cities.size() >= kAiSupplyRouteStops && ai_debt_step(pl.money) == AiDebtStep::None &&
+             pl.money >= kAiAusterityWeighGold + kAiSmallTraderGold);
         if (trader_ships < want_traders || essential_trader) {
             std::uint32_t skind = kFigSmallTrader;
             std::int64_t sgold = tc.ai_improved ? kAiSmallTraderGold : 2000;
             std::uint32_t swood = tc.ai_improved ? kAiSmallTraderWood : 18u;
             std::uint32_t scloth = tc.ai_improved ? kAiSmallTraderCloth : 12u;
-            // Only a first emergency small replacement may launch short of ropes.
+            // Only a 0-ship emergency replacement may launch short of ropes (matching
+            // enhanced_gameplay.cpp's BuildShipCmd waiver).
             std::uint32_t sropes =
-                (tc.ai_improved && !essential_trader) ? kAiSmallTraderRopes : 0u;
+                (tc.ai_improved && !emergency_replace) ? kAiSmallTraderRopes : 0u;
             if (tc.ai_improved && capital.large_shipyards > 0u &&
                 pl.research.researched(kAiResearchLargeTrader) &&
                 (pl.free_build ||
@@ -1772,7 +1905,8 @@ bool run_ai_fleet_and_colonies(const TickContext& tc, const SerialWorld& sw,
     // Recruit balanced combined-arms garrison if Fortress exists (per KAMPFTYP).
     if (capital.fortresses > 0u && (prof.kampftyp & 0x0Fu) != 0u) {
         std::uint32_t soldiers = 0, melee = 0, ranged = 0, cavalry = 0, siege = 0, medics = 0;
-        for (const auto& sl : sw.figures().list.slots) {
+        for (const Slot si : sw.figures().non_wildlife_slots) {
+            const auto& sl = sw.figures().list.slots[si];
             if (!sl.has_value() || sl->expiry_stamp.has_value() || sl->nav.has_value() ||
                 sl->owner != pl.index || sl->job != kJobSoldierPatrol) {
                 continue;

@@ -124,7 +124,7 @@ std::size_t World::repair_legacy_native_coastal_posts() {
                             max_v = std::max(max_v, *v);
                         }
                     }
-                    if (!grid_ok || max_v > 64u || min_v > 16u || max_v < 32u) {
+                    if (!grid_ok || max_v > 64u || min_v >= 32u || max_v < 32u) {
                         continue;
                     }
                     const site::Origin origin{b.x, b.y};
@@ -153,7 +153,7 @@ std::size_t World::repair_legacy_native_coastal_posts() {
                                 break;
                             }
                             const auto v = grid.at(sx, sy);
-                            if (v && *v <= 16u) {
+                            if (v && *v < 32u) {
                                 ++water_cnt;
                             }
                         }

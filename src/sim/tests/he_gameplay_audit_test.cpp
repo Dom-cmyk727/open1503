@@ -14,6 +14,8 @@
 #include <anno/sim/hunting.hpp>
 #include <anno/sim/island_tick.hpp>
 #include <anno/sim/production.hpp>
+#include <anno/sim/route.hpp>
+#include <anno/sim/route_world.hpp>
 #include <anno/sim/site_checks.hpp>
 #include <anno/sim/synthetic.hpp>
 #include <anno/sim/wildlife_index.hpp>
@@ -1175,4 +1177,47 @@ TEST_CASE("wildlife index: every answer equals the direct one, also after the gr
             ws.agents.push_back(a);
         }
     }
+    // Incremental O(1) on_agent_removed / on_agent_added keeps herds exact without rebuilds.
+    {
+        const WildlifeAgent doomed = ws.agents[10];
+        ws.erase_agent(doomed.figure);
+        index.on_agent_removed(ws, doomed);
+        WildlifeAgent reborn = doomed;
+        reborn.figure = FigureId{600};
+        ws.upsert_agent(reborn);
+        index.on_agent_added(ws, reborn);
+        std::vector<std::uint64_t> got, want;
+        (void)index.any_near(ws, reborn.island, reborn.home_x, reborn.home_y, 24,
+                             [&](const WildlifeAgent& a) {
+                                 got.push_back(a.figure.v);
+                                 return false;
+                             });
+        for (const WildlifeAgent& a : ws.agents) {
+            if (a.island == reborn.island && std::abs(a.home_x - reborn.home_x) <= 24 &&
+                std::abs(a.home_y - reborn.home_y) <= 24) {
+                want.push_back(a.figure.v);
+            }
+        }
+        std::sort(got.begin(), got.end());
+        CHECK(got == want);
+    }
+    // FigureRegistry non_wildlife_slots / wildlife_slots partition matches invariants, and
+    // parallel CoastIndex under enhanced_building_clearance matches clean serial rebuild.
+    CHECK(w.check_invariants().empty());
+    CHECK_FALSE(w.figures().wildlife_slots.empty());
+    CHECK_FALSE(w.figures().non_wildlife_slots.empty());
+    {
+        const island_test::ThreadExecutor pool(4u);
+        const WorldTileSource src(w, ship_route_terrain_options(/*enhanced_building_clearance=*/true));
+        const CoastIndex serial_idx(src, {});
+        const CoastIndex parallel_idx(src, {}, &pool);
+        CHECK(parallel_idx.same_words(serial_idx));
+        CHECK(parallel_idx.verify_against_clean_rebuild({}).empty());
+    }
+    // Disembarking and re-boarding a scout keeps derived figure indexes exact without full rebuild.
+    for (int step = 0; step < 3000; ++step) {
+        w.advance(20u);
+    }
+    CHECK(figure_index_problem(w.figures()).empty());
+    CHECK(w.check_invariants().empty());
 }

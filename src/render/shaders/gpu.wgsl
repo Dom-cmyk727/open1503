@@ -212,7 +212,8 @@ fn quad_corner(i: u32) -> vec2<f32> {
 @vertex
 fn chunk_vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
     var lo = vec2<f32>(chunk.origin);
-    var size = vec2<f32>(f32(chunk.size));
+    var size = select(vec2<f32>(f32(chunk.size)), vec2<f32>(frame.view_size),
+                      (chunk.flags & 0x10000u) != 0u);
     if piece.kind != 0u {
         lo = vec2<f32>(piece.dst_min);
         size = vec2<f32>(piece.dst_max - piece.dst_min);
@@ -276,9 +277,13 @@ fn objects_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         discard;
     }
     let local = chunk_local(px);
-    let c = textureLoad(objects_tex, local, 0);
+    var c = textureLoad(objects_tex, local, 0);
     if c.a == 0.0 {
         discard;
+    }
+    // Direct viewport objects target uses premultiplied Porter-Duff over; recover straight RGB.
+    if (chunk.flags & 0x10000u) != 0u {
+        c = vec4<f32>(min(c.rgb / c.a, vec3<f32>(1.0)), c.a);
     }
     if frame.enhanced != 0u && frame.objects_water != 0.0 && (chunk.flags & 16u) != 0u {
         let b = textureLoad(base_tex, local, 0).r;
@@ -324,8 +329,9 @@ fn river_object_height(local: vec2<i32>, b: u32) -> f32 {
         // Zero also represents a quantised tie with terrain along a cut
         // sprite. Infer contact only if the column's foot was clipped away.
         // Intact decks and feet outside this chunk keep their own waterline.
+        let ch_h = select(chunk.size, i32(frame.view_size.y), (chunk.flags & 0x10000u) != 0u);
         let foot = local + vec2<i32>(0, i32(b));
-        if foot.y >= chunk.size || textureLoad(base_tex, foot, 0).r == 0u {
+        if foot.y >= ch_h || textureLoad(base_tex, foot, 0).r == 0u {
             return -1.0;
         }
     }
@@ -362,7 +368,8 @@ fn water_contact(c: vec4<f32>, local: vec2<i32>, px: vec2<i32>, pos: vec4<f32>,
     if scaled {
         bs = bs * den_y / num_y;
     }
-    let foot = vec2<i32>(local.x, min(local.y + i32(b), chunk.size - 1));
+    let ch_h = select(chunk.size, i32(frame.view_size.y), (chunk.flags & 0x10000u) != 0u);
+    let foot = vec2<i32>(local.x, min(local.y + i32(b), ch_h - 1));
     var cover = 255u;
     var depth = 255u;
     var flags = 1u;
@@ -645,8 +652,10 @@ struct FlowSample {
 fn flow_at(local: vec2<i32>) -> FlowSample {
     var out = FlowSample(vec2<f32>(0.0), 0.0, 0.0, 0.0, 0.0, 0.0);
     let stride = f32((chunk.flags >> 8u) & 0xFFu);
-    let fx = (f32(local.x) + 0.5) / stride;
-    let fy = (f32(local.y) + 0.5) / stride;
+    let fx_off = select(0.0, f32((chunk.flags >> 17u) & 63u), (chunk.flags & 0x10000u) != 0u);
+    let fy_off = select(0.0, f32((chunk.flags >> 23u) & 63u), (chunk.flags & 0x10000u) != 0u);
+    let fx = (f32(local.x) + fx_off + 0.5) / stride;
+    let fy = (f32(local.y) + fy_off + 0.5) / stride;
     let flx = floor(fx);
     let fly = floor(fy);
     let dims = vec2<f32>(textureDimensions(flow_uv));
@@ -1813,7 +1822,8 @@ fn patch_vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
 fn patch_objects_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let px = scene_px(pos);
     let local = px - chunk.origin;
-    if local.x < 0 || local.y < 0 || local.x >= chunk.size || local.y >= chunk.size {
+    let ch_sz = select(vec2<i32>(chunk.size), vec2<i32>(frame.view_size), (chunk.flags & 0x10000u) != 0u);
+    if local.x < 0 || local.y < 0 || local.x >= ch_sz.x || local.y >= ch_sz.y {
         discard;
     }
     let p_local = px - patch_u.origin;
@@ -1852,7 +1862,8 @@ fn patch_submerged_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f3
     }
     let px = scene_px(pos);
     let local = px - chunk.origin;
-    if local.x < 0 || local.y < 0 || local.x >= chunk.size || local.y >= chunk.size {
+    let ch_sz = select(vec2<i32>(chunk.size), vec2<i32>(frame.view_size), (chunk.flags & 0x10000u) != 0u);
+    if local.x < 0 || local.y < 0 || local.x >= ch_sz.x || local.y >= ch_sz.y {
         discard;
     }
     let p_local = px - patch_u.origin;
@@ -3957,4 +3968,295 @@ fn ground_shade_cs(@builtin(global_invocation_id) gid: vec3<u32>) {
         t1 = p1.terrain;
     }
     gb_terrain[i / 2u] = p0.terrain | t1 << 16u;
+}
+
+// ---- RENDER-DIRECT-3 stage 3a2: per-pixel depth-tested & clipped direct objects ----
+// Uses hardware Depth32Float (initialized from terrain_view) + 3-phase draw
+// (0 = Class::None/shadows, 1 = opaque depth-writing, 2 = translucent/non-writing)
+// to render all static depth classes (Class::None, Class::Z via atlas_z, Class::V, Class::H)
+// directly from the resident atlas without baking chunk textures.
+struct DirectDepthParams {
+    view_origin: vec2<i32>,
+    d_ca: i32,
+    d_cb: i32,
+    d_sv: i32,
+    d_base: i32,
+    d_frac: i32,
+    d_sz_corr: i32,
+    depth_on: u32,
+    phase: u32,
+    lift_q8: i32,
+    sea_h64: i32,
+    base_band: i32,
+    keel_on: u32,
+    _pad0: u32,
+    _pad1: u32,
+}
+@group(3) @binding(5) var<uniform> dd: DirectDepthParams;
+@group(3) @binding(6) var<storage, read> dd_keel: array<i32>;
+
+fn direct_depth_at(y2: i32, h64: i32) -> i32 {
+    return dd.d_base - ((dd.d_frac + dd.d_ca * y2 + dd.d_cb * h64) >> 8u);
+}
+
+fn d256_to_ndc_z(pd: i32) -> f32 {
+    // 2^23 span around dd.d_base maps signed D256 integers monotonically into [0, 1) with
+    // exact integer ordering in IEEE 754 Depth32Float across any viewport height.
+    return clamp(0.5 + f32(pd - dd.d_base) / 8388608.0, 0.0, 0.99999994);
+}
+
+@fragment
+fn direct_terrain_depth_fs(@builtin(position) pos: vec4<f32>) -> @builtin(frag_depth) f32 {
+    if dd.depth_on == 0u {
+        return 1.0;
+    }
+    let vp = vec2<i32>(floor(pos.xy));
+    let tdim = vec2<i32>(textureDimensions(terrain_view));
+    if vp.x < 0 || vp.y < 0 || vp.x >= tdim.x || vp.y >= tdim.y {
+        return 1.0;
+    }
+    let th = textureLoad(terrain_view, vp, 0).r;
+    if th == CB_NO_TERRAIN {
+        return 1.0;
+    }
+    return d256_to_ndc_z(direct_depth_at(2 * vp.y + 1, i32(th)));
+}
+
+struct DirectObjOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) @interpolate(flat) dst: vec2<i32>,
+    @location(1) @interpolate(flat) size: vec2<u32>,
+    @location(2) @interpolate(flat) src: vec2<i32>,
+    @location(3) @interpolate(flat) layer_flags: vec2<u32>,
+    @location(4) @interpolate(flat) clip_rect: vec4<i32>,
+    @location(5) @interpolate(flat) depth_anchor: vec3<i32>,
+}
+
+@vertex
+fn direct_obj_vs(
+    @builtin(vertex_index) i: u32,
+    @location(0) dst_size: vec4<i32>,
+    @location(1) src_layer_flags: vec4<u32>,
+    @location(2) clip_rect: vec4<i32>,
+    @location(3) depth_anchor: vec4<i32>,
+) -> DirectObjOut {
+    var out: DirectObjOut;
+    let dst = dst_size.xy;
+    let dsize = vec2<u32>(u32(max(dst_size.z, 0)), u32(max(dst_size.w, 0)));
+    var qdst = vec2<f32>(dst);
+    var qsize = vec2<f32>(dsize);
+    let flags = src_layer_flags.w;
+    if (flags & CB_DRAPED_ROAD) != 0u && dd.depth_on != 0u && dd.lift_q8 > 0 {
+        let pad = f32(((2304 * dd.lift_q8 + 8192) >> 14u) + 2);
+        qdst.y = qdst.y - pad;
+        qsize.y = qsize.y + 2.0 * pad;
+    }
+    out.pos = to_clip(qdst + quad_corner(i) * qsize);
+    out.dst = dst;
+    out.size = dsize;
+    out.src = vec2<i32>(i32(src_layer_flags.x), i32(src_layer_flags.y));
+    out.layer_flags = vec2<u32>(src_layer_flags.z, flags);
+    out.clip_rect = clip_rect;
+    out.depth_anchor = depth_anchor.xyz;
+    return out;
+}
+
+struct DirectEval {
+    color: vec4<f32>,
+    pd: i32,
+    th: u32,
+    lx: i32,
+    ly: i32,
+    z: f32,
+}
+
+fn direct_eval(in: DirectObjOut) -> DirectEval {
+    let sp = scene_px(in.pos);
+    if sp.x < in.clip_rect.x || sp.y < in.clip_rect.y || sp.x >= in.clip_rect.z ||
+       sp.y >= in.clip_rect.w {
+        discard;
+    }
+    let flags = in.layer_flags.y;
+    let depth_only = (flags & CB_DEPTH_ONLY) != 0u;
+    let shadow = (flags & CB_SHADOW) != 0u;
+    let cls = (flags >> CB_DEPTH_CLASS_SHIFT) & 3u;
+    let untested = shadow || dd.depth_on == 0u || cls == 0u;
+    if dd.phase == 3u {
+        if !depth_only || untested || (flags & CB_DEPTH_WRITE) == 0u ||
+           (flags & CB_NO_FIG_OCCLUDE) != 0u {
+            discard;
+        }
+    } else {
+        if depth_only {
+            discard;
+        }
+        if dd.phase == 0u {
+            if !untested {
+                discard;
+            }
+        } else if untested {
+            discard;
+        }
+    }
+
+    let vp = vec2<i32>(floor(in.pos.xy));
+    let tdim = vec2<i32>(textureDimensions(terrain_view));
+    let in_t = vp.x >= 0 && vp.y >= 0 && vp.x < tdim.x && vp.y < tdim.y;
+    let th = select(CB_NO_TERRAIN, textureLoad(terrain_view, vp, 0).r, in_t);
+
+    let draped = (flags & CB_DRAPED_ROAD) != 0u && dd.depth_on != 0u && dd.lift_q8 > 0;
+    let lx = sp.x - in.dst.x;
+    var ly = sp.y - in.dst.y;
+    let fw = i32(in.size.x);
+    let fh = i32(in.size.y);
+    var c: vec4<f32>;
+    if draped {
+        if lx < 0 || lx >= fw {
+            discard;
+        }
+        var ly0 = ly;
+        var frac = 0u;
+        if th != CB_NO_TERRAIN {
+            let h_ref64 = i32(64u * ((flags >> 8u) & 0xFFu));
+            let raw_dh64 = i32(th) - h_ref64;
+            if abs(raw_dh64) > 2304 {
+                discard;
+            }
+            let dh64 = clamp(raw_dh64, -2304, 2304);
+            let q14 = dh64 * dd.lift_q8;
+            ly0 = ly0 + (q14 >> 14u);
+            frac = u32((q14 >> 10u) & 15);
+        }
+        let c0 = select(vec4<f32>(0.0), textureLoad(atlas, in.src + vec2<i32>(lx, ly0), in.layer_flags.x, 0),
+                        ly0 >= 0 && ly0 < fh);
+        let c1 = select(vec4<f32>(0.0),
+                        textureLoad(atlas, in.src + vec2<i32>(lx, ly0 + 1), in.layer_flags.x, 0),
+                        frac != 0u && ly0 + 1 >= 0 && ly0 + 1 < fh);
+        if frac == 0u {
+            c = c0;
+            ly = ly0;
+        } else if c0.a > 0.0 && c1.a > 0.0 {
+            c = mix(c0, c1, f32(frac) / 16.0);
+            ly = select(ly0, ly0 + 1, frac >= 8u);
+        } else {
+            c = select(c0, c1, frac >= 8u);
+            ly = select(ly0, ly0 + 1, frac >= 8u);
+        }
+    } else {
+        if lx < 0 || ly < 0 || lx >= fw || ly >= fh {
+            discard;
+        }
+        c = textureLoad(atlas, in.src + vec2<i32>(lx, ly), in.layer_flags.x, 0);
+    }
+    if c.a == 0.0 {
+        discard;
+    }
+
+    if dd.phase == 0u {
+        if shadow {
+            c = vec4<f32>(0.0, 0.0, 0.0, 96.0 / 255.0);
+        }
+        return DirectEval(vec4<f32>(c.rgb * c.a, c.a), 0, th, lx, ly, 0.0);
+    }
+
+    let a_u8 = u32(round(c.a * 255.0));
+    let half_skip = (flags & CB_DEPTH_SKIP_HALF) != 0u && a_u8 == 128u;
+    if dd.phase == 3u {
+        if half_skip {
+            discard;
+        }
+    } else {
+        let writes_z = (flags & CB_DEPTH_WRITE) != 0u && !half_skip && a_u8 == 255u;
+        if dd.phase == 1u && !writes_z {
+            discard;
+        }
+        if dd.phase == 2u && writes_z {
+            discard;
+        }
+    }
+
+    var pd = in.depth_anchor.x;
+    if cls == 1u {
+        let zb = textureLoad(atlas_z, in.src + vec2<i32>(lx, ly), in.layer_flags.x, 0).r;
+        let raw_pd = in.depth_anchor.x + 256 * (bitcast<i32>(zb << 24u) >> 24u) +
+                     ((dd.d_sz_corr * (ly - in.depth_anchor.y)) >> 8u);
+        // Exact whole-u16 AnnoDisplay.dll equivalence: (pd & ~255) <= dz iff (pd >> 8) <= (dz >> 8).
+        pd = (raw_pd >> 8u) << 8u;
+    } else if cls == 2u {
+        pd = in.depth_anchor.x + ((dd.d_sv * (ly - in.depth_anchor.y)) >> 8u);
+    } else {
+        if draped && th != CB_NO_TERRAIN {
+            pd = direct_depth_at(2 * vp.y + 1, i32(th) + CB_FLAT_SLACK64);
+        } else {
+            pd = direct_depth_at(2 * vp.y + 1,
+                                 i32(64u * ((flags >> 8u) & 0xFFu)) + CB_FLAT_SLACK64);
+        }
+    }
+    if (flags & CB_COAST_SLACK) != 0u && th != CB_NO_TERRAIN {
+        let h64 = i32(64u * ((flags >> 8u) & 0xFFu));
+        if i32(th) > h64 &&
+           (i32(th) < h64 + 1024 || (i32(th) <= 3072 && i32(th) <= h64 + 1024)) {
+            let coast_dz = direct_depth_at(2 * vp.y + 1, h64);
+            if pd <= coast_dz {
+                pd = min(pd, direct_depth_at(2 * vp.y + 1, i32(th)));
+            }
+        }
+    }
+    return DirectEval(vec4<f32>(c.rgb * c.a, c.a), pd, th, lx, ly, d256_to_ndc_z(pd));
+}
+
+struct DirectFragOut {
+    @location(0) color: vec4<f32>,
+    @builtin(frag_depth) z: f32,
+}
+
+@fragment
+fn direct_obj_fs(in: DirectObjOut) -> DirectFragOut {
+    let ev = direct_eval(in);
+    return DirectFragOut(ev.color, ev.z);
+}
+
+struct DirectMrtOut {
+    @location(0) color: vec4<f32>,
+    @location(1) obj_depth: vec4<u32>,
+    @location(2) base: vec4<u32>,
+    @location(3) submerged: vec4<u32>,
+    @builtin(frag_depth) z: f32,
+}
+
+@fragment
+fn direct_obj_mrt_fs(in: DirectObjOut) -> DirectMrtOut {
+    let ev = direct_eval(in);
+    let flags = in.layer_flags.y;
+    let vp = vec2<i32>(floor(in.pos.xy));
+
+    var front = 0u;
+    if (dd.phase == 1u || dd.phase == 3u) && dd.depth_on != 0u &&
+       (flags & CB_NO_FIG_OCCLUDE) == 0u {
+        let ref_h = select(i32(ev.th), 0, ev.th == CB_NO_TERRAIN);
+        let ref_dz = direct_depth_at(2 * vp.y + 1, ref_h);
+        if ev.pd < ref_dz {
+            front = min(u32((ref_dz - ev.pd + 8) >> 4u), 65535u);
+        }
+    }
+
+    var base_val = 255u;
+    if (dd.phase == 1u || dd.phase == 2u) && dd.keel_on != 0u && (flags & CB_TRACK_BASE) != 0u {
+        let kidx = u32(in.depth_anchor.z) + u32(ev.lx);
+        if kidx < arrayLength(&dd_keel) {
+            let keel = dd_keel[kidx];
+            if keel + dd.base_band >= in.depth_anchor.y {
+                base_val = u32(clamp(keel - ev.ly, 0, 254));
+            }
+        }
+    }
+
+    var sub_val = 0u;
+    if (dd.phase == 1u || dd.phase == 2u) && dd.depth_on != 0u &&
+       direct_depth_at(2 * vp.y + 1, dd.sea_h64) <= ev.pd {
+        sub_val = 1u;
+    }
+
+    return DirectMrtOut(ev.color, vec4<u32>(front, 0u, 0u, 0u), vec4<u32>(base_val, 0u, 0u, 0u),
+                        vec4<u32>(sub_val, 0u, 0u, 0u), ev.z);
 }

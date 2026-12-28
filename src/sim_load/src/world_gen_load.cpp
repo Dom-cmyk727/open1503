@@ -27,9 +27,11 @@ std::optional<std::vector<std::uint8_t>> read_all(const fs::path& p) {
 }
 
 /// With `ahead` it only builds the new islands, see prepare_endless_islands().
+/// With `layout_out` it stops right after resolving template paths & inline island bytes
+/// (skipping tile placement, native settlement scans, ore stamping, and World::create()).
 formats::Result<ResolvedEndlessWorld, std::string>
 create_world(const fs::path& game_dir, const sim::EndlessGenParams& params,
-             const std::atomic<bool>* ahead) {
+             const std::atomic<bool>* ahead, ResolvedEndlessLayout* layout_out = nullptr) {
     auto reg = load_original_registry(game_dir, FigureEntries::Required);
     if (!reg.types) {
         return reg.error.empty() ? std::string("failed to load original registry") : reg.error;
@@ -424,6 +426,13 @@ create_world(const fs::path& game_dir, const sim::EndlessGenParams& params,
         buffers[i] = std::move(built.value()[k]);
         inline_bytes.emplace_back(gen.value().loaded.links[i].number, buffers[i]);
         views[i] = formats::Bytes(buffers[i]);
+    }
+    if (layout_out != nullptr) {
+        layout_out->types = std::move(reg.types);
+        layout_out->links = std::move(gen.value().loaded.links);
+        layout_out->island_template_paths = std::move(template_paths);
+        layout_out->island_inline_bytes = std::move(inline_bytes);
+        return std::string("layout_only");
     }
 
     if (auto err = sim::place_island_links(gen.value().loaded, res.value(), views, *reg.types, cfg)) {
@@ -1041,12 +1050,22 @@ create_world(const fs::path& game_dir, const sim::EndlessGenParams& params,
 
 formats::Result<ResolvedEndlessWorld, std::string>
 create_endless_world(const fs::path& game_dir, const sim::EndlessGenParams& params) {
-    return create_world(game_dir, params, nullptr);
+    return create_world(game_dir, params, nullptr, nullptr);
+}
+
+formats::Result<ResolvedEndlessLayout, std::string>
+resolve_endless_layout(const fs::path& game_dir, const sim::EndlessGenParams& params) {
+    ResolvedEndlessLayout layout;
+    auto res = create_world(game_dir, params, nullptr, &layout);
+    if (!res && res.error() == "layout_only") {
+        return layout;
+    }
+    return res ? std::string("unexpected full world return") : res.error();
 }
 
 void prepare_endless_islands(const fs::path& game_dir, const sim::EndlessGenParams& params,
                              const std::atomic<bool>& stop) {
-    (void)create_world(game_dir, params, &stop); // a failure is reported when the world is created
+    (void)create_world(game_dir, params, &stop, nullptr); // a failure is reported when the world is created
 }
 
 } // namespace anno::sim_load
