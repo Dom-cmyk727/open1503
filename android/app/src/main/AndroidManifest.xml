@@ -13,11 +13,13 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <activity android:name=".SavesActivity" android:exported="false"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|smallestScreenSize|density|uiMode" />
         <activity android:name=".GameActivity" android:exported="false" android:process=":game"
             android:launchMode="singleInstance" android:screenOrientation="sensorLandscape"
             android:theme="@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen"
             android:configChanges="layoutDirection|locale|grammaticalGender|fontScale|fontWeightAdjustment|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation" />
-        <provider android:name=".Report" android:authorities="${applicationId}.report"
+        <provider android:name=".SharedFiles" android:authorities="${applicationId}.files"
             android:exported="false" android:grantUriPermissions="true" />
     </application>
 </manifest>

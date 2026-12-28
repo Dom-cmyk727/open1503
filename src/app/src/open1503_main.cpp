@@ -2521,6 +2521,8 @@ WGPUTextureFormat linear_format(WGPUTextureFormat f) {
 /// surface is made anew for the new window. Set from SDL's event watch, on the game's thread;
 /// GameActivity waits for it before it lets the window go.
 std::atomic<bool> g_in_background{false};
+/// The start screen may have imported saves while the game was in the background.
+std::atomic<bool> g_saves_stale{false};
 #ifdef __ANDROID__
 /// A refresh of the display and the time from one to the next, ns of steady_clock; period 0: not
 /// known yet. GameActivity measures them four times a second.
@@ -6223,6 +6225,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
             g_in_background = true; // before saving, which takes a moment
         } else if (e->type == SDL_EVENT_DID_ENTER_FOREGROUND) {
             g_in_background = false;
+            g_saves_stale = true;
         }
 #endif
         if (e->type == SDL_EVENT_WILL_ENTER_BACKGROUND) {
@@ -7241,6 +7244,11 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
         }
         win_w = std::max(320, win_w);
         win_h = std::max(240, win_h);
+#ifdef __ANDROID__
+        if (g_saves_stale.exchange(false)) {
+            refresh_saves();
+        }
+#endif
         if (!window_minimized && (static_cast<int>(ui_overlay.width) != win_w ||
                                   static_cast<int>(ui_overlay.height) != win_h)) {
             ui_overlay.width = static_cast<std::uint16_t>(win_w);

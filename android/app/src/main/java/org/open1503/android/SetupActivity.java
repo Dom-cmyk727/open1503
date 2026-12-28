@@ -11,6 +11,7 @@ import android.view.View;
 import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.TextView;
 
 import java.io.File;
@@ -46,11 +47,18 @@ public class SetupActivity extends Activity {
         box.addView(status);
         box.addView(play);
         box.addView(choose);
+        Button saves = new Button(this);
+        saves.setText(R.string.saves);
+        saves.setOnClickListener(v -> startActivity(new Intent(this, SavesActivity.class)));
+        box.addView(saves);
         report = new Button(this);
         report.setText(R.string.report);
         report.setOnClickListener(v -> shareReport());
         box.addView(report);
-        setContentView(box);
+        ScrollView page = new ScrollView(this); // a small phone on its side has no room for all of it
+        page.setFillViewport(true);
+        page.addView(box);
+        setContentView(page);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
     }
 

@@ -11,4 +11,18 @@
     <string name="report">Share error report</string>
     <string name="crashed">The game ended with an error last time. You can share a report with its log; it also names the device model and Android version.</string>
     <string name="report_failed">The report could not be created: %1$s</string>
+    <string name="saves">Import / export saves</string>
+    <string name="saves_none">There are no saves yet. Import adds saves from this device, a USB stick or a cloud app.</string>
+    <string name="saves_choose">Select saves to export or share.</string>
+    <string name="saves_import">Import</string>
+    <string name="saves_export">Export</string>
+    <string name="saves_share">Share</string>
+    <string name="saves_all">All</string>
+    <string name="saves_busy">Copying…</string>
+    <string name="saves_exported">Exported: %1$d</string>
+    <string name="saves_imported">Imported: %1$d</string>
+    <string name="saves_same">Already here: %1$d</string>
+    <string name="saves_failed">%1$s: %2$s</string>
+    <string name="saves_not_a_save">not an Open1503 save</string>
+    <string name="saves_incomplete">the file could not be read completely</string>
 </resources>
