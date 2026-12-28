@@ -274,6 +274,10 @@ TEST_CASE("the generated table equals the one in AnnoWelt.dll") {
         MESSAGE("skipping: ANNO1503_GAME_DIR not set");
         return;
     }
+    if (anno::test::is_history_edition(*dir)) {
+        MESSAGE("skipping: 0x100cb8f8 VA pin is specific to 32-bit GOG AnnoWelt.dll");
+        return;
+    }
     std::ifstream in(*dir / "AnnoWelt.dll", std::ios::binary);
     REQUIRE(in);
     const std::vector<std::uint8_t> pe(std::istreambuf_iterator<char>(in), {});

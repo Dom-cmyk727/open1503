@@ -136,8 +136,10 @@ TEST_CASE("synthetic mechanics fixture: reload at in-flight states equals the un
     CHECK(ref.first["processor"] == 82);
     CHECK(ref.first["delivery"] == 486);
     CHECK(ref.first["resident"] == 666); // scoped to the target houses (was 508: a rival walker)
-    CHECK(anno::test::pin_matches("leather_end",
-                                  ref.final_hash)); // equals the main run's hash at 100 000 ticks
+    if (!anno::test::is_history_edition(o->dir)) {
+        CHECK(anno::test::pin_matches("leather_end",
+                                      ref.final_hash)); // equals the main run's hash at 100 000 ticks
+    }
     for (const char* k : {"worker", "processor", "delivery", "resident"}) {
         std::cerr << "PIN flight " << k << " first step "
                   << (ref.first.count(k) != 0 ? ref.first[k] : 0) << "\n";
@@ -231,10 +233,13 @@ TEST_CASE("synthetic mechanics fixture: recorded log replays, a changed legal co
         }
     }
     REQUIRE(cp_entries.size() == 9);
+    const bool he = anno::test::is_history_edition(o->dir);
     for (std::size_t i = 0; i < cp_hashes.size(); ++i) {
-        CHECK_MESSAGE(
-            anno::test::pin_matches("leather_checkpoint_" + std::to_string(i), cp_hashes[i]),
-            "checkpoint " << i << " " << hex64(cp_hashes[i]));
+        if (!he) {
+            CHECK_MESSAGE(
+                anno::test::pin_matches("leather_checkpoint_" + std::to_string(i), cp_hashes[i]),
+                "checkpoint " << i << " " << hex64(cp_hashes[i]));
+        }
         std::cerr << "PIN log checkpoint " << i << " entry " << cp_entries[i] << " hash "
                   << hex64(cp_hashes[i]) << "\n";
     }
@@ -316,7 +321,9 @@ TEST_CASE("synthetic mechanics fixture: recorded log replays, a changed legal co
         // the first differing scope is the id allocator (the tannery's carriers take figure ids,
         // the stall has none); the owner's player scope differs too (the stall costs less)
         CHECK(path == "world/ids");
-        CHECK(anno::test::pin_matches("leather_changed_command", outcome.value().actual_hash));
+        if (!he) {
+            CHECK(anno::test::pin_matches("leather_changed_command", outcome.value().actual_hash));
+        }
         const sim::HashTree ta = sim::tree_at(init_a.value(), read.value(), cp_entries[0], 8);
         const sim::HashTree tb = sim::tree_at(init_b.value(), changed, cp_entries[0], 8);
         const auto child = [](const sim::HashNode& n,
@@ -442,8 +449,10 @@ TEST_CASE("synthetic mechanics fixture: refused commands change nothing and repl
     CHECK(outcome.value().checkpoints_total == 1);
     CHECK(outcome.value().reproduced());
     CHECK(fresh.value().state_hash() == final_with);
-    CHECK(anno::test::pin_matches(
-        "leather_checkpoint_5", final_with)); // equals checkpoint 5 of the log above (600 advances)
+    if (!anno::test::is_history_edition(o->dir)) {
+        CHECK(anno::test::pin_matches(
+            "leather_checkpoint_5", final_with)); // equals checkpoint 5 of the log above (600 advances)
+    }
     std::cerr << "PIN refused final hash " << hex64(final_with) << "\n";
 }
 

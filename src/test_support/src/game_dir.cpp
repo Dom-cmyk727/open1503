@@ -108,6 +108,13 @@ std::filesystem::path scenes_dir(const std::filesystem::path& game_dir) {
     return game_dir / "Scenes";
 }
 
+bool is_history_edition(const std::filesystem::path& game_dir) {
+    std::error_code ec;
+    return std::filesystem::is_regular_file(game_dir / "Anlagen.addon", ec) ||
+           std::filesystem::is_directory(anno::formats::history_language_dir(game_dir) / "Scenes",
+                                         ec);
+}
+
 std::vector<std::uint8_t> read_file(const std::filesystem::path& path) {
     namespace fs = std::filesystem;
     std::error_code ec;

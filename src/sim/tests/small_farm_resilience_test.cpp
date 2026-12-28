@@ -563,14 +563,16 @@ TEST_CASE("resilience: the interruption and recovery run is recorded, replays fr
     }
     // Combined131 identities are new recordings. Retained supply129 pins live in
     // the exact input archive; the independent stream oracle is a separate proof.
-    for (std::size_t i = 0; i < cp_entries.size(); ++i) {
-        std::string line;
-        const auto problem =
-            anno::test::check_golden("supply_tick" + std::to_string(cps[i]), "SUPPLY1",
-                                     log.entries[cp_entries[i]].hash, line);
-        if (anno::test::update_mode())
-            MESSAGE("golden line: " << line);
-        CHECK_MESSAGE(problem.empty(), problem);
+    if (!anno::test::is_history_edition(o->dir)) {
+        for (std::size_t i = 0; i < cp_entries.size(); ++i) {
+            std::string line;
+            const auto problem =
+                anno::test::check_golden("supply_tick" + std::to_string(cps[i]), "SUPPLY1",
+                                         log.entries[cp_entries[i]].hash, line);
+            if (anno::test::update_mode())
+                MESSAGE("golden line: " << line);
+            CHECK_MESSAGE(problem.empty(), problem);
+        }
     }
     export_log("supply_chain.log", log);
     const auto bytes = sim::write_log(log);

@@ -476,3 +476,80 @@ TEST_CASE("ai quarry placement: improved mode skips dead quarry slopes with no r
     CHECK(placements[0].x == 136);
     CHECK(placements[0].y == 112);
 }
+
+TEST_CASE("ai marble mason placement: odd-parity pad beside Marble Quarry 1218 is found at step 1") {
+    sim::TypeRegistry::Builder base;
+    base.add_market(kMarket, 220, 0, 24);
+    for (std::uint32_t t = kRoad.v; t < kRoad.v + 9u; ++t) {
+        base.add_plain(sim::TypeId{t}, 193).flags_word(sim::TypeId{t}, 0x4104u);
+    }
+    constexpr std::uint32_t kMarbleQuarry = 1218u;
+    auto mquarry = building_test::custom_type(sim::TypeId{kMarbleQuarry}, 13u, 2u, 2u);
+    mquarry.flags_word = 4u;
+    mquarry.output_goods = {ai::kGoodsMarbleRaw};
+    mquarry.entrances = {{0, 1}};
+    base.add(mquarry);
+    base.add_farm(sim::TypeId{803u}, "MAMOR", "MAMORSTEIN", 10, 10, 5, 0)
+        .footprint(sim::TypeId{803u}, 2, 2)
+        .flags_word(sim::TypeId{803u}, 4)
+        .entrances(sim::TypeId{803u}, {{0, 1}});
+    auto reg = base.build();
+    REQUIRE(reg.ok());
+
+    auto spec = slice_test::cities_scenario(1);
+    spec.islands[0].objects.clear();
+    spec.islands[0].deposits.clear();
+    building_test::Kit kit;
+    kit.registry = reg.value();
+    auto w = building_test::make_world(kit, spec);
+    auto& isl = slice_test::island(w);
+    auto& pl = *sim::WorldTestAccess::players(w).slots[0];
+    pl.flags |= 1u;
+    pl.free_build = true;
+
+    std::vector<std::uint8_t> heights(64u * 64u, 32u);
+    isl.terrain = sim::make_terrain(std::move(heights), {}, {});
+    for (std::size_t i = 0; i < 64u * 64u; ++i) {
+        isl.tiles.set_owner(i, w.config().neutral_owner);
+        isl.tiles.set_object(i, kRoad.v);
+    }
+    auto own_tile = [&](int x, int y) {
+        const auto idx = isl.tile_index(x, y);
+        REQUIRE(idx != sim::kNoSlot);
+        isl.tiles.set_owner(idx, 0u);
+        isl.tiles.set_object(idx, 0u);
+        isl.tiles.set_walk_code(idx, 2u);
+    };
+    // Open TWO pads beside the quarry at (120, 120):
+    //   1) (118, 120) directly covers the quarry's west outdoor door (119, 121) -> must be skipped!
+    //   2) (123, 121) is an odd-parity 2x2 pad -> must be found at step=1 without blocking the door.
+    for (int dy = 0; dy < 2; ++dy) {
+        for (int dx = 0; dx < 2; ++dx) {
+            own_tile(118 + dx, 120 + dy);
+            own_tile(123 + dx, 121 + dy);
+        }
+    }
+
+    slice_test::Tick tick{w, 500u};
+    tick.ctx.ai_improved = true;
+    sim::Effects fx;
+    sim::SerialWorld sw{w.islands(), w.config().layout, w.figures(), w.players(), fx};
+    ai::CityCensus cc;
+    cc.island = &isl;
+    cc.city = &slice_test::city(w, 0);
+    cc.ref = {isl.index, cc.city->number};
+    sim::Building q;
+    q.type = sim::TypeId{kMarbleQuarry};
+    q.x = 120;
+    q.y = 120;
+    cc.prod_buildings.push_back(&q);
+
+    std::vector<sim::Command> orders;
+    REQUIRE(ai::try_build_one(cc, tick.ctx, sw, pl, 803u, {120, 120}, ai::PlaceZone::Workshop, 0,
+                              0, 0, "p6i_chain", orders, nullptr));
+    REQUIRE(orders.size() == 1u);
+    const auto& placements = std::get<sim::BuildCmd>(orders.front().body).placements;
+    REQUIRE(placements.size() == 1u);
+    CHECK(placements[0].x == 123);
+    CHECK(placements[0].y == 121);
+}

@@ -195,6 +195,14 @@ struct HouseBlocks {
 bool mason_serves(const BuildingType& mbt, std::int32_t x, std::int32_t y, std::uint8_t rot,
                   const Building& quarry, const BuildingType& qbt) {
     const auto [fw, fh] = footprint(mbt, rot);
+    std::vector<TileXY> qdoors;
+    collect_doors(qbt, quarry.x, quarry.y, quarry.rotation, qdoors);
+    if (std::any_of(qdoors.begin(), qdoors.end(), [&](TileXY d) {
+            return d.x >= x && d.x < x + static_cast<std::int32_t>(fw) &&
+                   d.y >= y && d.y < y + static_cast<std::int32_t>(fh);
+        })) {
+        return false; // never wall off the quarry's outdoor entrance tiles under its own mason
+    }
     const std::int32_t cx = x + (static_cast<std::int32_t>(fw) - 1) / 2;
     const std::int32_t cy = y + (static_cast<std::int32_t>(fh) - 1) / 2;
     for (const WalkPoint& e : entrance_walk_points(quarry, qbt)) {
@@ -1061,13 +1069,21 @@ std::optional<PlacementWire> find_best_placement(const CityCensus& cc, const Tic
             : ((zone == PlaceZone::PublicCenter)
                    ? (large_public ? large_pub_rad : 22)
                    : ((zone == PlaceZone::Farm || zone == PlaceZone::Defense) ? 24 : 20));
+    const bool quarry_input =
+        (zone == PlaceZone::Workshop || (tc.ai_improved && bt.id.v != kTypeStonemason)) &&
+        works_a_quarry(tc.types, bt);
+    const bool is_quarry_mason = zone == PlaceZone::Workshop && quarry_input;
     const std::int32_t step =
-        (zone == PlaceZone::StandCentroid || zone == PlaceZone::PublicCenter) ? 1 : 2;
-    std::int32_t scan_x0 = target.x - max_rad;
-    std::int32_t scan_y0 = target.y - max_rad;
-    std::int32_t scan_x1 = target.x + max_rad;
-    std::int32_t scan_y1 = target.y + max_rad;
+        (zone == PlaceZone::StandCentroid || zone == PlaceZone::PublicCenter || is_quarry_mason)
+            ? 1
+            : 2;
+    const std::int32_t mason_rad = kMasonQuarryReach + static_cast<std::int32_t>(kAiHouseHalfOffset * 2u);
+    std::int32_t scan_x0 = target.x - (is_quarry_mason ? mason_rad : max_rad);
+    std::int32_t scan_y0 = target.y - (is_quarry_mason ? mason_rad : max_rad);
+    std::int32_t scan_x1 = target.x + (is_quarry_mason ? mason_rad : max_rad);
+    std::int32_t scan_y1 = target.y + (is_quarry_mason ? mason_rad : max_rad);
     const bool wide_market_scan =
+        !is_quarry_mason &&
         (zone == PlaceZone::Farm || zone == PlaceZone::Workshop ||
          zone == PlaceZone::HouseGrid || zone == PlaceZone::Defense);
     if (wide_market_scan) {
@@ -1093,6 +1109,9 @@ std::optional<PlacementWire> find_best_placement(const CityCensus& cc, const Tic
             check_list(cc.markets);
         }
     }
+    const bool has_church = std::any_of(
+        cc.service_buildings.begin(), cc.service_buildings.end(),
+        [](const Building* b) { return b->type.v == kTypeChurch; });
     const bool in_primary_plaza =
         use_plan && !already_in_plaza &&
         (zone == PlaceZone::PublicCenter || zone == PlaceZone::StandCentroid) &&
@@ -1185,10 +1204,6 @@ std::optional<PlacementWire> find_best_placement(const CityCensus& cc, const Tic
         }
         return best.reach == nullptr ? -1 : best.cost;
     };
-    const bool quarry_input =
-        (zone == PlaceZone::Workshop || (tc.ai_improved && bt.id.v != kTypeStonemason)) &&
-        works_a_quarry(tc.types, bt);
-    const bool is_quarry_mason = zone == PlaceZone::Workshop && quarry_input;
     const auto crop_id = tc.ai_improved && zone == PlaceZone::Farm ? crop_tile_for_farm(bt.id.v) : 0u;
     const BuildingType* ripe_crop = crop_id != 0u ? tc.types.find(TypeId{crop_id + 1u}) : nullptr;
     const bool other_mason = tc.ai_improved && bt.id.v != kTypeStonemason && quarry_input;
@@ -1279,7 +1294,7 @@ std::optional<PlacementWire> find_best_placement(const CityCensus& cc, const Tic
                     continue;
                 }
                 const bool on_block_street = use_plan && blocks.blocks_street({wx, wy, fw, fh});
-                if (on_block_street && !first_forester_fallback) {
+                if (on_block_street && !first_forester_fallback && !is_quarry_mason) {
                     continue;
                 }
                 const auto spur = reaches != nullptr ? approach_cost({wx, wy, fw, fh}, rot) : 0;
@@ -1315,13 +1330,18 @@ std::optional<PlacementWire> find_best_placement(const CityCensus& cc, const Tic
                         sc += 80;
                     }
                     if (in_primary_plaza && zone == PlaceZone::PublicCenter) {
-                        const bool is_monument = std::max(fw, fh) >= kAiPlazaMonumentMinSide;
+                        const bool north_monument =
+                            bt.id.v == kTypeUniversity || bt.id.v == kTypeChurch;
+                        const bool is_monument =
+                            north_monument || std::max(fw, fh) >= kAiPlazaMonumentMinSide;
                         if (is_monument) {
                             const bool in_north = cc.town_plan.fits_in_band(
                                 wx, wy, fw, fh, cc.town_plan.north_y0, cc.town_plan.north_y1);
                             const bool in_south = cc.town_plan.fits_in_band(
                                 wx, wy, fw, fh, cc.town_plan.south_y0, cc.town_plan.south_y1);
-                            if (in_north || in_south) {
+                            const bool reserve_north =
+                                !north_monument && (cc.universities == 0u || !has_church);
+                            if ((north_monument && in_north) || (!north_monument && in_south)) {
                                 sc += kAiPlazaBandBonus;
                                 if ((in_north &&
                                      wy + static_cast<std::int32_t>(fh) - 1 == cc.town_plan.north_y1) ||
@@ -1337,6 +1357,16 @@ std::optional<PlacementWire> find_best_placement(const CityCensus& cc, const Tic
                                              static_cast<std::int32_t>(cc.town_plan.plaza.w))) {
                                     sc += kAiPlazaNorthCornerBonus;
                                 }
+                            } else if (north_monument && in_south) {
+                                sc += kAiPlazaAvenueTouchBonus;
+                            } else if (reserve_north &&
+                                       cc.town_plan.overlaps_plaza(wx, wy, fw, fh, 0) &&
+                                       wy <= cc.town_plan.north_y1) {
+                                // Keep Bathhouse/Library/Theatre in the South strip so they never
+                                // occupy the North-strip 8x8 University slot.
+                                sc -= kAiPlazaIntrudePenalty;
+                            } else if (!reserve_north && in_north) {
+                                sc += kAiPlazaBandBonus;
                             }
                         } else {
                             if (cc.town_plan.fits_in_band(wx, wy, fw, fh, cc.town_plan.core_y0,
@@ -2055,7 +2085,8 @@ bool try_build_one(const CityCensus& cc, const TickContext& tc, const SerialWorl
         tag == "p2_first_forester" ||
         (tag == "p6i_chain" &&
          (bt->cls == RuntimeClass::Mine || bt->cls == RuntimeClass::Quarry ||
-          bt->id.v == kTypeStonemason || bt->id.v == kTypeSaltWorks ||
+          bt->id.v == kTypeStonemason || works_a_quarry(tc.types, *bt) ||
+          bt->id.v == kTypeSaltWorks ||
           (!bt->output_goods.empty() &&
            cc.stock_tons(bt->output_goods[0]) < kAiStarvationBypassTons)));
     // Improved mode: what plans under way reserved is not for this building (AI-FIN-2), except

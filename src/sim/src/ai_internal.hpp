@@ -550,6 +550,10 @@ std::uint32_t producer_line_rate(const BuildingType& bt, std::size_t line);
 /// Read only the producer and its city's stocks. No transport diagnostics are required.
 void observe_supply(CitySupply& s, const CityCensus& cc, const TickContext& tc, const Building& b,
                     const BuildingType& bt, std::size_t line, GoodsId good, std::uint32_t rate_88);
+/// Maximum whole-ton requirement of `good` for any unlocked, unbuilt stage monument (or
+/// Aristocrat residence) in `cc`, clamped to warehouse capacity (ai_needs.cpp).
+std::uint32_t ai_monument_material_floor_tons(const CityCensus& cc, const TickContext& tc,
+                                              const Player& pl, GoodsId good);
 /// What the city's own buildings make of `good` (ai_needs.cpp).
 CitySupply city_supply(const CityCensus& cc, const TickContext& tc, GoodsId good);
 /// Shortfall in whole tons for the current funded outpost stage. Zero for unrelated goods.

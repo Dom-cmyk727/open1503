@@ -688,6 +688,71 @@ std::uint64_t city_input_use_88(const CityCensus& cc, const TickContext& tc, Goo
     return use;
 }
 
+/// Calls `fn(pbt)` for the cheapest unlocked folk-eligible provider of each unbuilt service
+/// needed by `cc` (current tier, next-tier forced monuments once large enough, and Aristocrat
+/// prep services once Merchants are established).
+template <class Fn>
+void visit_unbuilt_stage_monuments(const CityCensus& cc, const TickContext& tc, const Player& pl,
+                                   Fn&& fn) {
+    if (cc.city == nullptr) {
+        return;
+    }
+    std::vector<GoodsId> services = ai_stage_services(tc.types, tc.cfg, cc.tier, false);
+    auto append_unique = [&](const std::vector<GoodsId>& more) {
+        for (const GoodsId s : more) {
+            if (!contains(services, s)) {
+                services.push_back(s);
+            }
+        }
+    };
+    if (cc.houses.size() >= kAiNextStageMinHouses) {
+        append_unique(ai_stage_services(tc.types, tc.cfg, cc.tier + 1u, true));
+    }
+    if (tc.ai_improved && cc.tier >= kAiMerchantTier &&
+        cc.pop_by_tier[kAiMerchantTier] >= kAiAristocratPrepMerchants) {
+        append_unique(ai_stage_services(tc.types, tc.cfg, kAiAristocratTier, false));
+    }
+    const std::uint32_t mask = cc.city->stage_mask | pl.flags;
+    for (const GoodsId svc : services) {
+        bool have_svc = false;
+        for (const Building* sb : cc.service_buildings) {
+            if (const BuildingType* sbt = tc.types.find(sb->type);
+                sbt != nullptr &&
+                (contains(sbt->output_goods, svc) ||
+                 (svc == 0x50u &&
+                  (sbt->id.v == kAiUpgradeRewriteSchoolId || sbt->id.v == kTypeUniversity)))) {
+                have_svc = true;
+                break;
+            }
+        }
+        if (have_svc) {
+            continue;
+        }
+        for (const TypeId pid : ai_service_providers(tc.types, svc)) {
+            const BuildingType* pbt = tc.types.find(pid);
+            if (pbt == nullptr || pbt->id.v == kAiUpgradeRewriteChapelId ||
+                pbt->id.v == kAiUpgradeRewriteSchoolId) {
+                continue;
+            }
+            if (!pbt->permissions.folks.empty() &&
+                std::find(pbt->permissions.folks.begin(), pbt->permissions.folks.end(), pl.volk) ==
+                    pbt->permissions.folks.end()) {
+                continue;
+            }
+            if (pbt->construction.stage >= kAiStageBits ||
+                (mask & (std::uint32_t{1} << pbt->construction.stage)) == 0u) {
+                continue;
+            }
+            if (tc.rules.enforce_research && pbt->research_id != 0u &&
+                !pl.research.researched(pbt->research_id)) {
+                continue;
+            }
+            fn(*pbt);
+            break;
+        }
+    }
+}
+
 /// Construction and upgrade material demand (tons/min in 8.8) for wood, tools, bricks, marble,
 /// plus ropes (when shipbuilding) and herbs (when clinics exist).
 std::uint32_t ai_material_demand_88(const CityCensus& cc, const TickContext& tc, const Player& pl,
@@ -731,46 +796,14 @@ std::uint32_t ai_material_demand_88(const CityCensus& cc, const TickContext& tc,
             planned_88 += std::uint64_t{n} * house_group_cost_88(tc.types, tc.cfg, g + 1u, good);
         }
     }
-    // 3. Unlocked tier services not yet built in this city.
-    const std::uint32_t mask = cc.city != nullptr ? (cc.city->stage_mask | pl.flags) : pl.flags;
-    for (const GoodsId svc : ai_stage_services(tc.types, tc.cfg, cc.tier, false)) {
-        bool have_svc = false;
-        for (const Building* sb : cc.service_buildings) {
-            if (const BuildingType* sbt = tc.types.find(sb->type);
-                sbt != nullptr &&
-                (contains(sbt->output_goods, svc) ||
-                 (svc == 0x50u &&
-                  (sbt->id.v == kAiUpgradeRewriteSchoolId || sbt->id.v == kTypeUniversity)))) {
-                have_svc = true;
-                break;
+    // 3. Unlocked tier services (including next-tier forced monuments) not yet built in this city.
+    visit_unbuilt_stage_monuments(cc, tc, pl, [&](const BuildingType& pbt) {
+        for (const CostEntry& ce : pbt.cost_goods) {
+            if (ce.goods == good) {
+                planned_88 += ce.amount_88;
             }
         }
-        if (have_svc) {
-            continue;
-        }
-        for (const TypeId pid : ai_service_providers(tc.types, svc)) {
-            const BuildingType* pbt = tc.types.find(pid);
-            if (pbt == nullptr || pbt->id.v == kAiUpgradeRewriteChapelId ||
-                pbt->id.v == kAiUpgradeRewriteSchoolId) {
-                continue;
-            }
-            if (!pbt->permissions.folks.empty() &&
-                std::find(pbt->permissions.folks.begin(), pbt->permissions.folks.end(), pl.volk) ==
-                    pbt->permissions.folks.end()) {
-                continue;
-            }
-            if (pbt->construction.stage >= kAiStageBits ||
-                (mask & (std::uint32_t{1} << pbt->construction.stage)) == 0u) {
-                continue;
-            }
-            for (const CostEntry& ce : pbt->cost_goods) {
-                if (ce.goods == good) {
-                    planned_88 += ce.amount_88;
-                }
-            }
-            break;
-        }
-    }
+    });
     std::uint64_t per_min_88 = (planned_88 + kAiBuildMaterialHorizonMin - 1u) /
                                kAiBuildMaterialHorizonMin;
     per_min_88 += city_input_use_88(cc, tc, good);
@@ -789,6 +822,34 @@ std::uint32_t ai_material_demand_88(const CityCensus& cc, const TickContext& tc,
 }
 
 } // namespace
+
+std::uint32_t ai_monument_material_floor_tons(const CityCensus& cc, const TickContext& tc,
+                                              const Player& pl, GoodsId good) {
+    if (cc.city == nullptr || cc.houses.empty() ||
+        (good != kGoodsWood && good != kGoodsTools && good != kGoodsBricks &&
+         good != kGoodsMarble)) {
+        return 0u;
+    }
+    std::uint32_t need_t = 0u;
+    auto take_costs = [&](const BuildingType& bt) {
+        for (const CostEntry& ce : bt.cost_goods) {
+            if (ce.goods == good) {
+                need_t = std::max(need_t, ce.amount_88 / kTon);
+            }
+        }
+    };
+    visit_unbuilt_stage_monuments(cc, tc, pl, take_costs);
+    if (cc.is_capital && cc.tier >= kAiMerchantTier &&
+        cc.houses_by_tier[kAiAristocratTier] < kAiAristocratMaxHouses) {
+        const BuildingType* abt = tc.types.find(TypeId{kTypeAristocratHouse});
+        const std::uint32_t mask = cc.city->stage_mask | pl.flags;
+        if (abt != nullptr && abt->construction.stage < kAiStageBits &&
+            (mask & (std::uint32_t{1} << abt->construction.stage)) != 0u) {
+            take_costs(*abt);
+        }
+    }
+    return std::min(need_t, cc.city->stock.capacity / kTon);
+}
 
 std::uint32_t effective_demand_88(const CityCensus& cc, const TickContext& tc, const Player& pl,
                                   GoodsId good) {
@@ -1092,7 +1153,10 @@ bool run_need_chains(const CityCensus& cc, const TickContext& tc, const SerialWo
         // the households well enough for the next stage: the store three quarters full and a
         // margin over the demand (AI-ECO-1).
         const bool is_food = good == food;
-        if (pause_store_at_least(cc, good, is_food ? kAiSurplusQuarters : kAiNeedQuarters)) {
+        const std::uint32_t mon_floor =
+            tc.ai_improved ? ai_monument_material_floor_tons(cc, tc, pl, good) : 0u;
+        if (pause_store_at_least(cc, good, is_food ? kAiSurplusQuarters : kAiNeedQuarters) &&
+            cc.stock_tons(good) >= mon_floor) {
             continue;
         }
         std::uint32_t demand = effective_demand_88(cc, tc, pl, good);
@@ -1164,10 +1228,14 @@ bool run_need_chains(const CityCensus& cc, const TickContext& tc, const SerialWo
                              good == kGoodsMarble);
         const bool starving = !is_mat && cc.stock_tons(good) < kAiStarvationBypassTons;
         const bool bricks_bootstrap = good == kGoodsBricks && cc.stonemasons == 0u;
+        const bool marble_bootstrap =
+            good == kGoodsMarble && city_supply(cc, tc, kGoodsMarble).buildings == 0u;
         const std::uint32_t eff_wood_res =
-            (good == kGoodsWood || starving || bricks_bootstrap) ? 0u : wood_res;
+            (good == kGoodsWood || starving || bricks_bootstrap || marble_bootstrap) ? 0u
+                                                                                     : wood_res;
         const std::uint32_t eff_tools_res =
-            (good == kGoodsTools || starving || bricks_bootstrap) ? 0u : tools_res;
+            (good == kGoodsTools || starving || bricks_bootstrap || marble_bootstrap) ? 0u
+                                                                                      : tools_res;
         const std::uint32_t eff_bricks_res = (is_mat || starving) ? 0u : bricks_res;
         const std::vector<std::uint32_t> counts = ai_chain_counts(chain, chain_demand);
         std::vector<std::uint64_t> link_need(chain.size(), 0u);

@@ -375,12 +375,19 @@ TEST_CASE("info panel: the real hud.txt text boxes place real MainSmall digits w
         {"info_tools", "2", 873, 564},   {"info_wood", "12", 971, 564},
         {"info_marble", "0", 975, 593},  {"info_bricks", "0", 873, 593},
     };
+    const bool he = anno::test::is_history_edition(*dir);
     for (const auto& c : cases) {
         const auto* el = layouts.hud.element(c.box);
         REQUIRE(el != nullptr);
         CHECK(el->align == "centre");
         const auto image = anno::assets::render_text(font.value(), c.text);
-        CHECK_MESSAGE(app::centred_text_x(el->pos_x, el->size_w, image.width) == c.x, c.box);
+        const int got_x = app::centred_text_x(el->pos_x, el->size_w, image.width);
+        if (he) {
+            // History Edition ships a slightly wider MainSmall.zei glyph set (+/- 1 px).
+            CHECK_MESSAGE(std::abs(got_x - c.x) <= 1, c.box);
+        } else {
+            CHECK_MESSAGE(got_x == c.x, c.box);
+        }
         CHECK_MESSAGE(el->pos_y == c.y, c.box);
     }
 }

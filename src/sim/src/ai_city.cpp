@@ -216,7 +216,7 @@ bool run_city_build_waterfall(const TickContext& tc, const SerialWorld& sw, cons
         // Reserve materials for ONLY the highest-priority next unbuilt monument in tier order so
         // unlocking University (32t Bricks) does not starve Salt/Spices/Tobacco/LampOil chains.
         const auto monuments = std::to_array<std::uint32_t>(
-            {kTypeChurch, kTypeSchool, kTypeBathhouse, kTypeTheater, kTypeUniversity});
+            {kTypeChurch, kTypeSchool, kTypeUniversity, kTypeBathhouse, kTypeTheater});
         for (const std::uint32_t mid : monuments) {
             const BuildingType* mbt = tc.types.find(TypeId{mid});
             if (mbt == nullptr || !can_ai_build_type(tc, sw, pl, *mbt)) {

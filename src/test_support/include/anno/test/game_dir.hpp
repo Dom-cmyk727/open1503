@@ -33,6 +33,10 @@ std::vector<std::filesystem::path> files_with_ext(const std::filesystem::path& d
 /// `<game_dir>/Languages/<Eng|Ger>/Scenes` on History Edition, else `<game_dir>/Scenes`.
 std::filesystem::path scenes_dir(const std::filesystem::path& game_dir);
 
+/// True when `game_dir` is an Anno 1503 History Edition installation (ships `Anlagen.addon`
+/// and/or `Languages/<lang>/Scenes`) rather than GOG 2.0.0.5.
+bool is_history_edition(const std::filesystem::path& game_dir);
+
 /// The whole file.
 std::vector<std::uint8_t> read_file(const std::filesystem::path& path);
 
