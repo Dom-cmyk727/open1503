@@ -35,6 +35,8 @@ public:
     std::function<bool(float, float)> tap_hovers = [](float, float) { return false; };
     /// True where a long press explains instead of clicking right.
     std::function<bool(float, float)> explains_at = [](float, float) { return false; };
+    /// Called when a long press takes effect (or, true, picks up the building preview).
+    std::function<void(bool)> on_long_press = [](bool) {};
     /// Movement, in window units, below which a touch is still a tap.
     float slop = 16.0f;
 
@@ -57,6 +59,7 @@ public:
         if (mode_ == Mode::Pending && now_ms - down_ms_ >= kLongPressMs) {
             if (drag_at(start_x_, start_y_) == Drag::Hover) {
                 grab();
+                on_long_press(true);
                 return;
             }
             if (tap_hovers(start_x_, start_y_)) {
@@ -65,11 +68,13 @@ public:
             if (explains_at(start_x_, start_y_)) {
                 motion(start_x_, start_y_);
                 mode_ = Mode::Explain;
+                on_long_press(false);
                 return;
             }
             press(SDL_BUTTON_RIGHT, start_x_, start_y_);
             release(SDL_BUTTON_RIGHT, start_x_, start_y_);
             mode_ = Mode::Done;
+            on_long_press(false);
         }
     }
 

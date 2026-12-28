@@ -1173,6 +1173,18 @@ TEST_CASE("ui: detailed Statistics Menu defaults to 5m horizon and renders all 5
         const auto cr = render_and_handle_ui(target, st, game, mp, UiInput{}, 800u + cat * 20u);
         CHECK(cr.any_drawn);
     }
+    // By touch, the gestures are the first of five pages.
+    st.touch_controls = true;
+    const auto page = [&] {
+        target.pixels.assign(target.pixels.size(), 0);
+        (void)render_and_handle_ui(target, st, game, mp, UiInput{}, 900u);
+        return target.pixels;
+    };
+    const auto gestures = page();
+    st.touch_help = false;
+    CHECK(page() != gestures);
+    st.touch_help = true;
+    CHECK(page() == gestures);
 }
 
 TEST_CASE("ui U8: save slot sanitizer, clickable save rows, and case-insensitive overwrite guard") {

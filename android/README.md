@@ -45,6 +45,13 @@ Menus and panels are enlarged to finger size, as far as the screen has room for 
 Single-player games are saved as `Autosave` when leaving the app and after every five minutes of
 play; `Autosave 2` and `Autosave 3` are the two five-minute saves before.
 
+The controls page of the in-game menu begins with the gestures; it opens by itself over the first game.
+The finger feels a long press, a building placed or refused and a demolition; the audio page switches
+this off (it is not offered on devices that cannot vibrate, and follows Android's own touch feedback
+setting). A call silences the game, a spoken message lowers it, and while another app plays music the
+game leaves out its own until one returns to it without that music (`AudioFocus` in
+`src/app/include/anno/app/audio.hpp`).
+
 "Manage saves" on the start screen copies saves out of the app and into it: Android hides the
 app's folder from file managers, and removing the app deletes it. One save is exported to a file,
 several to a folder; "Share" hands them to another app. An import never replaces a save: a taken name

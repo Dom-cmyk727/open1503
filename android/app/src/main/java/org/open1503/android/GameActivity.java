@@ -3,13 +3,18 @@ package org.open1503.android;
 import android.content.Context;
 import android.graphics.Color;
 import android.graphics.Matrix;
+import android.media.AudioAttributes;
+import android.media.AudioFocusRequest;
+import android.media.AudioManager;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Vibrator;
 import android.system.ErrnoException;
 import android.system.Os;
 
 import android.view.Choreographer;
 import android.view.Gravity;
+import android.view.HapticFeedbackConstants;
 import android.view.InputDevice;
 import android.view.MotionEvent;
 import android.view.Surface;
@@ -34,6 +39,7 @@ import java.io.PrintWriter;
 public class GameActivity extends SDLActivity {
     private static native void waitUntilStopped();
     private static native void displayRefresh(long at, long period);
+    private static native void audioFocus(int focus);
 
     /** Tells the game four times a second when the display refreshes and how often: the rate changes with touches. */
     private final Choreographer.FrameCallback refreshes = new Choreographer.FrameCallback() {
@@ -57,11 +63,37 @@ public class GameActivity extends SDLActivity {
         if (mLayout == null) return; // the game's library is missing
         Choreographer.getInstance().removeFrameCallback(refreshes);
         Choreographer.getInstance().postFrameCallback(refreshes);
+        takeSound();
     }
 
     @Override protected void onPause() {
         Choreographer.getInstance().removeFrameCallback(refreshes);
+        if (sound != null) getSystemService(AudioManager.class).abandonAudioFocusRequest(sound);
+        sound = null;
         super.onPause();
+    }
+
+    // As anno::app::AudioFocus.
+    private static final int SILENT = 0, QUIET = 1, NO_MUSIC = 2, FULL = 3;
+    private AudioFocusRequest sound;
+
+    /** Asks for the speaker, unless another app is playing: its music goes on and the game leaves out its own. */
+    private void takeSound() {
+        AudioManager audio = getSystemService(AudioManager.class);
+        if (sound != null) return;
+        if (audio.isMusicActive()) { // the game's own sound rests while it is in the background
+            audioFocus(NO_MUSIC);
+            return;
+        }
+        sound = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+            .setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_GAME)
+                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
+            .setAcceptsDelayedFocusGain(true) // during a call: the sound comes after it
+            .setWillPauseWhenDucked(true) // the engine lowers its own volume
+            .setOnAudioFocusChangeListener(change -> audioFocus(change == AudioManager.AUDIOFOCUS_GAIN ? FULL
+                : change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK ? QUIET
+                : change == AudioManager.AUDIOFOCUS_LOSS ? NO_MUSIC : SILENT)).build();
+        audioFocus(audio.requestAudioFocus(sound) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED ? FULL : SILENT);
     }
 
     static File gameDir(android.content.Context c) { return new File(c.getExternalFilesDir(null), "game"); }
@@ -84,6 +116,7 @@ public class GameActivity extends SDLActivity {
             Os.setenv("OPEN1503_GAME_DIR", gameDir(this).getPath(), true);
             Os.setenv("HOME", getFilesDir().getPath(), true);
             Os.setenv("XDG_DATA_HOME", getExternalFilesDir(null).getPath(), true);
+            Os.setenv("OPEN1503_VIBRATOR", getSystemService(Vibrator.class).hasVibrator() ? "1" : "0", true);
             Os.setenv("TMPDIR", getCacheDir().getPath(), true);
         } catch (ErrnoException | IOException e) {
             throw new IllegalStateException(e);
@@ -207,7 +240,8 @@ public class GameActivity extends SDLActivity {
     @Override protected SDLSurface createSDLSurface(Context context) { return new ScaledSurface(context); }
 
     // Messages of the game. It draws the on-screen buttons itself.
-    private static final int MESSAGE_RESOLUTION = 0x8002, MESSAGE_STARTED = 0x8003, MESSAGE_REFRESH = 0x8004;
+    private static final int MESSAGE_RESOLUTION = 0x8002, MESSAGE_STARTED = 0x8003, MESSAGE_REFRESH = 0x8004,
+        MESSAGE_HAPTIC = 0x8005;
 
     private int dp(int v) { return Math.round(v * getResources().getDisplayMetrics().density); }
 
@@ -218,6 +252,14 @@ public class GameActivity extends SDLActivity {
         }
         if (command == MESSAGE_REFRESH && mSurface instanceof ScaledSurface) {
             ((ScaledSurface) mSurface).setRefresh((Integer) param);
+            return true;
+        }
+        if (command == MESSAGE_HAPTIC && mSurface != null) { // 1: long press, 2: done, 3: refused
+            int kind = (Integer) param;
+            boolean named = Build.VERSION.SDK_INT >= 30;
+            mSurface.performHapticFeedback(kind == 1 ? HapticFeedbackConstants.LONG_PRESS
+                : kind == 2 ? (named ? HapticFeedbackConstants.CONFIRM : HapticFeedbackConstants.VIRTUAL_KEY)
+                : (named ? HapticFeedbackConstants.REJECT : HapticFeedbackConstants.LONG_PRESS));
             return true;
         }
         if (command == MESSAGE_STARTED) {

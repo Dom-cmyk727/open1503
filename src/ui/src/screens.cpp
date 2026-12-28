@@ -2219,6 +2219,14 @@ void render_ingame_menu(UiCanvas& c, UiState& st, const GameHudView& game, const
         if (changed) {
             out.actions.push_back(ActApplyAudio{a});
         }
+        y += 50;
+        if (st.can_vibrate &&
+            c.checkbox(Rect{x, y, bw, 30},
+                       is_german() ? "Vibrieren beim Bauen, Abrei\xC3\x9F" "en und langen Dr\xC3\xBC" "cken"
+                                   : "Vibrate when Building, Demolishing and Pressing Long",
+                       st.graphics.vibration, in)) {
+            out.actions.push_back(ActApplyGraphics{st.graphics});
+        }
         break;
     }
 
@@ -2226,14 +2234,26 @@ void render_ingame_menu(UiCanvas& c, UiState& st, const GameHudView& game, const
         static constexpr const char* kCatNames[4] = {
             "Camera & View", "Build & Economy", "Units & Ships", "Game & Speed"};
         const std::uint8_t cur_cat = st.controls_category % 4u;
-        const int cw = bw / 4;
+        // By touch, the gestures come first; the keys stay for a tablet with a keyboard.
+        const int first = st.touch_controls ? 96 : 0;
+        const bool gestures = st.touch_controls && st.touch_help;
+        const int cw = (bw - first) / 4;
+        if (st.touch_controls && c.tab_button(Rect{x, y, first - 4, 26}, "Touch", gestures, in)) {
+            st.touch_help = true;
+        }
         for (std::uint8_t ci = 0; ci < 4u; ++ci) {
-            if (c.tab_button(Rect{x + ci * cw, y, cw - 4, 26}, kCatNames[ci], cur_cat == ci, in)) {
+            if (c.tab_button(Rect{x + first + ci * cw, y, cw - 4, 26}, kCatNames[ci],
+                             !gestures && cur_cat == ci, in)) {
                 st.controls_category = ci;
+                st.touch_help = false;
             }
         }
         y += 34;
-        c.draw_text(x, y, tr("Hotkey Reference (F1 to toggle  |  Esc to close)"), theme::kInkMuted);
+        c.draw_text(x, y,
+                    gestures ? (is_german() ? "Diese Seite findest du jederzeit im Men\xC3\xBC unter Steuerung"
+                                            : "You find this page at any time in the menu under Controls")
+                             : tr("Hotkey Reference (F1 to toggle  |  Esc to close)"),
+                    theme::kInkMuted);
         y += 22;
         c.draw_divider(x, y, bw);
         y += 10;
@@ -2337,9 +2357,45 @@ void render_ingame_menu(UiCanvas& c, UiState& st, const GameHudView& game, const
              "Sandbox-Vorrat (+10 Mio. Gold & +5000t Waren im Einzelspieler)"},
         };
 
+        static constexpr HotkeyRow kTouch[] = {
+            {"Tap", "Tippen",
+             "Select; while placing a building, put its preview there",
+             "Auswählen; beim Bauen die Vorschau dorthin setzen"},
+            {"Drag", "Ziehen",
+             "Move the map; with the tool chosen, draw roads and fields",
+             "Karte bewegen; mit dem Werkzeug Straßen und Felder ziehen"},
+            {"Two Fingers", "Zwei Finger",
+             "Zoom in and out, and move the map with any tool",
+             "Zoomen, und die Karte mit jedem Werkzeug bewegen"},
+            {"Hold on the Map", "Karte halten",
+             "Send selected ships and units there, attack; or cancel",
+             "Gewählte Schiffe und Einheiten schicken, angreifen; abbrechen"},
+            {"Hold a Button", "Knopf halten",
+             "Explains what the button or symbol is for",
+             "Erklärt, wofür der Knopf oder das Symbol da ist"},
+            {"Drag the Preview", "Vorschau ziehen",
+             "Take the building along; the buttons beside it rotate and build",
+             "Gebäude mitnehmen; die Knöpfe daneben drehen und bauen"},
+            {"Demolish", "Abreißen",
+             "Tap or drag to mark, then confirm with the button",
+             "Durch Tippen oder Ziehen markieren, dann bestätigen"},
+            {"Left Edge", "Linker Rand",
+             "Select with a box, next ship, land or board, market house",
+             "Rahmen-Auswahl, nächstes Schiff, an Land/Bord, Markthaus"},
+            {"Top Left", "Oben links",
+             "Statistics, pause, and the speed (each tap changes it)",
+             "Statistik, Pause und Tempo (jedes Tippen ändert es)"},
+            {"Back", "Zurück",
+             "Put the tool away, close a window, open the menu",
+             "Werkzeug weglegen, Fenster schließen, Menü öffnen"},
+        };
+
         const HotkeyRow* rows = kCat0;
         std::size_t n_rows = std::size(kCat0);
-        if (cur_cat == 1u) {
+        if (gestures) {
+            rows = kTouch;
+            n_rows = std::size(kTouch);
+        } else if (cur_cat == 1u) {
             rows = kCat1;
             n_rows = std::size(kCat1);
         } else if (cur_cat == 2u) {

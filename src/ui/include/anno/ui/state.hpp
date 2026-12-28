@@ -69,6 +69,7 @@ struct GraphicsSettings {
     int fps_limit = 0;    ///< frames per second at most; 0 = as fast as the display
     bool battery_saver = false; ///< Android, with a limit of 60: 30 while nobody touches the screen
     bool log_gpu_times = false; ///< Android: GPU time per drawing step and CPU time per stage in the log
+    bool vibration = true; ///< Android: a short tick when a long press, a building or a demolition takes effect
     int render_percent = 100; ///< Android: the picture's size as a share of the screen's pixels
     /// 4-stage wildlife population setting (0=Less, 1=Faithful default, 2=More, 3=Very High).
     /// Editable only outside an active game (Main Menu / Settings / Endless Setup).
@@ -777,6 +778,9 @@ struct UiState {
     InGameOverlay overlay = InGameOverlay::None;
     InGameMenuTab menu_tab = InGameMenuTab::Game;
     std::uint8_t controls_category = 0; // 0=Camera, 1=Build/Econ, 2=Units/Ships, 3=Game/Speed
+    bool touch_controls = false; ///< the controls page then begins with the gestures
+    bool touch_help = true;      ///< that page is shown instead of controls_category
+    bool can_vibrate = false;    ///< the device can: the setting is offered
     // Floating windows remember their last moved position for the session. Untouched
     // windows keep their resolution-dependent defaults.
     struct PanelPosition {

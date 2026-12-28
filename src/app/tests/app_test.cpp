@@ -1476,3 +1476,15 @@ TEST_CASE("default saves folder: XDG_DATA_HOME, else ~/.local/share, outside the
           std::filesystem::path("/data/xdg/open1503/open1503_profile.cfg"));
 }
 #endif
+
+TEST_CASE("audio focus: a call silences the game, other music only the game's music") {
+    using anno::app::AudioFocus;
+    using anno::app::with_focus;
+    const anno::audio::AudioSettings mix{0.8F, 0.6F, 0.7F, 0.9F, false};
+    CHECK(with_focus(mix, AudioFocus::Silent).muted);
+    CHECK(with_focus(mix, AudioFocus::Quiet).master < 0.3F);
+    CHECK(with_focus(mix, AudioFocus::NoMusic).music == 0.0F);
+    CHECK(with_focus(mix, AudioFocus::NoMusic).sfx == mix.sfx);
+    CHECK(with_focus(mix, AudioFocus::Full).music == mix.music);
+    CHECK(with_focus({0.8F, 0.6F, 0.7F, 0.9F, true}, AudioFocus::Full).muted);
+}

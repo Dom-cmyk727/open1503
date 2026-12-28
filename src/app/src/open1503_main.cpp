@@ -892,6 +892,9 @@ constexpr float kMaxUiScale = 3.0f;
 constexpr float kMaxUiScale = 2.0f;
 #endif
 
+/// What other apps leave to the game's sound (anno::app::AudioFocus), set by GameActivity.
+std::atomic<int> g_audio_focus{static_cast<int>(anno::app::AudioFocus::Full)};
+
 /// How many times larger the hints over the map are written (1; by touch, a readable size).
 int g_hint_scale = 1;
 
@@ -4360,6 +4363,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
             ui_state.graphics.show_fps = saved("show_fps", ui_state.graphics.show_fps);
             ui_state.graphics.log_gpu_times = saved("log_gpu_times", false);
             ui_state.graphics.battery_saver = saved("battery_saver", false);
+            ui_state.graphics.vibration = saved("vibration", true);
         }
         (void)figures.set_ragdolls(ui_state.graphics.ragdolls, ui_state.graphics.blood);
     }
@@ -6114,6 +6118,15 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
     int mouse_x = -1, mouse_y = -1;
     bool prev_ui_captures_mouse = false;
     anno::app::TouchInput touch;
+    int audio_focus = static_cast<int>(anno::app::AudioFocus::Full); // as the mixer has it
+#ifdef __ANDROID__
+    if (const char* v = std::getenv("OPEN1503_VIBRATOR"); v != nullptr) {
+        ui_state.can_vibrate = v[0] == '1';
+    }
+    // The gestures are shown once, over the first game.
+    bool touch_help_due =
+        !anno::app::load_profile_value(driver.saves_dir(), "touch_help_seen").has_value();
+#endif
     std::string hud_tip;           // the explanation shown beside the sidebar
     // A finger leaves the pointer where it was: explanations end a while after it is lifted, and
     // what a button is called shows only by holding it. A mouse keeps them.
@@ -6121,6 +6134,16 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
     std::uint64_t tip_until_ms = std::numeric_limits<std::uint64_t>::max();
     bool tip_names_buttons = true;
     bool touch_used = false;       // a finger has been seen: mouse play is left alone until then
+    // A short tick the finger feels. GameActivity knows the kinds by these numbers.
+    enum class Haptic : int { LongPress = 1, Confirm = 2, Reject = 3 };
+    const auto haptic = [&]([[maybe_unused]] Haptic kind) {
+#ifdef __ANDROID__
+        if (ui_state.can_vibrate && ui_state.graphics.vibration && touch_used) {
+            SDL_SendAndroidMessage(0x8005, static_cast<int>(kind));
+        }
+#endif
+    };
+    touch.on_long_press = [&](bool) { haptic(Haptic::LongPress); };
     bool touch_demolish_go = false;
     // Cancel, rotate and accept beside the preview, as last drawn, and the finger on one of them.
     std::vector<anno::app::TouchToolButton> touch_tools;
@@ -7481,9 +7504,29 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                             : nullptr;
             if (name != nullptr) {
                 touch_tool_held->explained = true;
+                haptic(Haptic::LongPress);
                 ui_state.push_toast(name, now_ms);
             }
         }
+        ui_state.touch_controls = finger_row;
+        if (const int focus = g_audio_focus; focus != audio_focus) {
+            audio_focus = focus;
+            std::fprintf(stderr, "open1503: audio focus %d\n", focus); // anno::app::AudioFocus
+            audio.set_settings(anno::app::with_focus(
+                anno::app::mixer_settings(ui_state.audio,
+                                          opt.interactive_smoke_dir.has_value() || opt.headless),
+                static_cast<anno::app::AudioFocus>(focus)));
+        }
+#ifdef __ANDROID__
+        if (touch_help_due && ui_state.screen == anno::ui::AppScreen::InGame && !loading_shown &&
+            ui_state.overlay == anno::ui::InGameOverlay::None && !driver.is_multiplayer()) {
+            touch_help_due = false;
+            ui_state.overlay = anno::ui::InGameOverlay::InGameMenu;
+            ui_state.menu_tab = anno::ui::InGameMenuTab::Controls;
+            ui_state.touch_help = true;
+            (void)anno::app::save_profile_value(driver.saves_dir(), "touch_help_seen", "1");
+        }
+#endif
         touch.begin_frame(now_ms);
         // Translated touch events come first, then SDL's own; fingers only feed the translator.
         auto next_event = [&](SDL_Event& e) {
@@ -9776,6 +9819,8 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                                     act_gfx->settings.show_fps ? "1" : "0");
                 (void)anno::app::save_profile_value(driver.saves_dir(), "battery_saver",
                                                     act_gfx->settings.battery_saver ? "1" : "0");
+                (void)anno::app::save_profile_value(driver.saves_dir(), "vibration",
+                                                    act_gfx->settings.vibration ? "1" : "0");
                 (void)anno::app::save_profile_value(driver.saves_dir(), "log_gpu_times",
                                                     act_gfx->settings.log_gpu_times ? "1" : "0");
                 (void)anno::app::save_profile_value(
@@ -9848,8 +9893,10 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                 }
 #endif
             } else if (const auto* act_aud = std::get_if<anno::ui::ActApplyAudio>(&act)) {
-                audio.set_settings(anno::app::mixer_settings(
-                    act_aud->settings, opt.interactive_smoke_dir.has_value()));
+                audio.set_settings(anno::app::with_focus(
+                    anno::app::mixer_settings(act_aud->settings,
+                                              opt.interactive_smoke_dir.has_value()),
+                    static_cast<anno::app::AudioFocus>(audio_focus)));
                 audio_profile_dirty = true;
             } else if (const auto* act_cmd = std::get_if<anno::ui::ActSimCommand>(&act)) {
                 if (const auto* raw = std::get_if<anno::sim::LegacyRawCmd>(&act_cmd->body)) {
@@ -10847,8 +10894,10 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                             bp.records[0], ch_ov, c_coastal, base_scene, now_ms});
                                         build_preview_cache.clear();
                                         audio.play_build_sound();
+                                        haptic(Haptic::Confirm);
                                         he_hud.mark_dirty();
                                     } else {
+                                        haptic(Haptic::Reject);
                                         ui_state.push_toast(
                                             std::string("Cannot build: ") +
                                                 field_reject_reason_text(bp.verdict, bp.dry_soil,
@@ -11132,8 +11181,10 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                             }
                             build_preview_cache.clear();
                             audio.play_build_sound();
+                            haptic(Haptic::Confirm);
                             he_hud.mark_dirty();
                         } else {
+                            haptic(Haptic::Reject);
                             ui_state.push_toast(
                                 std::string(anno::ui::is_german() ? "Feld nicht m\xC3\xB6glich: "
                                                                   : "Cannot plant field: ") +
@@ -11161,8 +11212,10 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                             }
                             build_preview_cache.clear();
                             audio.play_build_sound();
+                            haptic(Haptic::Confirm);
                             he_hud.mark_dirty();
                         } else {
+                            haptic(Haptic::Reject);
                             ui_state.push_toast(
                                 std::string("Cannot build: ") +
                                     reject_reason_text(hr.first_refusal),
@@ -11195,8 +11248,10 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                             road_deck.reroll();
                             build_preview_cache.clear();
                             audio.play_build_sound();
+                            haptic(Haptic::Confirm);
                             he_hud.mark_dirty();
                         } else {
+                            haptic(Haptic::Reject);
                             ui_state.push_toast(
                                 std::string("Cannot place road: ") +
                                     reject_reason_text(bp.verdict),
@@ -11289,8 +11344,10 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                             } else {
                                 audio.play_demolish_sound();
                             }
+                            haptic(Haptic::Confirm);
                             he_hud.mark_dirty();
                         } else if (unowned_count == dr.tiles.size()) {
+                            haptic(Haptic::Reject);
                             ui_state.push_toast(
                                 anno::ui::is_german()
                                     ? "Nichts im eigenen Gebiet zum Abrei\xC3\x9F" "en"
@@ -17322,6 +17379,11 @@ extern "C" JNIEXPORT void JNICALL
 Java_org_open1503_android_GameActivity_displayRefresh(JNIEnv*, jclass, jlong at, jlong period) {
     g_vsync_ns = at;
     g_vsync_period_ns = period;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_org_open1503_android_GameActivity_audioFocus(JNIEnv*, jclass, jint focus) {
+    g_audio_focus = focus;
 }
 
 extern "C" JNIEXPORT void JNICALL

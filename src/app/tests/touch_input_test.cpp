@@ -269,3 +269,22 @@ TEST_CASE("the buttons of a building stand below it, beside it at the edge, and 
     CHECK(anno::app::touch_tool_at(below, 8, 272, 266) == TouchTool::Cancel); // just above it
     CHECK_FALSE(anno::app::touch_tool_at(below, 8, 272, 250).has_value());
 }
+
+TEST_CASE("a long press reports itself once, a tap and a drag do not") {
+    TouchInput t;
+    int presses = 0;
+    t.on_long_press = [&](bool) { ++presses; };
+    send(t, SDL_EVENT_FINGER_DOWN, 1, 100, 100, 1000);
+    frame(t, 1100);
+    send(t, SDL_EVENT_FINGER_UP, 1, 100, 100, 1110);
+    CHECK(presses == 0);
+    send(t, SDL_EVENT_FINGER_DOWN, 1, 100, 100, 2000);
+    send(t, SDL_EVENT_FINGER_MOTION, 1, 300, 100, 2050);
+    frame(t, 2600);
+    send(t, SDL_EVENT_FINGER_UP, 1, 300, 100, 2610);
+    CHECK(presses == 0);
+    send(t, SDL_EVENT_FINGER_DOWN, 1, 100, 100, 3000);
+    frame(t, 3460);
+    frame(t, 3480);
+    CHECK(presses == 1);
+}
