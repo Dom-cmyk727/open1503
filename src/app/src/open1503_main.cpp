@@ -2200,7 +2200,7 @@ struct HeHudShell {
             const int dx = t.ui_w - hud.resolution_w;
             anno::ui::UiCanvas cc(base_canvas);
             // Keep the keyboard hint on the pickaxe itself, including on 768px-high screens.
-            if (const auto* pickaxe = hud.element("abrissicon")) {
+            if (const auto* pickaxe = hud.element("abrissicon"); pickaxe != nullptr && touch_dp <= 0.0f) {
                 const anno::ui::Rect key{pickaxe->pos_x + dx + 2, pickaxe->pos_y + 33, 18, 18};
                 cc.draw_timber_bar(key);
                 cc.draw_text_centered(key, "X", anno::ui::theme::kGoldBright, 1, true);
@@ -2263,7 +2263,8 @@ struct HeHudShell {
                 }
             } else {
                 anno::app::draw_ui_text_in_rect_rgba(
-                    base_canvas, *tex_cache, std::string(anno::ui::tr("Hover to see build costs")),
+                    base_canvas, *tex_cache, std::string(anno::ui::tr(touch_dp > 0.0f ? "Hold a building for its costs"
+                                                             : "Hover to see build costs")),
                     bx, by + 2, bw, bh - 4, {248, 238, 212});
             }
         } else if (!sel_active && !construction_open && game_hud != nullptr &&
@@ -5910,6 +5911,11 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
     bool prev_ui_captures_mouse = false;
     anno::app::TouchInput touch;
     std::string hud_tip;           // the explanation shown beside the sidebar
+    // A finger leaves the pointer where it was: explanations end a while after it is lifted, and
+    // what a button is called shows only by holding it. A mouse keeps them.
+    constexpr std::uint64_t kTouchTipMs = 4000;
+    std::uint64_t tip_until_ms = std::numeric_limits<std::uint64_t>::max();
+    bool tip_names_buttons = true;
     bool touch_used = false;       // a finger has been seen: mouse play is left alone until then
     bool touch_demolish_go = false;
     bool touch_box_select = false; // the next one-finger drag on the map selects units
@@ -7103,7 +7109,11 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                 if (e.type == SDL_EVENT_KEY_DOWN && e.key.key == SDLK_AC_BACK) {
                     e.key.key = SDLK_ESCAPE;
                 }
-                touch_used = touch_used || e.type == SDL_EVENT_FINGER_DOWN;
+                if (e.type == SDL_EVENT_FINGER_DOWN) { // a tap can begin and end in one frame
+                    touch_used = true;
+                    tip_until_ms = now_ms + kTouchTipMs;
+                    tip_names_buttons = false;
+                }
                 // Keys of the on-screen buttons (GameActivity) that no keyboard shortcut covers.
                 if (e.type == SDL_EVENT_KEY_DOWN && e.key.key == SDLK_PAUSE) {
                     if (touch_demolish) {
@@ -7119,6 +7129,10 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                 }
                 if (!touch.handle(e, static_cast<float>(win_w) / dpi,
                                   static_cast<float>(win_h) / dpi, now_ms)) {
+                    if (e.type == SDL_EVENT_MOUSE_MOTION) {
+                        tip_until_ms = std::numeric_limits<std::uint64_t>::max();
+                        tip_names_buttons = true;
+                    }
                     return true;
                 }
             }
@@ -9927,8 +9941,21 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                 // Construction Menu: 8 category tabs, 4x8 icon grid, pickaxe, info panel rotate/X
                 if (he_hud.construction_open && he_hud.menu) {
                     const auto elig = driver.construction_eligibility();
-                    const auto cres = he_hud.menu->click(rx, ry, he_hud.open_category,
-                                                         he_hud.placement_open, &elig);
+                    auto cres = he_hud.menu->click(rx, ry, he_hud.open_category,
+                                                   he_hud.placement_open, &elig);
+                    // A finger between two cells means the one before the gap.
+                    if (he_hud.touch_dp > 0.0f && !he_hud.placement_open &&
+                        cres.kind == anno::app::ConstructionClickKind::None) {
+                        const auto& g = he_hud.construction.grid;
+                        const double gap = g.cell_px - g.sprite;
+                        for (const auto& [gx, gy] : {std::pair{gap, 0.0}, {0.0, gap}, {gap, gap}}) {
+                            if (he_hud.menu->cell_at(rx - gx, ry - gy)) {
+                                cres = he_hud.menu->click(rx - gx, ry - gy, he_hud.open_category,
+                                                          false, &elig);
+                                break;
+                            }
+                        }
+                    }
                     switch (cres.kind) {
                     case anno::app::ConstructionClickKind::SwitchCategory: {
                         const auto prev_cat = he_hud.open_category;
@@ -12119,10 +12146,15 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                     }
                 }
                 hud_tip.clear();
+                if (touch.finger_down()) {
+                    tip_until_ms = now_ms + kTouchTipMs;
+                    tip_names_buttons = touch.explaining();
+                }
                 // Live hover tooltip for House need/service gauges, Ship slots/cannons, Market
                 // Stands, Production inputs/outputs, and Construction Grid cells (U7: kept beside
                 // the sidebar on all resolutions, surviving stationary sidebar hover during pan).
-                if (in_game_he && hover_hit.chrome && hover_hit.ref && !ui_res.captures_mouse) {
+                if (in_game_he && hover_hit.chrome && hover_hit.ref && !ui_res.captures_mouse &&
+                    now_ms < tip_until_ms) {
                     std::optional<std::string> tip = anno::app::hover_he_selection_panel(
                         game_hud, he_hud.sel_state, he_hud.construction_open,
                         he_hud.is_info_view(), hover_hit.ref->first, hover_hit.ref->second);
@@ -12167,7 +12199,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                             }
                         }
                     }
-                    if (!tip && hover_hit.ref) {
+                    if (!tip && hover_hit.ref && tip_names_buttons) {
                         const double hrx = hover_hit.ref->first;
                         const double hry = hover_hit.ref->second;
                         const bool de = anno::ui::is_german();
@@ -12233,8 +12265,12 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                 }
                             }
                         }
+                        if (tip && he_hud.touch_dp > 0.0f) { // without the key
+                            tip->resize(std::min(tip->size(), tip->find(" (")));
+                        }
                     }
-                    if (!tip && he_hud.construction_open && he_hud.menu && hover_hit.ref) {
+                    if (!tip && he_hud.construction_open && he_hud.menu && hover_hit.ref &&
+                        tip_names_buttons) {
                         if (const auto cat_name =
                                 he_hud.menu->category_at(hover_hit.ref->first, hover_hit.ref->second)) {
                             const bool de = anno::ui::is_german();
@@ -14439,6 +14475,84 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                         const auto [px, py] = ref_to_win(cr->first, cr->second);
                         push_finger(SDL_EVENT_FINGER_UP, 1, px, py);
                     }
+                    smoke.wait_frames = 8;
+                    smoke.phase = 9040;
+                    break;
+                }
+                case 9040: { // Tap the category
+                    smoke.check(!hud_tip.empty(), "Touch: the explanation outlasts the finger");
+                    if (const auto cr = find_cat_ref("farms")) {
+                        const auto [px, py] = ref_to_win(cr->first, cr->second);
+                        push_finger(SDL_EVENT_FINGER_DOWN, 1, px, py);
+                        push_finger(SDL_EVENT_FINGER_UP, 1, px, py);
+                    }
+                    smoke.wait_frames = 10;
+                    smoke.phase = 9041;
+                    break;
+                }
+                case 9041: { // Tap a locked building
+                    smoke.check(he_hud.open_category == "farms", "Touch: a tap opens the category");
+                    smoke.check(hud_tip.empty(), "Touch: a tapped category is not explained");
+                    smoke.pending_shot = "touch_07_category.png";
+                    const auto elig = driver.construction_eligibility();
+                    const auto& g = he_hud.construction.grid;
+                    bool found = false;
+                    for (int cell = 0; cell < g.cols * g.rows && !found; ++cell) {
+                        const double x = g.origin_x + (cell % g.cols) * g.cell_px + g.sprite / 2;
+                        const double y = g.origin_y + (cell / g.cols) * g.cell_px + g.sprite / 2;
+                        found = he_hud.menu->click(x, y, "farms", false, &elig).kind ==
+                                anno::app::ConstructionClickKind::Locked;
+                        if (found) {
+                            const auto [px, py] = ref_to_win(x, y);
+                            push_finger(SDL_EVENT_FINGER_DOWN, 1, px, py);
+                            push_finger(SDL_EVENT_FINGER_UP, 1, px, py);
+                        }
+                    }
+                    smoke.check(found, "Touch: a building is locked");
+                    smoke.wait_frames = 10;
+                    smoke.phase = 9042;
+                    break;
+                }
+                case 9042: {
+                    smoke.check(!armed_build_type && !hud_tip.empty(),
+                                "Touch: a locked building shows its costs (" + hud_tip + ")");
+                    smoke.pending_shot = "touch_08_locked.png";
+                    smoke.saved_ms = now_ms;
+                    smoke.wait_frames = 5;
+                    smoke.phase = 9043;
+                    break;
+                }
+                case 9043: { // Then tap the gap right of a building that can be built
+                    if (now_ms - smoke.saved_ms < kTouchTipMs + 200) {
+                        break;
+                    }
+                    smoke.check(hud_tip.empty(), "Touch: the explanation ends by itself");
+                    const auto& g = he_hud.construction.grid;
+                    const auto cell = find_cell_ref(kTouchSmokeType);
+                    const auto at = cell ? he_hud.menu->cell_at(cell->first, cell->second)
+                                         : std::nullopt;
+                    smoke.check(at.has_value(), "Touch: the building is in the menu");
+                    if (at) {
+                        const auto [px, py] = ref_to_win(
+                            g.origin_x + at->first * g.cell_px + (g.cell_px + g.sprite) / 2.0,
+                            cell->second);
+                        push_finger(SDL_EVENT_FINGER_DOWN, 1, px, py);
+                        push_finger(SDL_EVENT_FINGER_UP, 1, px, py);
+                    }
+                    smoke.wait_frames = 12;
+                    smoke.phase = 9044;
+                    break;
+                }
+                case 9044: {
+                    smoke.check(armed_build_type == anno::sim::TypeId{kTouchSmokeType},
+                                "Touch: a tap beside the picture takes the building");
+                    smoke.pending_shot = "touch_09_chosen.png";
+                    smoke.wait_frames = 5;
+                    smoke.phase = 9045;
+                    break;
+                }
+                case 9045: {
+                    disarm_tools();
                     ui_state.graphics.fps_limit = 30;
                     smoke.wait_frames = 90;
                     smoke.phase = 9010;

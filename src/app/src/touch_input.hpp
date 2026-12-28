@@ -98,6 +98,10 @@ public:
     /// No finger is down and nothing waits to be delivered.
     [[nodiscard]] bool idle() const { return fingers_.empty() && out_.empty(); }
 
+    [[nodiscard]] bool finger_down() const { return !fingers_.empty(); }
+    /// A long press on the interface is being held.
+    [[nodiscard]] bool explaining() const { return mode_ == Mode::Explain; }
+
     /// Whether a pinch has ended since the last call (its last wheel steps are delivered first).
     [[nodiscard]] bool take_pinch_end() { return out_.empty() && std::exchange(pinched_, false); }
 

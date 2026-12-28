@@ -334,6 +334,7 @@ const std::unordered_map<std::string_view, std::string_view>& german_table() {
         // --- Overlays & Custom HUD Chrome ---
         {"Stats (F2)", "Statistik (F2)"},
         {"Hover to see build costs", "Mauszeiger für Baukosten"},
+        {"Hold a building for its costs", "Gebäude halten: Baukosten"},
         {"Empire", "Reich"},
         {"City Info", "Stadtinfo"},
         {"Settlement", "Siedlung"},
