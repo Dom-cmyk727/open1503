@@ -196,6 +196,23 @@ struct GolondrinaRulesExtension {
         return payload.enabled <= 1 ? "" : "enabled must be 0 or 1";
     }
 };
+// Header tag 7: 4-stage wildlife density multiplier (0=Less, 1=Faithful default, 2=More,
+// 3=Very High). Default (1 = Faithful) emits 0 bytes so all existing saves keep exact hashes.
+struct WildlifeRules {
+    std::uint8_t density = kWildlifeDensityFaithful;
+    friend bool operator==(const WildlifeRules&, const WildlifeRules&) = default;
+};
+struct WildlifeRulesExtension {
+    using Payload = WildlifeRules;
+    static constexpr std::uint16_t tag = 7;
+    static constexpr const char* name = "wildlife_rules";
+    static constexpr Payload default_value() { return {}; }
+    template <class Context> static auto& state(Context& context) { return context.wildlife_rules; }
+    template <class A, class P> static void fields(A& a, P& payload) { a.u8(payload.density); }
+    static std::string validate(const Payload& payload) {
+        return payload.density <= kWildlifeDensityMax ? "" : "density must be 0..3";
+    }
+};
 // Players tag 1 (AI-STATE-1): the computer players' memory (ai_state.hpp). Empty by default and in
 // the "as in the original" AI mode, so it emits 0 bytes there.
 struct AiStateExtension {
@@ -451,6 +468,7 @@ struct ExtensionContext {
     StorageRules storage_rules;
     RoadAccessRules road_access_rules;
     GolondrinaRules golondrina;
+    WildlifeRules wildlife_rules;
     FreightReceipts freight_receipts;
     HuntingState hunting;
     WhalingState whaling;
@@ -462,7 +480,7 @@ struct ExtensionContext {
     using Lists =
         std::tuple<ExtensionList<FisherRulesExtension, RoadRulesExtension, AiRulesExtension,
                                  StorageRulesExtension, RoadAccessRulesExtension,
-                                 GolondrinaRulesExtension>,
+                                 GolondrinaRulesExtension, WildlifeRulesExtension>,
                    ExtensionList<>, ExtensionList<>, ExtensionList<>,
                    ExtensionList<AiStateExtension, AiProfilesExtension, FreightReceiptsExtension>,
                    ExtensionList<CityTaxesExtension, HuntingExtension, HuntOrdersExtension,

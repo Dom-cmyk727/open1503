@@ -116,6 +116,80 @@ const char* pirates_name(sim::GenPirates p) {
     return "Active";
 }
 
+// 4-stage interactive bar for Wildlife Density:
+//   0 = Less (0.5x), 1 = Faithful (1.0x default, gold baseline tick), 2 = More (1.5x), 3 = Lush (2.0x).
+// When `editable == false` (active game), draws muted/locked with `locked_hint` and ignores input.
+bool draw_wildlife_density_bar(UiCanvas& c, Rect r, const char* label, std::uint8_t& level,
+                               const UiInput& in, bool editable,
+                               const char* locked_hint = nullptr) {
+    static constexpr std::array<const char*, 4> kStages = {"Less", "Faithful", "More", "Lush"};
+    const std::uint8_t cur = level <= 3u ? level : 1u;
+    const std::string lbl(tr(label));
+    const int lbl_w = UiCanvas::measure_text(lbl);
+    const std::string hint = (!editable && locked_hint != nullptr) ? std::string(tr(locked_hint))
+                                                                   : std::string{};
+    const int hint_w = hint.empty() ? 0 : (UiCanvas::measure_text(hint) + 8);
+    int max_stage_w = 0;
+    for (const char* st_name : kStages) {
+        max_stage_w = std::max(max_stage_w, UiCanvas::measure_text(tr(st_name)));
+    }
+    const int need_bar_w = 4 * (max_stage_w + 10);
+    const int label_col =
+        (r.w - 168 - hint_w >= need_bar_w)
+            ? std::max(lbl_w + 10, 168)
+            : std::max(lbl_w + 8, std::min(168, r.w - need_bar_w - hint_w));
+    c.draw_text(r.x, r.y + (r.h - 14) / 2, lbl, editable ? theme::kInk : theme::kInkMuted);
+
+    const int bar_x = r.x + label_col;
+    const int bar_w = std::max(160, r.w - label_col - hint_w);
+    const Rect track{bar_x, r.y + 2, bar_w, std::max(22, r.h - 4)};
+    c.fill_rect(track, theme::kParchmentDeep);
+    c.stroke_rect(track, editable ? theme::kTimberMid : theme::kTimberLight, 1);
+
+    bool changed = false;
+    const int seg_w = track.w / 4;
+    for (int i = 0; i < 4; ++i) {
+        const int sx = track.x + i * seg_w;
+        const int sw = (i == 3) ? (track.right() - sx) : seg_w;
+        const Rect seg{sx + 1, track.y + 1, std::max(1, sw - 2), std::max(1, track.h - 2)};
+        const bool filled = (static_cast<std::uint8_t>(i) <= cur);
+        const bool selected = (static_cast<std::uint8_t>(i) == cur);
+        const bool hovered = editable && seg.contains(in.mouse_x, in.mouse_y);
+
+        Color fill = theme::kParchment;
+        if (filled) {
+            fill = editable ? (selected ? theme::kAccentGreen : Color{76, 128, 72, 235})
+                            : Color{122, 118, 108, 195};
+        } else if (hovered) {
+            fill = Color{216, 202, 168, 255};
+        }
+        c.fill_rect(seg, fill);
+        if (i == 1) {
+            // Subtle baseline notch on Faithful (default) stage.
+            c.fill_rect(Rect{seg.x + seg.w / 2 - 4, seg.y, 8, 2},
+                        editable ? theme::kGoldBright : theme::kTimberLight);
+        }
+        if (selected) {
+            c.stroke_rect(seg, editable ? theme::kGoldBright : theme::kTimberMid, 2);
+        } else if (i > 0) {
+            c.fill_rect(Rect{sx, track.y + 2, 1, track.h - 4}, theme::kTimberLight);
+        }
+        const Color txt_col = filled ? theme::kCreamText
+                                     : (editable ? theme::kInk : theme::kInkMuted);
+        c.draw_text_centered(seg, tr(kStages[static_cast<std::size_t>(i)]), txt_col);
+
+        if (hovered && (in.mouse_clicked || in.mouse_down) &&
+            level != static_cast<std::uint8_t>(i)) {
+            level = static_cast<std::uint8_t>(i);
+            changed = true;
+        }
+    }
+    if (!hint.empty()) {
+        c.draw_text(track.right() + 8, r.y + (r.h - 14) / 2, hint, theme::kInkMuted);
+    }
+    return changed;
+}
+
 const char* seat_kind_name(net::SeatKind k) {
     switch (k) {
     case net::SeatKind::Human:
@@ -356,17 +430,20 @@ void render_main_menu(UiCanvas& c, UiState& st, const GameHudView& game, const U
     const int W = c.width();
     const int H = c.height();
     const int cx = W / 2;
-    const int top_y = std::max(24, H / 2 - 255);
+    const bool compact = (H < 690);
+    const int top_y = compact ? 8 : std::max(24, H / 2 - 255);
     draw_title_banner(c, cx, top_y);
 
-    const Rect panel{cx - 210, top_y + 96, 420, 404};
+    const int panel_w = 476;
+    const int panel_h = compact ? 412 : 456;
+    const Rect panel{cx - panel_w / 2, top_y + (compact ? 84 : 96), panel_w, panel_h};
     c.draw_parchment_panel(panel, "MAIN MENU");
 
-    int by = panel.y + 46;
-    const int bx = panel.x + 40;
-    const int bw = panel.w - 80;
-    constexpr int bh = 38;
-    constexpr int gap = 10;
+    int by = panel.y + (compact ? 40 : 46);
+    const int bx = panel.x + 28;
+    const int bw = panel.w - 56;
+    const int bh = compact ? 33 : 38;
+    const int gap = compact ? 7 : 10;
 
     const bool menu_enabled =
         !st.startup_name_prompt && st.overlay == InGameOverlay::None;
@@ -393,6 +470,7 @@ void render_main_menu(UiCanvas& c, UiState& st, const GameHudView& game, const U
     if (c.button(Rect{bx, by, bw, bh}, "New Endless Game (Enhanced)", in, menu_enabled,
                  theme::kAccentGreen)) {
         st.endless_params.allow_golondrina = false;
+        st.endless_params.wildlife_density = st.graphics.wildlife_density;
         st.screen = AppScreen::SingleplayerSetup;
     }
     by += bh + gap;
@@ -418,6 +496,14 @@ void render_main_menu(UiCanvas& c, UiState& st, const GameHudView& game, const U
     by += bh + gap + 4;
     if (c.button(Rect{bx, by, bw, bh}, "Exit to Desktop", in, menu_enabled, theme::kAccentRed)) {
         out.actions.push_back(ActQuit{});
+    }
+    by += bh + (compact ? 7 : 10);
+    c.draw_divider(bx, by, bw);
+    by += (compact ? 6 : 8);
+    if (draw_wildlife_density_bar(c, Rect{bx, by, bw, compact ? 28 : 32}, "Wildlife:",
+                                  st.graphics.wildlife_density, in, menu_enabled)) {
+        st.endless_params.wildlife_density = st.graphics.wildlife_density;
+        out.actions.push_back(ActApplyGraphics{st.graphics});
     }
 
     // First-launch Startup Player Name Prompt modal
@@ -459,10 +545,13 @@ void render_sp_setup(UiCanvas& c, UiState& st, const GameHudView& game, const Ui
     draw_maritime_backdrop(c, now_ms, game.edition_label);
     const int cx = c.width() / 2;
     const int cy = c.height() / 2;
+    const bool compact = (c.height() < 680);
     const bool show_preview = (c.width() >= 1020);
     const int preview_w = show_preview ? 360 : 0;
     const int total_w = 620 + (show_preview ? (16 + preview_w) : 0);
-    const Rect p{cx - total_w / 2, std::max(12, cy - 320), 620, 640};
+    const int ph = compact ? std::min(c.height() - 42, 572) : 640;
+    const int py = compact ? std::max(6, (c.height() - 30 - ph) / 2) : std::max(12, cy - 320);
+    const Rect p{cx - total_w / 2, py, 620, ph};
     c.draw_parchment_panel(p, "NEW ENDLESS GAME SETUP");
 
     auto& ep = st.endless_params;
@@ -471,11 +560,12 @@ void render_sp_setup(UiCanvas& c, UiState& st, const GameHudView& game, const Ui
         draw_world_preview_panel(c, prev_r, ep);
     }
 
-    int y = p.y + 46;
+    int y = p.y + (compact ? 38 : 46);
     const int x = p.x + 28;
     const int rw = p.w - 56;
-    constexpr int rh = 26;
-    constexpr int step = 33;
+    const int rh = compact ? 22 : 26;
+    const int step = compact ? 28 : 33;
+    const int extra_gap = compact ? 2 : 4;
 
     // Mandatory Player Banner Colour Picker (12 distinct banner colours)
     static constexpr const char* kBannerNamesEn[12] = {"Blue",   "Red",    "Yellow", "Teal",
@@ -507,7 +597,7 @@ void render_sp_setup(UiCanvas& c, UiState& st, const GameHudView& game, const Ui
             st.sp_player_colour = ci;
         }
     }
-    y += step + 4;
+    y += step + extra_gap;
 
     if (c.cycle_button(Rect{x, y, rw, rh}, "Total Parties (1-12):",
                        std::to_string(ep.player_count) +
@@ -560,7 +650,7 @@ void render_sp_setup(UiCanvas& c, UiState& st, const GameHudView& game, const Ui
         ep.seed = static_cast<std::uint32_t>((ep.seed * 1664525u + 1013904223u) ^
                                              static_cast<std::uint32_t>(now_ms));
     }
-    y += step + 4;
+    y += step + extra_gap;
     const int right_col_x = x + rw / 2 + 4;
     const int right_col_w = rw - (rw / 2 + 4);
     c.checkbox(Rect{x, y, rw / 2 - 4, rh}, "Enhanced Gameplay Mode", ep.enhanced_rules, in);
@@ -571,7 +661,7 @@ void render_sp_setup(UiCanvas& c, UiState& st, const GameHudView& game, const Ui
             enh_water ? render::WaterStyle::Enhanced : render::WaterStyle::Original;
         out.actions.push_back(ActApplyGraphics{st.graphics});
     }
-    y += step + 4;
+    y += step + extra_gap;
     c.draw_text(x, y + (rh - 14) / 2, tr("AI:"), theme::kInk);
     if (c.button(Rect{x + 36, y + 2, 148, rh - 4},
                  ep.ai_mode != 0u ? "Improved" : "Classic", in)) {
@@ -581,21 +671,25 @@ void render_sp_setup(UiCanvas& c, UiState& st, const GameHudView& game, const Ui
         c.checkbox(Rect{right_col_x, y, right_col_w, rh}, "AI Gold Bonus (Subsidy)",
                    ep.ai_subsidy, in);
     }
-    y += step + 4;
+    y += step + extra_gap;
     c.checkbox(Rect{x, y, rw / 2 - 4, rh}, "Any-Side Road Access", ep.any_side_road_access, in);
     c.checkbox(Rect{right_col_x, y, right_col_w, rh},
                is_german() ? "Sandbox-Modus (10M Gold + 5k)" : "Sandbox Mode (10M Gold + 5k)",
                ep.sandbox_mode, in);
-    y += step + 4;
+    y += step + extra_gap;
     c.checkbox(Rect{x, y, rw, rh}, "Allow La Golondrina construction", ep.allow_golondrina, in);
     c.draw_text(x + 28, y + rh, tr("Fast, lightly armed trader for long routes."), theme::kInkMuted);
+    y += rh + (compact ? 16 : 20);
+    (void)draw_wildlife_density_bar(c, Rect{x, y, rw, compact ? 28 : 32}, "Wildlife Density:",
+                                    ep.wildlife_density, in, true);
 
-    const int fy = p.bottom() - 50;
-    if (c.button(Rect{x, fy, 150, 36}, "< Back", in)) {
+    const int fy = p.bottom() - (compact ? 42 : 50);
+    const int fbh = compact ? 30 : 36;
+    if (c.button(Rect{x, fy, 150, fbh}, "< Back", in)) {
         st.screen = AppScreen::MainMenu;
     }
     const bool colour_ready = st.sp_player_colour.has_value();
-    if (c.button(Rect{p.right() - 260, fy, 232, 36},
+    if (c.button(Rect{p.right() - 260, fy, 232, fbh},
                  colour_ready ? "Set Sail! (Start)" : "Select Banner Colour First", in,
                  colour_ready, colour_ready ? theme::kAccentGreen : theme::kButtonNorm)) {
         ep.human_count = 1;
@@ -692,7 +786,8 @@ void render_scenario_browser(UiCanvas& c, UiState& st, const GameHudView& game, 
         const auto& sc = st.scenarios[static_cast<std::size_t>(st.scenario_selected)];
         out.actions.push_back(ActStartScenario{sc.path, st.scenario_enhanced_rules,
                                                st.scenario_ai_mode, st.scenario_ai_subsidy,
-                                               st.scenario_allow_golondrina});
+                                               st.scenario_allow_golondrina,
+                                               st.graphics.wildlife_density});
     }
 }
 
@@ -880,6 +975,7 @@ void render_mp_home(UiCanvas& c, UiState& st, const GameHudView& game, const MpH
         cfg.enhanced_rules = st.endless_params.enhanced_rules;
         cfg.allow_jip = true;
         cfg.any_side_road_access = st.endless_params.any_side_road_access;
+        cfg.wildlife_density = st.graphics.wildlife_density;
         out.actions.push_back(ActHostMp{parse_port_or(st.mp_port_str, 15030), cfg.host_name, cfg});
     }
 
@@ -1007,10 +1103,13 @@ void render_mp_lobby(UiCanvas& c, UiState& st, const GameHudView& game, const Mp
     const int cy = c.height() / 2;
     const bool show_preview = (c.width() >= 1290);
     const int prev_w = show_preview ? 320 : 0;
+    const bool compact_lobby = (c.height() < 710);
     const int main_w = std::min(c.width() - (show_preview ? (prev_w + 38) : 24), 940);
-    const int main_h = std::min(c.height() - 24, 680);
+    const int main_h = std::min(c.height() - (compact_lobby ? 48 : 24), 680);
     const int total_w = main_w + (show_preview ? (14 + prev_w) : 0);
-    const Rect p{cx - total_w / 2, std::max(10, cy - main_h / 2), main_w, main_h};
+    const int lobby_y =
+        compact_lobby ? std::max(8, (c.height() - 30 - main_h) / 2) : std::max(10, cy - main_h / 2);
+    const Rect p{cx - total_w / 2, lobby_y, main_w, main_h};
     const std::string ep_suffix =
         mp.local_endpoint_text.empty() ? std::string{} : ("  -  " + mp.local_endpoint_text);
     c.draw_parchment_panel(
@@ -1253,8 +1352,7 @@ void render_mp_lobby(UiCanvas& c, UiState& st, const GameHudView& game, const Mp
     const int sw = right.w - 24;
     const int body_y0 = tab_y + 36;
     const int body_avail = std::max(210, right.bottom() - body_y0 - 8);
-    const int row_pitch = st.mp_lobby_settings_tab == 0u ? std::clamp(body_avail / 7, 30, 42)
-                                                         : std::clamp(body_avail / 8, 24, 42);
+    const int row_pitch = std::clamp(body_avail / 8, 24, 42);
     const int ctl_h = std::min(30, row_pitch - 6);
     const int ctl_w = std::min(206, sw / 2 + 12);
 
@@ -1397,6 +1495,16 @@ void render_mp_lobby(UiCanvas& c, UiState& st, const GameHudView& game, const Mp
             c.fill_rect(sbox, theme::kParchmentDeep);
             c.stroke_rect(sbox, theme::kTimberLight, 1);
             c.draw_text_centered(sbox, std::to_string(cfg.map_seed), theme::kInk);
+        }
+
+        // Row 7: 4-stage Wildlife Density bar (host-editable in lobby, read-only for clients)
+        const int y7 = body_y0 + 7 * row_pitch;
+        const Rect bg7{sx, y7, sw, ctl_h + 2};
+        c.fill_rect(bg7, Color{234, 222, 194, 255});
+        c.stroke_rect(bg7, theme::kParchmentDeep, 1);
+        if (draw_wildlife_density_bar(c, Rect{bg7.x + 8, bg7.y + 1, bg7.w - 14, bg7.h - 2},
+                                      "Wildlife", cfg.wildlife_density, base_in, mp.is_host)) {
+            cfg_changed = true;
         }
     } else {
         // Tab 1: Rules & Gameplay
@@ -1995,6 +2103,16 @@ void render_ingame_menu(UiCanvas& c, UiState& st, const GameHudView& game, const
         }
         if (g.ragdolls &&
             c.checkbox(Rect{x + bw / 2, y, bw / 2, 28}, "Blood & Gore", g.blood, in)) {
+            changed = true;
+        }
+        y += 34;
+        if (in_game) {
+            std::uint8_t active_wl = game.wildlife_density;
+            (void)draw_wildlife_density_bar(c, Rect{x, y, bw, 30}, "Wildlife Density:", active_wl,
+                                            in, false, "(Main Menu only)");
+        } else if (draw_wildlife_density_bar(c, Rect{x, y, bw, 30}, "Wildlife Density:",
+                                             g.wildlife_density, in, true)) {
+            st.endless_params.wildlife_density = g.wildlife_density;
             changed = true;
         }
 

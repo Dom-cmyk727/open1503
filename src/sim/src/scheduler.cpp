@@ -1861,7 +1861,8 @@ std::uint64_t Scheduler::advance(World& w, std::uint32_t game_ms) {
                           &w.extensions_.siege_arsenal,
                           &w.extensions_.wildlife,
                           &w.extensions_.fires,
-                          w.any_side_road_access()};
+                          w.any_side_road_access(),
+                          w.wildlife_density()};
     // 1. The islands, in table order (nulls skipped): aura sync + growth sweep
     // + pure enhanced fauna sweep run in parallel across islands on ctx.executor, then the
     // serial post-pass and Effects merge run strictly in ascending island order (bit-identical

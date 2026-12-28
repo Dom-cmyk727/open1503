@@ -7769,3 +7769,214 @@ TEST_CASE("playtest fixes: knowledge reject, endless research init, named diplo,
         CHECK(r_know.status == Reject::InsufficientKnowledge);
     }
 }
+
+TEST_CASE("wildlife proportional HE scaling across 4 stages + Huge-island coastal massifs & early Iron/Salt") {
+    const auto game_dir = anno::test::game_dir();
+    if (!game_dir) {
+        MESSAGE("skipping: ANNO1503_GAME_DIR not set");
+        return;
+    }
+
+    // 1. Verify all 4 wildlife density stages scale strictly monotonically on a Huge Endless world
+    //    (with 384/448 super-continents) and Faithful matches authentic HE density (~14-18 / 1k land).
+    std::array<std::size_t, 4> total_animals{};
+    std::array<std::size_t, 4> huge_continent_animals{};
+    std::size_t huge_continent_land = 0u;
+    std::size_t total_land = 0u;
+    for (std::uint8_t stage = 0u; stage <= kWildlifeDensityMax; ++stage) {
+        EndlessGenParams ep;
+        ep.seed = 1503u;
+        ep.player_count = 5u;
+        ep.human_count = 1u;
+        ep.map_size = GenMapSize::Huge;
+        ep.island_size = GenIslandSize::Huge;
+        ep.island_density = GenIslandDensity::Normal;
+        ep.resources = GenResources::Plenty;
+        ep.enhanced_rules = true;
+        ep.wildlife_density = stage;
+        auto gen = anno::sim_load::create_endless_world(*game_dir, ep);
+        REQUIRE_MESSAGE(gen.ok(), gen.error());
+        World& w = gen.value().world;
+        CHECK(w.wildlife_density() == stage);
+        w.advance(1000u); // initial wildlife seeding sweep
+
+        std::size_t count = 0u;
+        std::size_t huge_wl = 0u;
+        std::size_t land_sum = 0u;
+        std::size_t huge_land_sum = 0u;
+        std::vector<bool> is_huge_island(w.islands().size(), false);
+        for (const auto& io : w.islands()) {
+            if (!io || !io->terrain) continue;
+            std::size_t iland = 0u;
+            for (const std::uint8_t h : io->terrain->height) {
+                if (h >= 32u) ++iland;
+            }
+            land_sum += iland;
+            if (io->tiles.width() >= 384u) {
+                is_huge_island[io->index.v] = true;
+                huge_land_sum += iland;
+            }
+        }
+        for (const auto& ag : w.extension_rules().wildlife.agents) {
+            ++count;
+            if (ag.island.v < is_huge_island.size() && is_huge_island[ag.island.v]) {
+                ++huge_wl;
+            }
+        }
+        total_animals[stage] = count;
+        huge_continent_animals[stage] = huge_wl;
+        total_land = land_sum;
+        huge_continent_land = huge_land_sum;
+
+        // On Faithful stage, also audit Huge-island coastal foothill massifs & early Iron/Salt!
+        if (stage == kWildlifeDensityFaithful) {
+            std::size_t huge_checked = 0u;
+            std::size_t flat_total = 0u, flat_unfertile = 0u;
+            for (const auto& io : w.islands()) {
+                if (!io || !io->terrain) continue;
+                const std::uint32_t iw = io->tiles.width(), ih = io->tiles.height();
+                if (io->climate != 0u) {
+                    for (std::size_t k = 0; k < io->terrain->height.size(); ++k) {
+                        if (io->terrain->height[k] == 48u) {
+                            ++flat_total;
+                            if (io->terrain->fertility[k] == 0u) ++flat_unfertile;
+                        }
+                    }
+                }
+                if (iw < 384u || io->climate == 0u || io->climate >= 5u) continue;
+                ++huge_checked;
+                const std::uint32_t inf = iw + ih;
+                std::vector<std::uint32_t> dist(std::size_t{iw} * ih, inf);
+                const auto& hm = io->terrain->height;
+                for (std::size_t k = 0; k < dist.size(); ++k) {
+                    if (hm[k] <= 16u) dist[k] = 0u;
+                }
+                for (std::uint32_t y = 0; y < ih; ++y)
+                    for (std::uint32_t x = 0; x < iw; ++x) {
+                        const std::size_t k = std::size_t{y} * iw + x;
+                        if (x > 0u) dist[k] = std::min(dist[k], dist[k - 1u] + 1u);
+                        if (y > 0u) dist[k] = std::min(dist[k], dist[k - iw] + 1u);
+                    }
+                for (std::uint32_t y = ih; y-- > 0;)
+                    for (std::uint32_t x = iw; x-- > 0;) {
+                        const std::size_t k = std::size_t{y} * iw + x;
+                        if (x + 1u < iw) dist[k] = std::min(dist[k], dist[k + 1u] + 1u);
+                        if (y + 1u < ih) dist[k] = std::min(dist[k], dist[k + iw] + 1u);
+                    }
+                std::array<std::uint32_t, 4> q_mtn_d{inf, inf, inf, inf};
+                std::array<std::uint32_t, 4> q_iron_d{inf, inf, inf, inf};
+                std::array<std::uint32_t, 4> q_salt_d{inf, inf, inf, inf};
+                const std::uint32_t hw = iw / 2u, hh = ih / 2u;
+                for (std::uint32_t y = 0; y < ih; ++y) {
+                    for (std::uint32_t x = 0; x < iw; ++x) {
+                        const std::size_t k = std::size_t{y} * iw + x;
+                        if (hm[k] >= 64u) {
+                            const std::size_t q = (x >= hw ? 1u : 0u) | (y >= hh ? 2u : 0u);
+                            q_mtn_d[q] = std::min(q_mtn_d[q], dist[k]);
+                        }
+                    }
+                }
+                for (const auto& ore : io->ore_objects) {
+                    const std::uint32_t lx = static_cast<std::uint32_t>(
+                        std::clamp(ore.x - io->tiles.x0(), 0, static_cast<std::int32_t>(iw) - 1));
+                    const std::uint32_t ly = static_cast<std::uint32_t>(
+                        std::clamp(ore.y - io->tiles.y0(), 0, static_cast<std::int32_t>(ih) - 1));
+                    const std::size_t q = (lx >= hw ? 1u : 0u) | (ly >= hh ? 2u : 0u);
+                    const std::uint32_t d = dist[std::size_t{ly} * iw + lx];
+                    if (ore.type == 1560u) q_iron_d[q] = std::min(q_iron_d[q], d);
+                    if (ore.type == 1562u) q_salt_d[q] = std::min(q_salt_d[q], d);
+                }
+                int mtn_coastal_q = 0, iron_coastal_q = 0, salt_coastal_q = 0;
+                for (int q = 0; q < 4; ++q) {
+                    if (q_mtn_d[q] <= 36u) ++mtn_coastal_q;
+                    if (q_iron_d[q] <= 55u) ++iron_coastal_q;
+                    if (q_salt_d[q] <= 55u) ++salt_coastal_q;
+                }
+                CHECK(mtn_coastal_q >= 3);
+                CHECK(iron_coastal_q >= 3);
+                if (io->climate == 1u || io->climate == 2u || io->climate == 3u) {
+                    CHECK(salt_coastal_q >= 3);
+                }
+            }
+            CHECK(huge_checked >= 4u);
+            REQUIRE(flat_total > 0u);
+            CHECK(static_cast<double>(flat_unfertile) / static_cast<double>(flat_total) < 0.08);
+        }
+    }
+    REQUIRE(total_land > 0u);
+    REQUIRE(huge_continent_land > 0u);
+    CHECK(total_animals[0] < total_animals[1]);
+    CHECK(total_animals[1] < total_animals[2]);
+    CHECK(total_animals[2] < total_animals[3]);
+    CHECK(huge_continent_animals[0] < huge_continent_animals[1]);
+    CHECK(huge_continent_animals[1] < huge_continent_animals[2]);
+    CHECK(huge_continent_animals[2] < huge_continent_animals[3]);
+    // Proportional HE density on Huge continents at Faithful (authentic HE: ~14-18 / 1k land).
+    const double huge_per_1k =
+        static_cast<double>(huge_continent_animals[1]) * 1000.0 /
+        static_cast<double>(huge_continent_land);
+    CHECK(huge_per_1k >= 12.0);
+    CHECK(huge_per_1k <= 24.0);
+
+    // 2. Stage 3 (Lush, 2.0x) save/load roundtrip parity + optional 2-hour soak (OPEN1503_LUSH_SOAK=1).
+    {
+        EndlessGenParams ep;
+        ep.seed = 1503u;
+        ep.player_count = 5u;
+        ep.human_count = 1u;
+        ep.map_size = GenMapSize::Huge;
+        ep.island_size = GenIslandSize::Huge;
+        ep.island_density = GenIslandDensity::Normal;
+        ep.resources = GenResources::Plenty;
+        ep.enhanced_rules = true;
+        ep.wildlife_density = kWildlifeDensityLush;
+        auto gen = anno::sim_load::create_endless_world(*game_dir, ep);
+        REQUIRE_MESSAGE(gen.ok(), gen.error());
+        World& w = gen.value().world;
+        w.advance(1000u);
+        const bool full_soak =
+            std::getenv("OPEN1503_LUSH_SOAK") != nullptr &&
+            std::string_view(std::getenv("OPEN1503_LUSH_SOAK")) == "1";
+        const int soak_steps = full_soak ? 3600 : 25; // 2 hours (7200s) vs fast 50s smoke
+        const std::uint64_t step_ticks = 1000u;       // 2.0s game time per step
+        std::vector<double> step_ms;
+        step_ms.reserve(static_cast<std::size_t>(soak_steps));
+        for (int s = 0; s < soak_steps; ++s) {
+            const auto t0 = std::chrono::steady_clock::now();
+            w.advance(step_ticks);
+            const auto t1 = std::chrono::steady_clock::now();
+            step_ms.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
+        }
+        const auto ts0 = std::chrono::steady_clock::now();
+        const auto saved = w.save();
+        const auto ts1 = std::chrono::steady_clock::now();
+        auto loaded = World::load(saved, gen.value().types, enhanced_seams(w.config()));
+        const auto ts2 = std::chrono::steady_clock::now();
+        REQUIRE_MESSAGE(loaded.ok(), loaded.error());
+        CHECK(loaded.value().wildlife_density() == kWildlifeDensityLush);
+        CHECK(loaded.value().state_hash() == w.state_hash());
+        // Verify bit-exact continuation after save/load with ~23k wildlife active.
+        w.advance(500u);
+        loaded.value().advance(500u);
+        CHECK(loaded.value().state_hash() == w.state_hash());
+        if (full_soak) {
+            std::sort(step_ms.begin(), step_ms.end());
+            double sum_ms = 0.0;
+            for (const double v : step_ms) sum_ms += v;
+            const double avg_ms = sum_ms / double(step_ms.size());
+            const double p50 = step_ms[step_ms.size() / 2u];
+            const double p95 = step_ms[(step_ms.size() * 95u) / 100u];
+            const double pmax = step_ms.back();
+            const double save_ms = std::chrono::duration<double, std::milli>(ts1 - ts0).count();
+            const double load_ms = std::chrono::duration<double, std::milli>(ts2 - ts1).count();
+            std::fprintf(stderr,
+                         "[LUSH-2H-SOAK] game_s=%llu wildlife=%zu figures=%zu save_mb=%.2f "
+                         "save_ms=%.1f load_ms=%.1f step_2s_ms(avg=%.2f p50=%.2f p95=%.2f max=%.2f)\n",
+                         static_cast<unsigned long long>(w.clock().game_seconds()),
+                         w.extension_rules().wildlife.agents.size(),
+                         w.figures().list.slots.size(),
+                         double(saved.size()) / (1024.0 * 1024.0),
+                         save_ms, load_ms, avg_ms, p50, p95, pmax);
+        }
+    }
+}

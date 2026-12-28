@@ -430,6 +430,8 @@ sim::EndlessGenParams lobby_to_endless_params(const net::LobbyConfig& cfg,
     ep.ai_subsidy = cfg.ai_subsidy;
     ep.any_side_road_access = cfg.any_side_road_access;
     ep.allow_golondrina = cfg.allow_golondrina;
+    ep.wildlife_density =
+        std::min<std::uint8_t>(cfg.wildlife_density, sim::kWildlifeDensityMax);
     ep.multiplayer = true;
 
     // Preserve strict 1:1 mapping seat_index -> PlayerId{seat_index + 1} across ALL max_players
@@ -615,6 +617,7 @@ GameSessionDriver::compute_match_digests(const net::LobbyConfig& cfg) const {
     fnv_mix(rules_h, cfg.ai_subsidy ? 1u : 0u);
     fnv_mix(rules_h, cfg.any_side_road_access ? 1u : 0u);
     fnv_mix(rules_h, cfg.allow_golondrina ? 1u : 0u);
+    fnv_mix(rules_h, std::min<std::uint8_t>(cfg.wildlife_density, sim::kWildlifeDensityMax));
     fnv_mix(rules_h, cfg.sandbox_mode ? 1u : 0u);
     fnv_mix(rules_h, cfg.resources);
     fnv_mix(rules_h, static_cast<std::uint64_t>(cfg.starting_gold));
@@ -1365,7 +1368,7 @@ GameSessionDriver::start_scenario(const std::filesystem::path& scenario_file, bo
                                   bool with_scene, bool multiplayer,
                                   std::uint32_t mp_human_seat_mask, std::uint8_t ai_mode,
                                   bool ai_subsidy, bool any_side_road_access,
-                                  bool allow_golondrina) {
+                                  bool allow_golondrina, std::uint8_t wildlife_density) {
     join_steps();
     with_scene_ = with_scene;
     enhanced_rules_ = enhanced_rules;
@@ -1389,6 +1392,8 @@ GameSessionDriver::start_scenario(const std::filesystem::path& scenario_file, bo
     }
     opt.extensions.road_access_rules.any_side = any_side_road_access ? 1u : 0u;
     opt.extensions.golondrina.enabled = allow_golondrina ? 1u : 0u;
+    opt.extensions.wildlife_rules.density =
+        std::min<std::uint8_t>(wildlife_density, sim::kWildlifeDensityMax);
     auto loaded = [&] {
         if (wait_hook_) {
             auto job = std::async(std::launch::async,
@@ -1663,7 +1668,8 @@ GameSessionDriver::start_world_from_lobby(const net::LobbyConfig& cfg,
         }
         auto r = start_scenario(game_dir_ / cfg.scenario_rel, cfg.enhanced_rules, with_scene,
                                 /*multiplayer=*/true, human_mask, cfg.ai_mode, cfg.ai_subsidy,
-                                cfg.any_side_road_access, cfg.allow_golondrina);
+                                cfg.any_side_road_access, cfg.allow_golondrina,
+                                cfg.wildlife_density);
         if (preserve_scene_policy) {
             with_scene_ = saved_with_scene;
         }
@@ -6800,6 +6806,7 @@ ui::GameHudView GameSessionDriver::build_game_hud_view(
     v.speed_percent = mp_ ? mp_->speed_percent() : sp_speed_;
     v.enhanced_rules = w.rules().forestry_claim_hygiene;
     v.allow_golondrina = w.allow_golondrina();
+    v.wildlife_density = w.wildlife_density();
 
     if (const auto* pl = w.players().find(local_player_); pl != nullptr) {
         v.gold = pl->money;

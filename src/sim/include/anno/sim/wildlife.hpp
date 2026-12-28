@@ -49,6 +49,16 @@ inline constexpr std::uint32_t kWildlifeDeadStateBit = 0x02u;
 inline constexpr std::uint64_t kWildlifeSliceTicks = 10u; // 20 ms game time per wildlife slice
 inline constexpr std::uint64_t kWildlifeSlices = 10u;     // 200 ms full cycle (5 Hz)
 
+// 4-stage wildlife population multiplier (Header tag 7; default 1 = Faithful emits 0 bytes):
+// 0 = Less (~0.5x), 1 = Faithful (1.0x authentic HE density), 2 = More (~1.5x), 3 = Very High (~2.0x).
+enum WildlifeDensityLevel : std::uint8_t {
+    kWildlifeDensityLess = 0u,
+    kWildlifeDensityFaithful = 1u,
+    kWildlifeDensityMore = 2u,
+    kWildlifeDensityLush = 3u,
+    kWildlifeDensityMax = 3u,
+};
+
 struct WildlifeSpeciesInfo {
     std::uint32_t kind = 0;
     bool is_predator = false;

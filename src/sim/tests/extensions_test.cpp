@@ -43,6 +43,7 @@ struct TestContext {
     sim::StorageRules storage_rules{};
     sim::RoadAccessRules road_access_rules{};
     sim::GolondrinaRules golondrina{};
+    sim::WildlifeRules wildlife_rules{};
     sim::AiStateTable ai_state{};
     sim::AiProfileTable ai_profiles{};
     sim::FreightReceipts freight_receipts{};
@@ -307,13 +308,14 @@ TEST_CASE("extensions schema: production lists are sorted unique and exclude the
     static_assert(!sim::valid_extension_list<false, SyntheticExtension>());
     static_assert(!sim::valid_extension_list<true, SyntheticExtension, SyntheticExtension>());
     using Section = sim::StateSection;
-    constexpr std::array<sim::ExtensionSchemaEntry, 17> expected{{
+    constexpr std::array<sim::ExtensionSchemaEntry, 18> expected{{
         {Section::Header, 1, "fisher_rules"},
         {Section::Header, 2, "road_rules"},
         {Section::Header, 3, "ai_rules"},
         {Section::Header, 4, "storage_rules"},
         {Section::Header, 5, "road_access_rules"},
         {Section::Header, 6, "golondrina"},
+        {Section::Header, 7, "wildlife_rules"},
         {Section::Players, 1, "ai_state"},
         {Section::Players, 2, "ai_profiles"},
         {Section::Players, 3, "freight_receipts"},
@@ -670,4 +672,41 @@ TEST_CASE("ai_rules extension: original mode writes nothing, improved roundtrips
     bad_orig.ai_rules.subsidy = 0;
     CHECK_FALSE(sim::World::create(spec, sim::TypeRegistry::empty(), {}, {}, {},
                                    sim::serial_executor(), bad_orig));
+}
+
+TEST_CASE("wildlife_rules extension: Faithful default emits 0 bytes, stages 0..3 roundtrip, >3 rejected") {
+    const auto spec = sim::synthetic::empty_scenario();
+    const auto types = sim::TypeRegistry::empty();
+    auto base = sim::World::create(spec, types);
+    REQUIRE(base.ok());
+    CHECK(base.value().wildlife_density() == sim::kWildlifeDensityFaithful);
+
+    sim::ExtensionContext faithful_ext;
+    faithful_ext.wildlife_rules.density = sim::kWildlifeDensityFaithful;
+    auto faithful = sim::World::create(spec, types, {}, {}, {}, sim::serial_executor(), faithful_ext);
+    REQUIRE(faithful.ok());
+    const auto base_bytes = base.value().save();
+    CHECK(faithful.value().save() == base_bytes);
+    CHECK(faithful.value().state_hash() == base.value().state_hash());
+
+    for (std::uint8_t stage : {sim::kWildlifeDensityLess, sim::kWildlifeDensityMore,
+                               sim::kWildlifeDensityLush}) {
+        sim::ExtensionContext ext;
+        ext.wildlife_rules.density = stage;
+        auto w = sim::World::create(spec, types, {}, {}, {}, sim::serial_executor(), ext);
+        REQUIRE(w.ok());
+        CHECK(w.value().wildlife_density() == stage);
+        const auto bytes = w.value().save();
+        CHECK(bytes.size() == base_bytes.size() + 7u);
+        CHECK(w.value().state_hash() != base.value().state_hash());
+        auto loaded = sim::World::load(bytes, types);
+        REQUIRE(loaded.ok());
+        CHECK(loaded.value().wildlife_density() == stage);
+        CHECK(loaded.value().save() == bytes);
+        CHECK(loaded.value().state_hash() == w.value().state_hash());
+    }
+
+    sim::ExtensionContext bad_ext;
+    bad_ext.wildlife_rules.density = 4u;
+    CHECK_FALSE(sim::World::create(spec, types, {}, {}, {}, sim::serial_executor(), bad_ext).ok());
 }

@@ -221,32 +221,19 @@ bool fauna_cell_qualifies_tile(const Island& isl, const TypeRegistry& types, con
             }
         }
     }
-    // Open biomes (Prairie, Steppe, Desert) qualify on single copses/trees; dense forest biomes
-    // qualify on groves of >=2 trees on small/medium islands and >=3 on large/huge (>128x128).
-    const TileRect r_isl = isl.rect();
-    const bool large_island = std::uint64_t{r_isl.w} * std::uint64_t{r_isl.h} > 32768u;
+    // Match History Edition's empirical HIRSCH forest-core distribution (90%+ of HE HIRSCH spawns
+    // occur in dense woodland cores, yielding ~15-18 animals / 1,000 land tiles uniformly across
+    // 64x64 through 448x448): forest biomes require a 3x3 woodland core (>=6 trees), open biomes
+    // (Prairie, Steppe, Desert) require a copse (>=3 trees).
     const std::uint32_t min_score =
-        (isl.climate == 3u || isl.climate == 5u || isl.climate == 6u)
-            ? 1u
-            : (large_island ? 3u : 2u);
+        (isl.climate == 3u || isl.climate == 5u || isl.climate == 6u) ? 3u : 6u;
     return score >= min_score;
 }
 
 std::vector<TileXY> compute_chunk_spawn_tiles(const Island& isl, const TypeRegistry& types,
                                               const SimConfig& cfg, std::int32_t cx,
-                                              std::int32_t cy) {
+                                              std::int32_t cy, std::uint8_t density_level) {
     const TileRect r = isl.rect();
-    const std::uint64_t area = std::uint64_t{r.w} * std::uint64_t{r.h};
-    // Scale huge procedural islands (>256x256, e.g. 384x384 / 448x448) onto a 1-in-3 isotropic
-    // chunk lattice (3 spawns per 24x24 tiles, keeping rich game inside every Hunting Lodge's
-    // 14-tile radius while preventing 18,000-animal overload across 37-island Huge maps).
-    if (area > 65536u) {
-        const auto ux = static_cast<std::uint32_t>(cx);
-        const auto uy = static_cast<std::uint32_t>(cy);
-        if (((ux + uy * 2u) % 3u) != 0u) {
-            return {};
-        }
-    }
     const std::int32_t base_x = r.x0 + cx * 8;
     const std::int32_t base_y = r.y0 + cy * 8;
     std::array<TileXY, 16> cand{};
@@ -260,15 +247,33 @@ std::vector<TileXY> compute_chunk_spawn_tiles(const Island& isl, const TypeRegis
             }
         }
     }
-    std::uint8_t k = kChunkDensityTable[n];
-    // Keep small/medium islands lush for Hunters and Fur Trappers while capping large/huge
-    // islands (>128x128) at 1 animal per spawning 8x8 chunk to keep Huge worlds hitch-free.
-    if (area > 32768u) {
-        if (k > 1u) {
-            k = 1u;
+    const std::uint8_t base_k = kChunkDensityTable[n];
+    if (base_k == 0u) {
+        return {};
+    }
+    const auto ux = static_cast<std::uint32_t>(cx);
+    const auto uy = static_cast<std::uint32_t>(cy);
+    std::uint8_t k = base_k;
+    switch (density_level) {
+    case kWildlifeDensityLess: // ~0.5x faithful density (checkerboard half on base_k=1)
+        if (base_k == 1u) {
+            k = (((ux + uy) & 1u) == 0u) ? 1u : 0u;
+        } else {
+            k = static_cast<std::uint8_t>((base_k + ((ux ^ uy) & 1u)) / 2u);
         }
-    } else if (n >= 2u && k < 2u) {
-        k = 2u;
+        break;
+    case kWildlifeDensityMore: // ~1.5x faithful density (capped by qualifying forest tiles in chunk)
+        k = static_cast<std::uint8_t>(
+            std::min<std::size_t>(n, (static_cast<std::size_t>(base_k) * 3u + ((ux + uy) & 1u)) / 2u));
+        break;
+    case kWildlifeDensityLush: // ~2.0x faithful density (capped by qualifying forest tiles in chunk)
+        k = static_cast<std::uint8_t>(
+            std::min<std::size_t>(n, static_cast<std::size_t>(base_k) * 2u));
+        break;
+    case kWildlifeDensityFaithful:
+    default:
+        k = base_k;
+        break;
     }
     std::vector<TileXY> out;
     out.reserve(k);
@@ -1160,7 +1165,8 @@ void enhanced_wildlife_sweep(void* /*ctx*/, const TickContext& tc, Island& islan
             for (std::uint32_t x = 0u; x < chunks_x; ++x) {
                 auto slots = compute_chunk_spawn_tiles(island, tc.types, tc.cfg,
                                                        static_cast<std::int32_t>(x),
-                                                       static_cast<std::int32_t>(y));
+                                                       static_cast<std::int32_t>(y),
+                                                       tc.wildlife_density);
                 seed_op.chunk_slots.insert(seed_op.chunk_slots.end(), slots.begin(), slots.end());
             }
         }
@@ -1179,7 +1185,8 @@ void enhanced_wildlife_sweep(void* /*ctx*/, const TickContext& tc, Island& islan
     op.island = island.index;
     op.cx = icx;
     op.cy = icy;
-    op.chunk_slots = compute_chunk_spawn_tiles(island, tc.types, tc.cfg, icx, icy);
+    op.chunk_slots =
+        compute_chunk_spawn_tiles(island, tc.types, tc.cfg, icx, icy, tc.wildlife_density);
     fx.wildlife_ops.push_back(std::move(op));
 }
 

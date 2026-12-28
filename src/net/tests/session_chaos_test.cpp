@@ -424,6 +424,8 @@ TEST_CASE("lobby 10-colour picker prevents occupied collisions and allows Open s
     cfg.ai_subsidy = true;
     CHECK_FALSE(cfg.allow_golondrina);
     cfg.allow_golondrina = true;
+    CHECK(cfg.wildlife_density == 1u);
+    cfg.wildlife_density = 3u;
 
     REQUIRE(host->session->host(15040, cfg, "Host", /*advertise_lan=*/false).ok());
     REQUIRE(client->session->join(host->session->local_endpoint(), "Client").ok());
@@ -473,12 +475,15 @@ TEST_CASE("lobby 10-colour picker prevents occupied collisions and allows Open s
     CHECK(client->session->config().ai_subsidy == true);
     CHECK(client->session->config().allow_golondrina);
     CHECK_FALSE(client->session->config().any_side_road_access);
+    CHECK(client->session->config().wildlife_density == 3u);
     cfg.allow_golondrina = false;
     cfg.any_side_road_access = true;
+    cfg.wildlife_density = 0u;
     host->session->update_config(cfg);
     step_both(400);
     CHECK_FALSE(client->session->config().allow_golondrina);
     CHECK(client->session->config().any_side_road_access);
+    CHECK(client->session->config().wildlife_density == 0u);
 
     // Host takes remaining Open seat 3's colour (3) and starts match -> start_game() MUST
     // deduplicate Open seat colours so all 5 seats have strictly unique colours!

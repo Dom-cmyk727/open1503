@@ -85,6 +85,7 @@ struct LobbyConfig {
     bool ai_subsidy = false;  // AI gold bonus (handicap; off by default after Phase C gate)
     bool any_side_road_access = false; // Connect roads to any side of production buildings
     bool allow_golondrina = false; // Allow construction of the optional fast trader
+    std::uint8_t wildlife_density = 1; // 0=Less, 1=Faithful (default), 2=More, 3=Very High
 };
 
 struct ChatMessage {

@@ -3839,6 +3839,14 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
         ui_state.graphics.any_side_road_access = (*saved_as == "1");
         ui_state.endless_params.any_side_road_access = ui_state.graphics.any_side_road_access;
     }
+    if (const auto saved_wl =
+            anno::app::load_profile_value(driver.saves_dir(), "wildlife_density")) {
+        const int v = std::atoi(saved_wl->c_str());
+        if (v >= 0 && v <= static_cast<int>(anno::sim::kWildlifeDensityMax)) {
+            ui_state.graphics.wildlife_density = static_cast<std::uint8_t>(v);
+            ui_state.endless_params.wildlife_density = ui_state.graphics.wildlife_density;
+        }
+    }
     // Borderless fullscreen by default, remembered in the profile; --window and the automated
     // modes keep a window, --fullscreen forces it.
     {
@@ -8597,7 +8605,8 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                 auto r = driver.start_scenario(act_scen->file, act_scen->enhanced_rules, true,
                                                false, 0u, act_scen->ai_mode, act_scen->ai_subsidy,
                                                ui_state.graphics.any_side_road_access,
-                                               act_scen->allow_golondrina);
+                                               act_scen->allow_golondrina,
+                                               act_scen->wildlife_density);
                 if (r) {
                     ui_state.screen = anno::ui::AppScreen::InGame;
                     ui_state.overlay = anno::ui::InGameOverlay::None;
@@ -8771,6 +8780,16 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                     act_gfx->settings.any_side_road_access ? "1" : "0");
                 ui_state.endless_params.any_side_road_access =
                     act_gfx->settings.any_side_road_access;
+                // Wildlife density can only be configured outside an active game.
+                if (ui_state.screen != anno::ui::AppScreen::InGame) {
+                    const std::uint8_t clamped_wl = std::min<std::uint8_t>(
+                        act_gfx->settings.wildlife_density, anno::sim::kWildlifeDensityMax);
+                    ui_state.graphics.wildlife_density = clamped_wl;
+                    ui_state.endless_params.wildlife_density = clamped_wl;
+                    (void)anno::app::save_profile_value(
+                        driver.saves_dir(), "wildlife_density",
+                        std::to_string(static_cast<unsigned>(clamped_wl)));
+                }
                 if (const auto* live_w = driver.world();
                     live_w != nullptr &&
                     live_w->any_side_road_access() != act_gfx->settings.any_side_road_access) {

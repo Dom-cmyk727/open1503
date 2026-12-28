@@ -253,6 +253,8 @@ struct TickContext {
     /// Header tag 5: when true, roads touching ANY orthogonal side of a production/market building
     /// enable goods pickup & delivery.
     bool any_side_road_access = false;
+    /// Header tag 7: 4-stage wildlife density multiplier (0=Less, 1=Faithful, 2=More, 3=Very High).
+    std::uint8_t wildlife_density = kWildlifeDensityFaithful;
     /// The figure phase only (it is filled while it is read); null elsewhere and in contexts that
     /// have no world behind them. Changes no answer (wildlife_index.hpp).
     WildlifeIndex* wildlife_index = nullptr;

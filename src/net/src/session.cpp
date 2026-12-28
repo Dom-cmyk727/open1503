@@ -3823,6 +3823,8 @@ std::vector<std::uint8_t> MpSession::encode_lobby_state() const {
     w.u8(config_.any_side_road_access ? 1u : 0u);
     // Trailing v6 field: optional La Golondrina construction
     w.u8(config_.allow_golondrina ? 1u : 0u);
+    // Trailing v7 field: 4-stage wildlife density multiplier (0..3, default 1=Faithful)
+    w.u8(config_.wildlife_density <= 3u ? config_.wildlife_density : 1u);
     return w.take();
 }
 
@@ -3902,9 +3904,16 @@ bool MpSession::decode_lobby_state(std::span<const std::uint8_t> payload) {
         }
         config_.any_side_road_access = r.remaining() >= 1u && r.u8() != 0;
         config_.allow_golondrina = r.remaining() >= 1u && r.u8() != 0;
+        if (r.remaining() >= 1u) {
+            const std::uint8_t wd = r.u8();
+            config_.wildlife_density = wd <= 3u ? wd : 1u;
+        } else {
+            config_.wildlife_density = 1u;
+        }
     } else {
         config_.any_side_road_access = false;
         config_.allow_golondrina = false;
+        config_.wildlife_density = 1u;
         for (std::uint8_t i = 0; i < n; ++i) {
             next[i].player_id = static_cast<std::uint32_t>(next[i].seat_index + 1u);
         }

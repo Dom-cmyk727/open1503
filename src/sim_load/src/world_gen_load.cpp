@@ -67,6 +67,8 @@ create_world(const fs::path& game_dir, const sim::EndlessGenParams& params,
     }
     ext.road_access_rules.any_side = params.any_side_road_access ? 1u : 0u;
     ext.golondrina.enabled = params.allow_golondrina ? 1u : 0u;
+    ext.wildlife_rules.density =
+        std::min<std::uint8_t>(params.wildlife_density, sim::kWildlifeDensityMax);
     const sim::Seams seams =
         params.enhanced_rules ? sim::enhanced_seams(cfg) : sim::Seams::sized_for(cfg);
 
@@ -966,6 +968,7 @@ create_world(const fs::path& game_dir, const sim::EndlessGenParams& params,
         }
     };
     std::uint32_t salt_assigned = 0;
+    const std::uint32_t salt_target = std::max<std::uint32_t>(3u, params.player_count * 2u);
     for (std::size_t i = 0; i < res.value().links.size() && i < gen.value().loaded.links.size();
          ++i) {
         const auto& rl = res.value().links[i];
@@ -974,6 +977,8 @@ create_world(const fs::path& game_dir, const sim::EndlessGenParams& params,
             if (isl.slot.v != slot_id || isl.ore_objects.empty()) {
                 continue;
             }
+            const bool huge_isl = isl.w >= 384u;
+            const bool starter_isl = i < params.player_count;
             std::vector<std::uint32_t> desired;
             for (std::size_t m = 0; m < ore_kind_by_mark.size() && m < rl.ore_marks.size(); ++m) {
                 if (rl.ore_marks[m] != 0u) {
@@ -988,9 +993,11 @@ create_world(const fs::path& game_dir, const sim::EndlessGenParams& params,
                     add_unique(desired, iron_kind);
                 }
             }
-            // Guarantee northern/tundra islands with >= 2 slots carry Salt if sparse.
-            if ((isl.climate == 1u || isl.climate == 2u) && isl.ore_objects.size() >= 2u &&
-                salt_assigned < 3u) {
+            // Guarantee northern/tundra/starter/Huge continents carry Salt (scaled for 5-12 players).
+            const bool want_salt_climate = (isl.climate == 1u || isl.climate == 2u) ||
+                                           ((huge_isl || starter_isl) && isl.climate == 3u);
+            if (want_salt_climate && isl.ore_objects.size() >= 2u &&
+                (huge_isl || starter_isl || salt_assigned < salt_target)) {
                 add_unique(desired, salt_kind);
             }
             // Never stamp a multi-mountain island with only one ore kind (e.g. all-Salt):
@@ -1024,11 +1031,77 @@ create_world(const fs::path& game_dir, const sim::EndlessGenParams& params,
                     add_unique(desired, ((i & 1u) == 0u) ? marble_kind : gold_kind);
                 }
             }
-            for (std::size_t oi = 0; oi < isl.ore_objects.size(); ++oi) {
-                const std::uint32_t kind = desired[oi % desired.size()];
-                isl.ore_objects[oi].type = kind;
-                if (kind == salt_kind) {
-                    ++salt_assigned;
+            if (huge_isl && isl.terrain &&
+                isl.terrain->height.size() == std::size_t{isl.w} * isl.h) {
+                // On Huge continents (384/448), compute 2-pass Manhattan distance from sea tiles
+                // so each coastal quadrant's closest massifs prioritize early-game Iron and Salt,
+                // while deeper interior highlands carry Gold, Marble, and Gems.
+                const std::uint32_t iw = isl.w, ih = isl.h;
+                const std::uint32_t inf = iw + ih;
+                std::vector<std::uint32_t> dist(std::size_t{iw} * ih, inf);
+                const auto& hm = isl.terrain->height;
+                for (std::size_t k = 0; k < dist.size(); ++k) {
+                    if (hm[k] <= 16u) {
+                        dist[k] = 0u;
+                    }
+                }
+                for (std::uint32_t y = 0; y < ih; ++y) {
+                    for (std::uint32_t x = 0; x < iw; ++x) {
+                        const std::size_t k = std::size_t{y} * iw + x;
+                        if (x > 0u) dist[k] = std::min(dist[k], dist[k - 1u] + 1u);
+                        if (y > 0u) dist[k] = std::min(dist[k], dist[k - iw] + 1u);
+                    }
+                }
+                for (std::uint32_t y = ih; y-- > 0;) {
+                    for (std::uint32_t x = iw; x-- > 0;) {
+                        const std::size_t k = std::size_t{y} * iw + x;
+                        if (x + 1u < iw) dist[k] = std::min(dist[k], dist[k + 1u] + 1u);
+                        if (y + 1u < ih) dist[k] = std::min(dist[k], dist[k + iw] + 1u);
+                    }
+                }
+                std::vector<std::uint32_t> ordered;
+                if (isl.climate >= 1u && isl.climate <= 4u) {
+                    if (std::find(desired.begin(), desired.end(), iron_kind) != desired.end()) {
+                        ordered.push_back(iron_kind);
+                    }
+                    if (std::find(desired.begin(), desired.end(), salt_kind) != desired.end()) {
+                        ordered.push_back(salt_kind);
+                    }
+                }
+                for (const std::uint32_t k : desired) {
+                    add_unique(ordered, k);
+                }
+                std::array<std::vector<std::pair<std::uint32_t, std::size_t>>, 4> q_ores;
+                const std::int32_t hw = static_cast<std::int32_t>(iw / 2u);
+                const std::int32_t hh = static_cast<std::int32_t>(ih / 2u);
+                for (std::size_t oi = 0; oi < isl.ore_objects.size(); ++oi) {
+                    const std::int32_t lx =
+                        std::clamp(isl.ore_objects[oi].x - isl.x0, 0, static_cast<std::int32_t>(iw) - 1);
+                    const std::int32_t ly =
+                        std::clamp(isl.ore_objects[oi].y - isl.y0, 0, static_cast<std::int32_t>(ih) - 1);
+                    const std::size_t q = static_cast<std::size_t>((lx >= hw ? 1 : 0) |
+                                                                   (ly >= hh ? 2 : 0));
+                    const std::uint32_t sd =
+                        dist[static_cast<std::size_t>(ly) * iw + static_cast<std::size_t>(lx)];
+                    q_ores[q].emplace_back(sd, oi);
+                }
+                for (auto& qo : q_ores) {
+                    std::sort(qo.begin(), qo.end());
+                    for (std::size_t rank = 0; rank < qo.size(); ++rank) {
+                        const std::uint32_t kind = ordered[rank % ordered.size()];
+                        isl.ore_objects[qo[rank].second].type = kind;
+                        if (kind == salt_kind) {
+                            ++salt_assigned;
+                        }
+                    }
+                }
+            } else {
+                for (std::size_t oi = 0; oi < isl.ore_objects.size(); ++oi) {
+                    const std::uint32_t kind = desired[oi % desired.size()];
+                    isl.ore_objects[oi].type = kind;
+                    if (kind == salt_kind) {
+                        ++salt_assigned;
+                    }
                 }
             }
             break;

@@ -394,6 +394,7 @@ void run_building_seam(Env& env, const Seam<Seams::PlaceHook>& seam, Island& is,
                     env.seams};
     ctx.market_storage = env.w.extension_rules().storage_rules.enabled == 1;
     ctx.any_side_road_access = env.w.any_side_road_access();
+    ctx.wildlife_density = env.w.wildlife_density();
     seam.fn(seam.ctx, ctx, is, city, b, fx);
     Scheduler::merge(env.w, fx, env.tick, t, false);
 }

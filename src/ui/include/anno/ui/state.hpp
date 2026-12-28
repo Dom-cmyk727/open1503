@@ -66,6 +66,9 @@ struct GraphicsSettings {
     bool any_side_road_access = false;
     bool ragdolls = true; ///< the hit throws a killed soldier down, and smashes ships
     bool blood = false;   ///< and the soldier bleeds and loses limbs; needs `ragdolls`
+    /// 4-stage wildlife population setting (0=Less, 1=Faithful default, 2=More, 3=Very High).
+    /// Editable only outside an active game (Main Menu / Settings / Endless Setup).
+    std::uint8_t wildlife_density = 1u;
 };
 
 struct AudioSettings {
@@ -605,6 +608,7 @@ struct GameHudView {
     bool enhanced_rules = true;
     bool free_build = false;
     bool allow_golondrina = false;
+    std::uint8_t wildlife_density = 1u;
 
     std::vector<CityHudInfo> own_cities;
     std::vector<std::pair<sim::BuildingId, std::string>> trade_partner_ports;
@@ -660,6 +664,7 @@ struct ActStartScenario {
     std::uint8_t ai_mode = 1;
     bool ai_subsidy = false;
     bool allow_golondrina = false;
+    std::uint8_t wildlife_density = 1u;
 };
 struct ActLoadSave {
     std::filesystem::path file;
