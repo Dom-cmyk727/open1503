@@ -3,7 +3,6 @@ package org.open1503.android;
 import android.content.Context;
 import android.graphics.Color;
 import android.graphics.Matrix;
-import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
 import android.os.Bundle;
 import android.system.ErrnoException;
@@ -12,13 +11,11 @@ import android.system.Os;
 import android.view.Choreographer;
 import android.view.Gravity;
 import android.view.InputDevice;
-import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.Surface;
 import android.view.SurfaceHolder;
 import android.view.View;
 import android.view.ViewGroup;
-import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.TextView;
@@ -93,7 +90,6 @@ public class GameActivity extends SDLActivity {
         }
         super.onCreate(state);
         if (mLayout != null) {
-            addButtons();
             showLoading(getString(R.string.loading));
         }
     }
@@ -210,74 +206,10 @@ public class GameActivity extends SDLActivity {
 
     @Override protected SDLSurface createSDLSurface(Context context) { return new ScaledSurface(context); }
 
-    // On-screen buttons. The game says which to show; each one sends a key it already handles.
-    private static final int MESSAGE_BUTTONS = 0x8001, MESSAGE_RESOLUTION = 0x8002, MESSAGE_STARTED = 0x8003, MESSAGE_REFRESH = 0x8004;
-    private static final int SHOW_MAP = 1, SELECTING = 8, SHOW_BOARD = 16, SHOW_MARKET = 32;
-    // The game itself draws pause and speed (top left) and the buttons beside a building being placed.
-    private LinearLayout side;
-    private View select, board, market;
-
-    private void addButtons() {
-        side = new LinearLayout(this);
-        side.setOrientation(LinearLayout.VERTICAL);
-        button(side, "⟲", R.string.turn_left, KeyEvent.KEYCODE_Q);
-        button(side, "⟳", R.string.turn_right, KeyEvent.KEYCODE_E);
-        select = button(side, "⬚", R.string.select, KeyEvent.KEYCODE_SCROLL_LOCK);
-        button(side, "⛵", R.string.next_ship, KeyEvent.KEYCODE_F4);
-        board = button(side, "⚓", R.string.board, KeyEvent.KEYCODE_G);
-        market = button(side, "⌂", R.string.market, KeyEvent.KEYCODE_M);
-        FrameLayout frame = new FrameLayout(this);
-        int wrap = ViewGroup.LayoutParams.WRAP_CONTENT;
-        frame.addView(side, new FrameLayout.LayoutParams(wrap, wrap, Gravity.START | Gravity.CENTER_VERTICAL));
-        frame.setOnApplyWindowInsetsListener((v, insets) -> { // keep clear of a camera cutout
-            if (insets.getDisplayCutout() != null) {
-                v.setPadding(insets.getDisplayCutout().getSafeInsetLeft(), 0, insets.getDisplayCutout().getSafeInsetRight(), dp(12));
-            }
-            return insets;
-        });
-        frame.setPadding(0, 0, 0, dp(12));
-        int match = ViewGroup.LayoutParams.MATCH_PARENT;
-        mLayout.addView(frame, new ViewGroup.LayoutParams(match, match));
-        showButtons(0);
-    }
+    // Messages of the game. It draws the on-screen buttons itself.
+    private static final int MESSAGE_RESOLUTION = 0x8002, MESSAGE_STARTED = 0x8003, MESSAGE_REFRESH = 0x8004;
 
     private int dp(int v) { return Math.round(v * getResources().getDisplayMetrics().density); }
-
-    private TextView button(LinearLayout row, String symbol, int name, int key) {
-        TextView b = new TextView(this);
-        b.setText(symbol);
-        b.setContentDescription(getString(name));
-        b.setTooltipText(getString(name));
-        b.setTextColor(Color.WHITE);
-        b.setTextSize(22);
-        b.setGravity(Gravity.CENTER);
-        b.setFocusable(false); // keyboard focus stays with the game
-        paint(b, 0xB0123F4B);
-        b.setOnClickListener(v -> press(key));
-        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(dp(48), dp(48));
-        p.setMargins(dp(4), dp(4), dp(4), dp(4));
-        row.addView(b, p);
-        return b;
-    }
-
-    private static void press(int key) { onNativeKeyDown(key); onNativeKeyUp(key); }
-
-    private void paint(View b, int colour) {
-        GradientDrawable d = new GradientDrawable();
-        d.setColor(colour);
-        d.setCornerRadius(dp(12));
-        d.setStroke(dp(1), 0xFFE59A4C);
-        b.setBackground(d);
-    }
-
-    private static void show(View v, boolean on) { v.setVisibility(on ? View.VISIBLE : View.GONE); }
-
-    private void showButtons(int bits) {
-        show(side, (bits & SHOW_MAP) != 0);
-        show(board, (bits & SHOW_BOARD) != 0);
-        show(market, (bits & SHOW_MARKET) != 0);
-        paint(select, (bits & SELECTING) != 0 ? 0xE0B36A1E : 0xB0123F4B);
-    }
 
     @Override protected boolean onUnhandledMessage(int command, Object param) {
         if (command == MESSAGE_RESOLUTION && mSurface instanceof ScaledSurface) {
@@ -298,9 +230,7 @@ public class GameActivity extends SDLActivity {
             loading = null;
             return true;
         }
-        if (command != MESSAGE_BUTTONS || side == null) return super.onUnhandledMessage(command, param);
-        showButtons((Integer) param);
-        return true;
+        return super.onUnhandledMessage(command, param);
     }
 
     /** Copies the engine's own files out of the APK: once after each installation. */

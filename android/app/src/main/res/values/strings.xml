@@ -7,13 +7,7 @@
     <string name="copying">Copying: %1$d files, %2$d MB</string>
     <string name="wrong_folder">This folder has no Anlagen.addon or Anlagen.dat. Choose the main installation folder.</string>
     <string name="failed">Copying failed: %1$s</string>
-    <string name="turn_left">Turn map left</string>
     <string name="loading">Loading…</string>
-    <string name="turn_right">Turn map right</string>
-    <string name="select">Drag a box: units, or a block of houses</string>
-    <string name="next_ship">Next ship</string>
-    <string name="board">Land or board</string>
-    <string name="market">Build market house</string>
     <string name="report">Share error report</string>
     <string name="crashed">The game ended with an error last time. You can share a report with its log; it also names the device model and Android version.</string>
     <string name="report_failed">The report could not be created: %1$s</string>
