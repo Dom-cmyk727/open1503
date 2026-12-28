@@ -10,12 +10,6 @@
     },
     {
       "name": "msvc-offline",
-      "displayName": "Windows MSVC x64 (OPEN1503, local vendor/ checkout)",
-      "architecture": "x64",
-      "binaryDir": "${sourceDir}/build/msvc"
-    },
-    {
-      "name": "msvc-offline",
       "displayName": "Windows MSVC x64 (Offline vendor/)",
       "inherits": "msvc",
       "cacheVariables": {
