@@ -1,6 +1,7 @@
 package org.open1503.android;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.ClipData;
 import android.content.Context;
 import android.content.Intent;
@@ -34,7 +35,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 
-/** Copies saves out of the app's own folder, which file managers cannot open, and into it. */
+/** Copies saves out of the app's own folder, which file managers cannot open, and into it; deletes them. */
 public class SavesActivity extends Activity {
     static final String EXTENSION = ".o153save", TYPE = "application/octet-stream";
     private static final byte[] MAGIC = {'1', '5', '3', 'S'};
@@ -46,7 +47,7 @@ public class SavesActivity extends Activity {
 
     private TextView status;
     private ListView list;
-    private Button bring, export, share, all;
+    private Button bring, export, share, all, delete;
     private File[] saves = {};
     /** The saves an open file picker is choosing a place for. */
     private ArrayList<String> exporting = new ArrayList<>();
@@ -74,6 +75,7 @@ public class SavesActivity extends Activity {
         export = button(row, R.string.saves_export, v -> export());
         share = button(row, R.string.saves_share, v -> share());
         all = button(row, R.string.saves_all, v -> selectAll());
+        delete = button(row, R.string.saves_delete, v -> askDelete());
         page.addView(row);
         setContentView(page);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -82,6 +84,7 @@ public class SavesActivity extends Activity {
     private Button button(LinearLayout row, int text, View.OnClickListener action) {
         Button b = new Button(this);
         b.setText(text);
+        b.setPadding(0, b.getPaddingTop(), 0, b.getPaddingBottom()); // five in a row on a phone
         b.setOnClickListener(action);
         row.addView(b, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1));
         return b;
@@ -133,6 +136,7 @@ public class SavesActivity extends Activity {
         bring.setEnabled(!busy);
         export.setEnabled(some);
         share.setEnabled(some);
+        delete.setEnabled(some);
         all.setEnabled(!busy && saves.length > 0);
     }
 
@@ -148,6 +152,43 @@ public class SavesActivity extends Activity {
         boolean on = selected().size() < saves.length;
         for (int i = 0; i < saves.length; i++) list.setItemChecked(i, on);
         buttons();
+    }
+
+    /** Names what would go and asks; for several saves at once it asks a second time. */
+    private void askDelete() {
+        ArrayList<String> names = selected();
+        if (names.isEmpty()) return;
+        StringBuilder text = new StringBuilder();
+        for (int i = 0; i < saves.length; i++) {
+            if (names.contains(saves[i].getName())) text.append(list.getAdapter().getItem(i)).append("\n\n");
+        }
+        text.append(getString(R.string.saves_delete_final));
+        boolean every = names.size() == saves.length;
+        confirm(getResources().getQuantityString(R.plurals.saves_delete_ask, names.size(), names.size()), text, () -> {
+            if (names.size() == 1) delete(names);
+            else confirm(getString(every ? R.string.saves_delete_all : R.string.saves_delete_sure, names.size()),
+                getString(R.string.saves_delete_final), () -> delete(names));
+        });
+    }
+
+    private void confirm(String title, CharSequence text, Runnable yes) {
+        AlertDialog d = new AlertDialog.Builder(this).setTitle(title).setMessage(text)
+            .setNegativeButton(android.R.string.cancel, null)
+            .setPositiveButton(R.string.saves_delete, (dialog, which) -> yes.run()).show();
+        d.setCanceledOnTouchOutside(false);
+        d.getButton(AlertDialog.BUTTON_POSITIVE).setTextColor(0xFFE5534B);
+    }
+
+    private void delete(List<String> names) {
+        int done = 0;
+        StringBuilder failed = new StringBuilder();
+        for (String name : names) {
+            File f = new File(dir(this), name);
+            if (f.delete() || !f.exists()) done++;
+            else failed.append('\n').append(getString(R.string.saves_failed, title(name), getString(R.string.saves_not_deleted)));
+        }
+        result = getString(R.string.saves_deleted, done) + failed;
+        refresh();
     }
 
     private void pick() {

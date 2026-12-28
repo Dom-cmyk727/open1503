@@ -10,9 +10,9 @@
     <string name="report">Fehlerbericht teilen</string>
     <string name="crashed">Das Spiel wurde beim letzten Mal durch einen Fehler beendet. Du kannst einen Bericht mit dem Protokoll teilen; er nennt auch das Gerätemodell und die Android-Version.</string>
     <string name="report_failed">Der Bericht konnte nicht erstellt werden: %1$s</string>
-    <string name="saves">Spielstände importieren / exportieren</string>
+    <string name="saves">Spielstände verwalten</string>
     <string name="saves_none">Es gibt noch keine Spielstände. Importieren holt welche von diesem Gerät, einem USB-Stick oder aus einer Cloud-App.</string>
-    <string name="saves_choose">Wähle Spielstände zum Exportieren oder Teilen aus.</string>
+    <string name="saves_choose">Wähle Spielstände zum Exportieren, Teilen oder Löschen aus.</string>
     <string name="saves_import">Import</string>
     <string name="saves_export">Export</string>
     <string name="saves_share">Teilen</string>
@@ -24,4 +24,14 @@
     <string name="saves_failed">%1$s: %2$s</string>
     <string name="saves_not_a_save">kein Open1503-Spielstand</string>
     <string name="saves_incomplete">die Datei konnte nicht vollständig gelesen werden</string>
+    <string name="saves_delete">Löschen</string>
+    <plurals name="saves_delete_ask">
+        <item quantity="one">Diesen Spielstand löschen?</item>
+        <item quantity="other">Diese %1$d Spielstände löschen?</item>
+    </plurals>
+    <string name="saves_delete_sure">Wirklich %1$d Spielstände löschen?</string>
+    <string name="saves_delete_all">Wirklich ALLE %1$d Spielstände löschen?</string>
+    <string name="saves_delete_final">Das lässt sich nicht rückgängig machen. Exportiere die Spielstände vorher, falls du sie noch brauchst.</string>
+    <string name="saves_deleted">Gelöscht: %1$d</string>
+    <string name="saves_not_deleted">konnte nicht gelöscht werden</string>
 </resources>
