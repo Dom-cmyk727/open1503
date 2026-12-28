@@ -648,6 +648,8 @@ class GameSessionDriver {
     std::chrono::steady_clock::time_point last_naval_toast_wall_{};
     std::chrono::steady_clock::time_point last_unlock_toast_wall_{};
     std::chrono::steady_clock::time_point last_shortage_notice_wall_{};
+    std::map<std::uint64_t, std::uint64_t> last_fire_toast_tick_;
+    std::map<std::uint64_t, std::uint64_t> last_ruin_toast_tick_;
     // Pending MP auto-plant tracker (Review #3): retains per-tile expected crop across buildings
     // and multiple ticks until authoritative apply, snapshot/resync, or safety expiry.
     struct PendingAutoPlant {

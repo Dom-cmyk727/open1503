@@ -979,7 +979,7 @@ constexpr std::int32_t kAiDockShipClearTiles = 3;
 constexpr std::int64_t kAiDockOccupiedPenalty = 1200;
 
 /// Pirate AI target acquisition, white-flag plunder radius, and pursuit-timer bit packing
-/// (HE CPirateCompPlayer 0x180080010 / 0x180080410 / 0x180080e2f).
+/// Pirate controller timing and state thresholds.
 constexpr std::int32_t kPirateScanRadius = 41;
 constexpr std::int32_t kPiratePlunderRadius = 11;
 constexpr std::uint32_t kPursuitActiveBit = 0x100000u;

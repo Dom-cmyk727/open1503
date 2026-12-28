@@ -175,7 +175,19 @@ std::string good_display_name(const sim::TypeRegistry& reg, sim::GoodsId g) {
         if (auto it = tbl.find(info->name); it != tbl.end()) {
             return it->second;
         }
-        return info->name;
+        // Raw Anlagen/Waren identifiers are Windows-1252 (e.g. "KR\xC4UTER"); transcode high bytes
+        // to valid UTF-8 so fallback UI text never renders replacement glyphs.
+        std::string utf8;
+        utf8.reserve(info->name.size());
+        for (const unsigned char ch : info->name) {
+            if (ch < 0x80u) {
+                utf8.push_back(static_cast<char>(ch));
+            } else {
+                utf8.push_back(static_cast<char>(0xC0u | (ch >> 6)));
+                utf8.push_back(static_cast<char>(0x80u | (ch & 0x3Fu)));
+            }
+        }
+        return utf8;
     }
     return (ui::is_german() ? "Ware #" : "Good #") + std::to_string(g);
 }
@@ -1207,6 +1219,8 @@ void GameSessionDriver::reset_world_caches() {
     last_shortage_notice_sec_ = 0;
     last_shortage_notice_wall_ = {};
     last_shortage_good_.clear();
+    last_fire_toast_tick_.clear();
+    last_ruin_toast_tick_.clear();
 }
 
 void GameSessionDriver::prepare_endless(const sim::EndlessGenParams* chosen, std::uint64_t now_ms) {
@@ -1315,14 +1329,13 @@ GameSessionDriver::start_endless(const sim::EndlessGenParams& params, bool with_
     sp_speed_ = 100;
     sp_last_turn_ms_ = 0;
     sp_pending_substeps_ = 0;
-    last_pop_milestone_ = 0;
-    last_stage_mask_ = 0;
-    last_highest_house_tier_ = 0;
-    seen_unlocked_types_.clear();
+    seed_milestone_and_stage_baselines();
     auto_plant_cache_.valid = false;
     last_shortage_notice_sec_ = 0;
     last_shortage_notice_wall_ = {};
     last_shortage_good_.clear();
+    last_fire_toast_tick_.clear();
+    last_ruin_toast_tick_.clear();
     refresh_initial_camera();
     if (with_scene_) {
         bool scene_ok = false;
@@ -2278,7 +2291,9 @@ void GameSessionDriver::step_mp(std::uint64_t now_ms) {
             const bool is_found = std::holds_alternative<sim::FoundCmd>(cmd.body);
             const auto res = world_->apply(cmd);
             applied_commands_ = true;
-            own_commands_done_ += cmd.issuer == local_player_ ? 1u : 0u;
+            if (cmd.issuer == local_player_ && res.status == sim::Reject::None) {
+                ++own_commands_done_;
+            }
             if (sandbox_mode_ && is_found && res.status == sim::Reject::None) {
                 sim::sandbox_grant_resources(*world_, cmd.issuer, 10000000, 5000u, false);
             }
@@ -2701,8 +2716,8 @@ bool GameSessionDriver::submit_command(sim::Body body) {
         const bool is_found = std::holds_alternative<sim::FoundCmd>(body);
         const auto res = world_->apply(sim::Command{local_player_, std::move(body)});
         applied_commands_ = true;
-        ++own_commands_done_;
         if (res.status == sim::Reject::None) {
+            ++own_commands_done_;
             ++stats_cmd_gen_;
         }
         if (sandbox_mode_ && is_found && res.status == sim::Reject::None) {
@@ -3857,6 +3872,45 @@ sim::TileXY GameSessionDriver::snap_ship_move_target(sim::TileXY clicked) const 
         }
         if (best) {
             return *best;
+        }
+    }
+    // On Huge 384x384 / 448x448 continents, clicking >12 tiles inland still wants the nearest
+    // navigable coastal tile rather than silently failing on dry land. Expand with coarse rings
+    // and refine locally around the closest hit.
+    for (int r = 16; r <= 240; r += 4) {
+        std::optional<sim::TileXY> best;
+        int best_d2 = std::numeric_limits<int>::max();
+        for (int dy = -r; dy <= r; dy += 4) {
+            for (int dx = -r; dx <= r; dx += 4) {
+                if (std::abs(dx) < r - 3 && std::abs(dy) < r - 3) {
+                    continue;
+                }
+                const int d2 = dx * dx + dy * dy;
+                if (d2 >= best_d2) {
+                    continue;
+                }
+                if (is_clear_deep_water(clicked.x + dx, clicked.y + dy)) {
+                    best_d2 = d2;
+                    best = sim::TileXY{clicked.x + dx, clicked.y + dy};
+                }
+            }
+        }
+        if (best) {
+            sim::TileXY refined = *best;
+            int ref_d2 = best_d2;
+            for (int oy = -4; oy <= 4; ++oy) {
+                for (int ox = -4; ox <= 4; ++ox) {
+                    const int tx = best->x + ox;
+                    const int ty = best->y + oy;
+                    const int d2 = (tx - clicked.x) * (tx - clicked.x) +
+                                   (ty - clicked.y) * (ty - clicked.y);
+                    if (d2 < ref_d2 && is_clear_deep_water(tx, ty)) {
+                        ref_d2 = d2;
+                        refined = {tx, ty};
+                    }
+                }
+            }
+            return refined;
         }
     }
     return clicked;
@@ -5176,6 +5230,9 @@ std::string GameSessionDriver::unlock_hint(sim::TypeId type, bool short_label) c
         return (de ? "Geb\xC3\xA4ude #" : "Building #") + std::to_string(type.v);
     }();
     const auto elig = w.construction_eligibility(local_player_, type);
+    if (elig.status == sim::BuildEligibilityStatus::Allowed) {
+        return {};
+    }
     const std::uint32_t stg = bt->construction.stage;
     if (elig.status == sim::BuildEligibilityStatus::ResearchRequired || stg == 31u) {
         return short_label
@@ -6086,9 +6143,13 @@ std::vector<GameSessionDriver::SimNoticeItem> GameSessionDriver::drain_sim_notic
                 msg = de ? "Nicht genug Gold oder Baumaterial im Lager"
                          : "Not enough gold or materials in city warehouse";
                 break;
+            case sim::Reject::InsufficientKnowledge:
+                msg = de ? "Nicht genug Wissen in Schule / Hochschule"
+                         : "Not enough Knowledge in School / University";
+                break;
             case sim::Reject::NoBuildingAtTile:
-                msg = de ? "Benötigtes Gebäude fehlt (Werft oder Festung)"
-                         : "Requires required building (Small / Large Shipyard or Fortress)";
+                msg = de ? "Ben\xC3\xB6tigtes Geb\xC3\xA4ude fehlt am Ziel"
+                         : "Required building not found at target";
                 break;
             case sim::Reject::NotResearched:
                 msg = de ? "Forschung erforderlich (Schule oder Hochschule)"
@@ -6124,9 +6185,27 @@ std::vector<GameSessionDriver::SimNoticeItem> GameSessionDriver::drain_sim_notic
                 msg = de ? "K\xC3\xBCste geh\xC3\xB6rt bereits einer anderen Siedlung"
                          : "Coast is already claimed by another settlement";
                 break;
+            case sim::Reject::HoldGoodsMismatch:
+                msg = de ? "Ladung im Frachtraum stimmt nicht \xC3\xBC""berein"
+                         : "Cargo hold does not contain that good";
+                break;
+            case sim::Reject::StockFull:
+                msg = de ? "Lager der Stadt ist voll" : "City warehouse is full";
+                break;
+            case sim::Reject::HoldsFull:
+                msg = de ? "Schiffsfrachtr\xC3\xA4ume sind voll" : "Ship cargo holds are full";
+                break;
+            case sim::Reject::StockShort:
+                msg = de ? "Nicht genug Ware im Lager vorhanden"
+                         : "Not enough stock in city warehouse";
+                break;
+            case sim::Reject::NotAWarehouse:
+                msg = de ? "Ziel ist kein Kontor oder Lagerhaus"
+                         : "Target is not a Kontor or warehouse";
+                break;
             default:
-                msg = de ? "Aktion nicht m\xC3\xB6glich (Voraussetzungen pr\xC3\xBC""fen)"
-                         : "Action refused (check requirements, shipyard tier, or research)";
+                msg = de ? "Aktion abgelehnt (Voraussetzungen nicht erf\xC3\xBCllt)"
+                         : "Action refused (requirements not met)";
                 break;
             }
             out.push_back({std::move(msg), true, 0});
@@ -6158,8 +6237,12 @@ std::vector<GameSessionDriver::SimNoticeItem> GameSessionDriver::drain_sim_notic
                                   : "A marble quarry deposit has been discovered!",
                                false, code16});
             } else if (ev.code == 0x0AE0u) {
-                out.push_back({de ? "Insel erkundet: keine weiteren Erzvorkommen."
-                                  : "Island surveyed: no undiscovered ore deposits remain.",
+                const bool local_survey = (ev.x != 0 || ev.y != 0);
+                out.push_back({local_survey
+                                   ? (de ? "Keine unentdeckten Erzvorkommen in der N\xC3\xA4he."
+                                         : "No undiscovered ore deposits nearby.")
+                                   : (de ? "Insel erkundet: keine weiteren Erzvorkommen."
+                                         : "Island surveyed: no undiscovered ore deposits remain."),
                                false, code16});
             } else if (ev.code == 0x7A0Eu) {
                 if (ev.x != 0 && ev.y > 0) {
@@ -6212,9 +6295,32 @@ std::vector<GameSessionDriver::SimNoticeItem> GameSessionDriver::drain_sim_notic
                                   : "One of your buildings was destroyed by enemy troops!",
                                true, code16});
             } else if (ev.code == 0xF1AFu) {
-                out.push_back({de ? "Ein Geb\xC3\xA4ude ist bis auf die Grundmauern abgebrannt!"
-                                  : "A building burned down to ruins!",
-                               true, code16});
+                std::uint64_t ckey = 0;
+                std::string cname;
+                if (const auto* isl = world_->island_at(ev.x, ev.y)) {
+                    if (const auto tidx = isl->tile_index(ev.x, ev.y); tidx != sim::kNoSlot) {
+                        const auto owner_cno = isl->tiles.owner(tidx);
+                        for (std::size_t ci = 0; ci < isl->cities.size(); ++ci) {
+                            if (isl->cities[ci].has_value() &&
+                                isl->cities[ci]->number.v == owner_cno) {
+                                ckey = (std::uint64_t{isl->index.v} << 32) | owner_cno;
+                                cname = city_display_name(*isl, *isl->cities[ci], ci);
+                                break;
+                            }
+                        }
+                    }
+                }
+                const auto it = last_ruin_toast_tick_.find(ckey);
+                if (it == last_ruin_toast_tick_.end() || ev.tick >= it->second + 7500u) {
+                    last_ruin_toast_tick_[ckey] = ev.tick;
+                    std::string msg =
+                        cname.empty()
+                            ? (de ? "Ein Geb\xC3\xA4ude ist bis auf die Grundmauern abgebrannt!"
+                                  : "A building burned down to ruins!")
+                            : (de ? ("Ein Geb\xC3\xA4ude in " + cname + " ist abgebrannt!")
+                                  : ("A building in " + cname + " burned down to ruins!"));
+                    out.push_back({std::move(msg), true, code16});
+                }
             } else if (ev.code == 0x5110u) {
                 out.push_back({de ? "Ein neues Schiff segelt unter Ihrer Flagge!"
                                   : "A new ship sails under your flag!",
@@ -6301,60 +6407,125 @@ std::vector<GameSessionDriver::SimNoticeItem> GameSessionDriver::drain_sim_notic
                                   : "Bankruptcy! Your treasury remained below -3000g past the grace period.",
                                true, code16});
             } else if (ev.code == 0xF1AEu || ev.code == 0xF1FEu) {
-                out.push_back({de ? "Feuer! Ein Brand zerstört Ihre Häuser!"
-                                  : "Fire! A fire is destroying your houses!",
-                               true, code16});
+                std::uint64_t ckey = 0;
+                std::string cname;
+                if (const auto* isl = world_->island_at(ev.x, ev.y)) {
+                    if (const auto tidx = isl->tile_index(ev.x, ev.y); tidx != sim::kNoSlot) {
+                        const auto owner_cno = isl->tiles.owner(tidx);
+                        for (std::size_t ci = 0; ci < isl->cities.size(); ++ci) {
+                            if (isl->cities[ci].has_value() &&
+                                isl->cities[ci]->number.v == owner_cno) {
+                                ckey = (std::uint64_t{isl->index.v} << 32) | owner_cno;
+                                cname = city_display_name(*isl, *isl->cities[ci], ci);
+                                break;
+                            }
+                        }
+                    }
+                }
+                const auto it = last_fire_toast_tick_.find(ckey);
+                if (it == last_fire_toast_tick_.end() || ev.tick >= it->second + 7500u) {
+                    last_fire_toast_tick_[ckey] = ev.tick;
+                    std::string msg =
+                        cname.empty()
+                            ? (de ? "Feuer! Ein Brand zerst\xC3\xB6rt Ihre H\xC3\xA4user!"
+                                  : "Fire! A fire is destroying your houses!")
+                            : (de ? ("Feuer in " + cname + "! Ein Brand breitet sich aus!")
+                                  : ("Fire in " + cname + "! A fire is destroying your houses!"));
+                    out.push_back({std::move(msg), true, code16});
+                }
             } else if (ev.code == 0xDEADu) {
                 out.push_back({de ? "Eine gegnerische Partei wurde besiegt!"
                                   : "A rival faction has been defeated!",
                                false, code16});
-            } else if (ev.code == 0xD101u) {
-                out.push_back({de ? "Krieg wurde erklärt!" : "War has been declared!",
-                               true, code16});
-            } else if (ev.code == 0xD102u) {
-                out.push_back({de ? "Ein Friedensvertrag wurde geschlossen!"
-                                  : "A peace treaty has been signed!",
-                               false, code16});
-            } else if (ev.code == 0xD103u) {
-                out.push_back({de ? "Handelsvertrag geschlossen! Kontorhandel ist geöffnet."
-                                  : "A Trade Agreement has been signed! Foreign Kontor trade is open.",
-                               false, code16});
-            } else if (ev.code == 0xD104u) {
-                out.push_back({de ? "Ein Militärbündnis wurde geschlossen!"
-                                  : "A Military Alliance has been forged!",
-                               false, code16});
-            } else if (ev.code == 0xD105u) {
-                out.push_back({de ? "Tribut übergeben — Beziehungen verbessert!"
-                                  : "Diplomatic tribute exchanged — relations improved!",
-                               false, code16});
-            } else if (ev.code == 0xD106u) {
-                out.push_back({de ? "Ein diplomatischer Vertrag wurde aufgekündigt."
-                                  : "A diplomatic treaty has been cancelled.",
-                               false, code16});
-            } else if (ev.code == 0xD107u) {
-                out.push_back({de ? "Ihr diplomatischer Vorschlag wurde abgelehnt."
-                                  : "Your diplomatic proposal was declined.",
-                               false, code16});
-            } else if (ev.code == 0xD112u) {
-                out.push_back({de ? "Neues Friedensangebot! Diplomatie (F11) öffnen."
-                                  : "Incoming Peace Treaty offer! Open Diplomacy (F11) to respond.",
-                               false, code16});
-            } else if (ev.code == 0xD113u) {
-                out.push_back({de ? "Neues Handelsangebot! Diplomatie (F11) öffnen."
-                                  : "Incoming Trade Agreement offer! Open Diplomacy (F11) to respond.",
-                               false, code16});
-            } else if (ev.code == 0xD114u) {
-                out.push_back({de ? "Neues Bündnisangebot! Diplomatie (F11) öffnen."
-                                  : "Incoming Military Alliance offer! Open Diplomacy (F11) to respond.",
-                               false, code16});
-            } else if (ev.code == 0xD115u) {
-                out.push_back({de ? "Vorschlag gesendet — warte auf Antwort."
-                                  : "Diplomatic proposal sent — awaiting partner response.",
-                               false, code16});
-            } else if (ev.code == 0xD120u) {
-                out.push_back({de ? "Vorschlag abgelehnt — erst Ansehen durch Tribut/Handel stärken!"
-                                  : "Proposal refused — build standing with tribute or trade first!",
-                               true, code16});
+            } else if (ev.code >= 0xD101u && ev.code <= 0xD120u) {
+                std::string who;
+                if (ev.order_id != 0u) {
+                    if (const auto* opp =
+                            world_->players().find(sim::PlayerId{static_cast<std::uint32_t>(ev.order_id)})) {
+                        who = player_display_name(*opp);
+                    }
+                }
+                const auto with_who = [&](const char* base_en, const char* base_de,
+                                          const char* prep_en, const char* prep_de) -> std::string {
+                    if (who.empty()) {
+                        return de ? base_de : base_en;
+                    }
+                    return std::string(de ? base_de : base_en) + (de ? prep_de : prep_en) + who + "!";
+                };
+                if (ev.code == 0xD101u) {
+                    out.push_back({who.empty() ? (de ? "Krieg wurde erkl\xC3\xA4rt!" : "War has been declared!")
+                                               : (de ? ("Krieg mit " + who + " erkl\xC3\xA4rt!")
+                                                     : ("War declared with " + who + "!")),
+                                   true, code16});
+                } else if (ev.code == 0xD102u) {
+                    out.push_back({with_who("Peace treaty signed", "Friedensvertrag geschlossen",
+                                            " with ", " mit "),
+                                   false, code16});
+                } else if (ev.code == 0xD103u) {
+                    out.push_back({who.empty()
+                                       ? (de ? "Handelsvertrag geschlossen! Kontorhandel ist ge\xC3\xB6""ffnet."
+                                             : "A Trade Agreement has been signed! Foreign Kontor trade is open.")
+                                       : (de ? ("Handelsvertrag mit " + who + " geschlossen! Kontorhandel ist ge\xC3\xB6""ffnet.")
+                                             : ("Trade Agreement signed with " + who + "! Foreign Kontor trade is open.")),
+                                   false, code16});
+                } else if (ev.code == 0xD104u) {
+                    out.push_back({with_who("Military Alliance forged", "Milit\xC3\xA4rb\xC3\xBCndnis geschlossen",
+                                            " with ", " mit "),
+                                   false, code16});
+                } else if (ev.code == 0xD105u) {
+                    out.push_back({who.empty()
+                                       ? (de ? "Tribut \xC3\xBC""bergeben \xE2\x80\x94 Beziehungen verbessert!"
+                                             : "Diplomatic tribute exchanged — relations improved!")
+                                       : (de ? ("Tribut mit " + who + " ausgetauscht \xE2\x80\x94 Beziehungen verbessert!")
+                                             : ("Diplomatic tribute with " + who + " — relations improved!")),
+                                   false, code16});
+                } else if (ev.code == 0xD106u) {
+                    out.push_back({with_who("Diplomatic treaty cancelled", "Diplomatischer Vertrag aufgek\xC3\xBCndigt",
+                                            " with ", " mit "),
+                                   false, code16});
+                } else if (ev.code == 0xD107u) {
+                    out.push_back({who.empty()
+                                       ? (de ? "Ihr diplomatischer Vorschlag wurde abgelehnt."
+                                             : "Your diplomatic proposal was declined.")
+                                       : (de ? (who + " hat Ihren diplomatischen Vorschlag abgelehnt.")
+                                             : (who + " declined your diplomatic proposal.")),
+                                   false, code16});
+                } else if (ev.code == 0xD112u) {
+                    out.push_back({who.empty()
+                                       ? (de ? "Neues Friedensangebot! Diplomatie (F11) \xC3\xB6""ffnen."
+                                             : "Incoming Peace Treaty offer! Open Diplomacy (F11) to respond.")
+                                       : (de ? ("Friedensangebot von " + who + "! Diplomatie (F11) \xC3\xB6""ffnen.")
+                                             : ("Incoming Peace Treaty offer from " + who + "! Open Diplomacy (F11).")),
+                                   false, code16});
+                } else if (ev.code == 0xD113u) {
+                    out.push_back({who.empty()
+                                       ? (de ? "Neues Handelsangebot! Diplomatie (F11) \xC3\xB6""ffnen."
+                                             : "Incoming Trade Agreement offer! Open Diplomacy (F11) to respond.")
+                                       : (de ? ("Handelsangebot von " + who + "! Diplomatie (F11) \xC3\xB6""ffnen.")
+                                             : ("Incoming Trade Agreement offer from " + who + "! Open Diplomacy (F11).")),
+                                   false, code16});
+                } else if (ev.code == 0xD114u) {
+                    out.push_back({who.empty()
+                                       ? (de ? "Neues B\xC3\xBCndnisangebot! Diplomatie (F11) \xC3\xB6""ffnen."
+                                             : "Incoming Military Alliance offer! Open Diplomacy (F11) to respond.")
+                                       : (de ? ("B\xC3\xBCndnisangebot von " + who + "! Diplomatie (F11) \xC3\xB6""ffnen.")
+                                             : ("Incoming Military Alliance offer from " + who + "! Open Diplomacy (F11).")),
+                                   false, code16});
+                } else if (ev.code == 0xD115u) {
+                    out.push_back({who.empty()
+                                       ? (de ? "Vorschlag gesendet \xE2\x80\x94 warte auf Antwort."
+                                             : "Diplomatic proposal sent — awaiting partner response.")
+                                       : (de ? ("Vorschlag an " + who + " gesendet \xE2\x80\x94 warte auf Antwort.")
+                                             : ("Diplomatic proposal sent to " + who + " — awaiting response.")),
+                                   false, code16});
+                } else if (ev.code == 0xD120u) {
+                    out.push_back({who.empty()
+                                       ? (de ? "Vorschlag abgelehnt \xE2\x80\x94 erst Ansehen durch Tribut/Handel st\xC3\xA4rken!"
+                                             : "Proposal refused — build standing with tribute or trade first!")
+                                       : (de ? (who + " lehnte ab \xE2\x80\x94 erst Ansehen durch Tribut/Handel st\xC3\xA4rken!")
+                                             : (who + " refused — build standing with tribute or trade first!")),
+                                   true, code16});
+                }
             }
         }
     }
@@ -6544,6 +6715,10 @@ std::vector<GameSessionDriver::SimNoticeItem> GameSessionDriver::drain_sim_notic
         std::vector<std::string> newly_unlocked;
         for (const auto& [tid, allowed] : construction_eligibility()) {
             if (allowed && seen_unlocked_types_.insert(tid.v).second) {
+                const auto* bt = w.types().find(tid);
+                if (bt == nullptr || bt->construction.stage == 0u) {
+                    continue; // never announce stage-0 terrain/starter types on later stage advances
+                }
                 const auto nit = building_names_.find(tid.v);
                 const std::string nm =
                     nit != building_names_.end() ? nit->second : std::string{};

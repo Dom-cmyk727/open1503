@@ -479,6 +479,12 @@ generate_endless_world(const EndlessGenParams& params, const TypeRegistry& types
         }
         ps.money = params.starting_gold;
         ps.flags = 1u; // Pioneer stage unlocked
+        ps.research.assign(config.research_entries, 0u);
+        for (const ResearchSpec& rs : research_catalog()) {
+            if (rs.id < ps.research.size() && rs.pre1 == 0u && rs.pre2 == 0u) {
+                ps.research[rs.id] |= 0x01u;
+            }
+        }
         spec.players.push_back(std::move(ps));
     }
     const std::uint32_t npc_base = endless_npc_base_slot(params.player_count);

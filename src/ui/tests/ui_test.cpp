@@ -578,6 +578,26 @@ TEST_CASE("ui: 4h-6h gaps - multi-stop trade route editor, research tree, shipya
     }
     CHECK(got_assign);
 
+    // 1b. Docked at own Kontor with leftover cargo: Unload All Now button emits UnloadCmd per hold.
+    sh.nearby_kontor = anno::sim::BuildingId{10};
+    sh.nearby_kontor_is_own = true;
+    sh.holds = {ShipHoldRow{0u, 42u, "Wood", 10u}, ShipHoldRow{1u, 41u, "Tools", 15u}};
+    game.selected_ship = sh;
+    UiInput unload_click;
+    unload_click.mouse_x = 384 + 218 + 66;
+    unload_click.mouse_y = 631;
+    unload_click.mouse_clicked = true;
+    r = render_and_handle_ui(target, st, game, mp, unload_click, 4080);
+    int unload_cmds = 0;
+    for (const auto& act : r.actions) {
+        if (const auto* sc = std::get_if<ActSimCommand>(&act)) {
+            if (std::holds_alternative<anno::sim::UnloadCmd>(sc->body)) {
+                ++unload_cmds;
+            }
+        }
+    }
+    CHECK(unload_cmds == 2);
+
     // 2. H2: Research Tree Panel renders branching decision tree & emits kWireResearch on node click
     st.overlay = InGameOverlay::ResearchPanel;
     st.research_category = 3u; // Civilian branch (49 Well -> 51 Fire Brigade)

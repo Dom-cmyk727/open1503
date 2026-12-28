@@ -5230,6 +5230,40 @@ TEST_CASE("enhanced: freight ship arriving at occupied berth keeps valid continu
     auto reloaded = World::load(saved, types, enhanced_seams(cfg));
     REQUIRE(reloaded.ok());
     CHECK(reloaded.value().check_invariants().empty());
+
+    // Reassigning the freight route to a different good (Tools 41) must automatically unload the
+    // non-route leftover Wood (42) at the owner's warehouse before loading Tools, freeing the hold.
+    const std::uint32_t wood_before =
+        w.islands()[0]->city(CityNo{1})->stock.stock[42u] / kTon;
+    WorldTestAccess::islands(w)[0]->city(CityNo{1})->stock.stock[41u] = 20u * kTon;
+    AssignFreightRouteCmd fcmd2;
+    fcmd2.ship = FigureId{1};
+    FreightStop stop2;
+    stop2.warehouse = wh_id;
+    stop2.dock_x_q8 = dock_x * 256 + 128;
+    stop2.dock_y_q8 = dock_y * 256 + 128;
+    stop2.actions.push_back(FreightAction{FreightDirection::LoadTarget, 41u, 5u});
+    fcmd2.stops.push_back(stop2);
+    fcmd2.stops.push_back(stop2);
+    REQUIRE(w.apply(Command{PlayerId{1}, std::move(fcmd2)}).ok());
+
+    bool cleared_wood = false;
+    bool loaded_tools = false;
+    for (int step = 0; step < 80; ++step) {
+        w.advance(250u);
+        REQUIRE(w.check_invariants().empty());
+        const Figure* f1 = find_figure(w.figures(), FigureId{1});
+        REQUIRE(f1 != nullptr);
+        bool any_wood = false;
+        for (const ShipHold& h : f1->holds) {
+            if (h.goods == 42u && h.amount_88 >= kTon) any_wood = true;
+            if (h.goods == 41u && h.amount_88 >= 5u * kTon) loaded_tools = true;
+        }
+        if (!any_wood) cleared_wood = true;
+    }
+    CHECK(cleared_wood);
+    CHECK(loaded_tools);
+    CHECK(w.islands()[0]->city(CityNo{1})->stock.stock[42u] / kTon >= wood_before + 5u);
 }
 
 TEST_CASE("enhanced: ship pushed across ship_cells boundary and sunk on same tick keeps index valid") {
@@ -7606,4 +7640,132 @@ TEST_CASE("island_grid fingerprint detects changes on non-zero island slots and 
     REQUIRE(add_figure(reg, scout, cfg, rules) != kNoSlot);
     CHECK_FALSE(reg.combat_cells.empty());
     CHECK(figure_index_problem(reg).empty());
+}
+
+TEST_CASE("playtest fixes: knowledge reject, endless research init, named diplo, and local prospect") {
+    auto synth = synthetic::make_synthetic_types();
+    REQUIRE(synth.ok());
+    auto types = synth.value().registry;
+    SimConfig cfg{};
+
+    // 1. Endless generation initializes bit 0 (researchable) for prerequisite-free techs.
+    {
+        EndlessGenParams ep;
+        ep.seed = 2026;
+        ep.player_count = 2;
+        ep.human_count = 1;
+        ep.map_size = GenMapSize::Small;
+        auto gen = generate_endless_world(ep, *types, cfg);
+        REQUIRE(gen.ok());
+        REQUIRE(gen.value().loaded.spec.players.size() >= 2u);
+        const auto& p1 = gen.value().loaded.spec.players[0];
+        REQUIRE(p1.research.size() == cfg.research_entries);
+        CHECK((p1.research[1u] & 0x01u) != 0u);  // Weapon Forging I (no prereqs)
+        CHECK((p1.research[33u] & 0x01u) != 0u); // Medium Trading Vessel (no prereqs)
+        CHECK((p1.research[49u] & 0x01u) != 0u); // Well (no prereqs)
+        CHECK((p1.research[51u] & 0x01u) == 0u); // Fire Brigade requires Well
+    }
+
+    // 2. Local radius-limited ProspectOre with no ore nearby emits 0x0AE0 with (px, py),
+    //    and diplomacy notices carry the partner player id in ev.order_id.
+    {
+        ScenarioSpec spec{};
+        spec.settings.world_width = 64;
+        spec.settings.world_height = 64;
+        ScenarioSpec::PlayerSpec p1;
+        p1.id = PlayerId{1};
+        p1.kind = 8u;
+        p1.money = 50000;
+        ScenarioSpec::PlayerSpec p2;
+        p2.id = PlayerId{2};
+        p2.kind = 12u;
+        p2.money = 50000;
+        spec.players = {p1, p2};
+        ScenarioSpec::IslandSpec isl;
+        isl.slot = IslandId{0};
+        isl.x0 = 8;
+        isl.y0 = 8;
+        isl.w = 24;
+        isl.h = 24;
+        isl.climate = 2;
+        isl.terrain = make_terrain(std::vector<std::uint8_t>(24 * 24, 32u),
+                                   std::vector<std::uint16_t>(24 * 24, 0u),
+                                   std::vector<std::uint8_t>(24 * 24, 0u));
+        ScenarioSpec::CitySpec cs;
+        cs.no = CityNo{1};
+        cs.owner = PlayerId{1};
+        isl.cities = {cs};
+        spec.islands = {isl};
+        Rules r_synth = enhanced_mode_rules();
+        r_synth.house_updates = false;
+        auto created =
+            World::create(spec, types, cfg, r_synth, enhanced_seams(cfg), serial_executor());
+        INFO((created.ok() ? std::string{} : created.error()));
+        REQUIRE(created.ok());
+        World w = std::move(created).value();
+
+        (void)w.drain_events();
+        const auto r_prosp = w.apply(Command{PlayerId{1}, make_prospect_ore_cmd({IslandId{0}, 12, 14})});
+        CHECK(r_prosp.ok());
+        bool saw_local_none = false;
+        for (const auto& ev : w.drain_events()) {
+            if (ev.kind == SimEventKind::Notice && ev.code == 0x0AE0u && ev.x == 12 && ev.y == 14) {
+                saw_local_none = true;
+            }
+        }
+        CHECK(saw_local_none);
+
+        const auto r_dip = w.apply(Command{
+            PlayerId{1},
+            make_diplomacy_cmd(DiplomacyPayload{PlayerId{2}, DiplomacyKind::DeclareWar, 0u})});
+        CHECK(r_dip.ok());
+        bool saw_p1_vs_p2 = false;
+        bool saw_p2_vs_p1 = false;
+        for (const auto& ev : w.drain_events()) {
+            if (ev.kind == SimEventKind::Notice && ev.code == 0xD101u) {
+                if (ev.player == PlayerId{1} && ev.order_id == 2u) saw_p1_vs_p2 = true;
+                if (ev.player == PlayerId{2} && ev.order_id == 1u) saw_p2_vs_p1 = true;
+            }
+        }
+        CHECK(saw_p1_vs_p2);
+        CHECK(saw_p2_vs_p1);
+    }
+
+    // 3. Research with enough gold but 0 Knowledge returns Reject::InsufficientKnowledge (not CannotAfford).
+    if (const auto dir = anno::test::game_dir(); dir.has_value()) {
+        auto reg = anno::sim_load::load_original_registry(
+            *dir, anno::sim_load::FigureEntries::Required);
+        REQUIRE(reg.error.empty());
+        REQUIRE(reg.types != nullptr);
+        ScenarioSpec spec{};
+        spec.settings.world_width = 64;
+        spec.settings.world_height = 64;
+        ScenarioSpec::PlayerSpec p1;
+        p1.id = PlayerId{1};
+        p1.kind = 8u;
+        p1.money = 50000;
+        spec.players = {p1};
+        ScenarioSpec::IslandSpec isl;
+        isl.slot = IslandId{0};
+        isl.x0 = 8;
+        isl.y0 = 8;
+        isl.w = 24;
+        isl.h = 24;
+        isl.climate = 2;
+        isl.terrain = make_terrain(std::vector<std::uint8_t>(24 * 24, 48u),
+                                   std::vector<std::uint16_t>(24 * 24, 0u),
+                                   std::vector<std::uint8_t>(24 * 24, 0u));
+        ScenarioSpec::CitySpec cs;
+        cs.no = CityNo{1};
+        cs.owner = PlayerId{1};
+        cs.buildings.push_back(ScenarioSpec::BuildingSpec{TypeId{1346u}, 14, 14, 0, 48}); // School
+        isl.cities = {cs};
+        spec.islands = {isl};
+        auto created = World::create(spec, reg.types, cfg, enhanced_mode_rules(),
+                                     enhanced_seams(cfg), serial_executor());
+        REQUIRE(created.ok());
+        World w = std::move(created).value();
+        const auto r_know = w.apply(Command{PlayerId{1}, make_research_cmd({49u})});
+        CHECK(r_know.status == Reject::InsufficientKnowledge);
+    }
 }

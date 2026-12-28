@@ -4027,6 +4027,26 @@ void render_trade_route_panel(UiCanvas& c, UiState& st, const GameHudView& game,
                 break;
             }
         }
+        auto draft_uses_good = [&](sim::GoodsId g) {
+            for (const auto& stop : st.route_draft_stops) {
+                for (const auto& act : stop.actions) {
+                    if (act.goods == g) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        };
+        std::uint32_t leftover_holds = 0u;
+        bool has_any_cargo = false;
+        for (const auto& h : s.holds) {
+            if (h.goods != 0u && h.tons > 0u) {
+                has_any_cargo = true;
+                if (!draft_uses_good(h.goods)) {
+                    ++leftover_holds;
+                }
+            }
+        }
         const bool can_apply = st.route_draft_stops.size() >= 2 && has_action;
         if (c.button(Rect{x, p.bottom() - 36, 210, 26}, "Apply & Start Route", in, can_apply,
                      theme::kAccentGreen)) {
@@ -4035,6 +4055,23 @@ void render_trade_route_panel(UiCanvas& c, UiState& st, const GameHudView& game,
             ac.stops = st.route_draft_stops;
             out.actions.push_back(ActSimCommand{ac});
             st.route_draft_ship.reset();
+        }
+        if (s.nearby_kontor.has_value() && s.nearby_kontor_is_own && has_any_cargo) {
+            if (c.button(Rect{x + 218, p.bottom() - 36, 132, 26}, "Unload All Now", in, true,
+                         theme::kAccentAmber)) {
+                for (const auto& h : s.holds) {
+                    if (h.goods != 0u && h.tons > 0u) {
+                        out.actions.push_back(ActSimCommand{sim::UnloadCmd{
+                            s.id, *s.nearby_kontor, h.hold_index, h.goods, h.tons}});
+                    }
+                }
+            }
+        } else if (leftover_holds > 0u) {
+            char lbuf[64];
+            std::snprintf(lbuf, sizeof(lbuf), "%u leftover hold%s auto-clear%s",
+                          leftover_holds, leftover_holds == 1u ? "" : "s",
+                          leftover_holds == 1u ? "s" : "");
+            c.draw_text(x + 218, p.bottom() - 29, lbuf, theme::kAccentAmber);
         }
     }
 

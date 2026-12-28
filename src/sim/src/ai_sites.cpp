@@ -669,6 +669,37 @@ std::optional<PlacementWire> find_best_placement(const CityCensus& cc, const Tic
         return std::nullopt;
     }
 
+    // Bound city-owned tile scans to the union of market territory boxes (+pad) so 448x448 Huge
+    // continents do not iterate ~200k neutral tiles per AI quarry/coast/market placement check.
+    auto city_owned_bounds = [&](std::int32_t pad, std::uint32_t margin_lo,
+                                 std::uint32_t margin_hi) -> std::array<std::uint32_t, 4> {
+        std::uint32_t lx0 = margin_lo;
+        std::uint32_t ly0 = margin_lo;
+        std::uint32_t lx1 = r.w > margin_hi ? (r.w - margin_hi) : margin_lo;
+        std::uint32_t ly1 = r.h > margin_hi ? (r.h - margin_hi) : margin_lo;
+        if (!cc.markets.empty() && lx1 > lx0 && ly1 > ly0) {
+            std::int32_t wx0 = std::numeric_limits<std::int32_t>::max();
+            std::int32_t wy0 = std::numeric_limits<std::int32_t>::max();
+            std::int32_t wx1 = std::numeric_limits<std::int32_t>::min();
+            std::int32_t wy1 = std::numeric_limits<std::int32_t>::min();
+            for (const Building* m : cc.markets) {
+                wx0 = std::min(wx0, m->x - pad);
+                wy0 = std::min(wy0, m->y - pad);
+                wx1 = std::max(wx1, m->x + pad);
+                wy1 = std::max(wy1, m->y + pad);
+            }
+            const std::int32_t rel_x0 = std::max<std::int32_t>(static_cast<std::int32_t>(lx0), wx0 - r.x0);
+            const std::int32_t rel_y0 = std::max<std::int32_t>(static_cast<std::int32_t>(ly0), wy0 - r.y0);
+            const std::int32_t rel_x1 = std::min<std::int32_t>(static_cast<std::int32_t>(lx1), wx1 - r.x0 + 1);
+            const std::int32_t rel_y1 = std::min<std::int32_t>(static_cast<std::int32_t>(ly1), wy1 - r.y0 + 1);
+            lx0 = static_cast<std::uint32_t>(std::max<std::int32_t>(0, rel_x0));
+            ly0 = static_cast<std::uint32_t>(std::max<std::int32_t>(0, rel_y0));
+            lx1 = static_cast<std::uint32_t>(std::max<std::int32_t>(static_cast<std::int32_t>(lx0), rel_x1));
+            ly1 = static_cast<std::uint32_t>(std::max<std::int32_t>(static_cast<std::int32_t>(ly0), rel_y1));
+        }
+        return {lx0, ly0, lx1, ly1};
+    };
+
     // Special search for Quarries / Coastal buildings across owned island area
     if (zone == PlaceZone::Quarry || zone == PlaceZone::Coast) {
         // The site nearest `target` wins, ties to the first in row order, then the lowest
@@ -679,8 +710,10 @@ std::optional<PlacementWire> find_best_placement(const CityCensus& cc, const Tic
         };
         std::vector<Cand> cands;
         const std::uint32_t max_side = std::max(bt.width, bt.height);
-        for (std::uint32_t ly = 1; ly + max_side < r.h; ++ly) {
-            for (std::uint32_t lx = 1; lx + max_side < r.w; ++lx) {
+        const auto [lx0, ly0, lx1, ly1] = city_owned_bounds(36, 1u, max_side);
+        const auto vgrid_qc = VertexGrid::of(isl);
+        for (std::uint32_t ly = ly0; ly < ly1; ++ly) {
+            for (std::uint32_t lx = lx0; lx < lx1; ++lx) {
                 const std::int32_t wx = r.x0 + static_cast<std::int32_t>(lx);
                 const std::int32_t wy = r.y0 + static_cast<std::int32_t>(ly);
                 // For Coast buildings (5x5 Shipyards, 3x4 Fishers), the top-left tile can sit
@@ -701,6 +734,24 @@ std::optional<PlacementWire> find_best_placement(const CityCensus& cc, const Tic
                 }
                 if (!any_owned) {
                     continue;
+                }
+                if (vgrid_qc.ok()) {
+                    const auto h0 = vgrid_qc.at(wx, wy);
+                    const auto h1 = vgrid_qc.at(wx + static_cast<std::int32_t>(max_side), wy);
+                    const auto h2 = vgrid_qc.at(wx, wy + static_cast<std::int32_t>(max_side));
+                    const auto h3 = vgrid_qc.at(wx + static_cast<std::int32_t>(max_side),
+                                                wy + static_cast<std::int32_t>(max_side));
+                    if (h0 && h1 && h2 && h3) {
+                        const std::uint8_t hi = std::max({*h0, *h1, *h2, *h3});
+                        const std::uint8_t lo = std::min({*h0, *h1, *h2, *h3});
+                        if (zone == PlaceZone::Quarry && !bt.highmap.empty() && hi < 48u) {
+                            continue; // pure sea/beach/low-flat cannot hold a mountain Quarry
+                        }
+                        if (zone == PlaceZone::Coast &&
+                            site::coast_class_supported(bt.flags_word) && lo >= 48u) {
+                            continue; // strictly dry inland plateau cannot satisfy coast check
+                        }
+                    }
                 }
                 const std::int64_t dx = wx - target.x;
                 const std::int64_t dy = wy - target.y;
@@ -788,14 +839,17 @@ std::optional<PlacementWire> find_best_placement(const CityCensus& cc, const Tic
     // mountain slopes (for Quarries), and neutral ore deposits (for Salt/Iron Mines).
     if (zone == PlaceZone::MarketExpand) {
         const auto vgrid = VertexGrid::of(isl);
-        // Rows ly = 2, 4, ... with ly + 4 < r.h.
-        const auto rows = static_cast<std::int32_t>(r.h > 6u ? (r.h - 5u) / 2u : 0u);
+        const auto [lx0_raw, ly0_raw, lx1, ly1] = city_owned_bounds(36, 2u, 4u);
+        const std::uint32_t lx0 = (lx0_raw & 1u) ? (lx0_raw + 1u) : lx0_raw;
+        const std::uint32_t ly0 = (ly0_raw & 1u) ? (ly0_raw + 1u) : ly0_raw;
+        const auto rows = static_cast<std::int32_t>(ly1 > ly0 ? ((ly1 - ly0 + 1u) / 2u) : 0u);
         return best_over_rows<std::int64_t>(tc, rows, 0, [&](std::int32_t row0, std::int32_t row1,
                                                std::optional<PlacementWire>& best,
                                                std::int64_t& best_score) {
         for (std::int32_t row = row0; row < row1; ++row) {
-            const auto ly = static_cast<std::uint32_t>(2 + 2 * row);
-            for (std::uint32_t lx = 2; lx + 4 < r.w; lx += 2) {
+            const auto ly = ly0 + static_cast<std::uint32_t>(2 * row);
+            if (ly + 4u >= r.h) continue;
+            for (std::uint32_t lx = lx0; lx < lx1 && lx + 4u < r.w; lx += 2u) {
                 const std::int32_t wx = r.x0 + static_cast<std::int32_t>(lx);
                 const std::int32_t wy = r.y0 + static_cast<std::int32_t>(ly);
                 const Slot idx = isl.tile_index(wx, wy);

@@ -4837,6 +4837,7 @@ struct EnhancedCommands {
                 ev.tick = w.clock().tick();
                 ev.player = who;
                 ev.code = code;
+                ev.order_id = (who == cmd.issuer ? target.v : cmd.issuer.v);
                 w.host_events_.push(ev);
             };
             const bool a_is_human = (a->kind == 8u || a->kind == 11u);
@@ -6413,6 +6414,8 @@ struct EnhancedCommands {
                 ev.tick = w.clock_.tick();
                 ev.player = cmd.issuer;
                 ev.code = code;
+                ev.x = px;
+                ev.y = py;
                 w.host_events_.push(ev);
             };
             if (found_any > 0u) {
@@ -6421,7 +6424,7 @@ struct EnhancedCommands {
                 if (found_gold > 0u) emit_ore_notice(0x0AE3u);
                 if (found_gems > 0u) emit_ore_notice(0x0AE4u);
                 if (found_marble > 0u) emit_ore_notice(0x0AE5u);
-            } else if (!radius_limited) {
+            } else {
                 emit_ore_notice(0x0AE0u);
             }
             return res;
@@ -7217,8 +7220,12 @@ struct EnhancedCommands {
             }
             const std::int64_t cost_gold = spec->cost_gold;
             const std::uint32_t need_know_q8 = std::uint32_t{spec->cost_knowledge} << 8;
-            if (pl->money < cost_gold || best_idle->knowledge_q8 < need_know_q8) {
+            if (pl->money < cost_gold) {
                 res.status = Reject::CannotAfford;
+                return res;
+            }
+            if (best_idle->knowledge_q8 < need_know_q8) {
+                res.status = Reject::InsufficientKnowledge;
                 return res;
             }
             pl->money -= cost_gold;
@@ -7665,21 +7672,24 @@ struct EnhancedCommands {
                     }
                 }
 
-                bool traded = false;
-                std::uint64_t total_gold_moved = 0u;
-                std::int32_t best_goods_signed = 0;
-                std::uint32_t best_tons = 0u;
+                struct TradeLeg {
+                    GoodsId g = 0u;
+                    std::uint32_t tons = 0u;
+                    std::uint64_t gold = 0u;
+                    bool player_sold = false;
+                };
+                std::vector<TradeLeg> trade_legs;
                 const std::uint64_t u64_max = std::numeric_limits<std::uint64_t>::max();
                 auto record_leg = [&](GoodsId g, std::uint32_t tons, std::uint64_t gold,
                                       bool player_sold) {
-                    traded = true;
-                    total_gold_moved += gold;
-                    if (tons > best_tons) {
-                        best_tons = tons;
-                        best_goods_signed =
-                            player_sold ? static_cast<std::int32_t>(g)
-                                        : -static_cast<std::int32_t>(g);
+                    for (TradeLeg& leg : trade_legs) {
+                        if (leg.g == g && leg.player_sold == player_sold) {
+                            leg.tons += tons;
+                            leg.gold += gold;
+                            return;
+                        }
                     }
+                    trade_legs.push_back(TradeLeg{g, tons, gold, player_sold});
                 };
 
                 // Authentic Venetian merchant staple assortment (Hides, Wool, Leather, Cloth, Wood,
@@ -7957,16 +7967,17 @@ struct EnhancedCommands {
                     (ven->flags_a0 & ~(0xFu << kVenNonHumanVisitsShift)) |
                     (nhv << kVenNonHumanVisitsShift);
 
-                if (traded) {
+                for (const TradeLeg& leg : trade_legs) {
                     SimEvent ev;
                     ev.kind = SimEventKind::Notice;
                     ev.tick = w.clock_.tick();
                     ev.player = city->owner;
                     ev.figure = sh->id;
                     ev.code = 0x7A0Eu;
-                    ev.x = best_goods_signed;
-                    ev.y = static_cast<std::int32_t>(best_tons);
-                    ev.order_id = total_gold_moved;
+                    ev.x = leg.player_sold ? static_cast<std::int32_t>(leg.g)
+                                           : -static_cast<std::int32_t>(leg.g);
+                    ev.y = static_cast<std::int32_t>(leg.tons);
+                    ev.order_id = leg.gold;
                     w.host_events_.push(ev);
                 }
                 return res;

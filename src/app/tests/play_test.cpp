@@ -22,6 +22,7 @@
 #include <anno/app/commands_file.hpp>
 #include <anno/app/construction_menu.hpp>
 #include <anno/app/figure_layer.hpp>
+#include <anno/app/mp_play_driver.hpp>
 #include <anno/app/play.hpp>
 #include <anno/app/statistics_telemetry.hpp>
 #include <anno/app/ui_layout.hpp>
@@ -2331,5 +2332,70 @@ TEST_CASE("FigureLayer Options A/B/C1: neutral-key dedup and zero foreground syn
         CHECK(all_done);
         CHECK(fl.last_stats().bg_duplicate_decodes == 0u);
         CHECK(fl.last_stats().bg_decodes_total == fl.last_stats().cache_keys);
+    }
+}
+
+TEST_CASE("play: own_commands_done ignores rejects, unlock_hint empty when allowed, deep-inland ship snap, and endless baseline seeding") {
+    const auto dir = anno::test::game_dir();
+    if (!dir) {
+        MESSAGE("skipping: ANNO1503_GAME_DIR not set");
+        return;
+    }
+    const auto tmp = std::filesystem::temp_directory_path() / "open1503_playtest_fixes_test";
+    std::filesystem::create_directories(tmp);
+    anno::app::GameSessionDriver drv(*dir, tmp);
+    anno::sim::EndlessGenParams ep;
+    ep.seed = 2026;
+    ep.player_count = 2;
+    ep.human_count = 1;
+    ep.map_size = anno::sim::GenMapSize::Medium;
+    ep.island_size = anno::sim::GenIslandSize::Huge;
+    ep.enhanced_rules = true;
+    REQUIRE(drv.start_endless(ep, /*with_scene=*/false).ok());
+
+    // 1. Rejected command must NOT increment own_commands_done(); accepted command MUST.
+    const auto before = drv.own_commands_done();
+    const bool ok_bad = drv.submit_command(
+        anno::sim::UnloadCmd{anno::sim::FigureId{999999u}, anno::sim::BuildingId{999999u}, 0u, 42u, 1u});
+    CHECK_FALSE(ok_bad);
+    CHECK(drv.own_commands_done() == before);
+
+    // 2. unlock_hint() must be empty for already-unlocked Stage 0 buildings (e.g. Forester 801).
+    CHECK(drv.unlock_hint(anno::sim::TypeId{801u}, false).empty());
+    CHECK(drv.unlock_hint(anno::sim::TypeId{801u}, true).empty());
+
+    // 3. Clicking deep inland (>12 tiles from coast) on a large island must snap to clear water.
+    const anno::sim::Island* big = nullptr;
+    for (const auto& io : drv.world()->islands()) {
+        if (io && io->tiles.width() >= 256u) {
+            big = &*io;
+            break;
+        }
+    }
+    REQUIRE(big != nullptr);
+    const anno::sim::TileXY center{big->tiles.x0() + static_cast<std::int32_t>(big->tiles.width() / 2),
+                                   big->tiles.y0() + static_cast<std::int32_t>(big->tiles.height() / 2)};
+    const anno::sim::TileXY snapped = drv.snap_ship_move_target(center);
+    CHECK((snapped.x != center.x || snapped.y != center.y));
+    const auto* sisl = drv.world()->island_at(snapped.x, snapped.y);
+    if (sisl && sisl->terrain) {
+        const auto sidx = sisl->tile_index(snapped.x, snapped.y);
+        if (sidx != anno::sim::kNoSlot && sidx < sisl->terrain->height.size()) {
+            CHECK(sisl->terrain->height[sidx] <= 24u);
+        }
+    }
+
+    // 4. Localized good name for KRÄUTER (Latin-1 0xC4 in TypeRegistry) must always be valid UTF-8.
+    const std::string herbs = anno::app::localized_good_name(*drv.registry(), 67u);
+    CHECK_FALSE(herbs.empty());
+    for (const unsigned char ch : herbs) {
+        CHECK(ch != 0xC4u);
+    }
+
+    // 5. StatisticsHudView invariant: active + blocked_input <= count for all building rows.
+    anno::app::StatisticsTracker tracker;
+    const auto stats = anno::app::build_statistics_hud(*drv.world(), drv.local_player(), tracker, -1, 5u, {});
+    for (const auto& br : stats.buildings) {
+        CHECK(br.active + br.blocked_input <= br.count);
     }
 }

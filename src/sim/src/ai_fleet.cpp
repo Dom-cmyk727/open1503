@@ -228,13 +228,14 @@ std::optional<ColonyTarget> select_colony_target(const TickContext& tc, const Se
             if (isl->terrain != nullptr && isl->terrain->height.size() >=
                                                static_cast<std::size_t>(r.w) * r.h) {
                 const auto& hv = isl->terrain->height;
-                for (std::uint32_t ly = 1u; ly + 1u < r.h; ly += 2u) {
-                    for (std::uint32_t lx = 1u; lx + 1u < r.w; lx += 2u) {
+                const std::uint32_t step = (r.w >= 256u || r.h >= 256u) ? 4u : 2u;
+                for (std::uint32_t ly = 1u; ly + 1u < r.h; ly += step) {
+                    for (std::uint32_t lx = 1u; lx + 1u < r.w; lx += step) {
                         const std::size_t i00 = static_cast<std::size_t>(ly) * r.w + lx;
                         const std::uint8_t h0 = hv[i00];
                         if (h0 >= 32u && h0 <= 64u && (h0 & 15u) == 0u && hv[i00 + 1u] == h0 &&
                             hv[i00 + r.w] == h0 && hv[i00 + r.w + 1u] == h0) {
-                            flat_buildable_est += 4u;
+                            flat_buildable_est += step * step;
                         }
                         if (!has_river) {
                             const std::uint32_t oid =
@@ -371,8 +372,9 @@ std::optional<ColonyTarget> select_colony_target(const TickContext& tc, const Se
         best_isl->terrain->height.size() >= static_cast<std::size_t>(r.w) * r.h) {
         std::int64_t mx = 0, my = 0, mc = 0;
         const auto& hv = best_isl->terrain->height;
-        for (std::uint32_t ly = 0; ly < r.h; ly += 2u) {
-            for (std::uint32_t lx = 0; lx < r.w; lx += 2u) {
+        const std::uint32_t mstep = (r.w >= 256u || r.h >= 256u) ? 4u : 2u;
+        for (std::uint32_t ly = 0; ly < r.h; ly += mstep) {
+            for (std::uint32_t lx = 0; lx < r.w; lx += mstep) {
                 if (hv[static_cast<std::size_t>(ly) * r.w + lx] >= kAiQuarryMountainHeight) {
                     mx += r.x0 + static_cast<std::int64_t>(lx);
                     my += r.y0 + static_cast<std::int64_t>(ly);
@@ -390,13 +392,26 @@ std::optional<ColonyTarget> select_colony_target(const TickContext& tc, const Se
         std::int64_t ship_dist;
         std::int32_t wx, wy;
     };
+    auto near_coast = [&](std::int32_t wx, std::int32_t wy) -> bool {
+        // Reject deep inland flat tiles (h=32..48) before sorting and running 4-rotation coast
+        // checks — on 448x448 continents this shrinks candidates from ~48k to ~400.
+        static constexpr std::int32_t kOff[8][2] = {
+            {-4, 0}, {4, 0}, {0, -4}, {0, 4}, {-6, 0}, {6, 0}, {0, -6}, {0, 6}};
+        for (const auto& o : kOff) {
+            const auto p = vgrid.at(wx + o[0], wy + o[1]);
+            if (!p.has_value() || *p <= 20u) {
+                return true;
+            }
+        }
+        return false;
+    };
     std::vector<Cand> cands;
     for (std::uint32_t ly = 2; ly + 4 < r.h; ly += 2) {
         for (std::uint32_t lx = 2; lx + 4 < r.w; lx += 2) {
             const std::int32_t wx = r.x0 + static_cast<std::int32_t>(lx);
             const std::int32_t wy = r.y0 + static_cast<std::int32_t>(ly);
             const auto vh = vgrid.at(wx, wy);
-            if (!vh.has_value() || *vh < 8u || *vh > 48u) {
+            if (!vh.has_value() || *vh < 8u || *vh > 48u || !near_coast(wx, wy)) {
                 continue;
             }
             const std::int64_t sdist =
