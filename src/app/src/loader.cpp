@@ -960,6 +960,26 @@ Result<LoadedScene, std::string> complete_scene(const fs::path& dir, std::string
     return out;
 }
 
+fs::path installed_map_file(const std::string& saved, const fs::path& game_dir) {
+    std::error_code ec;
+    if (saved.empty() || fs::exists(fs::path(saved), ec)) {
+        return fs::path(saved);
+    }
+    std::string rel = saved; // written by Windows or not, whatever this is
+    std::replace(rel.begin(), rel.end(), '/', '\\');
+    const auto at = lower(rel).rfind("\\scenes\\");
+    if (at == std::string::npos) {
+        return fs::path(saved);
+    }
+    rel.erase(0, at + 1);
+    for (const fs::path& base : {game_dir, formats::history_language_dir(game_dir)}) {
+        if (auto found = find_ci(base, rel)) {
+            return *found;
+        }
+    }
+    return fs::path(saved);
+}
+
 Result<LoadedScene, std::string> load_placed_scene(const fs::path& dir, std::string name,
                                                    std::span<const PlacedIsland> placed,
                                                    const SceneObjects* objects) {

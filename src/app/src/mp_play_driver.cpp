@@ -1517,7 +1517,7 @@ GameSessionDriver::load_save_file(const std::filesystem::path& save_path, bool w
     const bool staged_enhanced = r.u8() != 0;
     const sim::PlayerId staged_local_player{r.u32()};
     std::string staged_map_name = r.str(256);
-    std::string staged_scenario_path = r.str(512);
+    std::filesystem::path staged_scenario_path = installed_map_file(r.str(512), game_dir_);
     const std::uint32_t np = r.u32();
     if (!r.ok() || np > 512) {
         return std::string("corrupt placed islands table in save");
@@ -1529,7 +1529,7 @@ GameSessionDriver::load_save_file(const std::filesystem::path& save_path, bool w
         pi.number = r.u32();
         pi.x = static_cast<std::int32_t>(r.u32());
         pi.y = static_cast<std::int32_t>(r.u32());
-        pi.file = r.str(512);
+        pi.file = installed_map_file(r.str(512), game_dir_);
         if (ver >= 2u) {
             const std::vector<std::uint8_t> comp = r.bytes(16u * 1024u * 1024u);
             if (!r.ok()) {
@@ -1554,7 +1554,7 @@ GameSessionDriver::load_save_file(const std::filesystem::path& save_path, bool w
     for (std::uint32_t i = 0; i < nl; ++i) {
         LinkTemplate lk;
         lk.number = r.u32();
-        lk.file = r.str(512);
+        lk.file = installed_map_file(r.str(512), game_dir_);
         staged_links.push_back(std::move(lk));
     }
     const std::uint32_t sim_len = r.u32();
