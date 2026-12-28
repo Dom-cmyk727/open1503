@@ -5,8 +5,8 @@
 //   long press              right click (order, cancel); on the interface it only moves the
 //                           pointer there, which shows the explanation a mouse gets by hovering
 //   two fingers             pinch zooms; moving both pans
-// While a building is being placed, a tap or one-finger drag only moves its preview (hover);
-// confirm() then clicks there. A dragged preview keeps `lift` above the finger, to stay visible.
+// While a building is being placed, a tap puts its preview there and a finger on the preview takes
+// it along (hover) without a jump; confirm() then clicks there.
 // Coordinates are window coordinates. No SDL window is needed, so this is unit-tested.
 #include <SDL3/SDL.h>
 
@@ -37,8 +37,6 @@ public:
     std::function<bool(float, float)> explains_at = [](float, float) { return false; };
     /// Movement, in window units, below which a touch is still a tap.
     float slop = 16.0f;
-    /// How far above the finger a dragged building preview is held.
-    float lift = 0.0f;
 
     /// Takes a finger event; returns false for every other event.
     bool handle(const SDL_Event& ev, float win_w, float win_h, std::uint64_t now_ms) {
@@ -57,6 +55,13 @@ public:
     void begin_frame(std::uint64_t now_ms) {
         blocked_ = false;
         if (mode_ == Mode::Pending && now_ms - down_ms_ >= kLongPressMs) {
+            if (drag_at(start_x_, start_y_) == Drag::Hover) {
+                grab();
+                return;
+            }
+            if (tap_hovers(start_x_, start_y_)) {
+                return; // a finger at rest does not put the building away
+            }
             if (explains_at(start_x_, start_y_)) {
                 motion(start_x_, start_y_);
                 mode_ = Mode::Explain;
@@ -153,7 +158,7 @@ private:
         if (mode_ == Mode::Pending && std::hypot(x - start_x_, y - start_y_) > slop) {
             const Drag drag = drag_at(start_x_, start_y_);
             if (drag == Drag::Hover) {
-                mode_ = Mode::Hover;
+                grab();
             } else {
                 mode_ = drag == Drag::Left ? Mode::Left : Mode::Pan;
                 held_ = drag == Drag::Left ? SDL_BUTTON_LEFT : SDL_BUTTON_RIGHT;
@@ -161,7 +166,7 @@ private:
             }
         }
         if (mode_ == Mode::Hover) {
-            hover(x, std::max(0.0f, y - lift));
+            hover(std::max(0.0f, x + grab_x_), std::max(0.0f, y + grab_y_));
         }
         if (mode_ == Mode::Left || mode_ == Mode::Pan || mode_ == Mode::Explain) {
             motion(x, y);
@@ -210,6 +215,11 @@ private:
         mode_ = fingers_.empty() ? Mode::Idle : Mode::Done;
     }
 
+    void grab() {
+        mode_ = Mode::Hover;
+        grab_x_ = hover_ ? hover_->first - start_x_ : 0.0f;
+        grab_y_ = hover_ ? hover_->second - start_y_ : 0.0f;
+    }
     void end_hold() {
         if (held_ != 0) {
             release(held_, last_x_, last_y_);
@@ -261,6 +271,7 @@ private:
     bool blocked_ = false;
     bool pinched_ = false;
     std::uint64_t down_ms_ = 0, tap_ms_ = 0;
+    float grab_x_ = 0, grab_y_ = 0; ///< from the finger to the preview it holds
     float start_x_ = 0, start_y_ = 0, last_x_ = 0, last_y_ = 0, tap_x_ = 0, tap_y_ = 0, dist_ = 0;
 };
 

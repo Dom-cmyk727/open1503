@@ -176,30 +176,40 @@ TEST_CASE("two quick taps are a double click, and a cancelled drag releases") {
     CHECK(up == 1);
 }
 
-TEST_CASE("a dragged preview stays above the finger, a tapped one is where the tap was") {
+TEST_CASE("a finger takes the preview along without a jump, also after resting on it") {
     TouchInput t;
-    t.drag_at = [](float, float) { return TouchInput::Drag::Hover; };
     t.tap_hovers = [](float, float) { return true; };
-    t.lift = 80.0f;
+    t.drag_at = [&](float x, float y) {
+        const auto& h = t.hovered();
+        return h && std::hypot(x - h->first, y - h->second) < 60.0f ? TouchInput::Drag::Hover
+                                                                    : TouchInput::Drag::Pan;
+    };
     send(t, SDL_EVENT_FINGER_DOWN, 1, 300, 400, 1000);
     send(t, SDL_EVENT_FINGER_UP, 1, 300, 400, 1050);
     (void)frame(t, 1060);
-    REQUIRE(t.hovered());
-    CHECK(t.hovered()->second == doctest::Approx(400));
-    send(t, SDL_EVENT_FINGER_DOWN, 1, 300, 400, 2000);
-    send(t, SDL_EVENT_FINGER_MOTION, 1, 350, 500, 2010);
-    send(t, SDL_EVENT_FINGER_UP, 1, 350, 500, 2020);
+    send(t, SDL_EVENT_FINGER_DOWN, 1, 320, 430, 2000);
+    send(t, SDL_EVENT_FINGER_MOTION, 1, 370, 530, 2010);
+    send(t, SDL_EVENT_FINGER_UP, 1, 370, 530, 2020);
     CHECK(count(frame(t, 2030), SDL_EVENT_MOUSE_BUTTON_DOWN) == 0);
+    REQUIRE(t.hovered());
     CHECK(t.hovered()->first == doctest::Approx(350));
-    CHECK(t.hovered()->second == doctest::Approx(420));
-    t.confirm();
-    const auto click = frame(t, 2050);
-    REQUIRE(count(click, SDL_EVENT_MOUSE_BUTTON_DOWN, SDL_BUTTON_LEFT) == 1);
-    CHECK(click.back().button.y == doctest::Approx(420));
-    (void)frame(t, 2060);
-    send(t, SDL_EVENT_FINGER_DOWN, 1, 300, 100, 3000);
-    send(t, SDL_EVENT_FINGER_MOTION, 1, 300, 30, 3010);
-    CHECK(t.hovered()->second == doctest::Approx(0)); // not off the screen
+    CHECK(t.hovered()->second == doctest::Approx(500));
+    send(t, SDL_EVENT_FINGER_DOWN, 1, 340, 500, 3000);
+    CHECK(count(frame(t, 3600), SDL_EVENT_MOUSE_BUTTON_DOWN) == 0); // no right click
+    CHECK(t.moving());
+    send(t, SDL_EVENT_FINGER_MOTION, 1, 345, 500, 3610);
+    CHECK(t.hovered()->first == doctest::Approx(355));
+    send(t, SDL_EVENT_FINGER_MOTION, 1, 5, 500, 3620);
+    send(t, SDL_EVENT_FINGER_MOTION, 1, 340, 2, 3630);
+    CHECK(t.hovered()->second == doctest::Approx(2));
+    send(t, SDL_EVENT_FINGER_UP, 1, 340, 2, 3640);
+    (void)frame(t, 3650);
+    // Away from it: at rest nothing happens, a drag moves the map.
+    send(t, SDL_EVENT_FINGER_DOWN, 1, 800, 800, 4000);
+    CHECK(count(frame(t, 4600), SDL_EVENT_MOUSE_BUTTON_DOWN) == 0);
+    send(t, SDL_EVENT_FINGER_MOTION, 1, 850, 800, 4610);
+    CHECK(count(frame(t, 4620), SDL_EVENT_MOUSE_BUTTON_DOWN, SDL_BUTTON_RIGHT) == 1);
+    CHECK(t.hovered()->first == doctest::Approx(350));
 }
 
 TEST_CASE("a long press on the interface explains: the pointer moves there and nothing is clicked") {

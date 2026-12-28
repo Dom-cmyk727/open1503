@@ -6073,6 +6073,14 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
     bool touch_demolish_go = false;
     // Cancel, rotate and accept beside the preview, as last drawn, and the finger on one of them.
     std::vector<anno::app::TouchToolButton> touch_tools;
+    std::optional<anno::ui::Rect> touch_grab; ///< where a finger takes the preview along
+    /// The preview's place on the ground, which it keeps while the map moves under it.
+    struct TouchSpot {
+        anno::app::PickedPoint pick;
+        std::pair<float, float> at; ///< the pointer there (TouchInput::hovered)
+        std::array<double, 5> camera;
+    };
+    std::optional<TouchSpot> touch_spot;
     int touch_tools_gap = 0;
     std::optional<std::pair<SDL_FingerID, anno::app::TouchTool>> touch_tool_held;
     bool touch_box_select = false; // the next one-finger drag on the map selects units
@@ -6198,6 +6206,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
         anno::sim::TileXY house_tile{0, 0};
         anno::sim::TileXY forester_tile{0, 0};
         std::uint8_t saved_rot = 0;
+        std::pair<int, int> box_from{0, 0};
         anno::sim::TileXY fortress_tile{0, 0};
         anno::sim::TileXY palace_tile{0, 0};
         anno::sim::TileXY battle_tile{0, 0};
@@ -7312,9 +7321,11 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
         // Buildings are positioned first and confirmed with a button; roads are drawn directly,
         // and fields and houses can be dragged out as a block.
         bool touch_single = founding_armed_ship.has_value(), touch_block = false;
+        bool touch_field = false; // one tile large: a drag there begins the block
         if (armed_build_type && driver.registry() != nullptr) {
             if (const auto* bt = driver.registry()->find(*armed_build_type)) {
-                touch_block = bt->prodtype == 226u || bt->cls == anno::sim::RuntimeClass::House;
+                touch_field = bt->prodtype == 226u;
+                touch_block = touch_field || bt->cls == anno::sim::RuntimeClass::House;
                 touch_single = !touch_block && (bt->flags_word & anno::sim::kRoadFlag) == 0u &&
                                !anno::sim::is_road_family(*bt);
             }
@@ -7324,13 +7335,13 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                    !is_modal_overlay(ui_state.overlay) && !driver.is_paused();
         touch.drag_at = [&](float x, float y) {
             using Drag = anno::app::TouchInput::Drag;
-            if (!touch_on_map(x, y) || touch_box_select || demolish_armed || touch_block) {
+            if (!touch_on_map(x, y) || touch_box_select || demolish_armed || touch_field) {
                 return Drag::Left;
             }
-            if (touch_single) {
+            if (touch_placing && touch_grab && touch_grab->contains(to_px(x), to_px(y))) {
                 return Drag::Hover;
             }
-            return armed_build_type ? Drag::Left : Drag::Pan;
+            return armed_build_type && !touch_single ? Drag::Left : Drag::Pan;
         };
         // Without a mouse, holding a finger on the interface shows what a mouse would by hovering.
         touch.explains_at = [&](float x, float y) { return !touch_on_map(x, y); };
@@ -7358,7 +7369,6 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
 #endif
         const auto hud_t = he_hud.transform(win_w, win_h, ui_state.graphics.ui_scale);
         he_hud.touch_dp = finger_row && hud_t.k > 0.0 ? per_dp / static_cast<float>(hud_t.k) : 0.0f;
-        touch.lift = 56.0f * per_dp; // clear of the fingertip
         // The letters are 8 pixels high: about 12 dp of them read well at arm's length.
         g_hint_scale =
             touch_used ? std::clamp(static_cast<int>(std::lround(1.5f * per_dp)), 1, 4) : 1;
@@ -8656,6 +8666,42 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
 
         std::optional<anno::app::PointerFrame> frame_pf;
         std::optional<anno::app::PickedPoint> hover_pick;
+        // By touch the preview stays on its ground while the map moves: the pointer follows it.
+        const auto hold_touch_spot = [&]() {
+            if (!touch_used || !touch_placing || !frame_pf || !touch.hovered()) {
+                touch_spot.reset();
+                return;
+            }
+            const std::array<double, 5> camera{cam_cx, cam_cy, zoom_scale,
+                                               static_cast<double>(zoom_group),
+                                               static_cast<double>(cam_rot & 3u)};
+            if (!touch_spot || touch_spot->at != *touch.hovered()) { // put there by the player
+                const auto [x, y] = *touch.hovered();
+                const auto pick = pick_world_point(*frame_pf, to_px(x), to_px(y));
+                touch_spot = pick ? std::optional{TouchSpot{*pick, {x, y}, camera}} : std::nullopt;
+            } else if (touch_spot->camera != camera && touch.idle()) {
+                const auto proj = make_outline_projection(
+                    *frame_pf,
+                    anno::app::world_to_view_tile(touch_spot->pick.tile, world_w, world_h, cam_rot),
+                    !touch_spot->pick.ground);
+                const auto [vx, vy] = anno::app::world_to_view_pt(
+                    touch_spot->pick.tile.x + 0.5, touch_spot->pick.tile.y + 0.5, world_w, world_h,
+                    cam_rot);
+                const auto [px, py] = anno::app::project_corner(proj, vx, vy);
+                const auto x = static_cast<float>(px / dpi), y = static_cast<float>(py / dpi);
+                if (px >= 0.0 && py >= 0.0 && touch_on_map(x, y)) {
+                    touch.hover(x, y);
+                    touch_spot->at = {x, y};
+                    touch_spot->camera = camera;
+                } else { // out of sight: back to the middle
+                    touch.forget_hover();
+                    touch_spot.reset();
+                }
+            }
+            if (touch_spot && !left_down) {
+                hover_pick = touch_spot->pick;
+            }
+        };
         if (ui_state.screen == anno::ui::AppScreen::InGame && scene) {
             const auto fv = compute_frame_view(cam_cx, cam_cy, static_cast<std::uint32_t>(win_w),
                                                static_cast<std::uint32_t>(win_h), zoom_scale);
@@ -8666,6 +8712,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                 hover_pick = pick_world_point(*frame_pf, mouse_x, mouse_y);
             }
         }
+        hold_touch_spot();
 
         perf.mark(FramePerf::Figures);
         // Dispatch next Shift+Right-Click queued waypoint as soon as a ship or land unit becomes
@@ -11462,6 +11509,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                     hover_pick = (mouse_x >= 0 && mouse_y >= 0)
                                      ? pick_world_point(pf, mouse_x, mouse_y)
                                      : std::nullopt;
+                    hold_touch_spot();
                 }
                 frame_start_rot = cam_rot;
             }
@@ -11750,7 +11798,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                 // Real building/road/Kontor sprite ghosts + authentic outlines (paused during active
                 // right-drag/keyboard scrolling so panning never triggers 14.7 MB overlay uploads or
                 // synchronous CPU tree-suppression patches, matching HE right-drag scroll feel).
-                if (!pointer_on_ui && hover_pick && !actively_panning) {
+                if (!pointer_on_ui && hover_pick && (!actively_panning || touch_spot)) {
                     const anno::sim::TileXY ht = hover_pick->tile;
                     const anno::sim::TileXY vht = to_view_tile_xy(ht);
                     // Use the live, uncached hover preview so changing the target cannot leave a
@@ -12900,6 +12948,14 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
 
         // Not while a finger moves something: it is where they would be.
         touch_tools.clear();
+        if (!touch_placing) {
+            touch_grab.reset();
+        } else if (tool_target) { // the building stands on its ground, so upwards there is more of it
+            const int m = static_cast<int>(std::lround(16.0f * per_dp * dpi));
+            const int up = std::max(3 * m, tool_target->w / 2);
+            touch_grab = anno::ui::Rect{tool_target->x - m, tool_target->y - up,
+                                        tool_target->w + 2 * m, tool_target->h + up + m};
+        }
         if (finger_row && touch_used && ui_state.screen == anno::ui::AppScreen::InGame &&
             !is_modal_overlay(ui_state.overlay) && !driver.is_paused() && !touch.moving() &&
             (armed_build_type || demolish_armed || founding_armed_ship)) {
@@ -15269,15 +15325,64 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                     smoke.phase = 9012;
                     break;
                 }
-                case 9012: { // Drag it away and back: it stays above the finger
+                case 9012: { // Take it along by its edge and bring it back: it keeps its offset
                     if (const auto p = tile_to_win(smoke.forester_tile)) {
-                        const int up = static_cast<int>(std::lround(touch.lift * dpi));
-                        push_finger(SDL_EVENT_FINGER_DOWN, 1, p->first - 90, p->second + 40);
-                        push_finger(SDL_EVENT_FINGER_MOTION, 1, p->first - 40, p->second + 40);
-                        push_finger(SDL_EVENT_FINGER_MOTION, 1, p->first, p->second + up);
-                        push_finger(SDL_EVENT_FINGER_UP, 1, p->first, p->second + up);
+                        const int x = p->first + 14, y = p->second + 6;
+                        push_finger(SDL_EVENT_FINGER_DOWN, 1, x, y);
+                        push_finger(SDL_EVENT_FINGER_MOTION, 1, x - 60, y - 50);
+                        push_finger(SDL_EVENT_FINGER_MOTION, 1, x - 120, y - 70);
+                        push_finger(SDL_EVENT_FINGER_UP, 1, x - 120, y - 70);
                     }
                     smoke.wait_frames = 20;
+                    smoke.phase = 9096;
+                    break;
+                }
+                case 9096: { // Then hold it for longer than a long press, and only then move
+                    const auto p = tile_to_win(smoke.forester_tile);
+                    smoke.check(p && std::abs(mouse_x - (p->first - 120)) <= 2 &&
+                                    std::abs(mouse_y - (p->second - 70)) <= 2,
+                                "Touch: the preview is taken along without a jump");
+                    push_finger(SDL_EVENT_FINGER_DOWN, 1, mouse_x + 10, mouse_y);
+                    smoke.saved_ms = now_ms;
+                    smoke.phase = 9097;
+                    break;
+                }
+                case 9097: {
+                    if (now_ms - smoke.saved_ms < anno::app::TouchInput::kLongPressMs + 200) {
+                        break;
+                    }
+                    smoke.check(armed_build_type.has_value(),
+                                "Touch: a finger at rest on the preview keeps the tool");
+                    if (const auto p = tile_to_win(smoke.forester_tile)) {
+                        push_finger(SDL_EVENT_FINGER_MOTION, 1, p->first + 10, p->second);
+                        push_finger(SDL_EVENT_FINGER_UP, 1, p->first + 10, p->second);
+                    }
+                    smoke.wait_frames = 20;
+                    smoke.phase = 9098;
+                    break;
+                }
+                case 9098: { // Beside it the finger moves the map, and the preview stays on its ground
+                    const auto p = tile_to_win(smoke.forester_tile);
+                    smoke.check(p && std::abs(mouse_x - p->first) <= 2 &&
+                                    std::abs(mouse_y - p->second) <= 2,
+                                "Touch: the preview is back");
+                    smoke.saved_cam_cx = cam_cx;
+                    const int x = win_w / 5, y = win_h * 7 / 10;
+                    push_finger(SDL_EVENT_FINGER_DOWN, 1, x, y);
+                    push_finger(SDL_EVENT_FINGER_MOTION, 1, x + 60, y);
+                    push_finger(SDL_EVENT_FINGER_MOTION, 1, x + 100, y);
+                    smoke.pending_shot = "touch_10_pan_placing.png";
+                    smoke.wait_frames = 10;
+                    smoke.phase = 9099;
+                    break;
+                }
+                case 9099: {
+                    smoke.check(cam_cx != smoke.saved_cam_cx, "Touch: beside the preview the map moves");
+                    smoke.check(hover_pick && hover_pick->tile.x == smoke.forester_tile.x &&
+                                    hover_pick->tile.y == smoke.forester_tile.y && tool_target,
+                                "Touch: the preview stays on its ground while the map moves");
+                    push_finger(SDL_EVENT_FINGER_UP, 1, win_w / 5 + 100, win_h * 7 / 10);
+                    smoke.wait_frames = 40;
                     smoke.phase = 9013;
                     break;
                 }
@@ -15285,7 +15390,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                     const auto p = tile_to_win(smoke.forester_tile);
                     smoke.check(p && std::abs(mouse_x - p->first) <= 2 &&
                                     std::abs(mouse_y - p->second) <= 2,
-                                "Touch: a dragged preview stays above the finger");
+                                "Touch: after moving the map the preview is still there");
                     const bool clear =
                         tool_target && touch_tools.size() == 3 &&
                         std::all_of(touch_tools.begin(), touch_tools.end(), [&](const auto& b) {
@@ -15334,6 +15439,32 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                 }
                 case 9095: {
                     smoke.check(!armed_build_type, "Touch: the cancel button puts the tool away");
+                    for (std::uint32_t id = 1; id < 4000 && !armed_build_type; ++id) {
+                        const auto* bt = driver.registry()->find(anno::sim::TypeId{id});
+                        if (bt != nullptr && bt->cls == anno::sim::RuntimeClass::House) {
+                            armed_build_type = anno::sim::TypeId{id};
+                        }
+                    }
+                    smoke.saved_bldg_count = count_own_buildings();
+                    smoke.wait_frames = 10;
+                    smoke.phase = 9100;
+                    break;
+                }
+                case 9100: { // A house is taken along as well, instead of drawing out a block
+                    smoke.check(armed_build_type && tool_target, "Touch: a house has a preview");
+                    smoke.box_from = {mouse_x, mouse_y};
+                    push_finger(SDL_EVENT_FINGER_DOWN, 1, mouse_x + 6, mouse_y);
+                    push_finger(SDL_EVENT_FINGER_MOTION, 1, mouse_x - 74, mouse_y - 40);
+                    push_finger(SDL_EVENT_FINGER_UP, 1, mouse_x - 74, mouse_y - 40);
+                    smoke.wait_frames = 20;
+                    smoke.phase = 9101;
+                    break;
+                }
+                case 9101: {
+                    smoke.check(std::abs(mouse_x - (smoke.box_from.first - 80)) <= 2 &&
+                                    std::abs(mouse_y - (smoke.box_from.second - 40)) <= 2 &&
+                                    count_own_buildings() == smoke.saved_bldg_count,
+                                "Touch: a house is taken along, and none is built");
                     disarm_tools();
                     he_hud.construction_open = false;
                     smoke.saved_zoom = zoom_target;
