@@ -9,7 +9,7 @@
     <string name="turn_left">Karte nach links drehen</string>
     <string name="loading">Wird geladen…</string>
     <string name="turn_right">Karte nach rechts drehen</string>
-    <string name="select">Einheiten mit einem Rahmen auswählen</string>
+    <string name="select">Einheiten oder einen Block Häuser mit einem Rahmen auswählen</string>
     <string name="next_ship">Nächstes Schiff</string>
     <string name="board">An Land oder an Bord gehen</string>
     <string name="market">Markthaus bauen</string>

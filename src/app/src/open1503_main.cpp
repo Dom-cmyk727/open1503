@@ -7319,7 +7319,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                       .chrome);
         };
         // Buildings are positioned first and confirmed with a button; roads are drawn directly,
-        // and fields and houses can be dragged out as a block.
+        // fields can be dragged out as a block, and houses with the selection button on.
         bool touch_single = founding_armed_ship.has_value(), touch_block = false;
         bool touch_field = false; // one tile large: a drag there begins the block
         if (armed_build_type && driver.registry() != nullptr) {
@@ -7341,7 +7341,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
             if (touch_placing && touch_grab && touch_grab->contains(to_px(x), to_px(y))) {
                 return Drag::Hover;
             }
-            return armed_build_type && !touch_single ? Drag::Left : Drag::Pan;
+            return armed_build_type && !touch_single && !touch_block ? Drag::Left : Drag::Pan;
         };
         // Without a mouse, holding a finger on the interface shows what a mouse would by hovering.
         touch.explains_at = [&](float x, float y) { return !touch_on_map(x, y); };
@@ -15465,7 +15465,40 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                     std::abs(mouse_y - (smoke.box_from.second - 40)) <= 2 &&
                                     count_own_buildings() == smoke.saved_bldg_count,
                                 "Touch: a house is taken along, and none is built");
-                    disarm_tools();
+                    smoke.saved_cam_cx = cam_cx;
+                    push_finger(SDL_EVENT_FINGER_DOWN, 1, win_w / 5, win_h * 7 / 10);
+                    push_finger(SDL_EVENT_FINGER_MOTION, 1, win_w / 5 + 60, win_h * 7 / 10);
+                    push_finger(SDL_EVENT_FINGER_MOTION, 1, win_w / 5 + 90, win_h * 7 / 10);
+                    push_finger(SDL_EVENT_FINGER_UP, 1, win_w / 5 + 90, win_h * 7 / 10);
+                    smoke.wait_frames = 30;
+                    smoke.phase = 9102;
+                    break;
+                }
+                case 9102: { // With the selection button on, the same drag draws out a block
+                    smoke.check(cam_cx != smoke.saved_cam_cx &&
+                                    count_own_buildings() == smoke.saved_bldg_count,
+                                "Touch: beside a house the map moves");
+                    smoke.saved_cam_cx = cam_cx;
+                    push_key(SDLK_SCROLLLOCK);
+                    push_finger(SDL_EVENT_FINGER_DOWN, 1, win_w / 5, win_h * 7 / 10);
+                    push_finger(SDL_EVENT_FINGER_MOTION, 1, win_w / 5 + 60, win_h * 7 / 10);
+                    push_finger(SDL_EVENT_FINGER_MOTION, 1, win_w / 5 + 90, win_h * 7 / 10);
+                    smoke.wait_frames = 15;
+                    smoke.phase = 9103;
+                    break;
+                }
+                case 9103: {
+                    smoke.check(house_dragging && cam_cx == smoke.saved_cam_cx,
+                                "Touch: with the selection button a block of houses is drawn out");
+                    disarm_tools(); // before the finger lifts: nothing is built
+                    push_key(SDLK_SCROLLLOCK);
+                    push_finger(SDL_EVENT_FINGER_UP, 1, win_w / 5 + 90, win_h * 7 / 10);
+                    smoke.wait_frames = 15;
+                    smoke.phase = 9104;
+                    break;
+                }
+                case 9104: {
+                    smoke.check(!touch_box_select && !house_dragging, "Touch: the block is put away");
                     he_hud.construction_open = false;
                     smoke.saved_zoom = zoom_target;
                     smoke.saved_cam_cx = cam_cx;

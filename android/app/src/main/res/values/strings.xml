@@ -10,7 +10,7 @@
     <string name="turn_left">Turn map left</string>
     <string name="loading">Loading…</string>
     <string name="turn_right">Turn map right</string>
-    <string name="select">Select units with a box</string>
+    <string name="select">Drag a box: units, or a block of houses</string>
     <string name="next_ship">Next ship</string>
     <string name="board">Land or board</string>
     <string name="market">Build market house</string>
