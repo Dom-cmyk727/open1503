@@ -1187,6 +1187,24 @@ TEST_CASE("ui: detailed Statistics Menu defaults to 5m horizon and renders all 5
     CHECK(page() == gestures);
 }
 
+TEST_CASE("ui: the text field with the focus tells where it is") {
+    anno::assets::Rgba target;
+    target.width = 1280;
+    target.height = 720;
+    target.pixels.assign(static_cast<std::size_t>(target.width) * target.height * 4, 0);
+    UiState st;
+    st.max_zoom = 1.0f;
+    st.startup_name_prompt = true;
+    st.startup_name_focused = true;
+    const auto plain = render_and_handle_ui(target, st, {}, {}, UiInput{}, 10).typing_at;
+    REQUIRE(plain.has_value());
+    CHECK(plain->x > 0);
+    CHECK(plain->bottom() < 720);
+    st.startup_name_prompt = false;
+    st.startup_name_focused = false;
+    CHECK_FALSE(render_and_handle_ui(target, st, {}, {}, UiInput{}, 20).typing_at.has_value());
+}
+
 TEST_CASE("ui U8: save slot sanitizer, clickable save rows, and case-insensitive overwrite guard") {
     CHECK(sanitize_save_slot_name("My Colony! #1") == "My_Colony_1");
     CHECK(sanitize_save_slot_name("   !!!") == "Colony");

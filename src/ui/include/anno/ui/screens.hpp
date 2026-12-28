@@ -37,6 +37,9 @@ struct UiRenderResult {
     /// Exact conservative row range [first, end) accumulated by UiCanvas across all drawn UI
     /// primitives (panels, shadows, text, toasts, and deferred tooltips).
     std::optional<std::pair<std::uint32_t, std::uint32_t>> drawn_rows;
+    /// The text field that has the focus, in pixels of the target: a screen keyboard must not
+    /// cover it.
+    std::optional<Rect> typing_at;
 };
 
 /// Default usable-area centered geometry for the floating Kontor panel.

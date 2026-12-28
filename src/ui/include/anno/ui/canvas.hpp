@@ -5,6 +5,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -150,6 +151,8 @@ class UiCanvas {
                       const UiInput& in);
     bool text_field(Rect r, std::string& value, std::string_view placeholder, bool& focused,
                     const UiInput& in, std::size_t max_len = 48);
+    /// The text field that has the focus, in the target's pixels.
+    [[nodiscard]] const std::optional<Rect>& typing_at() const { return typing_at_; }
     void set_text_select_all(bool* flag) { select_all_ = flag; }
     [[nodiscard]] std::string take_copy_request() {
         std::string out = std::move(copy_request_);
@@ -195,6 +198,7 @@ class UiCanvas {
     int dirty_y1_ = 0;
     std::string tooltip_text_;
     std::string copy_request_;
+    std::optional<Rect> typing_at_;
     bool* select_all_ = nullptr;
 };
 

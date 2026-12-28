@@ -6302,6 +6302,7 @@ UiRenderResult render_and_handle_ui(assets::Rgba& target, UiState& state, const 
     }
     canvas.draw_deferred_tooltip(input);
     res.drawn_rows = canvas.dirty_rows();
+    res.typing_at = canvas.typing_at();
     return res;
 }
 

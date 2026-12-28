@@ -52,6 +52,9 @@ setting). A call silences the game, a spoken message lowers it, and while anothe
 game leaves out its own until one returns to it without that music (`AudioFocus` in
 `src/app/include/anno/app/audio.hpp`).
 
+While typing, Android moves the picture up until the text field is above the keyboard: the engine names
+the place with `SDL_SetTextInputArea`.
+
 "Manage saves" on the start screen copies saves out of the app and into it: Android hides the
 app's folder from file managers, and removing the app deletes it. One save is exported to a file,
 several to a folder; "Share" hands them to another app. An import never replaces a save: a taken name

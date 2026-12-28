@@ -743,6 +743,7 @@ bool UiCanvas::text_field(Rect r, std::string& value, std::string_view placehold
         }
     };
     if (focused) {
+        typing_at_ = to_pixels(r);
         if (in.key_select_all && select_all_ != nullptr) {
             *select_all_ = !value.empty();
         }

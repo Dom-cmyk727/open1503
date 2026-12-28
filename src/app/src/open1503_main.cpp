@@ -9512,8 +9512,37 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                 ui_state.mp_lobby_name_focused || ui_state.mp_ip_focused ||
                 ui_state.mp_chat_focused || ui_state.in_game_chat_open ||
                 he_hud.sel_state.rename_active || he_hud.sel_state.trade_draft.price_input_active;
-            if (typing && (!SDL_TextInputActive(window) || uin.mouse_clicked)) {
-                SDL_StartTextInput(window);
+            // Closing for another field takes Android a moment; SDL opens nothing before that.
+            static std::uint64_t reopen_by_ms = 0;
+            const bool closing = now_ms < reopen_by_ms && SDL_ScreenKeyboardShown(window);
+            // Nor is a place known while the picture changes to another resolution.
+            static std::uint64_t sized_ms = now_ms;
+            static int sized_w = 0, sized_h = 0;
+            if (sized_w != win_w || sized_h != win_h ||
+                ui_state.graphics.render_percent != render_percent_sent) {
+                sized_ms = now_ms;
+                sized_w = win_w;
+                sized_h = win_h;
+            }
+            const bool settled = now_ms - sized_ms >= 400;
+            if (typing && settled && !closing && (!SDL_TextInputActive(window) || uin.mouse_clicked)) {
+                // Android moves the picture up until this place is above the keyboard. The side
+                // panel's fields are where the finger has just been.
+                const anno::ui::Rect at = ui_res.typing_at.value_or(
+                    anno::ui::Rect{mouse_x - 1, mouse_y - win_h / 40, 2, win_h / 20});
+                const auto screen = [](int v) {
+                    return static_cast<int>(std::lround(static_cast<float>(v) / g_render_share));
+                };
+                const SDL_Rect area{screen(at.x), screen(at.y), screen(at.w), screen(at.h)};
+                SDL_Rect before{};
+                (void)SDL_GetTextInputArea(window, &before, nullptr);
+                (void)SDL_SetTextInputArea(window, &area, 0);
+                if (SDL_ScreenKeyboardShown(window) && !SDL_RectsEqual(&before, &area)) {
+                    SDL_StopTextInput(window); // another field: SDL only tells Android on opening
+                    reopen_by_ms = now_ms + 1000;
+                } else {
+                    SDL_StartTextInput(window);
+                }
             } else if (!typing && SDL_TextInputActive(window)) {
                 SDL_StopTextInput(window);
             }
