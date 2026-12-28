@@ -394,6 +394,7 @@ struct GpuFrame::Impl {
     struct CachedScaleBind {
         WGPUBuffer uniform = nullptr;
         WGPUTextureView scene = nullptr;
+        std::uint64_t scene_gen = 0;
         BindGroup bind;
     } scale_bind_cache;
     /// scale_fast_fs (GpuLimits::tile_gpu): the same uniform and grid, read through a filter.
@@ -413,6 +414,8 @@ struct GpuFrame::Impl {
         WGPUBuffer river_u = nullptr;
         WGPUBuffer dyn_buf = nullptr;
         WGPUTextureView obj_depth = nullptr;
+        std::uint64_t under_gen = 0;
+        std::uint64_t sea_gen = 0;
         bool operator==(const FrameBindKey&) const = default;
     };
     struct CachedFrameBind {
@@ -421,19 +424,41 @@ struct GpuFrame::Impl {
     };
     // Slot 0 = pass1 (under == nullptr), slot 1 = pass2 (under != nullptr): zero per-frame
     // wgpuDeviceCreateBindGroup churn when targets/seas/fluid stay unchanged.
-    std::array<CachedFrameBind, 2> frame_bind_cache;
+    std::array<CachedFrameBind, 3> frame_bind_cache;
     struct PatchFrameBindKey {
         WGPUBuffer frame_u = nullptr;
         WGPUTextureView under = nullptr;
         WGPUTextureView sprite = nullptr;
         WGPUBuffer river_u = nullptr;
         WGPUBuffer dyn_buf = nullptr;
+        std::uint64_t under_gen = 0;
+        std::uint64_t sea_gen = 0;
         bool operator==(const PatchFrameBindKey&) const = default;
     };
     struct CachedPatchFrameBind {
         PatchFrameBindKey key{};
         BindGroup bind;
     } patch_frame_bind_cache;
+    std::uint64_t next_res_gen = 1;
+    std::uint64_t under_gen = 0;
+    std::uint64_t scene_gen = 0;
+    std::uint64_t sea_gen = 0;
+    std::uint32_t max_tex_2d = 8192u;
+    mutable std::mutex device_scope_mu;
+
+    void invalidate_frame_bind_caches() {
+        for (auto& slot : frame_bind_cache) {
+            slot.bind.reset();
+            slot.key = {};
+        }
+        patch_frame_bind_cache.bind.reset();
+        patch_frame_bind_cache.key = {};
+        scale_bind_cache.bind.reset();
+        scale_bind_cache.uniform = nullptr;
+        scale_bind_cache.scene = nullptr;
+        scale_bind_cache.scene_gen = 0;
+        scale_fast_bind_cache = {};
+    }
     struct FrameDraw {
         WGPUBindGroup bind;
         std::uint32_t piece_offset;
@@ -462,6 +487,37 @@ struct GpuFrame::Impl {
     using RowBand = std::pair<std::uint32_t, std::uint32_t>;
     std::vector<RowBand> ui_overlay_rows;
     bool ui_partial = false;
+    // Secondary window-resolution floating UI layer composited above `ui_overlay` in the same pass.
+    Texture ui_float_tex;
+    TextureView ui_float_view;
+    BindGroup ui_float_bind;
+    std::uint32_t ui_float_w = 0, ui_float_h = 0;
+    std::uint64_t ui_float_rev = 0;
+    const assets::Rgba* ui_float_src = nullptr;
+    const assets::Rgba* pending_float_overlay = nullptr;
+    std::uint64_t pending_float_rev = 0;
+    std::optional<RowBand> pending_float_rows;
+
+    void upload_float_overlay(const assets::Rgba& overlay, std::uint64_t revision,
+                              std::optional<RowBand> rows, bool recreated) {
+        if (!recreated && revision != 0 && revision == ui_float_rev && ui_float_src == &overlay) {
+            return;
+        }
+        if (!rows || recreated) {
+            write_layer(queue(), ui_float_tex.get(), 0, 0, 0, overlay.width, overlay.height, 4,
+                        overlay.pixels.data(), overlay.pixels.size());
+        } else {
+            const std::size_t stride = std::size_t{overlay.width} * 4;
+            const auto y0 = std::min(rows->first, static_cast<std::uint32_t>(overlay.height));
+            const auto y1 = std::min(rows->second, static_cast<std::uint32_t>(overlay.height));
+            if (y0 < y1) {
+                write_layer(queue(), ui_float_tex.get(), 0, 0, y0, overlay.width, y1 - y0, 4,
+                            overlay.pixels.data() + y0 * stride, (y1 - y0) * stride);
+            }
+        }
+        ui_float_rev = revision;
+        ui_float_src = &overlay;
+    }
 
     /// GpuLimits::tile_gpu: which blocks of the overlay hold a visible pixel, row by row.
     static constexpr std::uint32_t kUiBlockW = 64, kUiBlockH = 32;
@@ -842,6 +898,7 @@ struct GpuFrame::Impl {
     struct Plane {
         WGPUTextureFormat format = WGPUTextureFormat_Undefined;
         std::uint32_t w = 0, h = 0;
+        bool render_attachment = false;
         Texture texture;
         TextureView view;
     };
@@ -895,13 +952,15 @@ struct GpuFrame::Impl {
         if (limits.parked_chunk_cap > 0U) {
             return limits.parked_chunk_cap;
         }
-        const std::size_t base = adapter_type == WGPUAdapterType_DiscreteGPU ? 512U
-                                 : adapter_type == WGPUAdapterType_CPU       ? 40U
-                                                                             : 160U;
-        // Budget for zoomed-out source views (e.g. 4K at 11/20 scale touches ~112 chunks/view):
-        // reserve room for current + prepared neighbors without evicting the active turn target.
+        if (adapter_type == WGPUAdapterType_CPU) {
+            return 40U;
+        }
+        if (adapter_type != WGPUAdapterType_DiscreteGPU) {
+            // Keep iGPU shared-RAM footprint bounded even on 4K displays.
+            return 128U;
+        }
         const std::size_t zoomed_view = (view_chunks * 5U + 2U) / 3U;
-        return adapter_type == WGPUAdapterType_CPU ? base : std::max(base, 3U * zoomed_view);
+        return std::min<std::size_t>(std::max<std::size_t>(160U, 3U * zoomed_view), 256U);
     }
     [[nodiscard]] std::uint64_t rot_byte_cap() const {
         return std::uint64_t{rot_chunk_cap()} * std::uint64_t{kChunkPlaneBytes};
@@ -945,11 +1004,18 @@ struct GpuFrame::Impl {
         }
         return bytes;
     }
+    void recycle_plane(Plane&& p) {
+        if (p.render_attachment) {
+            if (reduce_plane_pool.size() < kReducePoolPlanes) {
+                reduce_plane_pool.push_back(std::move(p));
+            }
+        } else if (plane_pool.size() < pool_cap()) {
+            plane_pool.push_back(std::move(p));
+        }
+    }
     void recycle_chunk_planes(Chunk& ch) {
         for (Plane& p : ch.planes) {
-            if (plane_pool.size() < pool_cap()) {
-                plane_pool.push_back(std::move(p));
-            }
+            recycle_plane(std::move(p));
         }
     }
     static bool key_in_slot_target(const RotChunkSlot& rs, const ChunkKey& key) {
@@ -1035,6 +1101,9 @@ struct GpuFrame::Impl {
     /// are overwritten completely on reuse, and GPU work still reading the
     /// old contents is ordered before those writes.
     std::vector<Plane> plane_pool;
+    /// Pooled RenderAttachment planes for GPU derived-chunk reductions (`reduce_quad`).
+    std::vector<Plane> reduce_plane_pool;
+    static constexpr std::size_t kReducePoolPlanes = 40;
     // Queue writes for a new owner follow all submitted draws of the old one.
     // Keep these little buffers separate from the much larger texture budget.
     std::vector<Buffer> uniform_pool;
@@ -1053,10 +1122,12 @@ struct GpuFrame::Impl {
     /// Open sea for missing and dissolving chunks. The piece supplies the rectangle,
     /// so even a full view of new placeholders needs just one immutable binding.
     Chunk open_sea;
-    static constexpr std::size_t kPoolPlanes = 8 * 48;
+    static constexpr std::size_t kPoolPlanes = 8 * 32;
     [[nodiscard]] std::size_t pool_cap() const {
         return limits.pool_planes != 0 ? limits.pool_planes : kPoolPlanes;
     }
+    std::atomic<bool> warm_creating{false};
+    Clock::time_point last_poll{};
     /// plane_pool.size(), readable from the pre-creation thread (which keeps
     /// the idle planes, pooled and pre-created, within GpuLimits::idle_plane_
     /// budget_mb: the pool counts first, the thread fills the rest).
@@ -1186,17 +1257,25 @@ struct GpuFrame::Impl {
                 // meanwhile, from either thread, ends the pre-creation: the plane
                 // is dropped and the window thread creates textures itself, as
                 // before this thread existed.
-                const std::uint64_t errors_before = ref->errors->load();
-                // ZOOM-SMOOTH-3c item 3 / 3d item 3: begin/end of this build, so render() can
-                // report whether a slow finish_ms overlapped it (the comment above this struct:
-                // texture creation takes wgpu-hal's shared device allocator lock).
-                const auto warm_slot = prewarm_ring.begin(Clock::now().time_since_epoch().count());
-                p.texture = make_texture(dev(), "upload", p.format, n, n, 1,
-                                         WGPUTextureUsage_TextureBinding |
-                                             WGPUTextureUsage_CopyDst | WGPUTextureUsage_CopySrc);
-                p.view = make_view(p.texture.get(), false);
-                prewarm_ring.end(warm_slot, Clock::now().time_since_epoch().count());
-                const bool refused = !p.texture || !p.view || ref->errors->load() != errors_before;
+                bool refused = false;
+                {
+                    std::unique_lock scope_lock(device_scope_mu, std::defer_lock);
+                    if (limits.validate_submits) {
+                        scope_lock.lock();
+                    }
+                    warm_creating.store(true, std::memory_order_release);
+                    const std::uint64_t errors_before = ref->errors->load();
+                    const auto warm_slot =
+                        prewarm_ring.begin(Clock::now().time_since_epoch().count());
+                    p.texture = make_texture(dev(), "upload", p.format, n, n, 1,
+                                             WGPUTextureUsage_TextureBinding |
+                                                 WGPUTextureUsage_CopyDst |
+                                                 WGPUTextureUsage_CopySrc);
+                    p.view = make_view(p.texture.get(), false);
+                    prewarm_ring.end(warm_slot, Clock::now().time_since_epoch().count());
+                    warm_creating.store(false, std::memory_order_release);
+                    refused = !p.texture || !p.view || ref->errors->load() != errors_before;
+                }
                 lock.lock();
                 if (refused) {
                     return;
@@ -1242,9 +1321,7 @@ struct GpuFrame::Impl {
             uniform_pool.push_back(std::move(c.uniform));
         }
         for (Plane& p : c.planes) {
-            if (plane_pool.size() < pool_cap()) {
-                plane_pool.push_back(std::move(p));
-            }
+            recycle_plane(std::move(p));
         }
         pool_planes.store(plane_pool.size());
     }
@@ -1422,8 +1499,170 @@ struct GpuFrame::Impl {
         WGPUTextureView sig_atlas_z = nullptr;
         Buffer buf;
         std::uint64_t cap = 0;
+        // Stage 3a2: per-pixel depth-tested + clipped direct object pipelines & chunk cache.
+        static constexpr std::uint32_t kDepthSlot = 256u; // minUniformBufferOffsetAlignment
+        static constexpr std::uint32_t kInst3a2Bytes = 64u;
+        bool ready_3a2 = false;
+        bool ready_mrt = false;
+        BindGroupLayout depth_layout;
+        PipelineLayout terrain_depth_pl;
+        PipelineLayout obj_pl;
+        RenderPipeline terrain_depth_pipe;
+        RenderPipeline obj_pipe_none;
+        RenderPipeline obj_pipe_opaque;
+        RenderPipeline obj_pipe_alpha;
+        // Stage 3b/6 MRT pipelines: color (RGBA8) + obj_depth (R16Uint) + base (R8Uint) + submerged (R8Uint).
+        RenderPipeline obj_pipe_mrt_none;
+        RenderPipeline obj_pipe_mrt_opaque;
+        RenderPipeline obj_pipe_mrt_alpha;
+        RenderPipeline obj_pipe_mrt_depth_only;
+        Buffer depth_uniform; // 4 dynamic slots (phases 0, 1, 2, 3)
+        Buffer dummy_keel;    // 16-byte zero storage fallback before cb.keel_buf exists
+        WGPUBuffer sig_keel = nullptr;
+        std::uint64_t sig_keel_cap = 0;
+        BindGroup depth_bind;
+        Texture depth_tex;
+        TextureView depth_view;
+        std::pair<std::uint32_t, std::uint32_t> depth_size{0u, 0u};
+        Texture terrain_tex;
+        TextureView terrain_view;
+        std::pair<std::uint32_t, std::uint32_t> terrain_size{0u, 0u};
+        // Per-chunk cached 3a2 instance buffer bytes (resolves direct-object-pass-3a.md shortcut).
+        enum class RunKind : std::uint8_t { Untested = 0, DepthTested = 1, DepthOnly = 2 };
+        struct Run {
+            std::uint32_t first = 0;
+            std::uint32_t count = 0;
+            RunKind kind = RunKind::Untested;
+        };
+        struct CachedChunk {
+            std::vector<std::uint8_t> bytes;
+            std::vector<Run> runs;
+            std::uint32_t count = 0;
+            bool has_alpha_phase = false;
+        };
+        const Scene* cache_scene = nullptr;
+        const ChunkInstanceBuckets* cache_buckets = nullptr;
+        std::uint64_t cache_gen = 0;
+        std::size_t cache_group = 0;
+        WGPUTextureView cache_atlas = nullptr;
+        std::uint64_t cache_evictions = 0;
+        bool cache_depth_test = false;
+        std::uint32_t cache_track = 0;
+        std::optional<Rect> cache_clip;
+        std::map<std::pair<int, int>, CachedChunk> chunk_cache;
+
+        // Stage 3b/6: Direct viewport-sized targets + cached per-(rot, group, cx, cy) vertex chunks.
+        struct Viewport {
+            Texture ground_t, field_t, objects_t, base_t, submerged_t;
+            TextureView ground_v, field_v, objects_v, base_v, submerged_v;
+            Texture flow_uv_t, flow_aux_t;
+            TextureView flow_uv_v, flow_aux_v;
+            std::pair<std::uint32_t, std::uint32_t> size{0u, 0u};
+            std::pair<std::uint32_t, std::uint32_t> flow_size{0u, 0u};
+            Buffer chunk_uniform;
+            BindGroup chunk_bind;
+            std::uint64_t bind_under_gen = 0;
+            // Viewport ground cache key (skipped on stationary camera frames).
+            bool ground_valid = false;
+            std::size_t ground_group = 0;
+            Rect ground_view{};
+            std::uint32_t ground_gw = 0, ground_gh = 0;
+            std::uint8_t ground_rot = 0;
+            Lift ground_lift{};
+            bool ground_flip = false;
+            bool ground_river_active = false;
+            bool ground_river_flow = false;
+            std::uint32_t flow_flags = 0;
+            std::size_t ground_river_chunks = 0;
+            // Viewport objects MRT cache key (skipped on stationary camera frames).
+            bool obj_valid = false;
+            std::size_t obj_group = 0;
+            Rect obj_view{};
+            bool obj_skip_anim = false;
+            bool obj_bases = false;
+            bool obj_ships = false;
+            bool obj_depth_test = false;
+            bool obj_drape_roads = false;
+            Lift obj_lift{};
+            float obj_shore_h = 0.0F;
+            WGPUTextureView obj_atlas = nullptr;
+            std::uint64_t obj_evictions = 0;
+            std::uint8_t obj_rot = 0;
+        } vp;
+
+        // Four painter/depth buckets per cached 512x512 chunk so the entire viewport renders in
+        // <= 6 draw calls instead of ~100k alternating shadow/body runs.
+        enum class SceneBucket : std::uint8_t {
+            Flat = 0,      // Class::H (roads/fields on ground, depth-tested)
+            Untested = 1,  // kShadow / Class::None (darkens ground + flat roads, or all if !depth)
+            Upright = 2,   // Class::Z / Class::V (buildings/trees/walls, depth-tested)
+            DepthOnly = 3, // kDepthOnly (animated building roof occluders)
+        };
+        struct SceneCachedChunk {
+            std::array<std::vector<std::uint8_t>, 4> bucket_bytes;
+            std::array<std::uint32_t, 4> bucket_counts{};
+            std::uint32_t total = 0;
+        };
+        using SceneChunkKey = std::tuple<std::uint8_t, std::size_t, int, int>;
+        struct SceneChunkEntry {
+            SceneCachedChunk data;
+            std::uint64_t last_used = 0;
+        };
+        std::map<SceneChunkKey, SceneChunkEntry> scene_chunks;
+        std::uint64_t scene_chunk_seq = 0;
+        std::array<std::vector<std::shared_ptr<const void>>, 4> sc_island_lists{};
+        std::array<bool, 4> sc_depth_test{};
+        std::array<bool, 4> sc_drape_roads{};
+        std::array<Lift, 4> sc_lift{};
+        std::array<float, 4> sc_shore_h{};
+        WGPUTextureView sc_atlas = nullptr;
+        std::uint64_t sc_evictions = 0;
+        bool sc_skip_anim = false;
+        bool sc_bases = false;
+        bool sc_ships = false;
+        Bytes vbytes_scratch;
+
+        // Per-chunk cached river water-field + enhanced FlowPlane lattice (rivers are static
+        // terrain; keyed on island ground/water shared_ptr owners so sim ticks never wipe cache).
+        struct RiverChunkEntry {
+            std::optional<Rect> box;
+            std::vector<std::uint8_t> rgba;
+            river::FlowPlane flow;
+            std::vector<std::uint32_t> flow_waiting;
+            bool has_flow_built = false;
+        };
+        using GroundOwnerPair =
+            std::pair<std::shared_ptr<const void>, std::shared_ptr<const void>>;
+        std::array<std::vector<GroundOwnerPair>, 4> river_island_owners{};
+        std::array<Lift, 4> river_lift{};
+        std::array<bool, 4> river_flip{};
+        std::map<SceneChunkKey, RiverChunkEntry> river_chunks;
+        std::vector<std::int16_t> flow_uv_scratch;
+        std::vector<std::uint8_t> flow_aux_scratch;
     };
     DirectObjects direct_objects;
+    std::uint32_t frames_since_poll = 0;
+
+    void invalidate_direct_caches(bool clear_scene_chunks) {
+        auto& d3 = direct_objects;
+        d3.vp.ground_valid = false;
+        d3.vp.obj_valid = false;
+        if (clear_scene_chunks) {
+            d3.chunk_cache.clear();
+            d3.scene_chunks.clear();
+            for (auto& v : d3.sc_island_lists) {
+                v.clear();
+            }
+            for (auto& v : d3.river_island_owners) {
+                v.clear();
+            }
+            d3.river_chunks.clear();
+            d3.sc_atlas = nullptr;
+            d3.depth_bind.reset();
+            d3.sig_keel = nullptr;
+            d3.sig_keel_cap = 0;
+        }
+    }
     /// The generation the render() in progress draws, when its caller passed an owning handle
     /// (null otherwise, and between frames): what render() starts that outlives it holds this.
     std::shared_ptr<const Scene> frame_scene;
@@ -1494,7 +1733,7 @@ struct GpuFrame::Impl {
     /// caller's own hitch-line-is-on decision - false skips the CPU read below entirely, rather
     /// than reading it every frame and discarding the result when nothing gets printed.
     bool submit(WGPUCommandEncoder enc, const char* what, bool measure_cpu,
-                SubmitTimes* times = nullptr) const {
+                SubmitTimes* times = nullptr, bool check_scope = true) const {
         WGPUCommandBufferDescriptor cd = WGPU_COMMAND_BUFFER_DESCRIPTOR_INIT;
         auto t = Clock::now();
         if (times != nullptr) {
@@ -1506,27 +1745,37 @@ struct GpuFrame::Impl {
 #else
         const double cpu_before = measure ? thread_cpu_time_ms() : 0.0;
 #endif
-        wgpuDevicePushErrorScope(dev(), WGPUErrorFilter_Validation);
-        CommandBuffer cmd(wgpuCommandEncoderFinish(enc, &cd));
-        if (times != nullptr) {
-            times->finish = ms_since(t);
-            if (measure) {
+        CommandBuffer cmd;
+        if (check_scope) {
+            const std::lock_guard scope_lock(device_scope_mu);
+            wgpuDevicePushErrorScope(dev(), WGPUErrorFilter_Validation);
+            cmd = CommandBuffer(wgpuCommandEncoderFinish(enc, &cd));
+            if (times != nullptr) {
+                times->finish = ms_since(t);
+                if (measure) {
 #if defined(_WIN32)
-                const std::uint64_t cycles_after = thread_cpu_cycles();
-                times->finish_cpu_cycles =
-                    cycles_after > cycles_before ? cycles_after - cycles_before : 0;
+                    const std::uint64_t cycles_after = thread_cpu_cycles();
+                    times->finish_cpu_cycles =
+                        cycles_after > cycles_before ? cycles_after - cycles_before : 0;
 #else
-                const double cpu_after = thread_cpu_time_ms();
-                times->finish_cpu_ms =
-                    cpu_before < 0.0 || cpu_after < 0.0 ? -1.0 : cpu_after - cpu_before;
+                    const double cpu_after = thread_cpu_time_ms();
+                    times->finish_cpu_ms =
+                        cpu_before < 0.0 || cpu_after < 0.0 ? -1.0 : cpu_after - cpu_before;
 #endif
+                }
+                t = Clock::now();
             }
-            t = Clock::now();
-        }
-        if (const std::string err = pop_error_scope(ref->instance.get(), dev()); !err.empty()) {
-            std::fprintf(stderr, "%s not submitted: %s\n", what, err.c_str());
-            ref->errors->fetch_add(1);
-            return false;
+            if (const std::string err = pop_error_scope(ref->instance.get(), dev()); !err.empty()) {
+                std::fprintf(stderr, "%s not submitted: %s\n", what, err.c_str());
+                ref->errors->fetch_add(1);
+                return false;
+            }
+        } else {
+            cmd = CommandBuffer(wgpuCommandEncoderFinish(enc, &cd));
+            if (times != nullptr) {
+                times->finish = ms_since(t);
+                t = Clock::now();
+            }
         }
         if (times != nullptr) {
             times->scope = ms_since(t);
@@ -1599,12 +1848,12 @@ struct GpuFrame::Impl {
     /// of w x h, or nothing to keep it. The window's size is exact; a pass beyond it (a zoom
     /// between two levels) gets a quarter more. A target larger than that is replaced once it has
     /// been so for kTightAfterMs, not in the middle of a zoom.
-    static std::optional<std::pair<std::uint32_t, std::uint32_t>>
+    std::optional<std::pair<std::uint32_t, std::uint32_t>>
     tight_size(std::pair<std::uint32_t, std::uint32_t> have, std::uint32_t w, std::uint32_t h,
-               std::uint32_t win_w, std::uint32_t win_h, std::optional<Clock::time_point>& large) {
+               std::uint32_t win_w, std::uint32_t win_h, std::optional<Clock::time_point>& large) const {
         constexpr double kTightAfterMs = 1000.0;
-        const auto axis = [](std::uint32_t need, std::uint32_t win) {
-            return std::min<std::uint32_t>(8192u, need > win ? need + need / 4 : win);
+        const auto axis = [max_axis = max_tex_2d](std::uint32_t need, std::uint32_t win) {
+            return std::min(max_axis, need > win ? need + need / 4 : win);
         };
         const std::pair want{axis(w, win_w), axis(h, win_h)};
         if (have.first >= w && have.second >= h) {
@@ -1625,8 +1874,8 @@ struct GpuFrame::Impl {
 
     /// `win_w` x `win_h`: the window's output size (GpuLimits::tile_gpu).
     void ensure_under(std::uint32_t w, std::uint32_t h, std::uint32_t win_w, std::uint32_t win_h) {
-        w = std::min<std::uint32_t>(8192u, w);
-        h = std::min<std::uint32_t>(8192u, h);
+        w = std::min<std::uint32_t>(max_tex_2d, std::max<std::uint32_t>(1u, w));
+        h = std::min<std::uint32_t>(max_tex_2d, std::max<std::uint32_t>(1u, h));
         if (limits.tile_gpu) {
             if (const auto size = tight_size(under_size, w, h, win_w, win_h, under_small)) {
                 make_under(size->first, size->second);
@@ -1637,25 +1886,31 @@ struct GpuFrame::Impl {
             return;
         }
         under_small.reset();
-        // Room to grow: a quarter more than asked, capped at WebGPU's 8192 floor so wide 4K zoom-out
-        // never triggers a maxTextureDimension2D validation error.
-        make_under(std::min<std::uint32_t>(8192u, w + w / 4),
-                   std::min<std::uint32_t>(8192u, h + h / 4));
+        // Room to grow: a quarter more than asked; in direct mode also round width to a multiple
+        // of 128 so CopyBufferToTexture into R16Uint terrain satisfies 256-byte bytesPerRow.
+        const std::uint32_t grown_w =
+            limits.direct_render ? (((w + w / 4 + 127u) / 128u) * 128u) : (w + w / 4);
+        make_under(std::min<std::uint32_t>(max_tex_2d, grown_w),
+                   std::min<std::uint32_t>(max_tex_2d, h + h / 4));
     }
 
     void make_under(std::uint32_t w, std::uint32_t h) {
+        invalidate_frame_bind_caches();
         under_t = make_texture(dev(), "under", format, w, h, 1,
                                WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding);
         under_v = make_view(under_t.get(), false);
-        terrain_t =
-            make_texture(dev(), "terrain", kTerrainFormat, w, h, 1,
-                         WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding);
+        terrain_t = make_texture(dev(), "terrain", kTerrainFormat, w, h, 1,
+                                 WGPUTextureUsage_RenderAttachment |
+                                     WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst);
         terrain_v = make_view(terrain_t.get(), false);
         obj_depth_t =
             make_texture(dev(), "obj-depth", kTerrainFormat, w, h, 1,
                          WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding);
         obj_depth_v = make_view(obj_depth_t.get(), false);
         under_size = {w, h};
+        under_gen = ++next_res_gen;
+        direct_objects.vp.ground_valid = false;
+        direct_objects.vp.obj_valid = false;
     }
 
     /// The offscreen scene grid of a resampled frame, `w` x `h` in the frame's
@@ -1663,39 +1918,45 @@ struct GpuFrame::Impl {
     /// Keeps the resample's scene grid: `need` is the composed grid when resampling (0 when
     /// not), `win` the window's output size. The grid grows at once to hold `need`; once made it
     /// is never dropped, only shrunk, and never below `win` (+25%), so the first zoom-out after
-    /// an idle spell re-grows the grid from the window and not from nothing (OQ-099; the re-grow
-    /// cost is in). A shrink waits for GpuLimits::offscreen_shrink_ms of the
-    /// grid sitting above three times the needed area.
+    /// an idle spell re-grows the grid from the window and not from nothing (OQ-099). A shrink
+    /// waits for GpuLimits::offscreen_shrink_ms of the grid sitting above three times the needed
+    /// area.
     void ensure_scene(std::uint32_t need_w, std::uint32_t need_h, std::uint32_t win_w,
                       std::uint32_t win_h) {
-        need_w = std::min<std::uint32_t>(8192u, need_w);
-        need_h = std::min<std::uint32_t>(8192u, need_h);
-        win_w = std::min<std::uint32_t>(8192u, win_w);
-        win_h = std::min<std::uint32_t>(8192u, win_h);
+        need_w = std::min<std::uint32_t>(max_tex_2d, need_w);
+        need_h = std::min<std::uint32_t>(max_tex_2d, need_h);
+        win_w = std::min<std::uint32_t>(max_tex_2d, std::max<std::uint32_t>(1u, win_w));
+        win_h = std::min<std::uint32_t>(max_tex_2d, std::max<std::uint32_t>(1u, win_h));
         if (limits.tile_gpu) {
             if (need_w == 0 || need_h == 0) {
                 return; // no pass writes it in this frame
             }
             if (const auto size =
                     tight_size(scene_size, need_w, need_h, win_w, win_h, scene_small)) {
+                invalidate_frame_bind_caches();
                 scene_t = make_texture(
                     dev(), "scene grid", format, size->first, size->second, 1,
                     WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding);
                 scene_v = make_view(scene_t.get(), false);
                 scene_size = *size;
+                scene_gen = ++next_res_gen;
             }
             return;
         }
         if (need_w > scene_size.first || need_h > scene_size.second) {
             // Too small for this frame's grid: grow now (a quarter more, room for a wider zoom).
             scene_small.reset();
-            const std::uint32_t gw = std::min<std::uint32_t>(8192u, std::max(need_w, win_w) * 5 / 4);
-            const std::uint32_t gh = std::min<std::uint32_t>(8192u, std::max(need_h, win_h) * 5 / 4);
+            invalidate_frame_bind_caches();
+            const std::uint32_t gw =
+                std::min<std::uint32_t>(max_tex_2d, std::max(need_w, win_w) * 5 / 4);
+            const std::uint32_t gh =
+                std::min<std::uint32_t>(max_tex_2d, std::max(need_h, win_h) * 5 / 4);
             scene_t =
                 make_texture(dev(), "scene grid", format, gw, gh, 1,
                              WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding);
             scene_v = make_view(scene_t.get(), false);
             scene_size = {gw, gh};
+            scene_gen = ++next_res_gen;
             return;
         }
         if (!scene_t) {
@@ -1707,12 +1968,14 @@ struct GpuFrame::Impl {
         if (!shrink_due(scene_size, want_w, want_h, scene_small)) {
             return;
         }
-        const std::uint32_t sw = std::min<std::uint32_t>(8192u, want_w * 5 / 4);
-        const std::uint32_t sh = std::min<std::uint32_t>(8192u, want_h * 5 / 4);
+        invalidate_frame_bind_caches();
+        const std::uint32_t sw = std::min<std::uint32_t>(max_tex_2d, want_w * 5 / 4);
+        const std::uint32_t sh = std::min<std::uint32_t>(max_tex_2d, want_h * 5 / 4);
         scene_t = make_texture(dev(), "scene grid", format, sw, sh, 1,
                                WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding);
         scene_v = make_view(scene_t.get(), false);
         scene_size = {sw, sh};
+        scene_gen = ++next_res_gen;
     }
 
     /// Uploads up to `max` missing animation steps of `p` as the pattern of
@@ -1743,6 +2006,7 @@ struct GpuFrame::Impl {
             s.sprite_v = make_view(s.sprite_t.get(), true);
             s.filled_v = make_view(s.filled_t.get(), true);
             it = seas.emplace(group, std::move(s)).first;
+            sea_gen = ++next_res_gen;
         }
         Sea& s = it->second;
         std::size_t n = 0;
@@ -1787,15 +2051,23 @@ struct GpuFrame::Impl {
             seas.clear();
             baked_from = nullptr;
         }
+        std::size_t budget = limits.sea_steps_per_frame;
+        const auto begin = Clock::now();
         if (const auto it = seas.find(group);
             it != seas.end() && it->second.uploaded >= it->second.steps) {
             sea_group = group;
         } else if (const sea::SeaPattern* p = scene.sea(group)) {
-            upload_sea_steps(group, *p, only_smoothed, SIZE_MAX);
+            if (limits.upload_budget_ms > 0.0) {
+                // Interactive mode: upload at most 1 step of the active group per frame (and defer
+                // background zoom groups until the active group finishes) so sea streaming stays
+                // smooth instead of stacking multi-group staging uploads in a single frame.
+                (void)upload_sea_steps(group, *p, only_smoothed, 1U, limits.upload_budget_ms);
+                budget = 0;
+            } else {
+                upload_sea_steps(group, *p, only_smoothed, SIZE_MAX);
+            }
             sea_group = group;
         }
-        std::size_t budget = limits.sea_steps_per_frame;
-        const auto begin = Clock::now();
         for (std::size_t g = 0; g < scene.levels().size() && budget > 0; ++g) {
             if (g == group) {
                 continue;
@@ -2073,9 +2345,7 @@ struct GpuFrame::Impl {
         // The children were temporary: recycle their planes for later uploads.
         for (Chunk& ch : up) {
             for (Plane& p : ch.planes) {
-                if (plane_pool.size() < pool_cap()) {
-                    plane_pool.push_back(std::move(p));
-                }
+                recycle_plane(std::move(p));
             }
         }
         pool_planes.store(plane_pool.size());
@@ -2154,8 +2424,15 @@ struct GpuFrame::Impl {
         case 5:
             if (st.has_flow) {
                 const river::FlowPlane& fl = c.flow;
-                st.views[5] = stage_view(st, WGPUTextureFormat_RG16Sint, 4, fl.uv.data(),
-                                         fl.uv.size() * 2, 0, st.views[5], fl.nx, fl.ny);
+                const std::size_t texels = std::size_t{fl.nx} * fl.ny;
+                std::vector<std::int16_t> packed(texels * 4u, 0);
+                for (std::size_t ti = 0; ti < texels; ++ti) {
+                    packed[ti * 4u + 0u] = fl.uv[ti * 2u + 0u];
+                    packed[ti * 4u + 1u] = fl.uv[ti * 2u + 1u];
+                    packed[ti * 4u + 2u] = static_cast<std::int16_t>(fl.shear[ti]);
+                }
+                st.views[5] = stage_view(st, WGPUTextureFormat_RGBA16Sint, 8, packed.data(),
+                                         packed.size() * 2u, 0, st.views[5], fl.nx, fl.ny);
             }
             break;
         case 6:
@@ -2163,15 +2440,11 @@ struct GpuFrame::Impl {
                 const river::FlowPlane& fl = c.flow;
                 st.views[6] = stage_view(st, WGPUTextureFormat_RGBA8Uint, 4, fl.aux.data(),
                                          fl.aux.size(), 0, st.views[6], fl.nx, fl.ny);
+                st.flags |= kChunkFlagFlow | fl.stride_px << kChunkStrideShift;
             }
             break;
         case 7:
-            if (st.has_flow) {
-                const river::FlowPlane& fl = c.flow;
-                st.views[7] = stage_view(st, WGPUTextureFormat_R8Uint, 1, fl.shear.data(),
-                                         fl.shear.size(), 0, st.views[7], fl.nx, fl.ny);
-                st.flags |= kChunkFlagFlow | fl.stride_px << kChunkStrideShift;
-            }
+            // Shear is packed into flow_uv.z (RGBA16Sint) to stay within 16 fragment textures.
             break;
         case 8: {
             const auto [p, b] = plane(c.submerged);
@@ -2280,7 +2553,8 @@ struct GpuFrame::Impl {
         SubmitTimes timing;
         if (genc.get() != nullptr) {
             const auto sub0 = Clock::now();
-            submit(genc.get(), "gpu-list chunk", false, trace_chunks ? &timing : nullptr);
+            submit(genc.get(), "gpu-list chunk", false, trace_chunks ? &timing : nullptr,
+                   /*check_scope=*/false);
             cb.encode_ms += ms_since(sub0);
             if (trace_chunks) {
                 ground_ms = std::chrono::duration<double, std::milli>(sub0 - started).count() -
@@ -2299,7 +2573,6 @@ struct GpuFrame::Impl {
                                     view_entry(5, st.views[4]),
                                     view_entry(kFlowVelocityBinding, st.views[5]),
                                     view_entry(kFlowAuxBinding, st.views[6]),
-                                    view_entry(kFlowShearBinding, st.views[7]),
                                     view_entry(kSubmergedBinding, st.views[8]),
                                     view_entry(kObjDepthBinding, st.views[9])};
         WGPUBindGroupDescriptor desc = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
@@ -2365,9 +2638,7 @@ struct GpuFrame::Impl {
     /// Forgets an upload in progress; its planes are reused.
     void drop_staged(std::map<ChunkKey, Staged>::iterator it) {
         for (Plane& p : it->second.out.planes) {
-            if (plane_pool.size() < pool_cap()) {
-                plane_pool.push_back(std::move(p));
-            }
+            recycle_plane(std::move(p));
         }
         pool_planes.store(plane_pool.size());
         released_holds.push_back(std::move(it->second.hold));
@@ -2504,7 +2775,7 @@ struct GpuFrame::Impl {
                 dst.texture = to;
                 wgpuCommandEncoderCopyTextureToTexture(enc.get(), &src, &dst, &ext);
             }
-            submit(enc.get(), "chunk-atlas grow", false);
+            submit(enc.get(), "chunk-atlas grow", false, nullptr, /*check_scope=*/false);
             ++cb.grows;
             ++cb.grows_total;
             cb.copied_bytes_total += std::uint64_t{cb.atlas_layers} * cb_layer_bytes();
@@ -3122,7 +3393,7 @@ struct GpuFrame::Impl {
                 CommandEncoder enc(wgpuDeviceCreateCommandEncoder(dev(), &ed));
                 wgpuCommandEncoderCopyBufferToBuffer(enc.get(), gg.idata.get(), 0, grown.get(), 0,
                                                      gg.idata_words * 4);
-                submit(enc.get(), "gg-idata grow", false);
+                submit(enc.get(), "gg-idata grow", false, nullptr, /*check_scope=*/false);
             }
             gg.idata = std::move(grown);
             gg.idata_cap = cap;
@@ -3309,6 +3580,457 @@ struct GpuFrame::Impl {
         return planes;
     }
 
+    /// Tracks per-island ground/water owners incrementally so Scene::with_updated_islands() ticks
+    /// never wipe cached river chunks or re-raster stationary ground. Returns true when any terrain
+    /// touching the cached viewport changed.
+    bool sync_direct_ground_owners(const Scene& scene) {
+        auto& d3 = direct_objects;
+        auto& vp = d3.vp;
+        const std::uint8_t rot = active_rot_slot & 3u;
+        const std::size_t n_isl = scene.islands.size();
+        bool ground_changed = false;
+        if (d3.river_island_owners[rot].size() != n_isl || d3.river_lift[rot] != scene.lift ||
+            d3.river_flip[rot] != scene.flip_terrain_diag) {
+            for (auto it = d3.river_chunks.begin(); it != d3.river_chunks.end();) {
+                it = (std::get<0>(it->first) == rot) ? d3.river_chunks.erase(it) : std::next(it);
+            }
+            d3.river_island_owners[rot].resize(n_isl);
+            for (std::size_t i = 0; i < n_isl; ++i) {
+                d3.river_island_owners[rot][i] = scene.island_ground_owners(i);
+            }
+            d3.river_lift[rot] = scene.lift;
+            d3.river_flip[rot] = scene.flip_terrain_diag;
+            vp.ground_valid = false;
+            ground_changed = true;
+        } else {
+            for (std::size_t i = 0; i < n_isl; ++i) {
+                auto cur = scene.island_ground_owners(i);
+                if (d3.river_island_owners[rot][i].first.get() != cur.first.get() ||
+                    d3.river_island_owners[rot][i].second.get() != cur.second.get()) {
+                    d3.river_island_owners[rot][i] = std::move(cur);
+                    for (std::size_t g = 0; g < kGroups; ++g) {
+                        for (const auto& p : scene.layouts[g]) {
+                            if (p.index != i) {
+                                continue;
+                            }
+                            if (g == vp.ground_group && p.bounds.intersect(vp.ground_view)) {
+                                vp.ground_valid = false;
+                                ground_changed = true;
+                            }
+                            for (auto it = d3.river_chunks.begin(); it != d3.river_chunks.end();) {
+                                if (std::get<0>(it->first) == rot && std::get<1>(it->first) == g &&
+                                    chunk_rect(std::get<2>(it->first), std::get<3>(it->first))
+                                        .intersect(p.bounds)
+                                        .has_value()) {
+                                    it = d3.river_chunks.erase(it);
+                                } else {
+                                    ++it;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return ground_changed;
+    }
+
+    /// ADR 0007 Stage 3b: Rasterizes ground, field, terrain, and optional enhanced FlowPlane
+    /// directly over viewport rectangle `(view.x, view.y, gw, gh)` into persistent direct viewport
+    /// textures (`vp.ground_t`, `vp.field_t`, `terrain_t`, `vp.flow_uv_t`, `vp.flow_aux_t`) without
+    /// allocating 512x512 baked chunk textures.
+    bool gg_encode_direct(WGPUCommandEncoder enc, const Scene& scene, Rect view, std::size_t group,
+                          std::uint32_t gw, std::uint32_t gh, bool river_flow, bool& redrew) {
+        redrew = false;
+        if (group >= kGroups || gw == 0u || gh == 0u || !gg_init()) {
+            return false;
+        }
+        auto& d3 = direct_objects;
+        auto& vp = d3.vp;
+        const std::uint8_t rot = active_rot_slot & 3u;
+        const auto vis_chunks = visible_chunks(view);
+        bool flow_ready_update = false;
+        if (river_flow && scene.river_active()) {
+            for (const auto& [cx, cy] : vis_chunks) {
+                const auto rit = d3.river_chunks.find({rot, group, cx, cy});
+                if (rit != d3.river_chunks.end() && rit->second.box) {
+                    if (!rit->second.has_flow_built) {
+                        flow_ready_update = true;
+                        break;
+                    }
+                    for (const std::uint32_t id : rit->second.flow_waiting) {
+                        if (scene.river_flow_done(id)) {
+                            flow_ready_update = true;
+                            break;
+                        }
+                    }
+                    if (flow_ready_update) {
+                        break;
+                    }
+                }
+            }
+        }
+        if (vp.ground_valid && !flow_ready_update && vp.ground_group == group &&
+            vp.ground_view == view && vp.ground_gw == gw && vp.ground_gh == gh &&
+            vp.ground_rot == rot && vp.ground_lift == scene.lift &&
+            vp.ground_flip == scene.flip_terrain_diag &&
+            vp.ground_river_active == scene.river_active() &&
+            vp.ground_river_flow == river_flow) {
+            return true;
+        }
+        const Rect gr{view.x, view.y, static_cast<int>(gw), static_cast<int>(gh)};
+        GroundList list = ground_list(scene, group, gr);
+        gg_textures(scene.textures);
+        if (gg.stale_words > gg.idata_words / 2 + (std::uint64_t{1} << 20)) {
+            gg.islands.assign(gg.islands.size(), GgIsland{});
+            gg.idata_words = gg.stale_words = 0;
+        }
+        for (const GroundSegment& s : list.segments) {
+            if (s.island < scene.islands.size()) {
+                static_cast<void>(scene.island_water_info(s.island));
+                gg_island(scene, s.island);
+            }
+        }
+        if (gg.dir_dirty) {
+            cb_scratch_reserve(gg.dir, gg.dir_cap, gg.dir_cpu.size() * 4,
+                               WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst, "gg-dir");
+            if (!gg.dir_cpu.empty()) {
+                wgpuQueueWriteBuffer(queue(), gg.dir.get(), 0, gg.dir_cpu.data(),
+                                     gg.dir_cpu.size() * 4);
+            }
+            gg.dir_dirty = false;
+        }
+        struct RiverCopy {
+            Rect dst_rect;
+            std::uint64_t buf_offset = 0;
+            std::uint32_t pitch = 0;
+        };
+        std::vector<RiverCopy> river_copies;
+        std::vector<std::uint8_t> river_staging;
+        std::vector<const river::FlowPlane*> active_flows;
+        const bool wait_flow = !limits.background_fluid;
+        const std::size_t cold_river_budget =
+            limits.background_fluid ? std::size_t{1u} : std::numeric_limits<std::size_t>::max();
+        std::size_t cold_rivers_built = 0u;
+        bool river_deferred = false;
+        if (scene.river_active()) {
+            for (const auto& [cx, cy] : vis_chunks) {
+                const DirectObjects::SceneChunkKey rkey{rot, group, cx, cy};
+                const Rect cr = chunk_rect(cx, cy);
+                auto rit = d3.river_chunks.find(rkey);
+                std::optional<sea::SceneProbe> built_probe;
+                if (rit == d3.river_chunks.end()) {
+                    const auto box = chunk_river_box(scene, group, cr);
+                    if (box && cold_rivers_built >= cold_river_budget) {
+                        river_deferred = true;
+                        continue;
+                    }
+                    DirectObjects::RiverChunkEntry entry;
+                    if (box) {
+                        built_probe = scene.ground_with_probe(*box, group, false).second;
+                        const auto wf = scene.water_field_from(*box, *built_probe, group);
+                        const std::size_t n = std::min(
+                            {wf.cover.size(), wf.shore.size(), wf.depth.size(), wf.flags.size()});
+                        entry.rgba.resize(n * 4u);
+                        for (std::size_t i = 0; i < n; ++i) {
+                            entry.rgba[i * 4u + 0u] = wf.cover[i];
+                            entry.rgba[i * 4u + 1u] = wf.shore[i];
+                            entry.rgba[i * 4u + 2u] = wf.depth[i];
+                            entry.rgba[i * 4u + 3u] = wf.flags[i];
+                        }
+                        entry.box = *box;
+                        ++cold_rivers_built;
+                    }
+                    rit = d3.river_chunks.emplace(rkey, std::move(entry)).first;
+                }
+                if (!rit->second.box) {
+                    continue;
+                }
+                const Rect& sb = *rit->second.box;
+                if (river_flow) {
+                    bool need_flow = !rit->second.has_flow_built;
+                    if (!need_flow) {
+                        for (const std::uint32_t id : rit->second.flow_waiting) {
+                            if (scene.river_flow_done(id)) {
+                                need_flow = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (need_flow) {
+                        if (!built_probe && cold_rivers_built >= cold_river_budget) {
+                            river_deferred = true;
+                        } else {
+                            if (!built_probe) {
+                                built_probe = scene.ground_with_probe(sb, group, false).second;
+                                ++cold_rivers_built;
+                            }
+                            rit->second.flow_waiting.clear();
+                            rit->second.flow = scene.flow_plane(cr, group, *built_probe, sb,
+                                                                wait_flow,
+                                                                &rit->second.flow_waiting);
+                            rit->second.has_flow_built = true;
+                        }
+                    }
+                    const auto& fl = rit->second.flow;
+                    const std::size_t texels = std::size_t{fl.nx} * fl.ny;
+                    if (fl.nx >= 2u && fl.ny >= 2u && fl.stride_px >= 1u && fl.stride_px <= 63u &&
+                        fl.uv.size() == texels * 2u && fl.aux.size() == texels * 4u &&
+                        fl.shear.size() == texels) {
+                        active_flows.push_back(&fl);
+                    }
+                }
+                const auto clipped = sb.intersect(view);
+                if (!clipped || clipped->w <= 0 || clipped->h <= 0) {
+                    continue;
+                }
+                const auto cw = static_cast<std::uint32_t>(clipped->w);
+                const auto ch = static_cast<std::uint32_t>(clipped->h);
+                const std::uint32_t pitch = (cw * 4u + 255u) / 256u * 256u;
+                // Align each sub-copy buffer offset to 256 bytes for WebGPU CopyBufferToTexture.
+                const std::size_t off = (river_staging.size() + 255u) & ~std::size_t{255u};
+                river_staging.resize(off + std::size_t{pitch} * ch, 0u);
+                const std::uint32_t sx0 = static_cast<std::uint32_t>(clipped->x - sb.x);
+                const std::uint32_t sy0 = static_cast<std::uint32_t>(clipped->y - sb.y);
+                const std::uint32_t src_w = static_cast<std::uint32_t>(sb.w);
+                for (std::uint32_t row = 0; row < ch; ++row) {
+                    const std::size_t src_off = (std::size_t{sy0 + row} * src_w + sx0) * 4u;
+                    std::memcpy(river_staging.data() + off + std::size_t{row} * pitch,
+                                rit->second.rgba.data() + src_off, std::size_t{cw} * 4u);
+                }
+                river_copies.push_back(RiverCopy{*clipped, static_cast<std::uint64_t>(off), pitch});
+            }
+        }
+        // Assemble viewport FlowPlane lattice from cached river chunks when enhanced rivers are on.
+        vp.flow_flags = 0u;
+        vp.ground_river_chunks = active_flows.size();
+        if (!active_flows.empty()) {
+            const std::uint32_t stride = active_flows[0]->stride_px;
+            const int s = static_cast<int>(stride);
+            const int i0 = div_euclid(view.x, s);
+            const int j0 = div_euclid(view.y, s);
+            const int i1 = div_euclid(view.x + std::max(view.w, 1) - 1, s);
+            const int j1 = div_euclid(view.y + std::max(view.h, 1) - 1, s);
+            const auto nx = static_cast<std::uint32_t>(i1 - i0 + 2);
+            const auto ny = static_cast<std::uint32_t>(j1 - j0 + 2);
+            const auto off_x = static_cast<std::uint32_t>(view.x - i0 * s);
+            const auto off_y = static_cast<std::uint32_t>(view.y - j0 * s);
+            if (nx >= 2u && ny >= 2u && nx <= max_tex_2d && ny <= max_tex_2d && off_x < 64u &&
+                off_y < 64u) {
+                const std::size_t n_cells = std::size_t{nx} * ny;
+                d3.flow_uv_scratch.assign(n_cells * 4u, 0);
+                d3.flow_aux_scratch.assign(n_cells * 4u, 0u);
+                for (const river::FlowPlane* fl : active_flows) {
+                    if (fl->stride_px != stride) {
+                        continue;
+                    }
+                    const int ci0 = div_euclid(fl->x0, s);
+                    const int cj0 = div_euclid(fl->y0, s);
+                    const int gx0 = std::max(i0, ci0);
+                    const int gy0 = std::max(j0, cj0);
+                    const int gx1 = std::min(i0 + static_cast<int>(nx),
+                                             ci0 + static_cast<int>(fl->nx));
+                    const int gy1 = std::min(j0 + static_cast<int>(ny),
+                                             cj0 + static_cast<int>(fl->ny));
+                    for (int gy = gy0; gy < gy1; ++gy) {
+                        const std::size_t sy = static_cast<std::size_t>(gy - cj0);
+                        const std::size_t dy = static_cast<std::size_t>(gy - j0);
+                        for (int gx = gx0; gx < gx1; ++gx) {
+                            const std::size_t sx = static_cast<std::size_t>(gx - ci0);
+                            const std::size_t dx = static_cast<std::size_t>(gx - i0);
+                            const std::size_t si = sy * fl->nx + sx;
+                            const std::size_t di = dy * nx + dx;
+                            const std::uint8_t sv = fl->aux[si * 4u + 0u];
+                            if (sv > d3.flow_aux_scratch[di * 4u + 0u]) {
+                                d3.flow_uv_scratch[di * 4u + 0u] = fl->uv[si * 2u + 0u];
+                                d3.flow_uv_scratch[di * 4u + 1u] = fl->uv[si * 2u + 1u];
+                                d3.flow_uv_scratch[di * 4u + 2u] =
+                                    static_cast<std::int16_t>(fl->shear[si]);
+                                d3.flow_uv_scratch[di * 4u + 3u] = 0;
+                                d3.flow_aux_scratch[di * 4u + 0u] = sv;
+                                d3.flow_aux_scratch[di * 4u + 1u] = fl->aux[si * 4u + 1u];
+                                d3.flow_aux_scratch[di * 4u + 2u] = fl->aux[si * 4u + 2u];
+                                d3.flow_aux_scratch[di * 4u + 3u] = fl->aux[si * 4u + 3u];
+                            }
+                        }
+                    }
+                }
+                ensure_direct_flow_target(nx, ny);
+                if (vp.flow_uv_t && vp.flow_aux_t) {
+                    write_layer(queue(), vp.flow_uv_t.get(), 0, 0, 0, nx, ny, 8u,
+                                d3.flow_uv_scratch.data(), d3.flow_uv_scratch.size() * 2u);
+                    write_layer(queue(), vp.flow_aux_t.get(), 0, 0, 0, nx, ny, 4u,
+                                d3.flow_aux_scratch.data(), d3.flow_aux_scratch.size());
+                    vp.flow_flags = kChunkFlagFlow | (stride << kChunkStrideShift) |
+                                    ((off_x & 63u) << 17u) | ((off_y & 63u) << 23u);
+                }
+            }
+        }
+
+        std::vector<std::uint32_t> segs, recs;
+        segs.reserve(list.segments.size() * 9);
+        recs.reserve(list.tiles.size() * 2);
+        for (const GroundSegment& s : list.segments) {
+            if (s.island >= scene.islands.size()) {
+                continue;
+            }
+            const auto seg = static_cast<std::uint32_t>(segs.size() / 9);
+            for (const std::int32_t v : {static_cast<std::int32_t>(s.island), s.off_x, s.off_y,
+                                         s.clip.x, s.clip.y, s.clip.w, s.clip.h,
+                                         static_cast<std::int32_t>(s.first),
+                                         static_cast<std::int32_t>(s.count)}) {
+                segs.push_back(static_cast<std::uint32_t>(v));
+            }
+            for (std::uint32_t t = s.first; t < s.first + s.count && t < list.tiles.size(); ++t) {
+                recs.push_back(list.tiles[t]);
+                recs.push_back(seg);
+            }
+        }
+        const std::uint64_t texels = std::uint64_t{gw} * gh;
+        const auto water = scene.textures.water();
+        Bytes u;
+        u.i32(gr.x);
+        u.i32(gr.y);
+        u.u32(gw);
+        u.u32(gh);
+        u.f32(static_cast<float>(kTile[group].w));
+        u.f32(static_cast<float>(kTile[group].h));
+        u.f32(ground_px_per_unit(group, scene.lift));
+        u.u32(std::uint32_t{water[0]} << 16 | std::uint32_t{water[1]} << 8 | water[2]);
+        u.u32(static_cast<std::uint32_t>(recs.size() / 2));
+        u.u32(scene.flip_terrain_diag ? 1U : 0U);
+        u.u32(0);
+        u.u32(0);
+        constexpr WGPUBufferUsage kIn = WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst;
+        constexpr WGPUBufferUsage kOut =
+            WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst;
+        cb_scratch_reserve(gg.uniform, gg.uniform_cap, u.b.size(),
+                           WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst, "gg-uniform");
+        wgpuQueueWriteBuffer(queue(), gg.uniform.get(), 0, u.b.data(), u.b.size());
+        cb_scratch_reserve(gg.segs, gg.segs_cap, segs.size() * 4, kIn, "gg-segs");
+        cb_scratch_reserve(gg.recs, gg.recs_cap, recs.size() * 4, kIn, "gg-recs");
+        if (!segs.empty()) {
+            wgpuQueueWriteBuffer(queue(), gg.segs.get(), 0, segs.data(), segs.size() * 4);
+        }
+        if (!recs.empty()) {
+            wgpuQueueWriteBuffer(queue(), gg.recs.get(), 0, recs.data(), recs.size() * 4);
+        }
+        cb_scratch_reserve(gg.dir, gg.dir_cap, 16, kIn, "gg-dir");
+        if (gg.idata.get() == nullptr) {
+            cb_scratch_reserve(gg.idata, gg.idata_cap, 16, kIn, "gg-idata");
+        }
+        cb_scratch_reserve(gg.win, gg.win_cap, texels * 4, kOut, "gg-win");
+        cb_scratch_reserve(gg.ground, gg.ground_cap, texels * 4, kOut, "gg-ground");
+        cb_scratch_reserve(gg.field, gg.field_cap, texels * 4, kOut, "gg-field");
+        cb_scratch_reserve(gg.terrain, gg.terrain_cap, texels * 2, kOut, "gg-terrain");
+        const std::array<WGPUBuffer, 10> sig = {
+            gg.uniform.get(), gg.segs.get(),  gg.recs.get(),  gg.dir.get(),   gg.idata.get(),
+            gg.tex.get(),     gg.win.get(),   gg.ground.get(), gg.field.get(), gg.terrain.get()};
+        if (sig != gg.sig || gg.bind.get() == nullptr) {
+            const std::array entries = {buffer_entry(30, gg.uniform.get(), gg.uniform_cap),
+                                        buffer_entry(31, gg.segs.get(), gg.segs_cap),
+                                        buffer_entry(32, gg.recs.get(), gg.recs_cap),
+                                        buffer_entry(33, gg.dir.get(), gg.dir_cap),
+                                        buffer_entry(34, gg.idata.get(), gg.idata_cap),
+                                        buffer_entry(35, gg.tex.get(), gg.tex_cap),
+                                        buffer_entry(36, gg.win.get(), gg.win_cap),
+                                        buffer_entry(37, gg.ground.get(), gg.ground_cap),
+                                        buffer_entry(38, gg.field.get(), gg.field_cap),
+                                        buffer_entry(39, gg.terrain.get(), gg.terrain_cap)};
+            WGPUBindGroupDescriptor desc = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+            desc.label = sv("ground-build");
+            desc.layout = gg.layout.get();
+            desc.entryCount = entries.size();
+            desc.entries = entries.data();
+            gg.bind = BindGroup(wgpuDeviceCreateBindGroup(dev(), &desc));
+            gg.sig = sig;
+        }
+        wgpuCommandEncoderClearBuffer(enc, gg.win.get(), 0, texels * 4);
+        WGPUComputePassDescriptor pd = WGPU_COMPUTE_PASS_DESCRIPTOR_INIT;
+        const auto n_threads = static_cast<std::uint32_t>(recs.size());
+        if (n_threads > 0) {
+            WGPUComputePassEncoder cp = wgpuCommandEncoderBeginComputePass(enc, &pd);
+            wgpuComputePassEncoderSetPipeline(cp, gg.raster.get());
+            wgpuComputePassEncoderSetBindGroup(cp, 0, gg.bind.get(), 0, nullptr);
+            wgpuComputePassEncoderDispatchWorkgroups(cp, (n_threads + 63) / 64, 1, 1);
+            wgpuComputePassEncoderEnd(cp);
+            wgpuComputePassEncoderRelease(cp);
+        }
+        {
+            WGPUComputePassEncoder cp = wgpuCommandEncoderBeginComputePass(enc, &pd);
+            wgpuComputePassEncoderSetPipeline(cp, gg.shade.get());
+            wgpuComputePassEncoderSetBindGroup(cp, 0, gg.bind.get(), 0, nullptr);
+            wgpuComputePassEncoderDispatchWorkgroups(cp, ((gw + 1) / 2 + 7) / 8, (gh + 7) / 8, 1);
+            wgpuComputePassEncoderEnd(cp);
+            wgpuComputePassEncoderRelease(cp);
+        }
+        if (!cb_copy_to_plane(enc, gg.ground.get(), gw * 4, vp.ground_t.get(), gw, gh) ||
+            !cb_copy_to_plane(enc, gg.field.get(), gw * 4, vp.field_t.get(), gw, gh) ||
+            !cb_copy_to_plane(enc, gg.terrain.get(), gw * 2, terrain_t.get(), gw, gh)) {
+            return false;
+        }
+        if (!river_copies.empty() && !river_staging.empty()) {
+            cb_scratch_reserve(gg.river, gg.river_cap, river_staging.size(),
+                               WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst, "gg-river");
+            wgpuQueueWriteBuffer(queue(), gg.river.get(), 0, river_staging.data(),
+                                 river_staging.size());
+            for (const RiverCopy& rc : river_copies) {
+                const auto bw = static_cast<std::uint32_t>(rc.dst_rect.w);
+                const auto bh = static_cast<std::uint32_t>(rc.dst_rect.h);
+                WGPUTexelCopyBufferInfo src = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
+                src.buffer = gg.river.get();
+                src.layout.offset = rc.buf_offset;
+                src.layout.bytesPerRow = rc.pitch;
+                src.layout.rowsPerImage = bh;
+                WGPUTexelCopyTextureInfo dst = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+                dst.texture = vp.field_t.get();
+                dst.origin = {static_cast<std::uint32_t>(rc.dst_rect.x - gr.x),
+                              static_cast<std::uint32_t>(rc.dst_rect.y - gr.y), 0};
+                dst.aspect = WGPUTextureAspect_All;
+                const WGPUExtent3D ext = {bw, bh, 1};
+                wgpuCommandEncoderCopyBufferToTexture(enc, &src, &dst, &ext);
+            }
+        }
+        vp.ground_valid = !river_deferred;
+        vp.ground_group = group;
+        vp.ground_view = view;
+        vp.ground_gw = gw;
+        vp.ground_gh = gh;
+        vp.ground_rot = rot;
+        vp.ground_lift = scene.lift;
+        vp.ground_flip = scene.flip_terrain_diag;
+        vp.ground_river_active = scene.river_active();
+        vp.ground_river_flow = river_flow;
+        redrew = true;
+        ++gg.built;
+        return true;
+    }
+
+    Plane acquire_reduce_plane(WGPUTextureFormat fmt, std::uint32_t w, std::uint32_t h) {
+        const auto pooled = std::find_if(reduce_plane_pool.begin(), reduce_plane_pool.end(),
+                                         [&](const Plane& p) {
+                                             return p.format == fmt && p.w == w && p.h == h;
+                                         });
+        if (pooled != reduce_plane_pool.end()) {
+            Plane p = std::move(*pooled);
+            if (pooled != std::prev(reduce_plane_pool.end())) {
+                *pooled = std::move(reduce_plane_pool.back());
+            }
+            reduce_plane_pool.pop_back();
+            return p;
+        }
+        Plane p;
+        p.format = fmt;
+        p.w = w;
+        p.h = h;
+        p.render_attachment = true;
+        p.texture = make_texture(dev(), "reduced", fmt, w, h, 1,
+                                 WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding |
+                                     WGPUTextureUsage_CopyDst | WGPUTextureUsage_CopySrc);
+        p.view = make_view(p.texture.get(), false);
+        return p;
+    }
+
     /// The chunk at `r` of a derived level: the four chunks of `src` (index
     /// qy * 2 + qx, null = nothing there) reduced 2x on the GPU into its
     /// quadrants (reduce_fs; chunk_reduce.hpp is the reference). The planes
@@ -3332,14 +4054,7 @@ struct GpuFrame::Impl {
              {65535.0, 0.0, 0.0, 0.0},
              {0.0, 0.0, 0.0, 0.0}}};
         for (std::size_t i = 0; i < 5; ++i) {
-            Plane p;
-            p.format = formats[i];
-            p.w = p.h = n;
-            p.texture =
-                make_texture(dev(), "reduced", formats[i], n, n, 1,
-                             WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding |
-                                 WGPUTextureUsage_CopyDst | WGPUTextureUsage_CopySrc);
-            p.view = make_view(p.texture.get(), false);
+            Plane p = acquire_reduce_plane(formats[i], n, n);
             ca[i] = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
             ca[i].view = p.view.get();
             ca[i].loadOp = WGPULoadOp_Clear;
@@ -3384,7 +4099,7 @@ struct GpuFrame::Impl {
         }
         wgpuRenderPassEncoderEnd(p);
         wgpuRenderPassEncoderRelease(p);
-        if (!submit(enc.get(), "reduce", false)) {
+        if (!submit(enc.get(), "reduce", false, nullptr, /*check_scope=*/false)) {
             return std::nullopt;
         }
         // The chunk's bind group: the planes a source had, dummies for the rest
@@ -3409,7 +4124,6 @@ struct GpuFrame::Impl {
                                     view_entry(5, dummy_base.second.get()),
                                     view_entry(kFlowVelocityBinding, dummy_flow_uv.second.get()),
                                     view_entry(kFlowAuxBinding, dummy_flow_aux.second.get()),
-                                    view_entry(kFlowShearBinding, dummy_flow_shear.second.get()),
                                     view_entry(kSubmergedBinding, dummy_base.second.get()),
                                     view_entry(kObjDepthBinding, odv)};
         WGPUBindGroupDescriptor desc = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
@@ -3511,10 +4225,11 @@ struct GpuFrame::Impl {
                              });
         }
         for (std::size_t i = 0; i < n; ++i) {
-            const auto before = plane_pool.size();
+            const auto before = plane_pool.size() + reduce_plane_pool.size();
             const auto count = victims[i]->second.planes.size();
             drop_chunk(victims[i]);
-            stats.planes_freed += count - (plane_pool.size() - before);
+            stats.planes_freed +=
+                count - ((plane_pool.size() + reduce_plane_pool.size()) - before);
         }
         stats.history_drops = n;
     }
@@ -3578,11 +4293,12 @@ struct GpuFrame::Impl {
                 continue;
             }
             const auto d0 = Clock::now();
-            const std::size_t kept = plane_pool.size();
+            const std::size_t kept = plane_pool.size() + reduce_plane_pool.size();
             const std::size_t planes = it->second.planes.size();
             it = drop_chunk(it);
             // Planes the pool had no room for were freed with the chunk, here.
-            stats.planes_freed += planes - (plane_pool.size() - kept);
+            stats.planes_freed +=
+                planes - ((plane_pool.size() + reduce_plane_pool.size()) - kept);
             ++stats.chunks_dropped;
             stats.sync_drop_ms += ms_since(d0);
         }
@@ -3928,7 +4644,7 @@ struct GpuFrame::Impl {
                 dst.texture = a.z_texture.get();
                 wgpuCommandEncoderCopyTextureToTexture(enc.get(), &src, &dst, &ext);
             }
-            submit(enc.get(), "atlas copy", false);
+            submit(enc.get(), "atlas copy", false, nullptr, /*check_scope=*/false);
             unit_atlas_copied_bytes_total += std::uint64_t{old->layers} * hot_layer_bytes();
             a.place = std::move(old->place);
             a.bad_sprites = std::move(old->bad_sprites);
@@ -4984,6 +5700,1036 @@ struct GpuFrame::Impl {
         wgpuRenderPassEncoderSetScissorRect(p, 0, 0, target_w, target_h); // restore full scissor
     }
 
+    bool init_direct_3a2() {
+        auto& d3 = direct_objects;
+        if (d3.ready_3a2) {
+            return true;
+        }
+        WGPUDevice d = dev();
+        WGPUBindGroupLayoutEntry ue = uniform_entry(5);
+        ue.buffer.hasDynamicOffset = 1;
+        ue.buffer.minBindingSize = 64u;
+        WGPUBindGroupLayoutEntry ke = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+        ke.binding = 6;
+        ke.visibility = WGPUShaderStage_Fragment;
+        ke.buffer.type = WGPUBufferBindingType_ReadOnlyStorage;
+        ke.buffer.minBindingSize = 4u;
+        d3.depth_layout = layout(d, "direct depth", {ue, ke});
+        d3.depth_uniform = make_buffer(d, "direct depth u",
+                                       std::uint64_t{DirectObjects::kDepthSlot} * 4u,
+                                       WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst);
+        d3.dummy_keel = make_buffer(d, "direct dummy keel", 16u,
+                                    WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst);
+        {
+            const std::array<std::uint32_t, 4> zeros{};
+            wgpuQueueWriteBuffer(queue(), d3.dummy_keel.get(), 0, zeros.data(),
+                                 zeros.size() * sizeof(std::uint32_t));
+        }
+        {
+            const std::array tdl = {frame_layout.get(), empty_layout.get(), empty_layout.get(),
+                                    d3.depth_layout.get()};
+            WGPUPipelineLayoutDescriptor pd = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
+            pd.label = sv("direct terrain depth");
+            pd.bindGroupLayoutCount = tdl.size();
+            pd.bindGroupLayouts = tdl.data();
+            d3.terrain_depth_pl = PipelineLayout(wgpuDeviceCreatePipelineLayout(d, &pd));
+        }
+        {
+            const std::array odl = {frame_layout.get(), empty_layout.get(), atlas_layout.get(),
+                                    d3.depth_layout.get()};
+            WGPUPipelineLayoutDescriptor pd = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
+            pd.label = sv("direct obj 3a2");
+            pd.bindGroupLayoutCount = odl.size();
+            pd.bindGroupLayouts = odl.data();
+            d3.obj_pl = PipelineLayout(wgpuDeviceCreatePipelineLayout(d, &pd));
+        }
+
+        // 1. Terrain depth initialization pipeline (Depth32Float only, no color targets)
+        {
+            WGPUDepthStencilState ds = WGPU_DEPTH_STENCIL_STATE_INIT;
+            ds.format = WGPUTextureFormat_Depth32Float;
+            ds.depthWriteEnabled = WGPUOptionalBool_True;
+            ds.depthCompare = WGPUCompareFunction_Always;
+
+            WGPUFragmentState frag = WGPU_FRAGMENT_STATE_INIT;
+            frag.module = module.get();
+            frag.entryPoint = sv("direct_terrain_depth_fs");
+            frag.targetCount = 0;
+            frag.targets = nullptr;
+
+            WGPURenderPipelineDescriptor rp = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+            rp.label = sv("direct terrain depth");
+            rp.layout = d3.terrain_depth_pl.get();
+            rp.vertex.module = module.get();
+            rp.vertex.entryPoint = sv("scale_vs");
+            rp.primitive.topology = WGPUPrimitiveTopology_TriangleList;
+            rp.depthStencil = &ds;
+            rp.multisample.count = 1;
+            rp.multisample.mask = ~0U;
+            rp.fragment = &frag;
+            d3.terrain_depth_pipe = RenderPipeline(wgpuDeviceCreateRenderPipeline(d, &rp));
+        }
+
+        // 2. Shared 64-byte instance layout + premultiplied Porter-Duff over blend
+        const std::array attrs = {
+            WGPUVertexAttribute{nullptr, WGPUVertexFormat_Sint32x4, 0, 0},
+            WGPUVertexAttribute{nullptr, WGPUVertexFormat_Uint32x4, 16, 1},
+            WGPUVertexAttribute{nullptr, WGPUVertexFormat_Sint32x4, 32, 2},
+            WGPUVertexAttribute{nullptr, WGPUVertexFormat_Sint32x4, 48, 3},
+        };
+        WGPUVertexBufferLayout vbl = WGPU_VERTEX_BUFFER_LAYOUT_INIT;
+        vbl.stepMode = WGPUVertexStepMode_Instance;
+        vbl.arrayStride = DirectObjects::kInst3a2Bytes;
+        vbl.attributeCount = attrs.size();
+        vbl.attributes = attrs.data();
+
+        WGPUBlendState premul = WGPU_BLEND_STATE_INIT;
+        premul.color = {WGPUBlendOperation_Add, WGPUBlendFactor_One,
+                        WGPUBlendFactor_OneMinusSrcAlpha};
+        premul.alpha = {WGPUBlendOperation_Add, WGPUBlendFactor_One,
+                        WGPUBlendFactor_OneMinusSrcAlpha};
+
+        auto make_3a2_pipe = [&](const char* lbl, WGPUOptionalBool zwrite,
+                                 WGPUCompareFunction zcmp) -> RenderPipeline {
+            WGPUDepthStencilState ds = WGPU_DEPTH_STENCIL_STATE_INIT;
+            ds.format = WGPUTextureFormat_Depth32Float;
+            ds.depthWriteEnabled = zwrite;
+            ds.depthCompare = zcmp;
+
+            WGPUColorTargetState ct = WGPU_COLOR_TARGET_STATE_INIT;
+            ct.format = format;
+            ct.blend = &premul;
+            ct.writeMask = WGPUColorWriteMask_All;
+
+            WGPUFragmentState frag = WGPU_FRAGMENT_STATE_INIT;
+            frag.module = module.get();
+            frag.entryPoint = sv("direct_obj_fs");
+            frag.targetCount = 1;
+            frag.targets = &ct;
+
+            WGPURenderPipelineDescriptor rp = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+            rp.label = sv(lbl);
+            rp.layout = d3.obj_pl.get();
+            rp.vertex.module = module.get();
+            rp.vertex.entryPoint = sv("direct_obj_vs");
+            rp.vertex.bufferCount = 1;
+            rp.vertex.buffers = &vbl;
+            rp.primitive.topology = WGPUPrimitiveTopology_TriangleList;
+            rp.depthStencil = &ds;
+            rp.multisample.count = 1;
+            rp.multisample.mask = ~0U;
+            rp.fragment = &frag;
+            return RenderPipeline(wgpuDeviceCreateRenderPipeline(d, &rp));
+        };
+        d3.obj_pipe_none =
+            make_3a2_pipe("direct obj 3a2 none", WGPUOptionalBool_False, WGPUCompareFunction_Always);
+        d3.obj_pipe_opaque = make_3a2_pipe("direct obj 3a2 opaque", WGPUOptionalBool_True,
+                                           WGPUCompareFunction_LessEqual);
+        d3.obj_pipe_alpha = make_3a2_pipe("direct obj 3a2 alpha", WGPUOptionalBool_False,
+                                          WGPUCompareFunction_LessEqual);
+        d3.ready_3a2 = d3.terrain_depth_pipe && d3.obj_pipe_none && d3.obj_pipe_opaque &&
+                       d3.obj_pipe_alpha;
+
+        // 3. Stage 3b/6 MRT direct object pipelines (color + obj_depth + base + submerged)
+        auto make_mrt_pipe = [&](const char* lbl, WGPUOptionalBool zwrite, WGPUCompareFunction zcmp,
+                                 WGPUColorWriteMask m0, WGPUColorWriteMask m1,
+                                 WGPUColorWriteMask m2, WGPUColorWriteMask m3) -> RenderPipeline {
+            WGPUDepthStencilState ds = WGPU_DEPTH_STENCIL_STATE_INIT;
+            ds.format = WGPUTextureFormat_Depth32Float;
+            ds.depthWriteEnabled = zwrite;
+            ds.depthCompare = zcmp;
+
+            std::array<WGPUColorTargetState, 4> cts;
+            cts[0] = WGPU_COLOR_TARGET_STATE_INIT;
+            cts[0].format = WGPUTextureFormat_RGBA8Unorm;
+            cts[0].blend = &premul;
+            cts[0].writeMask = m0;
+            cts[1] = WGPU_COLOR_TARGET_STATE_INIT;
+            cts[1].format = kTerrainFormat;
+            cts[1].writeMask = m1;
+            cts[2] = WGPU_COLOR_TARGET_STATE_INIT;
+            cts[2].format = WGPUTextureFormat_R8Uint;
+            cts[2].writeMask = m2;
+            cts[3] = WGPU_COLOR_TARGET_STATE_INIT;
+            cts[3].format = WGPUTextureFormat_R8Uint;
+            cts[3].writeMask = m3;
+
+            WGPUFragmentState frag = WGPU_FRAGMENT_STATE_INIT;
+            frag.module = module.get();
+            frag.entryPoint = sv("direct_obj_mrt_fs");
+            frag.targetCount = cts.size();
+            frag.targets = cts.data();
+
+            WGPURenderPipelineDescriptor rp = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+            rp.label = sv(lbl);
+            rp.layout = d3.obj_pl.get();
+            rp.vertex.module = module.get();
+            rp.vertex.entryPoint = sv("direct_obj_vs");
+            rp.vertex.bufferCount = 1;
+            rp.vertex.buffers = &vbl;
+            rp.primitive.topology = WGPUPrimitiveTopology_TriangleList;
+            rp.depthStencil = &ds;
+            rp.multisample.count = 1;
+            rp.multisample.mask = ~0U;
+            rp.fragment = &frag;
+            return RenderPipeline(wgpuDeviceCreateRenderPipeline(d, &rp));
+        };
+        if (d3.ready_3a2 && max_storage_per_stage >= 2u) {
+            d3.obj_pipe_mrt_none = make_mrt_pipe(
+                "direct obj mrt none", WGPUOptionalBool_False, WGPUCompareFunction_Always,
+                WGPUColorWriteMask_All, WGPUColorWriteMask_None, WGPUColorWriteMask_None,
+                WGPUColorWriteMask_None);
+            d3.obj_pipe_mrt_opaque = make_mrt_pipe(
+                "direct obj mrt opaque", WGPUOptionalBool_True, WGPUCompareFunction_LessEqual,
+                WGPUColorWriteMask_All, WGPUColorWriteMask_All, WGPUColorWriteMask_All,
+                WGPUColorWriteMask_All);
+            d3.obj_pipe_mrt_alpha = make_mrt_pipe(
+                "direct obj mrt alpha", WGPUOptionalBool_False, WGPUCompareFunction_LessEqual,
+                WGPUColorWriteMask_All, WGPUColorWriteMask_None, WGPUColorWriteMask_All,
+                WGPUColorWriteMask_All);
+            d3.obj_pipe_mrt_depth_only = make_mrt_pipe(
+                "direct obj mrt depth-only", WGPUOptionalBool_False, WGPUCompareFunction_LessEqual,
+                WGPUColorWriteMask_None, WGPUColorWriteMask_All, WGPUColorWriteMask_None,
+                WGPUColorWriteMask_None);
+            d3.ready_mrt = d3.obj_pipe_mrt_none && d3.obj_pipe_mrt_opaque &&
+                           d3.obj_pipe_mrt_alpha && d3.obj_pipe_mrt_depth_only;
+        }
+        return d3.ready_3a2;
+    }
+
+    WGPUBindGroup direct_depth_bind() {
+        auto& d3 = direct_objects;
+        WGPUBuffer keel_buf = cb.keel_buf ? cb.keel_buf.get() : d3.dummy_keel.get();
+        const std::uint64_t keel_cap = cb.keel_buf ? cb.keel_cap : 16u;
+        if (d3.depth_bind.get() != nullptr && d3.sig_keel == keel_buf &&
+            d3.sig_keel_cap == keel_cap) {
+            return d3.depth_bind.get();
+        }
+        const std::array entries = {buffer_entry(5, d3.depth_uniform.get(), 64u),
+                                    buffer_entry(6, keel_buf, keel_cap)};
+        WGPUBindGroupDescriptor bd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+        bd.label = sv("direct depth");
+        bd.layout = d3.depth_layout.get();
+        bd.entryCount = entries.size();
+        bd.entries = entries.data();
+        d3.depth_bind = BindGroup(wgpuDeviceCreateBindGroup(dev(), &bd));
+        d3.sig_keel = keel_buf;
+        d3.sig_keel_cap = keel_cap;
+        return d3.depth_bind.get();
+    }
+
+    void ensure_direct_viewport() {
+        auto& vp = direct_objects.vp;
+        const auto [uw, uh] = under_size;
+        if (uw == 0u || uh == 0u) {
+            return;
+        }
+        bool rebuild_bind = !vp.chunk_bind || vp.bind_under_gen != under_gen;
+        if (!vp.ground_t || vp.size != under_size) {
+            vp.ground_t = make_texture(dev(), "direct ground", WGPUTextureFormat_BGRA8Unorm, uw, uh,
+                                       1, WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst);
+            vp.ground_v = make_view(vp.ground_t.get(), false);
+            vp.field_t = make_texture(dev(), "direct field", WGPUTextureFormat_RGBA8Uint, uw, uh, 1,
+                                      WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst);
+            vp.field_v = make_view(vp.field_t.get(), false);
+            vp.objects_t =
+                make_texture(dev(), "direct objects", WGPUTextureFormat_RGBA8Unorm, uw, uh, 1,
+                             WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding);
+            vp.objects_v = make_view(vp.objects_t.get(), false);
+            vp.base_t =
+                make_texture(dev(), "direct base", WGPUTextureFormat_R8Uint, uw, uh, 1,
+                             WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding);
+            vp.base_v = make_view(vp.base_t.get(), false);
+            vp.submerged_t =
+                make_texture(dev(), "direct submerged", WGPUTextureFormat_R8Uint, uw, uh, 1,
+                             WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding);
+            vp.submerged_v = make_view(vp.submerged_t.get(), false);
+            vp.size = under_size;
+            vp.ground_valid = false;
+            vp.obj_valid = false;
+            rebuild_bind = true;
+        }
+        if (!vp.chunk_uniform) {
+            vp.chunk_uniform = make_buffer(dev(), "direct chunk u", 16u,
+                                           WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst);
+            rebuild_bind = true;
+        }
+        if (rebuild_bind) {
+            rebuild_direct_chunk_bind();
+        }
+    }
+
+    void rebuild_direct_chunk_bind() {
+        auto& vp = direct_objects.vp;
+        if (!vp.ground_v || !vp.chunk_uniform) {
+            return;
+        }
+        const std::array entries = {
+            buffer_entry(0, vp.chunk_uniform.get(), 16u),
+            view_entry(1, vp.ground_v.get()),
+            view_entry(2, vp.objects_v.get()),
+            view_entry(3, vp.field_v.get()),
+            view_entry(4, terrain_v.get()),
+            view_entry(5, vp.base_v.get()),
+            view_entry(kFlowVelocityBinding,
+                       vp.flow_uv_v ? vp.flow_uv_v.get() : dummy_flow_uv.second.get()),
+            view_entry(kFlowAuxBinding,
+                       vp.flow_aux_v ? vp.flow_aux_v.get() : dummy_flow_aux.second.get()),
+            view_entry(kSubmergedBinding, vp.submerged_v.get()),
+            view_entry(kObjDepthBinding, obj_depth_v.get()),
+        };
+        WGPUBindGroupDescriptor desc = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+        desc.label = sv("direct viewport chunk");
+        desc.layout = chunk_layout.get();
+        desc.entryCount = entries.size();
+        desc.entries = entries.data();
+        vp.chunk_bind = BindGroup(wgpuDeviceCreateBindGroup(dev(), &desc));
+        vp.bind_under_gen = under_gen;
+    }
+
+    void ensure_direct_flow_target(std::uint32_t nx, std::uint32_t ny) {
+        auto& vp = direct_objects.vp;
+        if (vp.flow_uv_t && vp.flow_aux_t && vp.flow_size.first >= nx &&
+            vp.flow_size.second >= ny) {
+            return;
+        }
+        const std::uint32_t tw =
+            std::min<std::uint32_t>(max_tex_2d, std::max(nx + nx / 4u, 64u));
+        const std::uint32_t th =
+            std::min<std::uint32_t>(max_tex_2d, std::max(ny + ny / 4u, 64u));
+        vp.flow_uv_t = make_texture(dev(), "direct flow uv", WGPUTextureFormat_RGBA16Sint, tw, th,
+                                    1, WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst);
+        vp.flow_uv_v = make_view(vp.flow_uv_t.get(), false);
+        vp.flow_aux_t = make_texture(dev(), "direct flow aux", WGPUTextureFormat_RGBA8Uint, tw, th,
+                                     1, WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst);
+        vp.flow_aux_v = make_view(vp.flow_aux_t.get(), false);
+        vp.flow_size = {tw, th};
+        rebuild_direct_chunk_bind();
+    }
+
+    void ensure_direct_depth_target(std::uint32_t w, std::uint32_t h) {
+        auto& d3 = direct_objects;
+        if (!d3.depth_tex || d3.depth_size != std::pair{w, h}) {
+            d3.depth_tex = make_texture(dev(), "direct depth32f", WGPUTextureFormat_Depth32Float, w,
+                                        h, 1, WGPUTextureUsage_RenderAttachment);
+            d3.depth_view = make_view(d3.depth_tex.get(), false);
+            d3.depth_size = {w, h};
+        }
+    }
+
+    void draw_direct_objects_3a2(WGPUCommandEncoder enc, WGPUTextureView color_target,
+                                 WGPUBindGroup frame_bind, const Scene& scene,
+                                 const ChunkInstanceBuckets& buckets,
+                                 std::span<const std::pair<int, int>> visible_chunks,
+                                 std::size_t group, std::uint32_t track, bool depth_test,
+                                 const depth::Params& dparams, Rect view, WGPUColor clear,
+                                 std::uint32_t target_w, std::uint32_t target_h,
+                                 std::uint64_t max_upload_bytes, std::optional<Rect> clip_rect,
+                                 bool scissor_chunks = true) {
+        if (!cb.residency || cb.ft == nullptr || !init_direct_3a2()) {
+            return;
+        }
+        auto& d3 = direct_objects;
+        ensure_direct_depth_target(target_w, target_h);
+
+        // Invalidate per-chunk 3a2 instance cache on scene/generation/atlas/eviction/clip change.
+        const std::uint64_t ev_now = cb.residency->stats().evicted_frames;
+        if (d3.cache_scene != &scene || d3.cache_buckets != &buckets ||
+            d3.cache_gen != scene.generation() || d3.cache_group != group ||
+            d3.cache_atlas != cb.atlas_view.get() || d3.cache_evictions != ev_now ||
+            d3.cache_depth_test != depth_test || d3.cache_track != track ||
+            d3.cache_clip != clip_rect) {
+            d3.chunk_cache.clear();
+            d3.cache_scene = &scene;
+            d3.cache_buckets = &buckets;
+            d3.cache_gen = scene.generation();
+            d3.cache_group = group;
+            d3.cache_atlas = cb.atlas_view.get();
+            d3.cache_evictions = ev_now;
+            d3.cache_depth_test = depth_test;
+            d3.cache_track = track;
+            d3.cache_clip = clip_rect;
+        }
+
+        const std::int32_t cx0 = clip_rect ? clip_rect->x : -1000000000;
+        const std::int32_t cy0 = clip_rect ? clip_rect->y : -1000000000;
+        const std::int32_t cx1 = clip_rect ? (clip_rect->x + clip_rect->w) : 1000000000;
+        const std::int32_t cy1 = clip_rect ? (clip_rect->y + clip_rect->h) : 1000000000;
+
+        struct ChunkDraw {
+            std::pair<int, int> chunk;
+            std::uint64_t byte_offset;
+            const DirectObjects::CachedChunk* cached = nullptr;
+        };
+        std::vector<ChunkDraw> draws;
+        Bytes bytes;
+        for (const auto& chunk : visible_chunks) {
+            auto cit = d3.chunk_cache.find(chunk);
+            if (cit == d3.chunk_cache.end()) {
+                const std::array<std::pair<int, int>, 1> one = {chunk};
+                std::vector<FrameRef> needed;
+                const auto records = resolve_direct_records(buckets, one, scene, *cb.residency,
+                                                            track, depth_test, dparams, needed);
+                DirectObjects::CachedChunk entry;
+                if (!records.empty()) {
+                    if (!needed.empty()) {
+                        std::vector<FrameId> ids;
+                        ids.reserve(needed.size());
+                        for (const FrameRef& r : needed) {
+                            ids.push_back(r.id);
+                        }
+                        cb_resident(ids, *cb.ft, max_upload_bytes);
+                        // If residency grew or evicted mid-loop, invalidate prior cached entries
+                        // so every chunk agrees on the current atlas placement.
+                        if (d3.cache_atlas != cb.atlas_view.get() ||
+                            d3.cache_evictions != cb.residency->stats().evicted_frames) {
+                            d3.chunk_cache.clear();
+                            d3.cache_atlas = cb.atlas_view.get();
+                            d3.cache_evictions = cb.residency->stats().evicted_frames;
+                        }
+                    }
+                    const auto placed = place_direct_instances(records, *cb.residency);
+                    Bytes cb_bytes;
+                    cb_bytes.b.reserve(placed.size() * DirectObjects::kInst3a2Bytes);
+                    for (std::uint32_t idx = 0; idx < placed.size(); ++idx) {
+                        const auto& inst = placed[idx];
+                        std::int32_t anchor_y = 0;
+                        if (const auto fd = scene.frame_table.get(inst.record.frame)) {
+                            anchor_y = fd->header.anchor_y;
+                        }
+                        const bool is_shadow = (inst.record.flags & object_flags::kShadow) != 0u;
+                        const auto cls = object_flags::depth_rule(inst.record.flags).cls;
+                        const bool untested =
+                            !depth_test || is_shadow || cls == depth::Class::None;
+                        const auto rk = untested ? DirectObjects::RunKind::Untested
+                                                 : DirectObjects::RunKind::DepthTested;
+                        if (!untested) {
+                            entry.has_alpha_phase = true;
+                        }
+                        if (!entry.runs.empty() && entry.runs.back().kind == rk) {
+                            ++entry.runs.back().count;
+                        } else {
+                            entry.runs.push_back({idx, 1u, rk});
+                        }
+                        std::uint32_t keel_off = 0u;
+                        if (const auto kit = cb.keel_off.find(inst.record.frame);
+                            kit != cb.keel_off.end()) {
+                            keel_off = kit->second;
+                        }
+                        cb_bytes.i32(inst.record.x);
+                        cb_bytes.i32(inst.record.y);
+                        cb_bytes.i32(static_cast<std::int32_t>(inst.atlas.width));
+                        cb_bytes.i32(static_cast<std::int32_t>(inst.atlas.height));
+                        cb_bytes.u32(inst.atlas.x);
+                        cb_bytes.u32(inst.atlas.y);
+                        cb_bytes.u32(inst.atlas.layer);
+                        cb_bytes.u32(inst.record.flags);
+                        cb_bytes.i32(cx0);
+                        cb_bytes.i32(cy0);
+                        cb_bytes.i32(cx1);
+                        cb_bytes.i32(cy1);
+                        cb_bytes.i32(inst.record.depth);
+                        cb_bytes.i32(anchor_y);
+                        cb_bytes.i32(static_cast<std::int32_t>(keel_off));
+                        cb_bytes.i32(0);
+                    }
+                    entry.bytes = std::move(cb_bytes.b);
+                    entry.count = static_cast<std::uint32_t>(placed.size());
+                }
+                cit = d3.chunk_cache.emplace(chunk, std::move(entry)).first;
+            }
+            if (cit->second.count == 0u) {
+                continue;
+            }
+            const std::uint64_t offset = bytes.b.size();
+            bytes.b.insert(bytes.b.end(), cit->second.bytes.begin(), cit->second.bytes.end());
+            draws.push_back({chunk, offset, &cit->second});
+        }
+
+        // Write 3 phase uniform slots (phases 0, 1, 2) for DirectDepthParams (64 bytes each).
+        const depth::Origin org = depth::origin(dparams, 2 * std::int64_t{view.y});
+        const std::int32_t lq8 = depth::lift_q8(group, scene.lift);
+        const std::int32_t sea_h64 = static_cast<std::int32_t>(depth::sea_h64(scene.shore_height));
+        std::vector<std::uint8_t> uslots(std::size_t{DirectObjects::kDepthSlot} * 4u, 0u);
+        for (std::uint32_t ph = 0u; ph < 4u; ++ph) {
+            Bytes u;
+            u.i32(view.x);
+            u.i32(view.y);
+            u.i32(dparams.ca);
+            u.i32(dparams.cb);
+            u.i32(dparams.sv);
+            u.i32(org.base);
+            u.i32(org.frac);
+            u.i32(dparams.sz_corr);
+            u.u32(depth_test ? 1u : 0u);
+            u.u32(ph);
+            u.i32(lq8);
+            u.i32(sea_h64);
+            u.i32(0);
+            u.u32(0u);
+            u.u32(0u);
+            u.u32(0u);
+            std::copy(u.b.begin(), u.b.end(),
+                      uslots.begin() +
+                          static_cast<std::ptrdiff_t>(std::size_t{ph} * DirectObjects::kDepthSlot));
+        }
+        wgpuQueueWriteBuffer(queue(), d3.depth_uniform.get(), 0, uslots.data(), uslots.size());
+        const WGPUBindGroup depth_bg = direct_depth_bind();
+
+        // Pass 0: initialize Depth32Float from terrain_view
+        {
+            WGPURenderPassDepthStencilAttachment dsa =
+                WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
+            dsa.view = d3.depth_view.get();
+            dsa.depthLoadOp = WGPULoadOp_Clear;
+            dsa.depthStoreOp = WGPUStoreOp_Store;
+            dsa.depthClearValue = 1.0F;
+            WGPURenderPassDescriptor rpd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+            rpd.colorAttachmentCount = 0;
+            rpd.colorAttachments = nullptr;
+            rpd.depthStencilAttachment = &dsa;
+            WGPURenderPassEncoder p = wgpuCommandEncoderBeginRenderPass(enc, &rpd);
+            wgpuRenderPassEncoderSetViewport(p, 0.0F, 0.0F, static_cast<float>(target_w),
+                                             static_cast<float>(target_h), 0.0F, 1.0F);
+            wgpuRenderPassEncoderSetScissorRect(p, 0, 0, target_w, target_h);
+            wgpuRenderPassEncoderSetPipeline(p, d3.terrain_depth_pipe.get());
+            wgpuRenderPassEncoderSetBindGroup(p, 0, frame_bind, 0, nullptr);
+            wgpuRenderPassEncoderSetBindGroup(p, 1, empty_bind.get(), 0, nullptr);
+            wgpuRenderPassEncoderSetBindGroup(p, 2, empty_bind.get(), 0, nullptr);
+            const std::uint32_t off0 = 0u;
+            wgpuRenderPassEncoderSetBindGroup(p, 3, depth_bg, 1, &off0);
+            wgpuRenderPassEncoderDraw(p, 3, 1, 0, 0);
+            wgpuRenderPassEncoderEnd(p);
+            wgpuRenderPassEncoderRelease(p);
+        }
+
+        // Pass 1: Color + Depth32Float (Load) running Phase 0 -> Phase 1 -> Phase 2
+        WGPURenderPassColorAttachment ca = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+        ca.view = color_target;
+        ca.loadOp = WGPULoadOp_Clear;
+        ca.storeOp = WGPUStoreOp_Store;
+        ca.clearValue = clear;
+        WGPURenderPassDepthStencilAttachment dsa = WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
+        dsa.view = d3.depth_view.get();
+        dsa.depthLoadOp = WGPULoadOp_Load;
+        dsa.depthStoreOp = WGPUStoreOp_Store;
+        WGPURenderPassDescriptor rpd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+        rpd.colorAttachmentCount = 1;
+        rpd.colorAttachments = &ca;
+        rpd.depthStencilAttachment = &dsa;
+        WGPURenderPassEncoder p = wgpuCommandEncoderBeginRenderPass(enc, &rpd);
+        wgpuRenderPassEncoderSetViewport(p, 0.0F, 0.0F, static_cast<float>(target_w),
+                                         static_cast<float>(target_h), 0.0F, 1.0F);
+        wgpuRenderPassEncoderSetScissorRect(p, 0, 0, target_w, target_h);
+
+        if (!draws.empty()) {
+            const WGPUBindGroup direct_atlas = direct_atlas_bind();
+            if (direct_atlas != nullptr) {
+                write_direct_instances(bytes.b);
+                wgpuRenderPassEncoderSetBindGroup(p, 0, frame_bind, 0, nullptr);
+                wgpuRenderPassEncoderSetBindGroup(p, 1, empty_bind.get(), 0, nullptr);
+                wgpuRenderPassEncoderSetBindGroup(p, 2, direct_atlas, 0, nullptr);
+                const auto set_chunk_scissor = [&](const std::pair<int, int>& chunk) -> bool {
+                    const auto [cx, cy] = chunk;
+                    const auto on_screen = chunk_rect(cx, cy).intersect(view);
+                    if (!on_screen) {
+                        return false;
+                    }
+                    if (scissor_chunks) {
+                        const std::int32_t sx = on_screen->x - view.x;
+                        const std::int32_t sy = on_screen->y - view.y;
+                        const std::uint32_t sw = std::min<std::uint32_t>(
+                            static_cast<std::uint32_t>(std::max(on_screen->w, 0)),
+                            target_w - static_cast<std::uint32_t>(std::max(sx, 0)));
+                        const std::uint32_t sh = std::min<std::uint32_t>(
+                            static_cast<std::uint32_t>(std::max(on_screen->h, 0)),
+                            target_h - static_cast<std::uint32_t>(std::max(sy, 0)));
+                        if (sw == 0u || sh == 0u) {
+                            return false;
+                        }
+                        wgpuRenderPassEncoderSetScissorRect(
+                            p, static_cast<std::uint32_t>(std::max(sx, 0)),
+                            static_cast<std::uint32_t>(std::max(sy, 0)), sw, sh);
+                    } else {
+                        wgpuRenderPassEncoderSetScissorRect(p, 0, 0, target_w, target_h);
+                    }
+                    return true;
+                };
+                // Interleave untested (shadow/Class::None) and depth-tested runs in exact
+                // painter's order so shadows falling over earlier buildings darken them while
+                // later buildings cleanly paint over earlier shadows.
+                const std::uint32_t off_none = 0u;
+                const std::uint32_t off_opaque = DirectObjects::kDepthSlot;
+                const std::uint32_t off_alpha = DirectObjects::kDepthSlot * 2u;
+                for (const auto& d : draws) {
+                    if (!set_chunk_scissor(d.chunk)) {
+                        continue;
+                    }
+                    wgpuRenderPassEncoderSetVertexBuffer(p, 0, d3.buf.get(), d.byte_offset,
+                                                         WGPU_WHOLE_SIZE);
+                    for (const auto& run : d.cached->runs) {
+                        if (run.kind == DirectObjects::RunKind::Untested) {
+                            wgpuRenderPassEncoderSetPipeline(p, d3.obj_pipe_none.get());
+                            wgpuRenderPassEncoderSetBindGroup(p, 3, depth_bg, 1, &off_none);
+                            wgpuRenderPassEncoderDraw(p, 6, run.count, 0, run.first);
+                        } else {
+                            wgpuRenderPassEncoderSetPipeline(p, d3.obj_pipe_opaque.get());
+                            wgpuRenderPassEncoderSetBindGroup(p, 3, depth_bg, 1, &off_opaque);
+                            wgpuRenderPassEncoderDraw(p, 6, run.count, 0, run.first);
+                            wgpuRenderPassEncoderSetPipeline(p, d3.obj_pipe_alpha.get());
+                            wgpuRenderPassEncoderSetBindGroup(p, 3, depth_bg, 1, &off_alpha);
+                            wgpuRenderPassEncoderDraw(p, 6, run.count, 0, run.first);
+                        }
+                    }
+                }
+                wgpuRenderPassEncoderSetScissorRect(p, 0, 0, target_w, target_h);
+            }
+        }
+        wgpuRenderPassEncoderEnd(p);
+        wgpuRenderPassEncoderRelease(p);
+    }
+
+    struct DirectSceneBatches {
+        std::array<std::uint32_t, 4> first{};
+        std::array<std::uint32_t, 4> count{};
+        std::uint32_t total = 0;
+    };
+
+    /// ADR 0007 Stage 3b/6: Ensures visible chunks' 64-byte MRT vertex caches exist and their
+    /// static sprites are resident in `cb.residency` (BEFORE creating the frame command encoder,
+    /// so atlas grows submit cleanly). Packs all visible chunks into 4 contiguous painter/depth
+    /// buckets (`Flat`, `Untested`, `Upright`, `DepthOnly`) for <= 6 draw calls per viewport, and
+    /// tracks per-island `island_lists_handle` shared_ptrs so 8x sim ticks only rebuild dirty chunks.
+    void prepare_direct_scene_objects(const Scene& scene,
+                                      std::span<const std::pair<int, int>> visible,
+                                      std::size_t group, bool ships_in_chunks, bool bases,
+                                      bool skip_anim, Rect view, bool force_redraw,
+                                      DirectSceneBatches& out_batches, bool& need_redraw) {
+        out_batches = {};
+        auto& d3 = direct_objects;
+        auto& out_bytes = d3.vbytes_scratch;
+        out_bytes.b.clear();
+        const std::uint8_t rot = active_rot_slot & 3u;
+        const std::uint64_t ev_now = cb.residency->stats().evicted_frames;
+
+        // Global invalidation on atlas grow/eviction or mode toggle (bases/ships/skip_anim).
+        if (d3.sc_atlas != cb.atlas_view.get() || d3.sc_evictions != ev_now ||
+            d3.sc_skip_anim != skip_anim || d3.sc_bases != bases || d3.sc_ships != ships_in_chunks) {
+            d3.scene_chunks.clear();
+            d3.sc_atlas = cb.atlas_view.get();
+            d3.sc_evictions = ev_now;
+            d3.sc_skip_anim = skip_anim;
+            d3.sc_bases = bases;
+            d3.sc_ships = ships_in_chunks;
+            d3.vp.obj_valid = false;
+        }
+
+        // Per-rotation incremental invalidation using island_lists_handle shared_ptrs.
+        const std::size_t n_isl = scene.islands.size();
+        if (d3.sc_island_lists[rot].size() != n_isl || d3.sc_depth_test[rot] != scene.depth_test ||
+            d3.sc_drape_roads[rot] != scene.drape_roads || d3.sc_lift[rot] != scene.lift ||
+            d3.sc_shore_h[rot] != scene.shore_height) {
+            for (auto it = d3.scene_chunks.begin(); it != d3.scene_chunks.end();) {
+                it = (std::get<0>(it->first) == rot) ? d3.scene_chunks.erase(it) : std::next(it);
+            }
+            d3.sc_island_lists[rot].resize(n_isl);
+            for (std::size_t i = 0; i < n_isl; ++i) {
+                d3.sc_island_lists[rot][i] = scene.island_lists_handle(i);
+            }
+            d3.sc_depth_test[rot] = scene.depth_test;
+            d3.sc_drape_roads[rot] = scene.drape_roads;
+            d3.sc_lift[rot] = scene.lift;
+            d3.sc_shore_h[rot] = scene.shore_height;
+            d3.vp.obj_valid = false;
+        } else {
+            std::vector<std::size_t> dirty_islands;
+            for (std::size_t i = 0; i < n_isl; ++i) {
+                auto cur = scene.island_lists_handle(i);
+                if (d3.sc_island_lists[rot][i].get() != cur.get()) {
+                    d3.sc_island_lists[rot][i] = std::move(cur);
+                    dirty_islands.push_back(i);
+                }
+            }
+            if (!dirty_islands.empty()) {
+                for (std::size_t g = 0; g < kGroups; ++g) {
+                    for (const auto& p : scene.layouts[g]) {
+                        if (std::find(dirty_islands.begin(), dirty_islands.end(), p.index) ==
+                            dirty_islands.end()) {
+                            continue;
+                        }
+                        if (g == d3.vp.obj_group && p.bounds.intersect(d3.vp.obj_view)) {
+                            d3.vp.obj_valid = false;
+                        }
+                        for (auto it = d3.scene_chunks.begin(); it != d3.scene_chunks.end();) {
+                            if (std::get<0>(it->first) == rot && std::get<1>(it->first) == g &&
+                                chunk_rect(std::get<2>(it->first), std::get<3>(it->first))
+                                    .intersect(p.bounds)
+                                    .has_value()) {
+                                it = d3.scene_chunks.erase(it);
+                            } else {
+                                ++it;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Fast path: viewport objects MRT targets already match this exact view & island lists!
+        auto& vp = d3.vp;
+        if (!force_redraw && vp.obj_valid && vp.obj_group == group && vp.obj_view == view &&
+            vp.obj_skip_anim == skip_anim && vp.obj_bases == bases &&
+            vp.obj_ships == ships_in_chunks && vp.obj_depth_test == scene.depth_test &&
+            vp.obj_drape_roads == scene.drape_roads && vp.obj_lift == scene.lift &&
+            vp.obj_shore_h == scene.shore_height && vp.obj_atlas == cb.atlas_view.get() &&
+            vp.obj_evictions == ev_now && vp.obj_rot == rot) {
+            need_redraw = false;
+            return;
+        }
+        need_redraw = true;
+
+        auto build_chunk_entry = [&](const std::pair<int, int>& chunk,
+                                     bool& atlas_changed) -> DirectObjects::SceneCachedChunk {
+            DirectObjects::SceneCachedChunk entry;
+            const Rect cr = chunk_rect(chunk.first, chunk.second);
+            const ChunkDraws cd = scene.objects_draws(cr, group, ships_in_chunks, bases,
+                                                      static_cast<std::uint32_t>(kChunk), nullptr,
+                                                      skip_anim);
+            if (cd.object_count() == 0u) {
+                return entry;
+            }
+            const WGPUTextureView before_atlas = cb.atlas_view.get();
+            const std::uint64_t before_ev = cb.residency->stats().evicted_frames;
+            cb_resident(cd.frame_set, scene.frame_table, std::numeric_limits<std::uint64_t>::max());
+            if (cb.atlas_view.get() != before_atlas ||
+                cb.residency->stats().evicted_frames != before_ev) {
+                atlas_changed = true;
+            }
+            std::array<Bytes, 4> b_out;
+            for (std::size_t i = 0; i < cd.object_count(); ++i) {
+                const ObjectRecord rec = cd.object(i);
+                const auto pl = cb.residency->place(rec.frame);
+                if (!pl) {
+                    continue;
+                }
+                std::int32_t anchor_y = 0;
+                const std::size_t fo = std::size_t{rec.frame} * kCbFrameU32;
+                if (fo + 7 < cb.frame_cpu.size() && cb.frame_cpu[fo + 7] != 0u) {
+                    anchor_y = static_cast<std::int32_t>(cb.frame_cpu[fo + 5]);
+                } else if (const auto fd = scene.frame_table.get(rec.frame)) {
+                    anchor_y = fd->header.anchor_y;
+                }
+                std::uint32_t keel_off = 0u;
+                if (const auto kit = cb.keel_off.find(rec.frame); kit != cb.keel_off.end()) {
+                    keel_off = kit->second;
+                }
+                // Bake 512x512 chunk bounds into per-instance clip rect so spanning sprites never
+                // double-blend across chunk seams without needing per-chunk hardware scissor sets.
+                std::int32_t cx0 = cr.x, cy0 = cr.y;
+                std::int32_t cx1 = cr.x + cr.w, cy1 = cr.y + cr.h;
+                if (rec.clip != kClipNone && rec.clip < cd.clips.size()) {
+                    const Rect& cl = cd.clips[rec.clip];
+                    cx0 = std::max(cx0, cl.x);
+                    cy0 = std::max(cy0, cl.y);
+                    cx1 = std::min(cx1, cl.x + cl.w);
+                    cy1 = std::min(cy1, cl.y + cl.h);
+                }
+                if (cx0 >= cx1 || cy0 >= cy1) {
+                    continue;
+                }
+                const bool is_depth_only = (rec.flags & object_flags::kDepthOnly) != 0u;
+                const bool is_shadow = (rec.flags & object_flags::kShadow) != 0u;
+                const auto cls = object_flags::depth_rule(rec.flags).cls;
+                const bool untested = !scene.depth_test || is_shadow || cls == depth::Class::None;
+                std::size_t bi = 0u;
+                if (is_depth_only) {
+                    bi = static_cast<std::size_t>(DirectObjects::SceneBucket::DepthOnly);
+                } else if (untested) {
+                    bi = static_cast<std::size_t>(DirectObjects::SceneBucket::Untested);
+                } else if (cls == depth::Class::H) {
+                    bi = static_cast<std::size_t>(DirectObjects::SceneBucket::Flat);
+                } else {
+                    bi = static_cast<std::size_t>(DirectObjects::SceneBucket::Upright);
+                }
+                Bytes& dst = b_out[bi];
+                dst.i32(rec.x);
+                dst.i32(rec.y);
+                dst.i32(static_cast<std::int32_t>(pl->width));
+                dst.i32(static_cast<std::int32_t>(pl->height));
+                dst.u32(pl->x);
+                dst.u32(pl->y);
+                dst.u32(pl->layer);
+                dst.u32(rec.flags);
+                dst.i32(cx0);
+                dst.i32(cy0);
+                dst.i32(cx1);
+                dst.i32(cy1);
+                dst.i32(rec.depth);
+                dst.i32(anchor_y);
+                dst.i32(static_cast<std::int32_t>(keel_off));
+                dst.i32(0);
+                ++entry.bucket_counts[bi];
+                ++entry.total;
+            }
+            for (std::size_t bi = 0; bi < 4u; ++bi) {
+                entry.bucket_bytes[bi] = std::move(b_out[bi].b);
+            }
+            return entry;
+        };
+
+        // Populate any uncached visible chunk; if the residency atlas grew/evicted mid-pass,
+        // invalidate stale cached placements once and re-pack visible chunks consistently.
+        bool restarted = false;
+        for (std::size_t vi = 0; vi < visible.size(); ++vi) {
+            const auto& chunk = visible[vi];
+            const DirectObjects::SceneChunkKey key{rot, group, chunk.first, chunk.second};
+            auto it = d3.scene_chunks.find(key);
+            if (it == d3.scene_chunks.end()) {
+                bool atlas_changed = false;
+                auto entry = build_chunk_entry(chunk, atlas_changed);
+                if (atlas_changed && !restarted) {
+                    restarted = true;
+                    d3.scene_chunks.clear();
+                    d3.sc_atlas = cb.atlas_view.get();
+                    d3.sc_evictions = cb.residency->stats().evicted_frames;
+                    vi = std::numeric_limits<std::size_t>::max(); // ++vi wraps to 0
+                    continue;
+                }
+                it = d3.scene_chunks.emplace(key, DirectObjects::SceneChunkEntry{std::move(entry), 0})
+                         .first;
+            }
+            it->second.last_used = ++d3.scene_chunk_seq;
+        }
+        // Pack all visible chunks' 4 buckets contiguously so MRT renders in <= 6 draw calls.
+        std::size_t total_bytes = 0;
+        for (const auto& chunk : visible) {
+            const DirectObjects::SceneChunkKey key{rot, group, chunk.first, chunk.second};
+            if (const auto it = d3.scene_chunks.find(key); it != d3.scene_chunks.end()) {
+                total_bytes += std::size_t{it->second.data.total} * DirectObjects::kInst3a2Bytes;
+            }
+        }
+        out_bytes.b.reserve(total_bytes);
+        std::uint32_t cursor = 0u;
+        for (std::size_t bi = 0; bi < 4u; ++bi) {
+            out_batches.first[bi] = cursor;
+            std::uint32_t cnt = 0u;
+            for (const auto& chunk : visible) {
+                const DirectObjects::SceneChunkKey key{rot, group, chunk.first, chunk.second};
+                const auto it = d3.scene_chunks.find(key);
+                if (it == d3.scene_chunks.end() || it->second.data.bucket_counts[bi] == 0u) {
+                    continue;
+                }
+                const auto& bb = it->second.data.bucket_bytes[bi];
+                out_bytes.b.insert(out_bytes.b.end(), bb.begin(), bb.end());
+                cnt += it->second.data.bucket_counts[bi];
+            }
+            out_batches.count[bi] = cnt;
+            cursor += cnt;
+        }
+        out_batches.total = cursor;
+
+        // Bound vertex cache across all 4 rotations to 2048 chunks (~25-35 MB max).
+        constexpr std::size_t kMaxSceneChunks = 2048u;
+        while (d3.scene_chunks.size() > kMaxSceneChunks) {
+            auto victim = d3.scene_chunks.begin();
+            for (auto it = d3.scene_chunks.begin(); it != d3.scene_chunks.end(); ++it) {
+                if (it->second.last_used < victim->second.last_used) {
+                    victim = it;
+                }
+            }
+            d3.scene_chunks.erase(victim);
+        }
+    }
+
+    void encode_direct_objects_mrt(WGPUCommandEncoder enc, WGPUBindGroup terrain_frame_bind,
+                                   const Scene& scene, std::size_t group, Rect view,
+                                   std::uint32_t target_w, std::uint32_t target_h, bool bases,
+                                   bool skip_anim, bool ships_in_chunks,
+                                   const DirectSceneBatches& batches, std::size_t& draw_calls,
+                                   std::size_t& bind_group_sets) {
+        auto& d3 = direct_objects;
+        auto& vp = d3.vp;
+        ensure_direct_depth_target(under_size.first, under_size.second);
+
+        const depth::Params dparams = depth::params(group, scene.lift);
+        const depth::Origin org = depth::origin(dparams, 2 * std::int64_t{view.y});
+        const std::int32_t lq8 =
+            (scene.depth_test && scene.drape_roads) ? depth::lift_q8(group, scene.lift) : 0;
+        const std::int32_t sea_h64 = static_cast<std::int32_t>(depth::sea_h64(scene.shore_height));
+        const std::int32_t base_band =
+            bases ? static_cast<std::int32_t>(kTile[group].h) * 6 / 10 : 0;
+        const std::uint32_t keel_on = (bases && cb.keel_buf.get() != nullptr) ? 1u : 0u;
+
+        std::vector<std::uint8_t> uslots(std::size_t{DirectObjects::kDepthSlot} * 4u, 0u);
+        for (std::uint32_t ph = 0u; ph < 4u; ++ph) {
+            Bytes u;
+            u.i32(view.x);
+            u.i32(view.y);
+            u.i32(dparams.ca);
+            u.i32(dparams.cb);
+            u.i32(dparams.sv);
+            u.i32(org.base);
+            u.i32(org.frac);
+            u.i32(dparams.sz_corr);
+            u.u32(scene.depth_test ? 1u : 0u);
+            u.u32(ph);
+            u.i32(lq8);
+            u.i32(sea_h64);
+            u.i32(base_band);
+            u.u32(keel_on);
+            u.u32(0u);
+            u.u32(0u);
+            std::copy(u.b.begin(), u.b.end(),
+                      uslots.begin() +
+                          static_cast<std::ptrdiff_t>(std::size_t{ph} * DirectObjects::kDepthSlot));
+        }
+        wgpuQueueWriteBuffer(queue(), d3.depth_uniform.get(), 0, uslots.data(), uslots.size());
+        const WGPUBindGroup depth_bg = direct_depth_bind();
+
+        // Subpass A: initialize Depth32Float from terrain_v
+        {
+            WGPURenderPassDepthStencilAttachment dsa =
+                WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
+            dsa.view = d3.depth_view.get();
+            dsa.depthLoadOp = WGPULoadOp_Clear;
+            dsa.depthStoreOp = WGPUStoreOp_Store;
+            dsa.depthClearValue = 1.0F;
+            WGPURenderPassDescriptor rpd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+            rpd.colorAttachmentCount = 0;
+            rpd.colorAttachments = nullptr;
+            rpd.depthStencilAttachment = &dsa;
+            WGPURenderPassEncoder p = wgpuCommandEncoderBeginRenderPass(enc, &rpd);
+            wgpuRenderPassEncoderSetViewport(p, 0.0F, 0.0F, static_cast<float>(target_w),
+                                             static_cast<float>(target_h), 0.0F, 1.0F);
+            wgpuRenderPassEncoderSetScissorRect(p, 0, 0, target_w, target_h);
+            wgpuRenderPassEncoderSetPipeline(p, d3.terrain_depth_pipe.get());
+            wgpuRenderPassEncoderSetBindGroup(p, 0, terrain_frame_bind, 0, nullptr);
+            wgpuRenderPassEncoderSetBindGroup(p, 1, empty_bind.get(), 0, nullptr);
+            wgpuRenderPassEncoderSetBindGroup(p, 2, empty_bind.get(), 0, nullptr);
+            const std::uint32_t off0 = 0u;
+            wgpuRenderPassEncoderSetBindGroup(p, 3, depth_bg, 1, &off0);
+            wgpuRenderPassEncoderDraw(p, 3, 1, 0, 0);
+            ++draw_calls;
+            bind_group_sets += 3;
+            wgpuRenderPassEncoderEnd(p);
+            wgpuRenderPassEncoderRelease(p);
+        }
+
+        // Subpass B: MRT render pass writing objects (RGBA8), obj_depth (R16Uint),
+        // base (R8Uint, cleared to 255 = no contact), and submerged (R8Uint) in <= 6 draws.
+        std::array<WGPURenderPassColorAttachment, 4> cas;
+        cas[0] = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+        cas[0].view = vp.objects_v.get();
+        cas[0].loadOp = WGPULoadOp_Clear;
+        cas[0].storeOp = WGPUStoreOp_Store;
+        cas[0].clearValue = {0.0, 0.0, 0.0, 0.0};
+        cas[1] = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+        cas[1].view = obj_depth_v.get();
+        cas[1].loadOp = WGPULoadOp_Clear;
+        cas[1].storeOp = WGPUStoreOp_Store;
+        cas[1].clearValue = {0.0, 0.0, 0.0, 0.0};
+        cas[2] = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+        cas[2].view = vp.base_v.get();
+        cas[2].loadOp = WGPULoadOp_Clear;
+        cas[2].storeOp = WGPUStoreOp_Store;
+        cas[2].clearValue = {255.0, 0.0, 0.0, 0.0};
+        cas[3] = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+        cas[3].view = vp.submerged_v.get();
+        cas[3].loadOp = WGPULoadOp_Clear;
+        cas[3].storeOp = WGPUStoreOp_Store;
+        cas[3].clearValue = {0.0, 0.0, 0.0, 0.0};
+
+        WGPURenderPassDepthStencilAttachment dsa = WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
+        dsa.view = d3.depth_view.get();
+        dsa.depthLoadOp = WGPULoadOp_Load;
+        dsa.depthStoreOp = WGPUStoreOp_Store;
+        WGPURenderPassDescriptor rpd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+        rpd.colorAttachmentCount = cas.size();
+        rpd.colorAttachments = cas.data();
+        rpd.depthStencilAttachment = &dsa;
+        WGPURenderPassEncoder p = wgpuCommandEncoderBeginRenderPass(enc, &rpd);
+        wgpuRenderPassEncoderSetViewport(p, 0.0F, 0.0F, static_cast<float>(target_w),
+                                         static_cast<float>(target_h), 0.0F, 1.0F);
+        wgpuRenderPassEncoderSetScissorRect(p, 0, 0, target_w, target_h);
+
+        if (batches.total > 0u) {
+            const WGPUBindGroup direct_atlas = direct_atlas_bind();
+            if (direct_atlas != nullptr) {
+                write_direct_instances(d3.vbytes_scratch.b);
+                wgpuRenderPassEncoderSetBindGroup(p, 0, terrain_frame_bind, 0, nullptr);
+                wgpuRenderPassEncoderSetBindGroup(p, 1, empty_bind.get(), 0, nullptr);
+                wgpuRenderPassEncoderSetBindGroup(p, 2, direct_atlas, 0, nullptr);
+                wgpuRenderPassEncoderSetVertexBuffer(p, 0, d3.buf.get(), 0, WGPU_WHOLE_SIZE);
+                bind_group_sets += 2;
+                const std::uint32_t off_none = 0u;
+                const std::uint32_t off_opaque = DirectObjects::kDepthSlot;
+                const std::uint32_t off_alpha = DirectObjects::kDepthSlot * 2u;
+                const std::uint32_t off_depth_only = DirectObjects::kDepthSlot * 3u;
+
+                constexpr std::size_t kFlat =
+                    static_cast<std::size_t>(DirectObjects::SceneBucket::Flat);
+                constexpr std::size_t kUntested =
+                    static_cast<std::size_t>(DirectObjects::SceneBucket::Untested);
+                constexpr std::size_t kUpright =
+                    static_cast<std::size_t>(DirectObjects::SceneBucket::Upright);
+                constexpr std::size_t kDepthOnly =
+                    static_cast<std::size_t>(DirectObjects::SceneBucket::DepthOnly);
+
+                auto draw_depth_tested = [&](std::size_t bi) {
+                    if (batches.count[bi] == 0u) {
+                        return;
+                    }
+                    wgpuRenderPassEncoderSetPipeline(p, d3.obj_pipe_mrt_opaque.get());
+                    wgpuRenderPassEncoderSetBindGroup(p, 3, depth_bg, 1, &off_opaque);
+                    wgpuRenderPassEncoderDraw(p, 6, batches.count[bi], 0, batches.first[bi]);
+                    wgpuRenderPassEncoderSetPipeline(p, d3.obj_pipe_mrt_alpha.get());
+                    wgpuRenderPassEncoderSetBindGroup(p, 3, depth_bg, 1, &off_alpha);
+                    wgpuRenderPassEncoderDraw(p, 6, batches.count[bi], 0, batches.first[bi]);
+                    draw_calls += 2;
+                    bind_group_sets += 2;
+                };
+                // 1. Flat decals/roads (Class::H) on terrain
+                draw_depth_tested(kFlat);
+                // 2. Shadows & Class::None (darkens ground + roads without bleeding onto roofs)
+                if (batches.count[kUntested] > 0u) {
+                    wgpuRenderPassEncoderSetPipeline(p, d3.obj_pipe_mrt_none.get());
+                    wgpuRenderPassEncoderSetBindGroup(p, 3, depth_bg, 1, &off_none);
+                    wgpuRenderPassEncoderDraw(p, 6, batches.count[kUntested], 0,
+                                              batches.first[kUntested]);
+                    ++draw_calls;
+                    ++bind_group_sets;
+                }
+                // 3. Upright buildings/trees/walls (Class::Z / Class::V)
+                draw_depth_tested(kUpright);
+                // 4. Depth-only animated building roof occluders (kDepthOnly)
+                if (batches.count[kDepthOnly] > 0u) {
+                    wgpuRenderPassEncoderSetPipeline(p, d3.obj_pipe_mrt_depth_only.get());
+                    wgpuRenderPassEncoderSetBindGroup(p, 3, depth_bg, 1, &off_depth_only);
+                    wgpuRenderPassEncoderDraw(p, 6, batches.count[kDepthOnly], 0,
+                                              batches.first[kDepthOnly]);
+                    ++draw_calls;
+                    ++bind_group_sets;
+                }
+            }
+        }
+        wgpuRenderPassEncoderEnd(p);
+        wgpuRenderPassEncoderRelease(p);
+
+        vp.obj_valid = true;
+        vp.obj_group = group;
+        vp.obj_view = view;
+        vp.obj_skip_anim = skip_anim;
+        vp.obj_bases = bases;
+        vp.obj_ships = ships_in_chunks;
+        vp.obj_depth_test = scene.depth_test;
+        vp.obj_drape_roads = scene.drape_roads;
+        vp.obj_lift = scene.lift;
+        vp.obj_shore_h = scene.shore_height;
+        vp.obj_atlas = cb.atlas_view.get();
+        vp.obj_evictions = cb.residency->stats().evicted_frames;
+        vp.obj_rot = active_rot_slot & 3u;
+    }
+
     const Sea* current_sea() const {
         if (!sea_group) {
             return nullptr;
@@ -5007,7 +6753,8 @@ struct GpuFrame::Impl {
         }
         if (const Sea* s = current_sea()) {
             std::size_t k0 = 0, k1 = 0;
-            std::tie(k0, k1, f.frac) = steps_at(s->steps, s->step_ms, time_ms);
+            const std::size_t avail = std::max<std::size_t>(1U, std::min(s->steps, s->uploaded));
+            std::tie(k0, k1, f.frac) = steps_at(avail, s->step_ms, time_ms);
             f.step0 = static_cast<std::uint32_t>(k0);
             f.step1 = static_cast<std::uint32_t>(k1);
             f.pattern_size = s->size;
@@ -5193,10 +6940,12 @@ struct GpuFrame::Impl {
         const float span = static_cast<float>(view.w) / tw + static_cast<float>(view.h) / th;
         const auto current = fluid->window();
         const double tile_px = levels->tile_w(group) * scale;
-        // A derived zoom level (a group past the built ones) has no cells of its own: the coarsest
-        // built group's, halved by the same bound (owner playtest 2026-11-03: the waves of a ship
-        // vanished as the zoom passed the third level).
-        const std::size_t cells_group = std::min(group, kGroups - 1);
+        // ADR 0007 Decision 5 (world-space zoom-invariant water): keep a uniform cells_per_tile
+        // across all built zoom groups (group 2's 4 cells/tile stays under 0.25 cells/px at
+        // groups 0, 1, and 2), preventing wave-window resets and resamples when zooming.
+        const std::size_t cells_group = (limits.world_space_fluid || limits.direct_render)
+                                            ? (kGroups - 1)
+                                            : std::min(group, kGroups - 1);
         std::uint32_t cpt =
             fluid::bounded_cells_per_tile(fluid->config(), cells_group, tile_px, fluid_cells_cap,
                                           current ? current->cells_per_tile : 0U);
@@ -5416,8 +7165,11 @@ struct GpuFrame::Impl {
         const WGPUTextureView od_view =
             obj_depth != nullptr ? obj_depth : dummy_obj_depth.second.get();
         const FrameBindKey key{frame_uniform.get(), u_view, sprite, filled, t_view,
-                               f_state, f_depth, river_uniform.get(), dyn_buf, od_view};
-        auto& slot = frame_bind_cache[under != nullptr ? 1u : 0u];
+                               f_state, f_depth, river_uniform.get(), dyn_buf, od_view,
+                               under_gen, sea_gen};
+        const std::size_t slot_idx =
+            under != nullptr ? 1u : (terrain != nullptr ? 2u : 0u);
+        auto& slot = frame_bind_cache[slot_idx];
         if (!slot.bind || !(slot.key == key)) {
             const std::array entries = {
                 buffer_entry(0, key.frame_u, kFrameUniformBytes),
@@ -5448,7 +7200,7 @@ struct GpuFrame::Impl {
         const WGPUTextureView sprite = s != nullptr ? s->sprite_v.get() : dummy_array.second.get();
         const WGPUBuffer dyn_buf = use_dynamics ? dynamics->buffer() : dry_river.get();
         const PatchFrameBindKey key{frame_uniform.get(), u_view, sprite, river_uniform.get(),
-                                    dyn_buf};
+                                    dyn_buf, under_gen, sea_gen};
         if (!patch_frame_bind_cache.bind || !(patch_frame_bind_cache.key == key)) {
             const std::array entries = {
                 buffer_entry(0, key.frame_u, kFrameUniformBytes),
@@ -5519,7 +7271,7 @@ struct GpuFrame::Impl {
 
     WGPUBindGroup scale_bind_cached() {
         if (!scale_bind_cache.bind || scale_bind_cache.uniform != scale_uniform.get() ||
-            scale_bind_cache.scene != scene_v.get()) {
+            scale_bind_cache.scene != scene_v.get() || scale_bind_cache.scene_gen != scene_gen) {
             const std::array entries = {buffer_entry(0, scale_uniform.get(), kScaleBytes),
                                         view_entry(1, scene_v.get())};
             WGPUBindGroupDescriptor bd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
@@ -5530,6 +7282,7 @@ struct GpuFrame::Impl {
             scale_bind_cache.bind = BindGroup(wgpuDeviceCreateBindGroup(dev(), &bd));
             scale_bind_cache.uniform = scale_uniform.get();
             scale_bind_cache.scene = scene_v.get();
+            scale_bind_cache.scene_gen = scene_gen;
         }
         return scale_bind_cache.bind.get();
     }
@@ -5988,14 +7741,15 @@ void GpuFrame::Impl::finish_setup(GpuFrame& f) {
         // A tour across zoom levels crosses eight static layers and four
         // dynamic ones. Avoid copying both atlases on a first visit. Only
         // reserve when both fit the combined budget, including depth.
+        const std::uint32_t hot_reserve = std::min<std::uint32_t>(8u, m.hot_atlas_max_layers());
         const bool reserve = m.limits.prewarm_world && m.adapter_type == WGPUAdapterType_DiscreteGPU &&
                              m.cb.residency->max_layers() >= 16 && m.max_layers >= 16 &&
-                             m.hot_atlas_max_layers() >= 8 &&
-                             16 * m.cb_layer_bytes() + 8 * m.hot_layer_bytes() <=
+                             hot_reserve >= 4u &&
+                             16 * m.cb_layer_bytes() + hot_reserve * m.hot_layer_bytes() <=
                                  m.cb_atlas_budget_bytes();
         m.cb_grow_atlas(reserve ? 16u : 1u);
         if (reserve) {
-            m.atlas = m.new_atlas(8u, std::nullopt);
+            m.atlas = m.new_atlas(hot_reserve, std::nullopt);
         }
     }
     m.open_sea = m.upload_chunk({0, 0, 0}, nullptr);
@@ -6016,6 +7770,22 @@ GpuFrame::create(const Context& c, WGPUTextureFormat format, GpuLimits limits) {
     if (limits.uploads_per_frame == 0) {
         return std::string("uploads_per_frame must be at least 1");
     }
+    if (device_limits.maxSampledTexturesPerShaderStage < 16u) {
+        return "GPU adapter supports only " +
+               std::to_string(device_limits.maxSampledTexturesPerShaderStage) +
+               " sampled textures per shader stage (need at least 16)";
+    }
+    if (device_limits.maxBindGroups < 4u) {
+        return "GPU adapter supports only " + std::to_string(device_limits.maxBindGroups) +
+               " bind groups (need at least 4)";
+    }
+    if (limits.direct_render && device_limits.maxColorAttachments < 5u) {
+        return "GPU adapter supports only " + std::to_string(device_limits.maxColorAttachments) +
+               " color attachments (need at least 5)";
+    }
+    if (device_limits.maxStorageBuffersPerShaderStage < 1u) {
+        return std::string("GPU adapter lacks fragment storage buffer support");
+    }
     std::unique_ptr<GpuFrame> f(new GpuFrame());
     f->impl_ = std::make_unique<Impl>();
     Impl& m = *f->impl_;
@@ -6023,10 +7793,12 @@ GpuFrame::create(const Context& c, WGPUTextureFormat format, GpuLimits limits) {
     m.limits = limits;
     m.adapter_type = c.adapter_type;
     m.adapter_name = c.name;
+    m.max_tex_2d = std::max<std::uint32_t>(device_limits.maxTextureDimension2D, 1u);
     if (m.limits.active_chunk_limit == 0) {
-        m.limits.active_chunk_limit = c.adapter_type == WGPUAdapterType_DiscreteGPU ? 1536U
-                                      : c.adapter_type == WGPUAdapterType_CPU       ? 128U
-                                                                                     : 256U;
+        // Bounded VRAM footprint: ~1.6 GiB active on discrete (4-8 GB safe), ~864 MiB on iGPU.
+        m.limits.active_chunk_limit = c.adapter_type == WGPUAdapterType_DiscreteGPU ? 352U
+                                      : c.adapter_type == WGPUAdapterType_CPU       ? 96U
+                                                                                    : 192U;
         m.empty_history_allowance = m.limits.active_chunk_limit / 4;
     }
     // The wave window's bound (GpuLimits::fluid_max_cells_per_px), the same on every
@@ -6047,15 +7819,18 @@ GpuFrame::create(const Context& c, WGPUTextureFormat format, GpuLimits limits) {
     const WGPUDevice d = c.device.get();
     auto dynamic_field = storage_entry(9, false);
     dynamic_field.visibility = WGPUShaderStage_Fragment;
+    auto fluid_state_entry = texture_entry(5, kFloat, WGPUTextureViewDimension_2D);
+    fluid_state_entry.visibility = WGPUShaderStage_Vertex | WGPUShaderStage_Fragment;
+    auto fluid_depth_entry = texture_entry(6, kFloat, WGPUTextureViewDimension_2D);
+    fluid_depth_entry.visibility = WGPUShaderStage_Vertex | WGPUShaderStage_Fragment;
     m.frame_layout =
         layout(d, "frame",
                {uniform_entry(0), texture_entry(1, kFloat, WGPUTextureViewDimension_2D),
                 texture_entry(2, kFloat, WGPUTextureViewDimension_2DArray),
                 texture_entry(3, kFloat, WGPUTextureViewDimension_2DArray),
                 texture_entry(4, WGPUTextureSampleType_Uint, WGPUTextureViewDimension_2D),
-                texture_entry(5, kFloat, WGPUTextureViewDimension_2D),
-                texture_entry(6, kFloat, WGPUTextureViewDimension_2D),
-                uniform_entry(kRiverParamsBinding), dynamic_field,
+                fluid_state_entry, fluid_depth_entry, uniform_entry(kRiverParamsBinding),
+                dynamic_field,
                 texture_entry(kObjDepthViewBinding, WGPUTextureSampleType_Uint,
                               WGPUTextureViewDimension_2D)});
     m.chunk_layout = layout(
@@ -6068,7 +7843,6 @@ GpuFrame::create(const Context& c, WGPUTextureFormat format, GpuLimits limits) {
          texture_entry(kFlowVelocityBinding, WGPUTextureSampleType_Sint,
                        WGPUTextureViewDimension_2D),
          texture_entry(kFlowAuxBinding, WGPUTextureSampleType_Uint, WGPUTextureViewDimension_2D),
-         texture_entry(kFlowShearBinding, WGPUTextureSampleType_Uint, WGPUTextureViewDimension_2D),
          texture_entry(kSubmergedBinding, WGPUTextureSampleType_Uint, WGPUTextureViewDimension_2D),
          texture_entry(kObjDepthBinding, WGPUTextureSampleType_Uint, WGPUTextureViewDimension_2D)});
     m.atlas_layout = layout(
@@ -6306,8 +8080,8 @@ GpuFrame::create(const Context& c, WGPUTextureFormat format, GpuLimits limits) {
     m.dummy_fluid = upload_texture(d, q, WGPUTextureFormat_RGBA32Float, 1, 1, 16,
                                    std::vector<std::uint8_t>(16, 0), false);
     m.dummy_array = upload_texture(d, q, WGPUTextureFormat_RGBA8Unorm, 1, 1, 4, {0, 0, 0, 0}, true);
-    m.dummy_flow_uv =
-        upload_texture(d, q, WGPUTextureFormat_RG16Sint, 1, 1, 4, {0, 0, 0, 0}, false);
+    m.dummy_flow_uv = upload_texture(d, q, WGPUTextureFormat_RGBA16Sint, 1, 1, 8,
+                                     {0, 0, 0, 0, 0, 0, 0, 0}, false);
     m.dummy_flow_aux =
         upload_texture(d, q, WGPUTextureFormat_RGBA8Uint, 1, 1, 4, {0, 0, 0, 0}, false);
     m.dummy_flow_shear = upload_texture(d, q, WGPUTextureFormat_R8Uint, 1, 1, 1, {0}, false);
@@ -6329,8 +8103,10 @@ GpuFrame::create(const Context& c, WGPUTextureFormat format, GpuLimits limits) {
     } else {
         f->ensure_ready();
     }
-    m.prewarm_target.store(m.limits.prewarm_chunks);
-    m.start_prewarm();
+    if (!m.limits.direct_render) {
+        m.prewarm_target.store(m.limits.prewarm_chunks);
+        m.start_prewarm();
+    }
     return f;
 }
 
@@ -6391,8 +8167,8 @@ void GpuFrame::set_prewarm_chunks(std::size_t chunks) {
 
 std::size_t GpuFrame::offscreen_bytes() const {
     const Impl& m = *impl_;
-    // RGBA8 targets and the R16Uint terrain (4 + 2 bytes per texel under; 4 for the grid).
-    return m.under_size.first * m.under_size.second * (4 + 2) +
+    // RGBA8 under + R16Uint terrain + R16Uint obj_depth (4 + 2 + 2 B/px); RGBA8 scene grid (4 B/px).
+    return m.under_size.first * m.under_size.second * (4 + 2 + 2) +
            m.scene_size.first * m.scene_size.second * 4;
 }
 
@@ -6441,6 +8217,14 @@ void GpuFrame::set_ui_overlay_rows(std::uint32_t y0, std::uint32_t y1,
 
 void GpuFrame::set_ui_overlay_rect(int x0, int y0, int x1, int y1) {
     impl_->ui_overlay_rect = std::array{x0, y0, x1, y1};
+}
+
+void GpuFrame::set_ui_floating_overlay(
+    const assets::Rgba* overlay, std::uint64_t revision,
+    std::optional<std::pair<std::uint32_t, std::uint32_t>> rows) {
+    impl_->pending_float_overlay = overlay;
+    impl_->pending_float_rev = revision;
+    impl_->pending_float_rows = rows;
 }
 
 void GpuFrame::set_markers(std::vector<Marker> markers) {
@@ -6549,25 +8333,32 @@ GpuStats GpuFrame::render(FrameRenderer& frames, const Scene& scene, Rect view, 
         last = now;
         return ms;
     };
-    frames.retain_stand_in_sources = m.limits.stand_ins;
+    const bool direct_mode = m.limits.direct_render && group < kGroups && m.cb_init() &&
+                             m.gg_init() && m.init_direct_3a2() && m.direct_objects.ready_mrt;
+    stats.direct_rendered = direct_mode;
+    frames.retain_stand_in_sources = !direct_mode && m.limits.stand_ins;
     // The visible chunks this compositor still draws over a stand-in (as of the
     // last frame: not uploaded, or dissolving in over it): the eviction in
     // update_chunks keeps their stand-ins' sources until they are shown alone.
     frames.shown_over_stand_in.clear();
-    if (m.limits.stand_ins) {
-        for (const auto& [cx, cy] : visible_chunks(view)) {
-            const ChunkKey key{group, cx, cy};
-            const auto it = m.chunks.find(key);
-            if (it == m.chunks.end() || !it->second.real || m.fading.contains(key)) {
-                frames.shown_over_stand_in.insert(key);
+    if (!direct_mode) {
+        if (m.limits.stand_ins) {
+            for (const auto& [cx, cy] : visible_chunks(view)) {
+                const ChunkKey key{group, cx, cy};
+                const auto it = m.chunks.find(key);
+                if (it == m.chunks.end() || !it->second.real || m.fading.contains(key)) {
+                    frames.shown_over_stand_in.insert(key);
+                }
             }
         }
+        std::tie(stats.chunks_built, stats.chunks_ms, stats.chunks_missing) =
+            frames.update_chunks(handle, view, group);
     }
-    std::tie(stats.chunks_built, stats.chunks_ms, stats.chunks_missing) =
-        frames.update_chunks(handle, view, group);
     stats.chunks_ms = lap();
     const auto w = static_cast<std::uint32_t>(std::max(view.w, 1));
     const auto h = static_cast<std::uint32_t>(std::max(view.h, 1));
+    const std::uint32_t direct_gw =
+        direct_mode ? std::min<std::uint32_t>(m.max_tex_2d, ((w + 127u) / 128u) * 128u) : w;
 
     m.decode_ms = m.atlas_ms = 0;
     m.up_create_ms = m.up_write_ms = 0;
@@ -6587,7 +8378,10 @@ GpuStats GpuFrame::render(FrameRenderer& frames, const Scene& scene, Rect view, 
     // The passes' size: the scene grid, or with Resample::direct the output.
     const std::uint32_t pass_w = direct ? win_w : w;
     const std::uint32_t pass_h = direct ? win_h : h;
-    m.ensure_under(pass_w, pass_h, win_w, win_h);
+    m.ensure_under(direct_mode ? direct_gw : pass_w, pass_h, win_w, win_h);
+    if (direct_mode) {
+        m.ensure_direct_viewport();
+    }
     const bool compose_grid = resampling && !direct;
     m.ensure_scene(compose_grid ? w : 0, compose_grid ? h : 0, win_w, win_h);
     stats.under_ms = lap();
@@ -6598,31 +8392,43 @@ GpuStats GpuFrame::render(FrameRenderer& frames, const Scene& scene, Rect view, 
     stats.visible_ms = lap();
     const std::size_t warm_before = m.planes_warm_taken;
     const std::uint64_t fade_now = m.fade_clock();
-    m.sync_scene = &scene;
-    stats.chunks_uploaded =
-        m.sync_chunks(frames, group, visible, frames.margin_keys(), frames.adjacent_keys(),
-                      frames.ring_keys(), fade_now, stats);
-    m.sync_scene = nullptr;
-    m.warm_paced.store(true);
-    frames.release(std::exchange(m.released_holds, {}));
-    stats.planes_warm = m.planes_warm_taken - warm_before;
-    stats.chunks_not_on_gpu = 0;
-    // At overview zoom, remember only the part around the camera centre that
-    // a later click at native scale would show. Include resampling round-off.
-    Rect& overview = m.overview_focus;
-    if (overview.w == 0 && group > 0 && group + 1 == frames.levels().built_count()) {
-        const auto& levels = frames.levels();
-        const int nw = static_cast<int>(win_w * levels.tile_w(group) / levels.tile_w(0)) + 4;
-        const int nh = static_cast<int>(win_h * levels.tile_h(group) / levels.tile_h(0)) + 4;
-        overview = {view.x + (view.w - nw) / 2, view.y + (view.h - nh) / 2, nw, nh};
-    }
-    for (const auto& [cx, cy] : visible) {
-        const auto it = m.chunks.find(ChunkKey{group, cx, cy});
-        stats.chunks_not_on_gpu += it == m.chunks.end() || !it->second.real ? 1U : 0U;
-        if (it != m.chunks.end()) {
-            it->second.drawn_at = m.hot_frame_seq;
-            if (overview.w != 0 && it->second.real && chunk_rect(cx, cy).intersect(overview)) {
-                it->second.overview_at = m.hot_frame_seq;
+    const bool direct_bases = style == WaterStyle::Enhanced && m.limits.object_waterline;
+    const bool direct_skip_anim = frames.skip_animated_objects && group < 2;
+    Impl::DirectSceneBatches direct_batches;
+    bool direct_need_obj_redraw = false;
+    if (direct_mode) {
+        const bool direct_ground_changed = m.sync_direct_ground_owners(scene);
+        m.prepare_direct_scene_objects(scene, visible, group, frames.ships_in_chunks(),
+                                       direct_bases, direct_skip_anim, view, direct_ground_changed,
+                                       direct_batches, direct_need_obj_redraw);
+        stats.chunks_not_on_gpu = 0;
+    } else {
+        m.sync_scene = &scene;
+        stats.chunks_uploaded =
+            m.sync_chunks(frames, group, visible, frames.margin_keys(), frames.adjacent_keys(),
+                          frames.ring_keys(), fade_now, stats);
+        m.sync_scene = nullptr;
+        m.warm_paced.store(true);
+        frames.release(std::exchange(m.released_holds, {}));
+        stats.planes_warm = m.planes_warm_taken - warm_before;
+        stats.chunks_not_on_gpu = 0;
+        // At overview zoom, remember only the part around the camera centre that
+        // a later click at native scale would show. Include resampling round-off.
+        Rect& overview = m.overview_focus;
+        if (overview.w == 0 && group > 0 && group + 1 == frames.levels().built_count()) {
+            const auto& levels = frames.levels();
+            const int nw = static_cast<int>(win_w * levels.tile_w(group) / levels.tile_w(0)) + 4;
+            const int nh = static_cast<int>(win_h * levels.tile_h(group) / levels.tile_h(0)) + 4;
+            overview = {view.x + (view.w - nw) / 2, view.y + (view.h - nh) / 2, nw, nh};
+        }
+        for (const auto& [cx, cy] : visible) {
+            const auto it = m.chunks.find(ChunkKey{group, cx, cy});
+            stats.chunks_not_on_gpu += it == m.chunks.end() || !it->second.real ? 1U : 0U;
+            if (it != m.chunks.end()) {
+                it->second.drawn_at = m.hot_frame_seq;
+                if (overview.w != 0 && it->second.real && chunk_rect(cx, cy).intersect(overview)) {
+                    it->second.overview_at = m.hot_frame_seq;
+                }
             }
         }
     }
@@ -7008,167 +8814,191 @@ GpuStats GpuFrame::render(FrameRenderer& frames, const Scene& scene, Rect view, 
     draws.clear();
     auto& pieces = m.frame_pieces_scratch;
     pieces.assign(kPieceStride, 0);
-    // Chunks that replaced their stand-in or the open sea dissolve in: how
-    // transparent each still is (0.5 of the way, smoothstep). They are drawn
-    // after the stand-in (or the open sea) they replace, with that opacity.
-    std::map<ChunkKey, float> transparent;
-    if (!m.fading.empty()) {
-        std::set<ChunkKey> shown;
+    bool overlapping = false; // some part of the picture is drawn by more than one chunk
+    if (direct_mode) {
+        bool direct_ground_redrew = false;
+        m.gg_encode_direct(enc.get(), scene, view, group, direct_gw, h, river_flow,
+                           direct_ground_redrew);
+        const std::uint32_t direct_flags =
+            1U | 2U | 4U | 8U | (direct_bases ? 16U : 0U) | kChunkFlagSubmerged |
+            kChunkFlagObjDepth | kChunkFlagViewport | m.direct_objects.vp.flow_flags;
+        Bytes cu;
+        cu.i32(view.x);
+        cu.i32(view.y);
+        cu.i32(static_cast<std::int32_t>(std::max(w, h)));
+        cu.u32(direct_flags);
+        wgpuQueueWriteBuffer(m.queue(), m.direct_objects.vp.chunk_uniform.get(), 0, cu.b.data(),
+                             cu.b.size());
+        draws.push_back({m.direct_objects.vp.chunk_bind.get(), 0, direct_flags, false});
+        stats.river_chunks = m.direct_objects.vp.ground_river_chunks;
+        stats.active_chunks = 0;
+        stats.parked_chunks = 0;
+        stats.idle_planes = 0;
+    } else {
+        // Chunks that replaced their stand-in or the open sea dissolve in: how
+        // transparent each still is (0.5 of the way, smoothstep). They are drawn
+        // after the stand-in (or the open sea) they replace, with that opacity.
+        std::map<ChunkKey, float> transparent;
+        if (!m.fading.empty()) {
+            std::set<ChunkKey> shown;
+            for (const auto& [cx, cy] : visible) {
+                shown.insert({group, cx, cy});
+            }
+            for (auto it = m.fading.begin(); it != m.fading.end();) {
+                const auto c = m.chunks.find(it->first);
+                const double progress =
+                    fade_now <= it->second || m.limits.chunk_fade_ms == 0
+                        ? 0.0
+                        : std::min(1.0, static_cast<double>(fade_now - it->second) /
+                                            static_cast<double>(m.limits.chunk_fade_ms));
+                if (!shown.contains(it->first) || c == m.chunks.end() || !c->second.real ||
+                    progress >= 1.0) {
+                    it = m.fading.erase(it);
+                    continue;
+                }
+                transparent[it->first] =
+                    static_cast<float>(1.0 - progress * progress * (3.0 - 2.0 * progress));
+                ++it;
+            }
+            stats.chunks_fading = transparent.size();
+        }
+        auto piece_record = [&](Bytes& b) {
+            b.b.resize(kPieceStride, 0);
+            const auto offset = static_cast<std::uint32_t>(pieces.size());
+            pieces.insert(pieces.end(), b.b.begin(), b.b.end());
+            return offset;
+        };
+        // At a zoom boundary one coarse source often spans four or more missing
+        // chunks. Join only complete shared edges, so a ready island in the middle
+        // of the rectangle can never be covered by an adjoining piece.
+        auto add_rect = [](std::vector<Rect>& parts, Rect r) {
+            for (std::size_t i = 0; i < parts.size();) {
+                const auto a = parts[i];
+                if (r.y == a.y && r.h == a.h && (r.x + r.w == a.x || a.x + a.w == r.x)) {
+                    r = {std::min(r.x, a.x), r.y, r.w + a.w, r.h};
+                } else if (r.x == a.x && r.w == a.w && (r.y + r.h == a.y || a.y + a.h == r.y)) {
+                    r = {r.x, std::min(r.y, a.y), r.w, r.h + a.h};
+                } else {
+                    ++i;
+                    continue;
+                }
+                parts[i] = parts.back();
+                parts.pop_back();
+                i = 0;
+            }
+            parts.push_back(r);
+        };
+        std::vector<Rect> ocean;
+        std::map<ChunkKey, std::vector<Rect>> sources;
+        // A visible chunk not on the GPU of which `covered` pixels inside the view
+        // are drawn from other groups: the rest of its visible area is open sea.
+        auto count_open_sea = [&](const ChunkKey& key, std::uint64_t covered) {
+            const auto in = chunk_rect(std::get<1>(key), std::get<2>(key)).intersect(view);
+            const std::uint64_t area =
+                in ? static_cast<std::uint64_t>(in->w) * static_cast<std::uint64_t>(in->h) : 0;
+            if (area > covered) {
+                ++stats.open_sea_chunks;
+                stats.open_sea_px += area - covered;
+                stats.open_sea_built += frames.chunk(key) != nullptr ? 1U : 0U;
+            }
+            return area > covered;
+        };
         for (const auto& [cx, cy] : visible) {
-            shown.insert({group, cx, cy});
-        }
-        for (auto it = m.fading.begin(); it != m.fading.end();) {
-            const auto c = m.chunks.find(it->first);
-            const double progress =
-                fade_now <= it->second || m.limits.chunk_fade_ms == 0
-                    ? 0.0
-                    : std::min(1.0, static_cast<double>(fade_now - it->second) /
-                                        static_cast<double>(m.limits.chunk_fade_ms));
-            if (!shown.contains(it->first) || c == m.chunks.end() || !c->second.real ||
-                progress >= 1.0) {
-                it = m.fading.erase(it);
+            const ChunkKey key{group, cx, cy};
+            const auto own = m.chunks.find(key);
+            const bool real = own != m.chunks.end() && own->second.real;
+            if (real && !transparent.contains(key)) {
+                draws.push_back({own->second.bind.get(), 0, own->second.flags});
                 continue;
             }
-            transparent[it->first] =
-                static_cast<float>(1.0 - progress * progress * (3.0 - 2.0 * progress));
-            ++it;
-        }
-        stats.chunks_fading = transparent.size();
-    }
-    auto piece_record = [&](Bytes& b) {
-        b.b.resize(kPieceStride, 0);
-        const auto offset = static_cast<std::uint32_t>(pieces.size());
-        pieces.insert(pieces.end(), b.b.begin(), b.b.end());
-        return offset;
-    };
-    // At a zoom boundary one coarse source often spans four or more missing
-    // chunks. Join only complete shared edges, so a ready island in the middle
-    // of the rectangle can never be covered by an adjoining piece.
-    auto add_rect = [](std::vector<Rect>& parts, Rect r) {
-        for (std::size_t i = 0; i < parts.size();) {
-            const auto a = parts[i];
-            if (r.y == a.y && r.h == a.h && (r.x + r.w == a.x || a.x + a.w == r.x)) {
-                r = {std::min(r.x, a.x), r.y, r.w + a.w, r.h};
-            } else if (r.x == a.x && r.w == a.w && (r.y + r.h == a.y || a.y + a.h == r.y)) {
-                r = {r.x, std::min(r.y, a.y), r.w, r.h + a.h};
-            } else {
-                ++i;
-                continue;
-            }
-            parts[i] = parts.back();
-            parts.pop_back();
-            i = 0;
-        }
-        parts.push_back(r);
-    };
-    std::vector<Rect> ocean;
-    std::map<ChunkKey, std::vector<Rect>> sources;
-    // A visible chunk not on the GPU of which `covered` pixels inside the view
-    // are drawn from other groups: the rest of its visible area is open sea.
-    auto count_open_sea = [&](const ChunkKey& key, std::uint64_t covered) {
-        const auto in = chunk_rect(std::get<1>(key), std::get<2>(key)).intersect(view);
-        const std::uint64_t area =
-            in ? static_cast<std::uint64_t>(in->w) * static_cast<std::uint64_t>(in->h) : 0;
-        if (area > covered) {
-            ++stats.open_sea_chunks;
-            stats.open_sea_px += area - covered;
-            stats.open_sea_built += frames.chunk(key) != nullptr ? 1U : 0U;
-        }
-        return area > covered;
-    };
-    for (const auto& [cx, cy] : visible) {
-        const ChunkKey key{group, cx, cy};
-        const auto own = m.chunks.find(key);
-        const bool real = own != m.chunks.end() && own->second.real;
-        if (real && !transparent.contains(key)) {
-            draws.push_back({own->second.bind.get(), 0, own->second.flags});
-            continue;
-        }
-        if (m.limits.stand_ins) {
-            const auto c0 = Clock::now();
-            const auto cover = stand_in_cover(
-                cx, cy, group,
-                [&](const ChunkKey& k) {
-                    const auto src = m.chunks.find(k);
-                    return src != m.chunks.end() && src->second.real;
-                },
-                *m.levels);
-            stats.stand_in_ms += ms_since(c0);
-            if (!cover.empty()) {
-                ++stats.stand_in_chunks;
-            }
-            std::uint64_t covered = 0;
-            for (const StandInPart& part : cover) {
-                const auto& sp = part.span;
-                if (const auto in = sp.dst.intersect(view)) {
-                    covered += static_cast<std::uint64_t>(in->w) * static_cast<std::uint64_t>(in->h);
-                    add_rect(sources[{part.from, sp.src_cx, sp.src_cy}], *in);
+            if (m.limits.stand_ins) {
+                const auto c0 = Clock::now();
+                const auto cover = stand_in_cover(
+                    cx, cy, group,
+                    [&](const ChunkKey& k) {
+                        const auto src = m.chunks.find(k);
+                        return src != m.chunks.end() && src->second.real;
+                    },
+                    *m.levels);
+                stats.stand_in_ms += ms_since(c0);
+                if (!cover.empty()) {
+                    ++stats.stand_in_chunks;
                 }
-            }
-            if (!count_open_sea(key, covered)) {
-                if (own != m.chunks.end()) {
-                    own->second.jump_hole = false;
+                std::uint64_t covered = 0;
+                for (const StandInPart& part : cover) {
+                    const auto& sp = part.span;
+                    if (const auto in = sp.dst.intersect(view)) {
+                        covered +=
+                            static_cast<std::uint64_t>(in->w) * static_cast<std::uint64_t>(in->h);
+                        add_rect(sources[{part.from, sp.src_cx, sp.src_cy}], *in);
+                    }
                 }
-                continue; // opaque stand-ins already cover the entire visible area
+                if (!count_open_sea(key, covered)) {
+                    if (own != m.chunks.end()) {
+                        own->second.jump_hole = false;
+                    }
+                    continue; // opaque stand-ins already cover the entire visible area
+                }
+            } else if (!real) {
+                count_open_sea(key, 0);
             }
-        } else if (!real) {
-            count_open_sea(key, 0);
+            add_rect(ocean, chunk_rect(cx, cy));
         }
-        add_rect(ocean, chunk_rect(cx, cy));
-    }
-    // Shared ocean first, then disjoint stand-ins. Scaled pieces never
-    // participate in sea_submerged_fs, which tests for a native piece.
-    auto add_piece = [&](const Rect& r, const Impl::Chunk& c, std::size_t from, bool scaled) {
-        Bytes b;
-        b.b.reserve(kPieceStride);
-        b.i32(r.x);
-        b.i32(r.y);
-        b.i32(r.x + r.w);
-        b.i32(r.y + r.h);
-        if (scaled) {
-            const auto [wn, wd] = m.levels->ratio_w(from, group);
-            const auto [hn, hd] = m.levels->ratio_h(from, group);
-            b.i32(wn);
-            b.i32(hn);
-            b.i32(wd);
-            b.i32(hd);
-            b.u32(1);
-        } else {
-            for (int i = 0; i < 4; ++i) {
-                b.i32(1);
-            }
-            b.u32(2);
-        }
-        draws.push_back({c.bind.get(), piece_record(b), c.flags & ~kChunkFlagSubmerged});
-    };
-    for (const Rect& r : ocean) {
-        add_piece(r, m.open_sea, group, false);
-    }
-    for (const auto& [key, parts] : sources) {
-        auto& src = m.chunks.find(key)->second;
-        src.drawn_at = m.hot_frame_seq;
-        stats.stand_in_parts += parts.size();
-        for (const Rect& r : parts) {
-            add_piece(r, src, std::get<0>(key), true);
-        }
-    }
-    // The dissolving chunks last: over the stand-in or open sea they replace.
-    for (const auto& [cx, cy] : visible) {
-        if (const auto tr = transparent.find({group, cx, cy}); tr != transparent.end()) {
+        // Shared ocean first, then disjoint stand-ins. Scaled pieces never
+        // participate in sea_submerged_fs, which tests for a native piece.
+        auto add_piece = [&](const Rect& r, const Impl::Chunk& c, std::size_t from, bool scaled) {
             Bytes b;
-            for (int i = 0; i < 8; ++i) {
-                b.i32(0);
+            b.b.reserve(kPieceStride);
+            b.i32(r.x);
+            b.i32(r.y);
+            b.i32(r.x + r.w);
+            b.i32(r.y + r.h);
+            if (scaled) {
+                const auto [wn, wd] = m.levels->ratio_w(from, group);
+                const auto [hn, hd] = m.levels->ratio_h(from, group);
+                b.i32(wn);
+                b.i32(hn);
+                b.i32(wd);
+                b.i32(hd);
+                b.u32(1);
+            } else {
+                for (int i = 0; i < 4; ++i) {
+                    b.i32(1);
+                }
+                b.u32(2);
             }
-            b.u32(0);
-            b.f32(tr->second);
-            const auto& c = m.chunks.find(tr->first)->second;
-            draws.push_back({c.bind.get(), piece_record(b), c.flags, true});
+            draws.push_back({c.bind.get(), piece_record(b), c.flags & ~kChunkFlagSubmerged});
+        };
+        for (const Rect& r : ocean) {
+            add_piece(r, m.open_sea, group, false);
         }
+        overlapping = !sources.empty() || !transparent.empty();
+        for (const auto& [key, parts] : sources) {
+            auto& src = m.chunks.find(key)->second;
+            src.drawn_at = m.hot_frame_seq;
+            stats.stand_in_parts += parts.size();
+            for (const Rect& r : parts) {
+                add_piece(r, src, std::get<0>(key), true);
+            }
+        }
+        // The dissolving chunks last: over the stand-in or open sea they replace.
+        for (const auto& [cx, cy] : visible) {
+            if (const auto tr = transparent.find({group, cx, cy}); tr != transparent.end()) {
+                Bytes b;
+                for (int i = 0; i < 8; ++i) {
+                    b.i32(0);
+                }
+                b.u32(0);
+                b.f32(tr->second);
+                const auto& c = m.chunks.find(tr->first)->second;
+                draws.push_back({c.bind.get(), piece_record(b), c.flags, true});
+            }
+        }
+        m.trim_history(stats, frames);
+        stats.active_chunks = m.chunks.size();
+        stats.parked_chunks = m.rot_chunk_total();
+        stats.idle_planes = m.plane_pool.size() + m.reduce_plane_pool.size();
     }
-    m.trim_history(stats, frames);
-    stats.active_chunks = m.chunks.size();
-    stats.parked_chunks = m.rot_chunk_total();
-    stats.idle_planes = m.plane_pool.size();
     stats.draws_ms = lap();
     stats.pieces_realloc = m.write_pieces(pieces);
     stats.pieces_ms = lap();
@@ -7237,7 +9067,47 @@ GpuStats GpuFrame::render(FrameRenderer& frames, const Scene& scene, Rect view, 
             end_pass(p);
         }
     };
-    {
+    if (direct_mode) {
+        if (direct_need_obj_redraw) {
+            const WGPUBindGroup direct_terrain_bg =
+                m.frame_bind_cached(nullptr, m.terrain_v.get());
+            m.encode_direct_objects_mrt(enc.get(), direct_terrain_bg, scene, group, view,
+                                        std::min(w, m.under_size.first),
+                                        std::min(h, m.under_size.second), direct_bases,
+                                        direct_skip_anim, frames.ships_in_chunks(), direct_batches,
+                                        draw_calls, bind_group_sets);
+        }
+        if (patch != nullptr && m.patch_has_obj_depth && m.patch_depth_bind) {
+            std::array<WGPURenderPassColorAttachment, 2> ca;
+            ca[0] = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+            ca[0].view = m.terrain_v.get();
+            ca[0].loadOp = WGPULoadOp_Load;
+            ca[0].storeOp = WGPUStoreOp_Store;
+            ca[1] = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+            ca[1].view = m.obj_depth_v.get();
+            ca[1].loadOp = WGPULoadOp_Load;
+            ca[1].storeOp = WGPUStoreOp_Store;
+            WGPURenderPassDescriptor rpd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+            rpd.colorAttachmentCount = ca.size();
+            rpd.colorAttachments = ca.data();
+            const std::uint32_t vp0_w = std::min(w, m.under_size.first);
+            const std::uint32_t vp0_h = std::min(h, m.under_size.second);
+            WGPURenderPassEncoder p = wgpuCommandEncoderBeginRenderPass(enc.get(), &rpd);
+            wgpuRenderPassEncoderSetViewport(p, 0.0F, 0.0F, static_cast<float>(vp0_w),
+                                             static_cast<float>(vp0_h), 0.0F, 1.0F);
+            wgpuRenderPassEncoderSetScissorRect(p, 0, 0, vp0_w, vp0_h);
+            const WGPUBindGroup patch_frame0 = m.patch_frame_bind_cached();
+            wgpuRenderPassEncoderSetPipeline(p, m.patch_depth_pipe.get());
+            wgpuRenderPassEncoderSetBindGroup(p, 0, patch_frame0, 0, nullptr);
+            wgpuRenderPassEncoderSetBindGroup(p, 1, m.empty_bind.get(), 0, nullptr);
+            wgpuRenderPassEncoderSetBindGroup(p, 2, m.patch_depth_bind.get(), 0, nullptr);
+            wgpuRenderPassEncoderDraw(p, 6, 1, 0, 0);
+            ++draw_calls;
+            bind_group_sets += 3;
+            wgpuRenderPassEncoderEnd(p);
+            wgpuRenderPassEncoderRelease(p);
+        }
+    } else {
         std::array<WGPURenderPassColorAttachment, 2> ca;
         ca[0] = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
         ca[0].view = m.terrain_v.get();
@@ -7253,10 +9123,12 @@ GpuStats GpuFrame::render(FrameRenderer& frames, const Scene& scene, Rect view, 
         rpd.colorAttachmentCount = ca.size();
         rpd.colorAttachments = ca.data();
         rpd.timestampWrites = stamp(TimedPass::Terrain);
+        const std::uint32_t vp0_w = std::min(pass_w, m.under_size.first);
+        const std::uint32_t vp0_h = std::min(pass_h, m.under_size.second);
         WGPURenderPassEncoder p = wgpuCommandEncoderBeginRenderPass(enc.get(), &rpd);
-        wgpuRenderPassEncoderSetViewport(p, 0.0F, 0.0F, static_cast<float>(pass_w),
-                                         static_cast<float>(pass_h), 0.0F, 1.0F);
-        wgpuRenderPassEncoderSetScissorRect(p, 0, 0, pass_w, pass_h);
+        wgpuRenderPassEncoderSetViewport(p, 0.0F, 0.0F, static_cast<float>(vp0_w),
+                                         static_cast<float>(vp0_h), 0.0F, 1.0F);
+        wgpuRenderPassEncoderSetScissorRect(p, 0, 0, vp0_w, vp0_h);
         wgpuRenderPassEncoderSetBindGroup(p, 0, pass1, 0, nullptr);
         wgpuRenderPassEncoderSetPipeline(p, m.terrain_pipe.get());
         draw_chunks(p, 8u | kChunkFlagObjDepth);
@@ -7277,11 +9149,12 @@ GpuStats GpuFrame::render(FrameRenderer& frames, const Scene& scene, Rect view, 
     // Ground and sea in one pass: only while every piece of the picture is drawn once. A stand-in
     // or a dissolving chunk lies over another one's sea, which the sea alone cannot undo.
     const bool one_pass =
-        own && m.limits.tile_gpu && m.sea_original_over_pipe && sources.empty() && transparent.empty();
-    const auto draw_ground = [&](WGPURenderPassEncoder p) {
-        wgpuRenderPassEncoderSetViewport(p, 0.0F, 0.0F, static_cast<float>(pass_w),
-                                         static_cast<float>(pass_h), 0.0F, 1.0F);
-        wgpuRenderPassEncoderSetScissorRect(p, 0, 0, pass_w, pass_h);
+        own && m.limits.tile_gpu && m.sea_original_over_pipe && !overlapping;
+    const auto draw_ground = [&](WGPURenderPassEncoder p, std::uint32_t vp1_w,
+                                 std::uint32_t vp1_h) {
+        wgpuRenderPassEncoderSetViewport(p, 0.0F, 0.0F, static_cast<float>(vp1_w),
+                                         static_cast<float>(vp1_h), 0.0F, 1.0F);
+        wgpuRenderPassEncoderSetScissorRect(p, 0, 0, vp1_w, vp1_h);
         wgpuRenderPassEncoderSetBindGroup(p, 0, pass1, 0, nullptr);
         wgpuRenderPassEncoderSetPipeline(p, m.ground_pipe.get());
         draw_chunks(p, 1u, m.ground_fade_pipe.get());
@@ -7326,22 +9199,24 @@ GpuStats GpuFrame::render(FrameRenderer& frames, const Scene& scene, Rect view, 
     }
     if (!one_pass) {
         WGPURenderPassEncoder p = begin(enc.get(), m.under_v.get(), clear, stamp(TimedPass::Under));
-        draw_ground(p);
+        draw_ground(p, std::min(pass_w, m.under_size.first), std::min(pass_h, m.under_size.second));
         end_pass(p);
     }
     {
         // Pass 2 writes the target itself, or the scene grid a resample reads.
         // Always clear with open-ocean color so outer map corners never flash black.
         WGPUTextureView out = compose_grid ? m.scene_v.get() : target;
+        const std::uint32_t vp2_w = compose_grid ? std::min(w, m.scene_size.first) : pass_w;
+        const std::uint32_t vp2_h = compose_grid ? std::min(h, m.scene_size.second) : pass_h;
         WGPURenderPassEncoder p = begin(enc.get(), out, clear, stamp(TimedPass::Sea));
         auto setup = [&] {
-            wgpuRenderPassEncoderSetViewport(p, 0.0F, 0.0F, static_cast<float>(pass_w),
-                                             static_cast<float>(pass_h), 0.0F, 1.0F);
-            wgpuRenderPassEncoderSetScissorRect(p, 0, 0, pass_w, pass_h);
+            wgpuRenderPassEncoderSetViewport(p, 0.0F, 0.0F, static_cast<float>(vp2_w),
+                                             static_cast<float>(vp2_h), 0.0F, 1.0F);
+            wgpuRenderPassEncoderSetScissorRect(p, 0, 0, vp2_w, vp2_h);
             wgpuRenderPassEncoderSetBindGroup(p, 0, pass2, 0, nullptr);
         };
         if (one_pass) {
-            draw_ground(p);
+            draw_ground(p, vp2_w, vp2_h);
         }
         setup();
         if (baked) {
@@ -7408,13 +9283,17 @@ GpuStats GpuFrame::render(FrameRenderer& frames, const Scene& scene, Rect view, 
         auto& patch_chunks = m.patch_chunks_scratch;
         patch_chunks.clear();
         if (patch != nullptr) {
-            for (const auto& [cx, cy] : visible) {
-                if (!chunk_rect(cx, cy).intersect(patch->rect)) {
-                    continue;
-                }
-                if (const auto it = m.chunks.find({group, cx, cy});
-                    it != m.chunks.end() && it->second.real) {
-                    patch_chunks.push_back(it->second.bind.get());
+            if (direct_mode) {
+                patch_chunks.push_back(m.direct_objects.vp.chunk_bind.get());
+            } else {
+                for (const auto& [cx, cy] : visible) {
+                    if (!chunk_rect(cx, cy).intersect(patch->rect)) {
+                        continue;
+                    }
+                    if (const auto it = m.chunks.find({group, cx, cy});
+                        it != m.chunks.end() && it->second.real) {
+                        patch_chunks.push_back(it->second.bind.get());
+                    }
                 }
             }
             if (!patch_chunks.empty()) {
@@ -7605,74 +9484,116 @@ GpuStats GpuFrame::render(FrameRenderer& frames, const Scene& scene, Rect view, 
         bind_group_sets += 4;
         end_final(p);
     }
-    if (ui_overlay != nullptr && ui_overlay->width > 0 && ui_overlay->height > 0) {
-        // ADR 0004 R1: drawn last of all (after the resample pass too, so it always lands on the
-        // exact pixels `target` will present, whether or not this frame resampled), one
-        // full-screen alpha-blended quad sampling a texture uploaded fresh this call. Recreated
-        // only when the size actually changes (always 1024 x 768 today, the same exact-size gate
-        // the CPU path uses - R3 still open).
-        const auto uw = static_cast<std::uint32_t>(ui_overlay->width);
-        const auto uh = static_cast<std::uint32_t>(ui_overlay->height);
-        const bool recreated = !m.ui_overlay_tex || m.ui_overlay_w != uw || m.ui_overlay_h != uh;
-        if (recreated) {
-            m.ui_overlay_tex =
-                make_texture(m.dev(), "ui overlay", WGPUTextureFormat_RGBA8Unorm, uw, uh, 1,
-                             WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst);
-            m.ui_overlay_view = make_view(m.ui_overlay_tex.get(), false);
-            const std::array entries = {view_entry(0, m.ui_overlay_view.get())};
-            WGPUBindGroupDescriptor bd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
-            bd.label = sv("ui_overlay");
-            bd.layout = m.ui_overlay_layout.get();
-            bd.entryCount = entries.size();
-            bd.entries = entries.data();
-            m.ui_overlay_bind = BindGroup(wgpuDeviceCreateBindGroup(m.dev(), &bd));
-            const std::array scaled_entries = {
-                buffer_entry(0, m.ui_scaled_uniform.get(), kScaleBytes),
-                view_entry(1, m.ui_overlay_view.get())};
-            bd.label = sv("ui_overlay scaled");
-            bd.layout = m.scale_layout.get();
-            bd.entryCount = scaled_entries.size();
-            bd.entries = scaled_entries.data();
-            m.ui_scaled_bind = BindGroup(wgpuDeviceCreateBindGroup(m.dev(), &bd));
-            m.ui_overlay_w = uw;
-            m.ui_overlay_h = uh;
-        }
-        const auto rect = std::exchange(m.ui_overlay_rect, std::nullopt);
-        const bool scaled = rect && (*rect)[2] > (*rect)[0] && (*rect)[3] > (*rect)[1];
-        if (scaled) {
-            Bytes u; // struct UiScale in gpu.wgsl
-            for (const int v : *rect) {
-                u.f32(static_cast<float>(v));
+    const assets::Rgba* flt_overlay = std::exchange(m.pending_float_overlay, nullptr);
+    const std::uint64_t flt_rev = std::exchange(m.pending_float_rev, std::uint64_t{0});
+    const auto flt_rows = std::exchange(m.pending_float_rows, std::nullopt);
+    const bool has_base_ui =
+        ui_overlay != nullptr && ui_overlay->width > 0 && ui_overlay->height > 0;
+    const bool has_float_ui =
+        flt_overlay != nullptr && flt_overlay->width > 0 && flt_overlay->height > 0;
+    if (has_base_ui || has_float_ui) {
+        bool scaled = false;
+        std::optional<std::array<int, 4>> rect;
+        if (has_base_ui) {
+            const auto uw = static_cast<std::uint32_t>(ui_overlay->width);
+            const auto uh = static_cast<std::uint32_t>(ui_overlay->height);
+            const bool recreated = !m.ui_overlay_tex || m.ui_overlay_w != uw || m.ui_overlay_h != uh;
+            if (recreated) {
+                m.ui_overlay_tex =
+                    make_texture(m.dev(), "ui overlay", WGPUTextureFormat_RGBA8Unorm, uw, uh, 1,
+                                 WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst);
+                m.ui_overlay_view = make_view(m.ui_overlay_tex.get(), false);
+                const std::array entries = {view_entry(0, m.ui_overlay_view.get())};
+                WGPUBindGroupDescriptor bd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+                bd.label = sv("ui_overlay");
+                bd.layout = m.ui_overlay_layout.get();
+                bd.entryCount = entries.size();
+                bd.entries = entries.data();
+                m.ui_overlay_bind = BindGroup(wgpuDeviceCreateBindGroup(m.dev(), &bd));
+                const std::array scaled_entries = {
+                    buffer_entry(0, m.ui_scaled_uniform.get(), kScaleBytes),
+                    view_entry(1, m.ui_overlay_view.get())};
+                bd.label = sv("ui_overlay scaled");
+                bd.layout = m.scale_layout.get();
+                bd.entryCount = scaled_entries.size();
+                bd.entries = scaled_entries.data();
+                m.ui_scaled_bind = BindGroup(wgpuDeviceCreateBindGroup(m.dev(), &bd));
+                m.ui_overlay_w = uw;
+                m.ui_overlay_h = uh;
             }
-            u.u32(uw);
-            u.u32(uh);
-            u.u32(0);
-            u.u32(0);
-            wgpuQueueWriteBuffer(m.queue(), m.ui_scaled_uniform.get(), 0, u.b.data(), u.b.size());
+            rect = std::exchange(m.ui_overlay_rect, std::nullopt);
+            scaled = rect && (*rect)[2] > (*rect)[0] && (*rect)[3] > (*rect)[1];
+            if (scaled) {
+                Bytes u; // struct UiScale in gpu.wgsl
+                for (const int v : *rect) {
+                    u.f32(static_cast<float>(v));
+                }
+                u.u32(uw);
+                u.u32(uh);
+                u.u32(0);
+                u.u32(0);
+                wgpuQueueWriteBuffer(m.queue(), m.ui_scaled_uniform.get(), 0, u.b.data(),
+                                     u.b.size());
+            }
+            // Skip full-screen PCIe upload when caller supplies a matching non-zero revision.
+            m.upload_overlay(*ui_overlay, ui_overlay_revision, recreated);
+        } else {
+            m.ui_overlay_rect.reset();
         }
-        // Skip full-screen PCIe upload when caller supplies a matching non-zero revision.
-        m.upload_overlay(*ui_overlay, ui_overlay_revision, recreated);
+        if (has_float_ui) {
+            const auto fw = static_cast<std::uint32_t>(flt_overlay->width);
+            const auto fh = static_cast<std::uint32_t>(flt_overlay->height);
+            const bool flt_recreated =
+                !m.ui_float_tex || m.ui_float_w != fw || m.ui_float_h != fh;
+            if (flt_recreated) {
+                m.ui_float_tex =
+                    make_texture(m.dev(), "ui float overlay", WGPUTextureFormat_RGBA8Unorm, fw, fh,
+                                 1, WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst);
+                m.ui_float_view = make_view(m.ui_float_tex.get(), false);
+                const std::array entries = {view_entry(0, m.ui_float_view.get())};
+                WGPUBindGroupDescriptor bd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+                bd.label = sv("ui_float_overlay");
+                bd.layout = m.ui_overlay_layout.get();
+                bd.entryCount = entries.size();
+                bd.entries = entries.data();
+                m.ui_float_bind = BindGroup(wgpuDeviceCreateBindGroup(m.dev(), &bd));
+                m.ui_float_w = fw;
+                m.ui_float_h = fh;
+            }
+            m.upload_float_overlay(*flt_overlay, flt_rev, flt_rows, flt_recreated);
+        }
         WGPURenderPassEncoder p = begin_final();
-        const bool blocks = m.limits.tile_gpu;
-        const std::uint32_t n_blocks =
-            blocks ? m.upload_ui_blocks(uw, uh, win_w, win_h, scaled ? rect : std::nullopt) : 0;
-        wgpuRenderPassEncoderSetPipeline(
-            p, blocks ? (scaled ? m.ui_block_scaled_pipe.get() : m.ui_block_pipe.get())
-                      : (scaled ? m.ui_scaled_pipe.get() : m.ui_overlay_pipe.get()));
         wgpuRenderPassEncoderSetBindGroup(p, 0, m.empty_bind.get(), 0, nullptr);
         wgpuRenderPassEncoderSetBindGroup(p, 1, m.empty_bind.get(), 0, nullptr);
         wgpuRenderPassEncoderSetBindGroup(p, 2, m.empty_bind.get(), 0, nullptr);
-        wgpuRenderPassEncoderSetBindGroup(
-            p, 3, scaled ? m.ui_scaled_bind.get() : m.ui_overlay_bind.get(), 0, nullptr);
-        if (!blocks) {
-            wgpuRenderPassEncoderDraw(p, 3, 1, 0, 0);
-        } else if (n_blocks > 0) {
-            wgpuRenderPassEncoderSetVertexBuffer(p, 0, m.ui_block_buf.get(), 0,
-                                                 std::uint64_t{n_blocks} * 16);
-            wgpuRenderPassEncoderDraw(p, 6, n_blocks, 0, 0);
+        if (has_base_ui) {
+            const bool blocks = m.limits.tile_gpu;
+            const std::uint32_t n_blocks =
+                blocks ? m.upload_ui_blocks(m.ui_overlay_w, m.ui_overlay_h, win_w, win_h,
+                                            scaled ? rect : std::nullopt)
+                       : 0;
+            wgpuRenderPassEncoderSetPipeline(
+                p, blocks ? (scaled ? m.ui_block_scaled_pipe.get() : m.ui_block_pipe.get())
+                          : (scaled ? m.ui_scaled_pipe.get() : m.ui_overlay_pipe.get()));
+            wgpuRenderPassEncoderSetBindGroup(
+                p, 3, scaled ? m.ui_scaled_bind.get() : m.ui_overlay_bind.get(), 0, nullptr);
+            if (!blocks) {
+                wgpuRenderPassEncoderDraw(p, 3, 1, 0, 0);
+            } else if (n_blocks > 0) {
+                wgpuRenderPassEncoderSetVertexBuffer(p, 0, m.ui_block_buf.get(), 0,
+                                                     std::uint64_t{n_blocks} * 16);
+                wgpuRenderPassEncoderDraw(p, 6, n_blocks, 0, 0);
+            }
+            ++draw_calls;
+            bind_group_sets += 4;
         }
-        ++draw_calls;
-        bind_group_sets += 4;
+        if (has_float_ui) {
+            wgpuRenderPassEncoderSetPipeline(p, m.ui_overlay_pipe.get());
+            wgpuRenderPassEncoderSetBindGroup(p, 3, m.ui_float_bind.get(), 0, nullptr);
+            wgpuRenderPassEncoderDraw(p, 3, 1, 0, 0);
+            ++draw_calls;
+            bind_group_sets += (has_base_ui ? 1u : 4u);
+        }
         end_final(p);
     }
     if (open_pass != nullptr) {
@@ -7683,7 +9604,18 @@ GpuStats GpuFrame::render(FrameRenderer& frames, const Scene& scene, Rect view, 
     }
     stats.record_ms = lap();
     Impl::SubmitTimes times;
-    m.submit(enc.get(), "frame", measure_cpu_time, &times);
+    m.submit(enc.get(), "frame", measure_cpu_time, &times, m.limits.validate_submits);
+    // Reclaim completed wgpu-core command buffers, staging uploads, and released textures/views
+    // at ~60 Hz cadence without colliding with warm_thread's Vulkan texture allocations.
+    if (!m.warm_creating.load(std::memory_order_acquire)) {
+        const auto now_poll = Clock::now();
+        if (m.last_poll.time_since_epoch().count() == 0 || ++m.frames_since_poll >= 4u ||
+            std::chrono::duration<double, std::milli>(now_poll - m.last_poll).count() >= 16.0) {
+            wgpuDevicePoll(m.dev(), 0U, nullptr);
+            m.last_poll = now_poll;
+            m.frames_since_poll = 0u;
+        }
+    }
     stats.finish_ms = times.finish;
     stats.finish_cpu_ms = times.finish_cpu_ms;
     stats.finish_cpu_cycles = times.finish_cpu_cycles;
@@ -7719,7 +9651,7 @@ GpuStats GpuFrame::render(FrameRenderer& frames, const Scene& scene, Rect view, 
                 // Refill at most one depth-enabled chunk on an idle frame.
                 const bool refill = m.limits.prewarm_world &&
                                     m.adapter_type == WGPUAdapterType_DiscreteGPU;
-                m.warm_remaining.store(refill ? 7u : 1u);
+                m.warm_remaining.store(refill ? 2u : 1u);
                 m.warm_cv.notify_one();
             }
         }
@@ -7772,6 +9704,32 @@ void GpuFrame::present_overlay(WGPUTextureView target, const assets::Rgba& ui_ov
         u.u32(0);
         wgpuQueueWriteBuffer(m.queue(), m.ui_scaled_uniform.get(), 0, u.b.data(), u.b.size());
     }
+    const assets::Rgba* flt_overlay = std::exchange(m.pending_float_overlay, nullptr);
+    const std::uint64_t flt_rev = m.pending_float_rev;
+    const auto flt_rows = std::exchange(m.pending_float_rows, std::nullopt);
+    const bool has_float_ui =
+        flt_overlay != nullptr && flt_overlay->width > 0 && flt_overlay->height > 0;
+    if (has_float_ui) {
+        const auto fw = static_cast<std::uint32_t>(flt_overlay->width);
+        const auto fh = static_cast<std::uint32_t>(flt_overlay->height);
+        const bool flt_recreated = !m.ui_float_tex || m.ui_float_w != fw || m.ui_float_h != fh;
+        if (flt_recreated) {
+            m.ui_float_tex =
+                make_texture(m.dev(), "ui float overlay", WGPUTextureFormat_RGBA8Unorm, fw, fh, 1,
+                             WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst);
+            m.ui_float_view = make_view(m.ui_float_tex.get(), false);
+            const std::array entries = {view_entry(0, m.ui_float_view.get())};
+            WGPUBindGroupDescriptor bd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+            bd.label = sv("ui_float_overlay");
+            bd.layout = m.ui_overlay_layout.get();
+            bd.entryCount = entries.size();
+            bd.entries = entries.data();
+            m.ui_float_bind = BindGroup(wgpuDeviceCreateBindGroup(m.dev(), &bd));
+            m.ui_float_w = fw;
+            m.ui_float_h = fh;
+        }
+        m.upload_float_overlay(*flt_overlay, flt_rev, flt_rows, flt_recreated);
+    }
     m.upload_overlay(ui_overlay, ui_overlay_revision, recreated);
     WGPUCommandEncoderDescriptor ed = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
     ed.label = sv("ui_overlay_only");
@@ -7786,9 +9744,23 @@ void GpuFrame::present_overlay(WGPUTextureView target, const assets::Rgba& ui_ov
     wgpuRenderPassEncoderSetBindGroup(
         p, 3, scaled ? m.ui_scaled_bind.get() : m.ui_overlay_bind.get(), 0, nullptr);
     wgpuRenderPassEncoderDraw(p, 3, 1, 0, 0);
+    if (has_float_ui) {
+        wgpuRenderPassEncoderSetPipeline(p, m.ui_overlay_pipe.get());
+        wgpuRenderPassEncoderSetBindGroup(p, 3, m.ui_float_bind.get(), 0, nullptr);
+        wgpuRenderPassEncoderDraw(p, 3, 1, 0, 0);
+    }
     wgpuRenderPassEncoderEnd(p);
     wgpuRenderPassEncoderRelease(p);
-    m.submit(enc.get(), "ui_overlay_only", false, nullptr);
+    m.submit(enc.get(), "ui_overlay_only", false, nullptr, m.limits.validate_submits);
+    if (!m.warm_creating.load(std::memory_order_acquire)) {
+        const auto now_poll = Clock::now();
+        if (m.last_poll.time_since_epoch().count() == 0 || ++m.frames_since_poll >= 4u ||
+            std::chrono::duration<double, std::milli>(now_poll - m.last_poll).count() >= 16.0) {
+            wgpuDevicePoll(m.dev(), 0U, nullptr);
+            m.last_poll = now_poll;
+            m.frames_since_poll = 0u;
+        }
+    }
 }
 
 GpuFrame::ChunkGpuState GpuFrame::chunk_state(const ChunkKey& key) const {
@@ -7821,11 +9793,7 @@ void GpuFrame::reset_chunks() {
     }
     for (auto& rs : m.rot_slots) {
         for (auto& [k, ch] : rs.chunks) {
-            for (Impl::Plane& p : ch.planes) {
-                if (m.plane_pool.size() < Impl::kPoolPlanes) {
-                    m.plane_pool.push_back(std::move(p));
-                }
-            }
+            m.recycle_chunk_planes(ch);
         }
         rs.chunks.clear();
         rs.last_used = 0;
@@ -7838,6 +9806,7 @@ void GpuFrame::reset_chunks() {
     m.fading.clear();
     m.released_holds.clear();
     m.uploads_pending = false;
+    m.invalidate_frame_bind_caches();
     m.patch_serial = 0;
     m.dim_veil_rev = 0;
     m.dim_veil_src = nullptr;
@@ -7870,6 +9839,7 @@ void GpuFrame::reset_chunks() {
     m.scratch.sig_keel = nullptr;
     m.scratch.sig_atlas = nullptr;
     m.scratch.sig_atlas_z = nullptr;
+    m.invalidate_direct_caches(true);
     if (m.fluid) {
         m.fluid->drop_window();
     }
@@ -7981,6 +9951,7 @@ void GpuFrame::switch_rotation_slot(std::uint8_t slot) {
         m.pool_planes.store(m.plane_pool.size());
     }
     m.uploads_pending = false;
+    m.invalidate_frame_bind_caches();
     m.patch_serial = 0;
     m.dim_veil_rev = 0;
     m.dim_veil_src = nullptr;
@@ -7993,6 +9964,7 @@ void GpuFrame::switch_rotation_slot(std::uint8_t slot) {
     m.hl_sig_atlas = nullptr;
     m.hl_sig_atlas_z = nullptr;
     m.hl_cache_atlas = nullptr;
+    m.invalidate_direct_caches(false);
     if (m.fluid) {
         m.fluid->drop_window();
     }
@@ -8227,13 +10199,13 @@ void GpuFrame::warm_zoom_targets(std::uint32_t win_w, std::uint32_t win_h) {
         impl_->ensure_scene(win_w, win_h, win_w, win_h);
         return;
     }
-    // ensure_under/ensure_scene multiply by 5/4; cap input so allocated texture stays <= 8192
-    // (guaranteed WebGPU maxTextureDimension2D floor even on 5K ultrawide displays).
-    constexpr std::uint32_t kMaxPrewarmAxis = 6552u;
-    const std::uint32_t zw = std::min(kMaxPrewarmAxis, std::max(win_w, win_w * 3 / 2));
-    const std::uint32_t zh = std::min(kMaxPrewarmAxis, std::max(win_h, win_h * 3 / 2));
+    // ensure_under/ensure_scene multiply by 5/4; cap input so allocated texture stays <= max_tex_2d.
+    const std::uint32_t max_prewarm_axis = std::max<std::uint32_t>(1u, (impl_->max_tex_2d * 4u) / 5u);
+    const std::uint32_t zw = std::min(max_prewarm_axis, std::max(win_w, win_w * 3 / 2));
+    const std::uint32_t zh = std::min(max_prewarm_axis, std::max(win_h, win_h * 3 / 2));
     impl_->ensure_under(zw, zh, win_w, win_h);
-    impl_->ensure_scene(zw, zh, std::min(win_w, kMaxPrewarmAxis), std::min(win_h, kMaxPrewarmAxis));
+    impl_->ensure_scene(zw, zh, std::min(win_w, max_prewarm_axis),
+                        std::min(win_h, max_prewarm_axis));
 }
 
 bool GpuFrame::group_ready(const Scene& scene, std::size_t group) const {
@@ -8471,6 +10443,11 @@ bool GpuFrame::gpu_ground_ready() {
     ensure_ready();
     return impl_->gg_init();
 }
+bool GpuFrame::direct_render_ready() {
+    ensure_ready();
+    return impl_->cb_init() && impl_->gg_init() && impl_->init_direct_3a2() &&
+           impl_->direct_objects.ready_mrt;
+}
 
 std::pair<std::uint64_t, std::uint64_t> GpuFrame::gpu_ground_counts() const {
     return {impl_->gg.built, impl_->gg_failures};
@@ -8643,6 +10620,68 @@ GpuFrame::draw_direct_objects_test(const Scene& scene, const ChunkInstanceBucket
     }
     std::vector<Px> out(bytes.size() / 4);
     std::memcpy(out.data(), bytes.data(), bytes.size());
+    return out;
+}
+
+std::optional<std::vector<Px>> GpuFrame::draw_direct_objects_depth_test(
+    const Scene& scene, const ChunkInstanceBuckets& buckets,
+    std::span<const std::pair<int, int>> visible_chunks, std::size_t group, bool depth_test,
+    Rect view, WGPUColor clear, std::uint64_t max_upload_bytes,
+    std::span<const std::uint16_t> terrain, std::optional<Rect> clip_rect, bool scissor_chunks,
+    std::uint32_t track) {
+    Impl& m = *impl_;
+    if (!m.cb_init() || !m.init_direct_3a2()) {
+        return std::nullopt;
+    }
+    const auto w = static_cast<std::uint32_t>(std::max(view.w, 0));
+    const auto h = static_cast<std::uint32_t>(std::max(view.h, 0));
+    if (w == 0 || h == 0) {
+        return std::nullopt;
+    }
+    WGPUTextureView tview = nullptr;
+    if (terrain.size() == std::size_t{w} * h) {
+        auto& d3 = m.direct_objects;
+        if (!d3.terrain_tex || d3.terrain_size != std::pair{w, h}) {
+            d3.terrain_tex = make_texture(m.dev(), "direct terrain", kTerrainFormat, w, h, 1,
+                                          WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst);
+            d3.terrain_view = make_view(d3.terrain_tex.get(), false);
+            d3.terrain_size = {w, h};
+        }
+        const auto* raw = reinterpret_cast<const std::uint8_t*>(terrain.data());
+        write_layer(m.queue(), d3.terrain_tex.get(), 0, 0, 0, w, h, 2, raw,
+                    terrain.size() * sizeof(std::uint16_t));
+        tview = d3.terrain_view.get();
+    }
+    const auto target = offscreen_target(w, h);
+    m.write_frame_uniform(view, group, 0, WaterStyle::Original, scene, false, false, nullptr, 0);
+    const WGPUBindGroup frame_bind = m.frame_bind_cached(nullptr, tview);
+    const depth::Params dparams = depth::params(group, scene.lift);
+    m.cb.ft = &scene.frame_table;
+    WGPUCommandEncoderDescriptor ed = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
+    CommandEncoder enc(wgpuDeviceCreateCommandEncoder(m.dev(), &ed));
+    m.draw_direct_objects_3a2(enc.get(), target.second.get(), frame_bind, scene, buckets,
+                              visible_chunks, group, track, depth_test, dparams, view, clear, w, h,
+                              max_upload_bytes, clip_rect, scissor_chunks);
+    m.cb.ft = nullptr;
+    if (!m.submit(enc.get(), "direct-3a2-proof", false)) {
+        return std::nullopt;
+    }
+    const auto bytes = read_back(target.first.get(), w, h, 4);
+    if (bytes.size() != std::size_t{w} * h * 4) {
+        return std::nullopt;
+    }
+    std::vector<Px> out(bytes.size() / 4);
+    std::memcpy(out.data(), bytes.data(), bytes.size());
+    // Un-premultiply Porter-Duff output back to straight-alpha RGBA for CPU `replay()` parity.
+    for (Px& px : out) {
+        const std::uint32_t a = px[3];
+        if (a > 0u && a < 255u) {
+            for (std::size_t c = 0u; c < 3u; ++c) {
+                px[c] = static_cast<std::uint8_t>(
+                    std::min<std::uint32_t>(255u, (std::uint32_t{px[c]} * 255u + a / 2u) / a));
+            }
+        }
+    }
     return out;
 }
 

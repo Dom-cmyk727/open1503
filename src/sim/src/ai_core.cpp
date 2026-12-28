@@ -140,7 +140,8 @@ bool ship_sighted_by(const SerialWorld& sw, PlayerId pl, const std::vector<CityC
             return true;
         }
     }
-    for (const auto& sl : sw.figures().list.slots) {
+    for (const Slot si : sw.figures().ship_slots) {
+        const auto& sl = sw.figures().list.slots[si];
         if (!sl.has_value() || sl->expiry_stamp.has_value() || sl->parent.valid() ||
             !sl->nav.has_value() || sl->owner != pl) {
             continue;
@@ -294,6 +295,30 @@ bool island_has_undiscovered_ore(const Island& isl, PlayerId pl) {
     return false;
 }
 
+bool colony_needs_ore_market(const CityCensus& cc, const TickContext& tc, PlayerId owner) {
+    if (cc.island == nullptr || cc.city == nullptr) {
+        return false;
+    }
+    for (const OreObject& ore : cc.island->ore_objects) {
+        if (!std::binary_search(ore.discovered.begin(), ore.discovered.end(), owner)) {
+            continue;
+        }
+        const Slot oidx = cc.island->tile_index(ore.x, ore.y);
+        if (oidx == kNoSlot) {
+            continue;
+        }
+        const bool unowned = cc.island->tiles.owner(oidx) == tc.cfg.neutral_owner;
+        const bool covered = std::any_of(cc.markets.begin(), cc.markets.end(), [&](const Building* m) {
+            return std::max(std::abs(ore.x - m->x), std::abs(ore.y - m->y)) <=
+                   kAiColonyOreCoverRadius;
+        });
+        if (unowned || !covered) {
+            return true;
+        }
+    }
+    return false;
+}
+
 std::vector<const Island*> collect_island_ptrs(const TickContext& tc, const SerialWorld& sw) {
     std::vector<const Island*> ptrs;
     ptrs.reserve(tc.islands.count());
@@ -435,13 +460,39 @@ std::optional<TileXY> find_kontor_water_dock(const Island& island, const City& c
     return best;
 }
 
-/// Finds a navigable water tile within `<= 5` tiles of a proposed (unfounded) Kontor footprint.
+/// Finds a navigable open-ocean water tile within `<= 5` tiles of a proposed (unfounded) Kontor
+/// footprint (verifying a clear water ray past `island.rect()` so inland coves/lagoons are never
+/// picked as unreachable approach docks).
 std::optional<TileXY> find_unfounded_shore_approach(const Island& island, std::int32_t orig_x,
                                                     std::int32_t orig_y, std::uint32_t fw,
                                                     std::uint32_t fh, const WorldTileSource& wts,
                                                     const TickContext& tc) {
     const std::int32_t ww = static_cast<std::int32_t>(tc.settings.world_width);
     const std::int32_t wh = static_cast<std::int32_t>(tc.settings.world_height);
+    const TileRect ir = island.rect();
+    const std::int32_t rx1 = ir.x0 + static_cast<std::int32_t>(ir.w);
+    const std::int32_t ry1 = ir.y0 + static_cast<std::int32_t>(ir.h);
+    auto open_sea_ray = [&](std::int32_t sx, std::int32_t sy) {
+        static constexpr std::int32_t kDirs[8][2] = {
+            {1, 0}, {-1, 0}, {0, 1}, {0, -1}, {1, 1}, {1, -1}, {-1, 1}, {-1, -1}};
+        for (const auto& d : kDirs) {
+            std::int32_t x = sx;
+            std::int32_t y = sy;
+            bool clear = true;
+            while (x >= ir.x0 && x < rx1 && y >= ir.y0 && y < ry1) {
+                if (x < 2 || y < 2 || x + 2 >= ww || y + 2 >= wh || !wts.tile_is_water(x, y)) {
+                    clear = false;
+                    break;
+                }
+                x += d[0];
+                y += d[1];
+            }
+            if (clear) {
+                return true;
+            }
+        }
+        return false;
+    };
     std::optional<TileXY> best;
     int best_nbrs = -1;
     for (std::int32_t wy = orig_y - 5; wy <= orig_y + static_cast<std::int32_t>(fh) + 5; ++wy) {
@@ -463,13 +514,12 @@ std::optional<TileXY> find_unfounded_shore_approach(const Island& island, std::i
                     }
                 }
             }
-            if (nbrs > best_nbrs && nbrs >= 10) {
+            if (nbrs > best_nbrs && nbrs >= 10 && open_sea_ray(wx, wy)) {
                 best_nbrs = nbrs;
                 best = TileXY{wx, wy};
             }
         }
     }
-    (void)island;
     return best;
 }
 

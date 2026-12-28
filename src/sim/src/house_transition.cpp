@@ -78,7 +78,9 @@ void detach_walker(const HouseEnv& env, FigureId id, std::uint32_t& detached) {
     if (f == nullptr) {
         return;
     }
+    const FigureIndexKey before = capture_figure_index_key(*f);
     f->home = BuildingId{};
+    sync_figure_index(env.figures, *f, before);
     ++detached;
 }
 

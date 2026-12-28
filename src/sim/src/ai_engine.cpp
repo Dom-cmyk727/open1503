@@ -179,11 +179,6 @@ void run_ai_pass(AiTraceSink* trace, const TickContext& tc, const SerialWorld& s
     }
 
     const std::uint64_t cycle = tc.tick / kAiPassTicks;
-    const auto island_ptrs = collect_island_ptrs(tc, sw);
-    const WorldTileSource wts(island_ptrs, tc.types,
-                              static_cast<std::int32_t>(tc.settings.world_width),
-                              static_cast<std::int32_t>(tc.settings.world_height),
-                              ship_route_terrain_options(tc.rules.forestry_claim_hygiene));
 
     struct DuePlayer {
         const Player* pl = nullptr;
@@ -210,8 +205,24 @@ void run_ai_pass(AiTraceSink* trace, const TickContext& tc, const SerialWorld& s
         }
         due_players.push_back(DuePlayer{pl, is_pirate, is_venetian});
     }
+    if (due_players.empty()) {
+        return;
+    }
 
-    auto plan_one_player = [&](const DuePlayer& dp, std::vector<Command>& dst_out) {
+    std::optional<WorldTileSource> local_wts;
+    const WorldTileSource* wts_ptr = tc.world_tile_source;
+    if (wts_ptr == nullptr) {
+        const auto island_ptrs = collect_island_ptrs(tc, sw);
+        local_wts.emplace(island_ptrs, tc.types,
+                          static_cast<std::int32_t>(tc.settings.world_width),
+                          static_cast<std::int32_t>(tc.settings.world_height),
+                          ship_route_terrain_options(tc.rules.forestry_claim_hygiene));
+        wts_ptr = &*local_wts;
+    }
+    const WorldTileSource& wts = *wts_ptr;
+
+    auto plan_one_player = [&](const DuePlayer& dp, std::vector<Command>& dst_out,
+                               LandPathPool* shared_land_paths) {
         const Player* pl = dp.pl;
         if (dp.is_pirate) {
             run_pirate_ai(tc, sw, wts, *pl, dst_out, trace);
@@ -275,8 +286,28 @@ void run_ai_pass(AiTraceSink* trace, const TickContext& tc, const SerialWorld& s
             }
         }
         std::vector<CityCensus> cities(owned.size());
+        std::vector<LandPathCache*> city_caches(owned.size(), nullptr);
+        if (shared_land_paths != nullptr) {
+            // Pre-size pool before any parallel_for; only hand out a slot when unique per island.
+            for (const auto& [isl_p, _] : owned) {
+                (void)shared_land_paths->for_island(isl_p->index);
+            }
+            for (std::size_t k = 0; k < owned.size(); ++k) {
+                bool dup = false;
+                for (std::size_t j = 0; j < k; ++j) {
+                    if (owned[j].first->index == owned[k].first->index) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) {
+                    city_caches[k] = &shared_land_paths->for_island(owned[k].first->index);
+                }
+            }
+        }
         auto census = [&](std::uint64_t k) {
-            cities[k] = build_city_census(tc, *owned[k].first, *owned[k].second, *pl);
+            cities[k] =
+                build_city_census(tc, *owned[k].first, *owned[k].second, *pl, city_caches[k]);
         };
         if (tc.executor != nullptr && owned.size() > 1u) {
             parallel_for(*tc.executor, owned.size(), census);
@@ -328,8 +359,11 @@ void run_ai_pass(AiTraceSink* trace, const TickContext& tc, const SerialWorld& s
         if (fleet_due && tc.ai_improved && cities.size() > 1u) {
             prepare_colony_projects(cities, tc, sw, *pl, memory);
         }
+        // Reuse the world's per-island land A* cache when running serially (avoids rebuilding
+        // walkability and gives Commands::apply an instant route hit); parallel turns use local scratch.
         const bool fleet_spent = fleet_due &&
-            run_ai_fleet_and_colonies(tc, sw, wts, *pl, prof, cities, memory, dst_out, trace);
+            run_ai_fleet_and_colonies(tc, sw, wts, *pl, prof, cities, memory, dst_out, trace,
+                                      shared_land_paths);
 
         if (cities.empty()) {
             return;
@@ -460,9 +494,17 @@ void run_ai_pass(AiTraceSink* trace, const TickContext& tc, const SerialWorld& s
     // merge emitted commands strictly in ascending player-slot order.
     if (tc.executor != nullptr && trace == nullptr && due_players.size() > 1u) {
         std::vector<std::vector<Command>> per_out(due_players.size());
+        std::vector<LandPathPool> fallback_pools;
+        std::vector<LandPathPool>* pools = tc.parallel_land_paths;
+        if (pools == nullptr) {
+            fallback_pools.resize(due_players.size());
+            pools = &fallback_pools;
+        } else if (pools->size() < due_players.size()) {
+            pools->resize(due_players.size());
+        }
         parallel_for(*tc.executor, due_players.size(), [&](std::uint64_t k) {
             const std::size_t idx = static_cast<std::size_t>(k);
-            plan_one_player(due_players[idx], per_out[idx]);
+            plan_one_player(due_players[idx], per_out[idx], &(*pools)[idx]);
         });
         for (auto& cmds : per_out) {
             out.insert(out.end(), std::make_move_iterator(cmds.begin()),
@@ -470,7 +512,7 @@ void run_ai_pass(AiTraceSink* trace, const TickContext& tc, const SerialWorld& s
         }
     } else {
         for (const DuePlayer& dp : due_players) {
-            plan_one_player(dp, out);
+            plan_one_player(dp, out, tc.land_paths);
         }
     }
 }

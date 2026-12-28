@@ -129,9 +129,14 @@ decode_ms_adpcm(std::span<const std::uint8_t> data, std::uint32_t sample_rate,
     out.sample_rate = sample_rate;
     out.channels = channels;
     const std::size_t num_blocks = data.size() / block_align;
+    const std::size_t phys_frames = 2u + ((block_align - header_bytes) * 2u) / channels;
     const std::size_t max_frames =
-        samples_per_block >= 2 ? std::size_t{samples_per_block}
-                               : 2 + ((block_align - header_bytes) * 2) / channels;
+        samples_per_block >= 2u ? std::min<std::size_t>(samples_per_block, phys_frames)
+                                : phys_frames;
+    constexpr std::size_t kMaxAdpcmSamples = 128u * 1024u * 1024u; // 256 MiB PCM ceiling
+    if (num_blocks > 0u && max_frames > kMaxAdpcmSamples / (num_blocks * channels)) {
+        return std::string("MS-ADPCM decoded sample count exceeds safety limit");
+    }
     out.samples.reserve(num_blocks * max_frames * channels);
 
     struct MsCh {
@@ -141,13 +146,18 @@ decode_ms_adpcm(std::span<const std::uint8_t> data, std::uint32_t sample_rate,
         int s1 = 0;
         int s2 = 0;
         std::int16_t step(std::uint8_t nibble) {
-            const int signed_nib =
-                (nibble >= 8u) ? (static_cast<int>(nibble) - 16) : static_cast<int>(nibble);
-            const int pred =
-                std::clamp(((s1 * c1) + (s2 * c2)) / 256 + signed_nib * delta, -32768, 32767);
+            const std::int64_t signed_nib =
+                (nibble >= 8u) ? (static_cast<std::int64_t>(nibble) - 16)
+                               : static_cast<std::int64_t>(nibble);
+            const std::int64_t pred64 =
+                ((std::int64_t{s1} * c1) + (std::int64_t{s2} * c2)) / 256 +
+                signed_nib * std::int64_t{delta};
+            const int pred = static_cast<int>(std::clamp<std::int64_t>(pred64, -32768, 32767));
             s2 = s1;
             s1 = pred;
-            delta = std::max(16, (kMsAdpcmAdaptTable[nibble & 0x0Fu] * delta) / 256);
+            const std::int64_t next_delta =
+                (std::int64_t{kMsAdpcmAdaptTable[nibble & 0x0Fu]} * std::int64_t{delta}) / 256;
+            delta = static_cast<int>(std::clamp<std::int64_t>(next_delta, 16, 32767));
             return static_cast<std::int16_t>(pred);
         }
     };
@@ -160,8 +170,9 @@ decode_ms_adpcm(std::span<const std::uint8_t> data, std::uint32_t sample_rate,
                 std::min<std::size_t>(data[base + c], coeffs.size() - 1);
             ch[c].c1 = coeffs[idx].first;
             ch[c].c2 = coeffs[idx].second;
-            ch[c].delta = static_cast<std::int16_t>(
+            const int raw_delta = static_cast<std::int16_t>(
                 formats::u16_le(data, base + channels + static_cast<std::size_t>(c) * 2));
+            ch[c].delta = std::clamp(raw_delta, 16, 32767);
             ch[c].s1 = static_cast<std::int16_t>(
                 formats::u16_le(data, base + channels * 3 + static_cast<std::size_t>(c) * 2));
             ch[c].s2 = static_cast<std::int16_t>(

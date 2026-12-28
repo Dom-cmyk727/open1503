@@ -392,7 +392,7 @@ inline Source make_source(const LoadedScpTemplate& t, bool half_turn, bool narro
         }
         const bool low_hill =
             std::none_of(comp.begin(), comp.end(), [&](i32 c) { return H[z(c)] > hill_top(t.climate); });
-        if (!inland || area < 20 || low_hill)
+        if (!inland || area < 20 || low_hill || x0 < 3 || y0 < 3 || x1 + 3 >= w || y1 + 3 >= w)
             continue;
         Massif m;
         m.area = area;

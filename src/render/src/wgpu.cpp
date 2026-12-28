@@ -97,9 +97,13 @@ void on_uncaptured(WGPUDevice const*, WGPUErrorType type, WGPUStringView message
     std::fprintf(stderr, "GPU error (%d): %s\n", static_cast<int>(type), str(message).c_str());
 }
 
-void on_lost(WGPUDevice const*, WGPUDeviceLostReason reason, WGPUStringView message, void*, void*) {
+void on_lost(WGPUDevice const*, WGPUDeviceLostReason reason, WGPUStringView message, void* u1,
+             void*) {
     if (reason != WGPUDeviceLostReason_Destroyed &&
         reason != WGPUDeviceLostReason_CallbackCancelled) {
+        if (u1 != nullptr) {
+            static_cast<std::atomic<bool>*>(u1)->store(true, std::memory_order_release);
+        }
         std::fprintf(stderr, "GPU device lost (%d): %s\n", static_cast<int>(reason),
                      str(message).c_str());
     }
@@ -298,12 +302,15 @@ formats::Result<Context, std::string> context_for(Instance instance, WGPUSurface
     {
         static std::mutex keep_mutex;
         static std::vector<ErrorCount> keep;
+        static std::vector<DeviceLostFlag> keep_lost;
         const std::lock_guard<std::mutex> lock(keep_mutex);
         keep.push_back(c.errors);
+        keep_lost.push_back(c.device_lost);
     }
     desc.uncapturedErrorCallbackInfo.userdata1 = c.errors.get();
     desc.deviceLostCallbackInfo.mode = WGPUCallbackMode_AllowSpontaneous;
     desc.deviceLostCallbackInfo.callback = on_lost;
+    desc.deviceLostCallbackInfo.userdata1 = c.device_lost.get();
     struct DeviceReply {
         WGPUDevice device = nullptr;
         std::string message;
@@ -363,8 +370,8 @@ formats::Result<ShaderModule, std::string> create_shader(WGPUInstance instance, 
     return module;
 }
 
-DeviceRef::DeviceRef(WGPUInstance i, WGPUDevice d, WGPUQueue q, ErrorCount e)
-    : errors(std::move(e)) {
+DeviceRef::DeviceRef(WGPUInstance i, WGPUDevice d, WGPUQueue q, ErrorCount e, DeviceLostFlag lost)
+    : errors(std::move(e)), device_lost(std::move(lost)) {
     wgpuInstanceAddRef(i);
     instance = Instance(i);
     wgpuDeviceAddRef(d);
@@ -374,10 +381,10 @@ DeviceRef::DeviceRef(WGPUInstance i, WGPUDevice d, WGPUQueue q, ErrorCount e)
 }
 
 DeviceRef::DeviceRef(const Context& c)
-    : DeviceRef(c.instance.get(), c.device.get(), c.queue.get(), c.errors) {}
+    : DeviceRef(c.instance.get(), c.device.get(), c.queue.get(), c.errors, c.device_lost) {}
 
 DeviceRef::DeviceRef(const DeviceRef& o)
-    : DeviceRef(o.instance.get(), o.device.get(), o.queue.get(), o.errors) {}
+    : DeviceRef(o.instance.get(), o.device.get(), o.queue.get(), o.errors, o.device_lost) {}
 
 std::string pop_error_scope(WGPUInstance instance, WGPUDevice device) {
     struct Reply {

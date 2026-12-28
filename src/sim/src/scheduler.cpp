@@ -153,7 +153,7 @@ void Scheduler::merge(World& w, Effects& fx, std::uint64_t tick, std::uint32_t t
             const auto prey_from = [&](TileXY start) {
                 return find_nearest_huntable_prey(*hi, *w.types_, w.config_, w.figures_,
                                                   w.extensions_.wildlife, center, start, rad,
-                                                  kGoodsPelztier);
+                                                  kGoodsPelztier, &w.wildlife_index_);
             };
             if (doors.empty()) {
                 trapper_prey = prey_from(TileXY{tile_of_q8(s.pos.x), tile_of_q8(s.pos.y)});
@@ -305,8 +305,13 @@ void Scheduler::merge(World& w, Effects& fx, std::uint64_t tick, std::uint32_t t
                                         }),
                             ws.spawns.end());
             auto slots = std::ranges::equal_range(ws.spawns, op.island, {}, &WildlifeSpawn::island);
+            std::uint64_t min_ready = WildlifeIndex::kReadyNone;
             for (WildlifeSpawn& sp : slots) {
-                if (sp.figure.valid() || sp.ready_tick > tick) {
+                if (sp.figure.valid()) {
+                    continue;
+                }
+                if (sp.ready_tick > tick) {
+                    min_ready = std::min(min_ready, sp.ready_tick);
                     continue;
                 }
                 if (!w.wildlife_index_.walkable(*isl, *w.types_, w.config_, sp.x, sp.y, true)) {
@@ -354,10 +359,13 @@ void Scheduler::merge(World& w, Effects& fx, std::uint64_t tick, std::uint32_t t
                 ag.home_x = sp.x;
                 ag.home_y = sp.y;
                 if (info != nullptr && info->is_predator) {
-                    ag.next_hunt_tick = tick + 15000u + (h % 15000u);
+                    // Spread across the full satiety cycle so predators never phase-lock in waves.
+                    ag.next_hunt_tick = tick + 15000u + (h % kPredatorSatietyTicks);
                 }
                 ws.agents.push_back(ag);
             }
+            w.wildlife_index_.set_island_min_ready(op.island, min_ready);
+            w.wildlife_index_.mark_island_chunks_synced(*isl);
             std::sort(ws.agents.begin(), ws.agents.end(),
                       [](const WildlifeAgent& a, const WildlifeAgent& b) {
                           return a.figure < b.figure;
@@ -390,18 +398,21 @@ void Scheduler::merge(World& w, Effects& fx, std::uint64_t tick, std::uint32_t t
                                    [&](TileXY p) { return p.x == x && p.y == y; });
             };
             // Reconcile bound figures and prune invalid unoccupied slots in this chunk.
+            bool vacated_any = false;
             for (auto it = first; it != last; ++it) {
                 WildlifeSpawn& sp = *it;
                 if (!in_chunk(sp) || !sp.figure.valid()) {
                     continue;
                 }
-                const Figure* lf = find_figure(w.figures_, sp.figure);
+                const Figure* lf = w.wildlife_index_.figure_of(w.figures_, sp.figure);
                 if (lf == nullptr || lf->expiry_stamp.has_value() || lf->hp == 0u ||
                     (lf->state_word & kWildlifeDeadStateBit) != 0u) {
                     sp.figure = FigureId{};
                     if (sp.ready_tick < tick) {
                         sp.ready_tick = tick + kWildlifeRespawnTicks;
                     }
+                    w.wildlife_index_.note_island_vacant(op.island, sp.ready_tick);
+                    vacated_any = true;
                 }
             }
             const auto kept = std::remove_if(first, last, [&](const WildlifeSpawn& sp) {
@@ -413,6 +424,7 @@ void Scheduler::merge(World& w, Effects& fx, std::uint64_t tick, std::uint32_t t
                 ws.spawns.erase(kept, last);
             }
             auto skey = [](const WildlifeSpawn& s) { return std::tuple{s.island, s.y, s.x}; };
+            bool inserted_vacant = false;
             for (const TileXY tile : op.chunk_slots) {
                 if (chunk_count >= op.chunk_slots.size()) {
                     break;
@@ -422,71 +434,81 @@ void Scheduler::merge(World& w, Effects& fx, std::uint64_t tick, std::uint32_t t
                 if (it == ws.spawns.end() || skey(*it) != skey(cand)) {
                     ws.spawns.insert(it, cand);
                     edited = true;
+                    inserted_vacant = true;
                     ++chunk_count;
                 }
             }
-            // Materialize eligible unoccupied spawn slots on this island (not just the single
-            // swept chunk) so killed game repopulates promptly once ready_tick expires instead
-            // of waiting for a full island sweep.
-            if (edited) {
-                slots = island_slots(); // insertion or erasure may have invalidated both endpoints
+            // Materialize eligible unoccupied spawn slots on this island only when at least one
+            // slot may be ready, avoiding O(island spawns) scans on every quiet chunk sweep.
+            if (inserted_vacant || vacated_any ||
+                w.wildlife_index_.island_may_spawn(op.island, tick)) {
+                if (edited) {
+                    slots = island_slots(); // insertion or erasure may have invalidated endpoints
+                }
+                std::uint64_t min_ready = WildlifeIndex::kReadyNone;
+                for (WildlifeSpawn& sp : slots) {
+                    if (sp.figure.valid()) {
+                        continue;
+                    }
+                    if (sp.ready_tick > tick) {
+                        min_ready = std::min(min_ready, sp.ready_tick);
+                        continue;
+                    }
+                    if (!w.wildlife_index_.walkable(*isl, *w.types_, w.config_, sp.x, sp.y, true)) {
+                        continue;
+                    }
+                    // Bind each spawn slot's species role deterministically to (island, x, y)
+                    // without tick so hunting Fleischtier never ratchets slots into predators.
+                    std::uint64_t h_slot =
+                        (static_cast<std::uint64_t>(op.island.v) * 0x9E3779B97F4A7C15ULL) ^
+                        (static_cast<std::uint64_t>(static_cast<std::uint32_t>(sp.x)) *
+                         0xBF58476D1CE4E5B9ULL) ^
+                        (static_cast<std::uint64_t>(static_cast<std::uint32_t>(sp.y)) *
+                         0x94D049BB133111EBULL);
+                    h_slot ^= h_slot >> 30;
+                    h_slot *= 0xBF58476D1CE4E5B9ULL;
+                    h_slot ^= h_slot >> 27;
+                    std::uint64_t h = h_slot ^ ((tick / 1000u) * 0x517CC1B727220A95ULL);
+                    h ^= h >> 30;
+                    h *= 0xBF58476D1CE4E5B9ULL;
+                    h ^= h >> 27;
+                    const std::uint32_t kind = wildlife_climate_species(
+                        isl->climate, static_cast<std::uint32_t>((h_slot >> 16) & 31u));
+                    if (w.types_->find_figure_type(kind) == nullptr) {
+                        continue;
+                    }
+                    const WildlifeSpeciesInfo* info = wildlife_species_info(kind);
+                    Figure f;
+                    f.id = FigureId{w.ids_.next_figure};
+                    f.kind = kind;
+                    f.owner = PlayerId{};
+                    f.job = 0x3Eu; // kJobWildlife
+                    f.pos = FixedPos{sp.x * 256 + 128, sp.y * 256 + 128};
+                    f.hp = info != nullptr ? info->max_hp : 40u;
+                    f.dir16 = static_cast<std::uint8_t>((h >> 8) & 15u);
+                    f.born = t;
+                    f.stamp = static_cast<std::uint16_t>(t);
+                    f.transport.step = TransportStep::Load;
+                    f.transport.wait = static_cast<std::uint32_t>(250u + ((h >> 24) % 1500u));
+                    if (add_figure(w.figures_, f, w.config_, w.rules_) == kNoSlot) {
+                        continue;
+                    }
+                    ++w.ids_.next_figure;
+                    sp.figure = f.id;
+                    WildlifeAgent ag;
+                    ag.figure = f.id;
+                    ag.island = op.island;
+                    ag.home_x = sp.x;
+                    ag.home_y = sp.y;
+                    if (info != nullptr && info->is_predator) {
+                        ag.next_hunt_tick = tick + 15000u + (h % kPredatorSatietyTicks);
+                    }
+                    ws.upsert_agent(ag);
+                    w.wildlife_index_.on_agent_added(ws, ag);
+                }
+                w.wildlife_index_.set_island_min_ready(op.island, min_ready);
             }
-            for (WildlifeSpawn& sp : slots) {
-                if (sp.figure.valid() || sp.ready_tick > tick) {
-                    continue;
-                }
-                if (!w.wildlife_index_.walkable(*isl, *w.types_, w.config_, sp.x, sp.y, true)) {
-                    continue;
-                }
-                // Bind each spawn slot's species role deterministically to (island, x, y) without
-                // tick so hunting Fleischtier (deer/boar) never ratchets nearby slots into
-                // permanent unhuntable Bears/Rabbits/Wolves/Foxes.
-                std::uint64_t h_slot =
-                    (static_cast<std::uint64_t>(op.island.v) * 0x9E3779B97F4A7C15ULL) ^
-                    (static_cast<std::uint64_t>(static_cast<std::uint32_t>(sp.x)) *
-                     0xBF58476D1CE4E5B9ULL) ^
-                    (static_cast<std::uint64_t>(static_cast<std::uint32_t>(sp.y)) *
-                     0x94D049BB133111EBULL);
-                h_slot ^= h_slot >> 30;
-                h_slot *= 0xBF58476D1CE4E5B9ULL;
-                h_slot ^= h_slot >> 27;
-                std::uint64_t h = h_slot ^ ((tick / 1000u) * 0x517CC1B727220A95ULL);
-                h ^= h >> 30;
-                h *= 0xBF58476D1CE4E5B9ULL;
-                h ^= h >> 27;
-                const std::uint32_t kind = wildlife_climate_species(
-                    isl->climate, static_cast<std::uint32_t>((h_slot >> 16) & 31u));
-                if (w.types_->find_figure_type(kind) == nullptr) {
-                    continue;
-                }
-                const WildlifeSpeciesInfo* info = wildlife_species_info(kind);
-                Figure f;
-                f.id = FigureId{w.ids_.next_figure};
-                f.kind = kind;
-                f.owner = PlayerId{};
-                f.job = 0x3Eu; // kJobWildlife
-                f.pos = FixedPos{sp.x * 256 + 128, sp.y * 256 + 128};
-                f.hp = info != nullptr ? info->max_hp : 40u;
-                f.dir16 = static_cast<std::uint8_t>((h >> 8) & 15u);
-                f.born = t;
-                f.stamp = static_cast<std::uint16_t>(t);
-                f.transport.step = TransportStep::Load;
-                f.transport.wait = static_cast<std::uint32_t>(250u + ((h >> 24) % 1500u));
-                if (add_figure(w.figures_, f, w.config_, w.rules_) == kNoSlot) {
-                    continue;
-                }
-                ++w.ids_.next_figure;
-                sp.figure = f.id;
-                WildlifeAgent ag;
-                ag.figure = f.id;
-                ag.island = op.island;
-                ag.home_x = sp.x;
-                ag.home_y = sp.y;
-                if (info != nullptr && info->is_predator) {
-                    ag.next_hunt_tick = tick + 15000u + (h % 15000u);
-                }
-                ws.upsert_agent(ag);
-            }
+            w.wildlife_index_.mark_chunk_synced(*isl, op.cx, op.cy);
             break;
         }
         case WildlifeOp::Kind::UpsertAgent:
@@ -514,11 +536,24 @@ void Scheduler::merge(World& w, Effects& fx, std::uint64_t tick, std::uint32_t t
             // starve hunting lodges; 60 s on hunter kills sustains active lodges).
             const std::uint64_t respawn_cd =
                 op.flag ? (kWildlifeRespawnTicks / 3u) : (kWildlifeRespawnTicks / 2u);
-            ws.release_spawn_for_figure(op.target, tick + respawn_cd);
+            const std::optional<WildlifeAgent> prev_ag = [&]() -> std::optional<WildlifeAgent> {
+                const WildlifeAgent* p = w.wildlife_index_.agent_of(ws, op.target);
+                return p != nullptr ? std::optional<WildlifeAgent>(*p) : std::nullopt;
+            }();
+            if (prev_ag.has_value()) {
+                ws.release_spawn_at(prev_ag->island, prev_ag->home_x, prev_ag->home_y, op.target,
+                                    tick + respawn_cd);
+                w.wildlife_index_.note_island_vacant(prev_ag->island, tick + respawn_cd);
+            } else {
+                ws.release_spawn_for_figure(op.target, tick + respawn_cd);
+            }
             if (op.flag) {
                 // Predator kill: consumes carcass right away.
                 end_figure(w.figures_, *tgt, t, fx);
                 ws.erase_agent(op.target);
+                if (prev_ag.has_value()) {
+                    w.wildlife_index_.on_agent_removed(ws, *prev_ag);
+                }
             } else if (WildlifeAgent* ag = ws.find_agent_mut(op.target)) {
                 ag->corpse_until = tick + kWildlifeCorpseTicks;
                 ag->prey = FigureId{};
@@ -526,13 +561,21 @@ void Scheduler::merge(World& w, Effects& fx, std::uint64_t tick, std::uint32_t t
             }
             break;
         }
-        case WildlifeOp::Kind::ConsumeCorpse:
+        case WildlifeOp::Kind::ConsumeCorpse: {
+            const std::optional<WildlifeAgent> prev_ag = [&]() -> std::optional<WildlifeAgent> {
+                const WildlifeAgent* p = w.wildlife_index_.agent_of(ws, op.target);
+                return p != nullptr ? std::optional<WildlifeAgent>(*p) : std::nullopt;
+            }();
             if (Figure* tgt = find_figure(w.figures_, op.target);
                 tgt != nullptr && !tgt->expiry_stamp.has_value()) {
                 end_figure(w.figures_, *tgt, t, fx);
             }
             ws.erase_agent(op.target);
+            if (prev_ag.has_value()) {
+                w.wildlife_index_.on_agent_removed(ws, *prev_ag);
+            }
             break;
+        }
         case WildlifeOp::Kind::UpsertMission:
             if (const Figure* f = find_figure(w.figures_, op.mission.figure);
                 f != nullptr && !f->expiry_stamp.has_value()) {
@@ -563,7 +606,8 @@ void Scheduler::merge(World& w, Effects& fx, std::uint64_t tick, std::uint32_t t
             FixedPos start = op.pos;
             const auto prey_from = [&](TileXY at) {
                 return find_nearest_huntable_prey(*isl, *w.types_, w.config_, w.figures_, ws, center,
-                                                  at, op.radius, kGoodsFleischtier);
+                                                  at, op.radius, kGoodsFleischtier,
+                                                  &w.wildlife_index_);
             };
             auto prey = prey_from(TileXY{tile_of_q8(start.x), tile_of_q8(start.y)});
             if (!prey) {
@@ -887,7 +931,7 @@ void Scheduler::merge(World& w, Effects& fx, std::uint64_t tick, std::uint32_t t
             if (c->knowledge_cap_q8 == 0) {
                 c->knowledge_cap_q8 = compute_city_knowledge_cap_q8(*w.types_, *c);
             }
-            // 5 /: unconditionally clamp to cap on add
+            // Unconditionally clamp to cap on add
             // (so Knowledge above a lowered cap after demolishing a Library clamps on next visit).
             const std::uint64_t sum = std::uint64_t{c->knowledge_q8} + kd.amount_q8;
             c->knowledge_q8 = static_cast<std::uint32_t>(
@@ -1137,6 +1181,10 @@ void Scheduler::merge(World& w, Effects& fx, std::uint64_t tick, std::uint32_t t
                         }
                     }
                 }
+                if (!end_fx.releases.empty() || !end_fx.tile_edits.empty() ||
+                    !end_fx.quarry_claims.empty()) {
+                    merge(w, end_fx, tick, t);
+                }
             } else {
                 tf->hp -= ce.amount;
             }
@@ -1191,6 +1239,10 @@ void Scheduler::merge(World& w, Effects& fx, std::uint64_t tick, std::uint32_t t
                 w.host_events_.push(sev);
                 Effects end_fx;
                 end_figure(w.figures_, *sf, t, end_fx);
+                if (!end_fx.releases.empty() || !end_fx.tile_edits.empty() ||
+                    !end_fx.quarry_claims.empty()) {
+                    merge(w, end_fx, tick, t);
+                }
             } else {
                 *sf->nav->health -= ce.amount;
             }
@@ -1198,10 +1250,12 @@ void Scheduler::merge(World& w, Effects& fx, std::uint64_t tick, std::uint32_t t
             if (!ce.target_building.valid() || ce.amount == 0u) {
                 continue;
             }
-            for (auto& iopt : w.islands_) {
-                if (!iopt.has_value()) {
-                    continue;
-                }
+            const IslandId iid = island_of(ce.target_building);
+            if (!iid.valid() || iid.v >= w.islands_.size() || !w.islands_[iid.v].has_value()) {
+                continue;
+            }
+            auto& iopt = w.islands_[iid.v];
+            {
                 const auto kit = iopt->cache.by_id.find(ce.target_building);
                 if (kit == iopt->cache.by_id.end()) {
                     continue;
@@ -1211,12 +1265,12 @@ void Scheduler::merge(World& w, Effects& fx, std::uint64_t tick, std::uint32_t t
                 if (c == nullptr || key.list >= c->index.lists.size() ||
                     key.slot >= c->index.lists[key.list].slots.size() ||
                     !c->index.lists[key.list].slots[key.slot].has_value()) {
-                    break;
+                    continue;
                 }
                 Building& tb = *c->index.lists[key.list].slots[key.slot];
                 const BuildingType* tbt = w.types_->find(tb.type);
                 if (tbt == nullptr || tbt->max_hp == 0u) {
-                    break;
+                    continue;
                 }
                 const std::uint32_t cur_hp = building_current_hp(tb, *w.types_);
                 const PlayerId def_owner = c->owner;
@@ -1233,7 +1287,7 @@ void Scheduler::merge(World& w, Effects& fx, std::uint64_t tick, std::uint32_t t
                     w.extensions_.fires.extinguish(ce.target_building);
                     const bool removed =
                         remove_building(w.config_, w.rules_, *w.types_, w.players_, *iopt, key,
-                                        std::nullopt, false);
+                                        std::nullopt, w.fisher_enabled());
                     if (removed && w.extensions_.storage_rules.enabled &&
                         key.list == w.config_.layout.roles.market_list) {
                         if (City* c_upd = iopt->city(key.city.city); c_upd != nullptr) {
@@ -1302,21 +1356,19 @@ void Scheduler::merge(World& w, Effects& fx, std::uint64_t tick, std::uint32_t t
                         1u, (rem * 127u + tbt->max_hp - 1u) / tbt->max_hp);
                     tb.byte0e = static_cast<std::uint8_t>(std::min<std::uint32_t>(127u, scaled));
                 }
-                break;
             }
         } else if (ce.kind == CombatEffect::Kind::StampBuilding) {
             if (!ce.target_building.valid()) {
                 continue;
             }
-            for (auto& iopt : w.islands_) {
-                if (!iopt.has_value()) {
-                    continue;
-                }
-                if (Building* tb = find_building_mut(*iopt, ce.target_building); tb != nullptr) {
-                    if (auto* tin = std::get_if<Inert>(&tb->payload); tin != nullptr) {
-                        tin->last = static_cast<std::uint16_t>(ce.amount);
-                    }
-                    break;
+            const IslandId iid = island_of(ce.target_building);
+            if (!iid.valid() || iid.v >= w.islands_.size() || !w.islands_[iid.v].has_value()) {
+                continue;
+            }
+            if (Building* tb = find_building_mut(*w.islands_[iid.v], ce.target_building);
+                tb != nullptr) {
+                if (auto* tin = std::get_if<Inert>(&tb->payload); tin != nullptr) {
+                    tin->last = static_cast<std::uint16_t>(ce.amount);
                 }
             }
         }
@@ -1415,16 +1467,12 @@ void Scheduler::run_figures(World& w, const TickContext& ctx, CountingDraw& draw
     // validate_figures refuses) visits nothing.
     const std::uint64_t n = reg.list.slots.size();
     if (n > 0 && reg.list.cursor < n) {
-        const std::uint64_t count = visit_count_clamped(t, reg.stamp, n, w.config_.figure_b_div);
-        std::uint64_t cur = reg.list.cursor;
         const Seam<Seams::FigureTick>& seam = w.seams_.figure_tick;
         const std::uint32_t interim = w.rules_.interim_figure_return_ticks;
         std::uint32_t plans_started = 0; // the planning quota of this Advance (12.2)
         Effects animal_fx;
-        for (std::uint64_t i = 0; i < count; ++i) {
-            // The slot is looked up in every iteration (the original re-reads the vector
-            // start): a merge may have grown the list.
-            const auto slot = static_cast<std::size_t>(cur);
+        Effects scratch_fx;
+        auto visit_slot = [&](std::size_t slot) {
             if (slot < reg.list.slots.size() && reg.list.slots[slot].has_value()) {
                 Figure& fig = *reg.list.slots[slot];
                 if (fig.nav.has_value() && fig.parent.valid()) {
@@ -1434,12 +1482,12 @@ void Scheduler::run_figures(World& w, const TickContext& ctx, CountingDraw& draw
                     // Dispatch by figure kind: a navigating ship
                     // goes to the mover, with the same protocol as a seam (its own figure and its
                     // Effects, merged right after the call, C2).
-                    Effects fx;
+                    scratch_fx.clear();
                     if (fig.freight.has_value())
-                        FreightRoutes::visit(w, ctx, fig, fx, plans_started);
+                        FreightRoutes::visit(w, ctx, fig, scratch_fx, plans_started);
                     else
-                        ShipMover::visit(w, ctx, fig, fx, plans_started);
-                    merge(w, fx, ctx.tick, t);
+                        ShipMover::visit(w, ctx, fig, scratch_fx, plans_started);
+                    merge(w, scratch_fx, ctx.tick, t);
                     // In Enhanced Mode (when ai seam is also active), run figure_tick on live ships
                     // after movement so naval cannon combat & harbor auto-repair execute cleanly
                     // without disturbing base-sim seam tests.
@@ -1450,20 +1498,22 @@ void Scheduler::run_figures(World& w, const TickContext& ctx, CountingDraw& draw
                         const FigureId sid = live_ship.id;
                         const FigureIndexKey idx_before = capture_figure_index_key(live_ship);
                         const bool had_stamp = live_ship.expiry_stamp.has_value();
-                        Effects sfx;
+                        scratch_fx.clear();
                         {
-                            SerialWorld serial(w.islands_, w.config_.layout, reg, w.players_, sfx);
+                            SerialWorld serial(w.islands_, w.config_.layout, reg, w.players_,
+                                               scratch_fx);
                             const auto before = draw.counts;
                             seam.fn(seam.ctx, ctx, serial, live_ship);
-                            sfx.draws = draw_records_between(before, draw.counts);
+                            scratch_fx.draws = draw_records_between(before, draw.counts);
                         }
                         live_ship.id = sid;
-                        sync_figure_lists(reg, live_ship, had_stamp, sfx);
+                        sync_figure_lists(reg, live_ship, had_stamp, scratch_fx);
                         sync_figure_index(reg, live_ship, idx_before);
-                        merge(w, sfx, ctx.tick, t);
+                        merge(w, scratch_fx, ctx.tick, t);
                     }
                 } else if (seam.fn != nullptr && ctx.wildlife != nullptr &&
-                           fig.job == kJobWildlife && rest_wildlife(t, fig)) {
+                           fig.job == kJobWildlife &&
+                           rest_wildlife(ctx.tick, t, fig, ctx.wildlife, ctx.wildlife_index)) {
                     // A resting animal: no effects to merge.
                 } else if (seam.fn != nullptr && ctx.wildlife != nullptr &&
                            fig.job == kJobWildlife) {
@@ -1475,10 +1525,10 @@ void Scheduler::run_figures(World& w, const TickContext& ctx, CountingDraw& draw
                     sync_figure_index(reg, fig, idx_before);
                     if (!animal_fx.wildlife_ops.empty() ||
                         fig.expiry_stamp.has_value() != had_stamp) {
-                        Effects fx = std::exchange(animal_fx, Effects{});
-                        sync_figure_lists(reg, fig, had_stamp, fx);
+                        sync_figure_lists(reg, fig, had_stamp, animal_fx);
                         sync_figure_index(reg, fig, idx_before);
-                        merge(w, fx, ctx.tick, t); // may grow the list: `fig` is not used below
+                        merge(w, animal_fx, ctx.tick, t); // may grow the list: `fig` is not used
+                        animal_fx.clear();
                     }
                 } else if (seam.fn != nullptr) {
                     // The unit's slot +0x74 is the behaviour seam (O-8):
@@ -1487,17 +1537,18 @@ void Scheduler::run_figures(World& w, const TickContext& ctx, CountingDraw& draw
                     const FigureId id = fig.id;
                     const FigureIndexKey idx_before = capture_figure_index_key(fig);
                     const bool had_stamp = fig.expiry_stamp.has_value();
-                    Effects fx;
+                    scratch_fx.clear();
                     {
-                        SerialWorld serial(w.islands_, w.config_.layout, reg, w.players_, fx);
+                        SerialWorld serial(w.islands_, w.config_.layout, reg, w.players_,
+                                           scratch_fx);
                         const auto before = draw.counts;
                         seam.fn(seam.ctx, ctx, serial, fig);
-                        fx.draws = draw_records_between(before, draw.counts);
+                        scratch_fx.draws = draw_records_between(before, draw.counts);
                     }
                     fig.id = id; // the identity is the registry's, never the seam's
-                    sync_figure_lists(reg, fig, had_stamp, fx);
+                    sync_figure_lists(reg, fig, had_stamp, scratch_fx);
                     sync_figure_index(reg, fig, idx_before);
-                    merge(w, fx, ctx.tick, t); // may grow the list: `fig` is not used below
+                    merge(w, scratch_fx, ctx.tick, t); // may grow the list: `fig` is not used below
                 } else {
                     // The default body of the market cart and the workshop carrier (T24,
                     // ): the same protocol as a seam (its own figure
@@ -1509,41 +1560,44 @@ void Scheduler::run_figures(World& w, const TickContext& ctx, CountingDraw& draw
                         // state the spawn created, never by the job id alone (0x2a is also the
                         // small farm's worker job). The same protocol as the transport.
                         const bool had_stamp = fig.expiry_stamp.has_value();
-                        Effects fx;
+                        scratch_fx.clear();
                         {
-                            SerialWorld serial(w.islands_, w.config_.layout, reg, w.players_, fx);
+                            SerialWorld serial(w.islands_, w.config_.layout, reg, w.players_,
+                                               scratch_fx);
                             ran = harvest_tick(ctx, serial, fig);
                         }
                         if (ran) {
-                            sync_figure_lists(reg, fig, had_stamp, fx);
+                            sync_figure_lists(reg, fig, had_stamp, scratch_fx);
                             sync_figure_index(reg, fig, idx_before);
-                            merge(w, fx, ctx.tick, t); // may grow the list: `fig` is not used
+                            merge(w, scratch_fx, ctx.tick, t); // may grow the list: `fig` is not used
                         }
                     } else if (resident_runs_job(fig.job)) {
                         // MAP-POP-LIVE-1 L2: the house walker (
                         // section 3), the same protocol as the transport.
                         const bool had_stamp = fig.expiry_stamp.has_value();
-                        Effects fx;
+                        scratch_fx.clear();
                         {
-                            SerialWorld serial(w.islands_, w.config_.layout, reg, w.players_, fx);
+                            SerialWorld serial(w.islands_, w.config_.layout, reg, w.players_,
+                                               scratch_fx);
                             ran = resident_tick(ctx, serial, fig);
                         }
                         if (ran) {
-                            sync_figure_lists(reg, fig, had_stamp, fx);
+                            sync_figure_lists(reg, fig, had_stamp, scratch_fx);
                             sync_figure_index(reg, fig, idx_before);
-                            merge(w, fx, ctx.tick, t); // may grow the list: `fig` is not used
+                            merge(w, scratch_fx, ctx.tick, t); // may grow the list: `fig` is not used
                         }
                     } else if (transport_runs_job(fig.job)) {
                         const bool had_stamp = fig.expiry_stamp.has_value();
-                        Effects fx;
+                        scratch_fx.clear();
                         {
-                            SerialWorld serial(w.islands_, w.config_.layout, reg, w.players_, fx);
+                            SerialWorld serial(w.islands_, w.config_.layout, reg, w.players_,
+                                               scratch_fx);
                             ran = transport_tick(ctx, serial, fig);
                         }
                         if (ran) {
-                            sync_figure_lists(reg, fig, had_stamp, fx);
+                            sync_figure_lists(reg, fig, had_stamp, scratch_fx);
                             sync_figure_index(reg, fig, idx_before);
-                            merge(w, fx, ctx.tick, t); // may grow the list: `fig` is not used
+                            merge(w, scratch_fx, ctx.tick, t); // may grow the list: `fig` is not used
                         }
                     }
                     // A harvest worker never takes the D12 stand-in: its own body ends it (and
@@ -1554,18 +1608,73 @@ void Scheduler::run_figures(World& w, const TickContext& ctx, CountingDraw& draw
                         // D12 (OQ-047, off by default): a figure returns after N ticks. It
                         // ends as the original's do (end_figure: the counter back now, the
                         // figure on the expiry list), and its slot is freed by phase C
-                        // figure_expiry_ticks later (D: Remove(unit, 0) at).
-                        Effects fx;
-                        end_figure(reg, fig, t, fx);
-                        merge(w, fx, ctx.tick, t);
+                        // figure_expiry_ticks later.
+                        scratch_fx.clear();
+                        end_figure(reg, fig, t, scratch_fx);
+                        merge(w, scratch_fx, ctx.tick, t);
                     }
                 }
             }
-            if (++cur >= n) {
-                cur -= n;
+        };
+
+        if (reg.wildlife_slots.empty()) {
+            // Vanilla / no-wildlife worlds run the exact original slot cursor traversal.
+            const std::uint64_t count = visit_count_clamped(t, reg.stamp, n, w.config_.figure_b_div);
+            std::uint64_t cur = reg.list.cursor;
+            for (std::uint64_t i = 0; i < count; ++i) {
+                visit_slot(static_cast<std::size_t>(cur));
+                if (++cur >= n) {
+                    cur -= n;
+                }
+            }
+            reg.list.cursor = static_cast<std::uint32_t>(cur);
+        } else {
+            // Enhanced worlds decouple active gameplay figures (full 10 Hz cadence) from ambient
+            // wildlife (deterministic 5 Hz / 200 ms slice cadence derived purely from saved tick
+            // and stamp so save/load and MP lockstep remain bit-identical).
+            const std::uint64_t nw = reg.non_wildlife_slots.size();
+            if (nw > 0u) {
+                const std::uint64_t count =
+                    visit_count_clamped(t, reg.stamp, nw, w.config_.figure_b_div);
+                std::uint64_t cur = reg.list.cursor % nw;
+                for (std::uint64_t i = 0; i < count; ++i) {
+                    if (cur < reg.non_wildlife_slots.size()) {
+                        visit_slot(static_cast<std::size_t>(reg.non_wildlife_slots[cur]));
+                    }
+                    if (++cur >= nw) {
+                        cur -= nw;
+                    }
+                }
+                reg.list.cursor = static_cast<std::uint32_t>(cur);
+            } else {
+                reg.list.cursor = 0u;
+            }
+            if (seam.fn != nullptr && ctx.wildlife != nullptr) {
+                const std::uint16_t delta_ticks = static_cast<std::uint16_t>(t - reg.stamp);
+                const std::uint64_t prev_tick =
+                    ctx.tick >= delta_ticks ? (ctx.tick - delta_ticks) : 0u;
+                const std::uint64_t prev_step = prev_tick / kWildlifeSliceTicks;
+                const std::uint64_t cur_step = ctx.tick / kWildlifeSliceTicks;
+                const std::uint64_t crossed = cur_step - prev_step;
+                const std::size_t wl_n = reg.wildlife_slots.size();
+                auto visit_wildlife_range = [&](std::size_t lo, std::size_t hi) {
+                    for (std::size_t wi = lo; wi < hi && wi < reg.wildlife_slots.size(); ++wi) {
+                        visit_slot(static_cast<std::size_t>(reg.wildlife_slots[wi]));
+                    }
+                };
+                if (crossed >= kWildlifeSlices) {
+                    visit_wildlife_range(0u, wl_n);
+                } else {
+                    for (std::uint64_t s = 1u; s <= crossed; ++s) {
+                        const std::uint64_t b = (prev_step + s) % kWildlifeSlices;
+                        const auto lo = static_cast<std::size_t>((b * wl_n) / kWildlifeSlices);
+                        const auto hi =
+                            static_cast<std::size_t>(((b + 1u) * wl_n) / kWildlifeSlices);
+                        visit_wildlife_range(lo, hi);
+                    }
+                }
             }
         }
-        reg.list.cursor = static_cast<std::uint32_t>(cur); // 
     }
     reg.stamp = static_cast<std::uint16_t>(t); // after phase B
     // Phase C: batch-pop the expired prefix in O(N) once instead of O(k * N) repeated
@@ -1694,21 +1803,27 @@ std::uint64_t Scheduler::advance(World& w, std::uint32_t game_ms) {
             const Island* is = island_of_id(w, island_of(ld.lodge));
             return is == nullptr || is->find_building(ld.lodge) == nullptr;
         });
-        std::erase_if(wl.agents, [&](const WildlifeAgent& ag) {
-            const Figure* f = find_figure(w.figures_, ag.figure);
-            const bool gone = f == nullptr || f->expiry_stamp.has_value();
-            if (gone) {
-                wl.release_spawn_for_figure(ag.figure, tick + (kWildlifeRespawnTicks / 3u));
-            }
-            return gone;
-        });
+        if (w.figures_.wildlife_gc_dirty) {
+            w.figures_.wildlife_gc_dirty = false;
+            std::erase_if(wl.agents, [&](const WildlifeAgent& ag) {
+                const Figure* f = w.wildlife_index_.figure_of(w.figures_, ag.figure);
+                const bool gone = f == nullptr || f->expiry_stamp.has_value();
+                if (gone) {
+                    const std::uint64_t ready = tick + (kWildlifeRespawnTicks / 3u);
+                    wl.release_spawn_at(ag.island, ag.home_x, ag.home_y, ag.figure, ready);
+                    w.wildlife_index_.note_island_vacant(ag.island, ready);
+                }
+                return gone;
+            });
+        }
         std::erase_if(wl.missions, [&](const HunterMission& m) {
             const Figure* f = find_figure(w.figures_, m.figure);
             return f == nullptr || f->expiry_stamp.has_value();
         });
         if (!wl.lodges.empty()) {
             std::map<BuildingId, std::uint32_t> live_by_lodge;
-            for (const auto& slot : w.figures_.list.slots) {
+            for (const Slot si : w.figures_.non_wildlife_slots) {
+                const auto& slot = w.figures_.list.slots[si];
                 if (slot.has_value() && !slot->expiry_stamp.has_value() &&
                     slot->job == kJobHunterBow && !slot->home.valid() &&
                     slot->transport.target.valid()) {
@@ -1758,7 +1873,8 @@ std::uint64_t Scheduler::advance(World& w, std::uint32_t game_ms) {
                           &w.extensions_.siege_arsenal,
                           &w.extensions_.wildlife,
                           &w.extensions_.fires,
-                          w.any_side_road_access()};
+                          w.any_side_road_access(),
+                          w.wildlife_density()};
     // 1. The islands, in table order (nulls skipped): aura sync + growth sweep
     // + pure enhanced fauna sweep run in parallel across islands on ctx.executor, then the
     // serial post-pass and Effects merge run strictly in ascending island order (bit-identical
@@ -1770,35 +1886,29 @@ std::uint64_t Scheduler::advance(World& w, std::uint32_t game_ms) {
             present_islands.push_back(i);
         }
     }
-    if (ctx.executor != nullptr && present_islands.size() > 1u) {
+    if (!present_islands.empty()) {
         std::vector<Effects> pre_fx(present_islands.size());
         std::vector<std::uint8_t> did_fauna(present_islands.size(), 0u);
-        parallel_for(*ctx.executor, present_islands.size(), [&](std::uint64_t k) {
+        auto run_pre = [&](std::uint64_t k) {
             const std::size_t idx = present_islands[static_cast<std::size_t>(k)];
             did_fauna[static_cast<std::size_t>(k)] =
                 island_tick_parallel_pre(ctx, *w.islands_[idx],
                                          pre_fx[static_cast<std::size_t>(k)])
                     ? 1u
                     : 0u;
-        });
+        };
+        if (ctx.executor != nullptr && present_islands.size() > 1u) {
+            parallel_for(*ctx.executor, present_islands.size(), run_pre);
+        } else {
+            for (std::uint64_t k = 0; k < present_islands.size(); ++k) {
+                run_pre(k);
+            }
+        }
         for (std::size_t k = 0; k < present_islands.size(); ++k) {
             const std::size_t i = present_islands[k];
             Effects fx = std::move(pre_fx[k]);
             const auto before = draw.counts;
             island_tick_serial_post(ctx, *w.islands_[i], fx, did_fauna[k] != 0u);
-            fx.draws = draw_records_between(before, draw.counts);
-            merge(w, fx, tick, t);
-            if (w.faulted_) {
-                w.clock_.end();
-                w.out_.rng_cursor_after = w.rng_.cursor();
-                return tick;
-            }
-        }
-    } else {
-        for (const std::size_t i : present_islands) {
-            Effects fx;
-            const auto before = draw.counts;
-            island_tick(ctx, *w.islands_[i], fx);
             fx.draws = draw_records_between(before, draw.counts);
             merge(w, fx, tick, t);
             if (w.faulted_) {
@@ -1817,6 +1927,7 @@ std::uint64_t Scheduler::advance(World& w, std::uint32_t game_ms) {
     // 3. The figure registry ( via world +0x114, slot +0x20).
     TickContext figure_ctx = ctx;
     figure_ctx.wildlife_index = &w.wildlife_index_;
+    figure_ctx.land_paths = &w.land_paths_;
     run_figures(w, figure_ctx, draw);
     phase(4);
     if (w.faulted_) {
@@ -1851,7 +1962,13 @@ std::uint64_t Scheduler::advance(World& w, std::uint32_t game_ms) {
         hooks.defeat = &Scheduler::run_player_pass;
         hooks.defeat_ctx = &defeat_ctx;
     }
-    AiCtx ai_ctx{&w, &ctx, &draw};
+    TickContext ai_tick_ctx = ctx;
+    ai_tick_ctx.land_paths = &w.land_paths_;
+    ai_tick_ctx.parallel_land_paths = &w.parallel_land_paths_.pools;
+    if (w.seams_.ai.fn != nullptr) {
+        ai_tick_ctx.world_tile_source = &w.route_cache_.tile_source(w);
+    }
+    AiCtx ai_ctx{&w, &ai_tick_ctx, &draw};
     if (w.seams_.ai.fn != nullptr) {
         hooks.ai = &Scheduler::run_ai;
         hooks.ai_ctx = &ai_ctx;

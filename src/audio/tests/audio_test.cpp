@@ -430,3 +430,53 @@ TEST_CASE("audio: exhaustively decode ALL real game Music, Samples, and Speech W
     SDL_ResetHint(SDL_HINT_AUDIO_DRIVER);
 #endif
 }
+
+TEST_CASE("audio: MS-ADPCM clamps inflated samples_per_block and handles max delta safely") {
+    // Craft a tiny 1-block mono MS-ADPCM WAV claiming samples_per_block=65535 on a 16-byte block
+    // with delta=32767 and extreme nibbles (must not OOM or overflow signed int32).
+    std::vector<std::uint8_t> wav;
+    auto push_u16 = [&](std::uint16_t v) {
+        wav.push_back(static_cast<std::uint8_t>(v & 0xFFu));
+        wav.push_back(static_cast<std::uint8_t>((v >> 8) & 0xFFu));
+    };
+    auto push_u32 = [&](std::uint32_t v) {
+        push_u16(static_cast<std::uint16_t>(v & 0xFFFFu));
+        push_u16(static_cast<std::uint16_t>((v >> 16) & 0xFFFFu));
+    };
+    auto push_tag = [&](const char t[4]) { wav.insert(wav.end(), t, t + 4); };
+    // fmt chunk = 18 + 2 + 2 + 7*4 = 50 bytes; data chunk = 16 bytes
+    push_tag("RIFF");
+    push_u32(4u + 8u + 50u + 8u + 16u);
+    push_tag("WAVE");
+    push_tag("fmt ");
+    push_u32(50u);
+    push_u16(2u);     // WAVE_FORMAT_ADPCM (MS-ADPCM)
+    push_u16(1u);     // mono
+    push_u32(22050u); // sample rate
+    push_u32(11025u); // byte rate
+    push_u16(16u);    // block align = 16 bytes (header 7B + 9B data = max 20 samples)
+    push_u16(4u);     // bits per sample
+    push_u16(32u);    // extra size
+    push_u16(65535u); // maliciously inflated samples_per_block
+    push_u16(7u);     // num coeff
+    const std::int16_t c1[7] = {256, 512, 0, 192, 240, 460, 392};
+    const std::int16_t c2[7] = {0, -256, 0, 64, 0, -208, -232};
+    for (int i = 0; i < 7; ++i) {
+        push_u16(static_cast<std::uint16_t>(c1[i]));
+        push_u16(static_cast<std::uint16_t>(c2[i]));
+    }
+    push_tag("data");
+    push_u32(16u);
+    // 16-byte MS-ADPCM block: predictor=1, delta=32767, samp1=32767, samp2=-32768, 9 bytes of 0x77
+    wav.push_back(1u);
+    push_u16(32767u);
+    push_u16(32767u);
+    push_u16(static_cast<std::uint16_t>(-32768));
+    for (int i = 0; i < 9; ++i) {
+        wav.push_back(0x77u);
+    }
+    auto dec = decode_wav(wav);
+    REQUIRE(dec.ok());
+    CHECK(dec.value().samples.size() <= 20u);
+    CHECK(dec.value().samples.size() >= 2u);
+}

@@ -70,6 +70,9 @@ struct GraphicsSettings {
     bool battery_saver = false; ///< Android, with a limit of 60: 30 while nobody touches the screen
     bool log_gpu_times = false; ///< Android: GPU time per drawing step and CPU time per stage in the log
     int render_percent = 100; ///< Android: the picture's size as a share of the screen's pixels
+    /// 4-stage wildlife population setting (0=Less, 1=Faithful default, 2=More, 3=Very High).
+    /// Editable only outside an active game (Main Menu / Settings / Endless Setup).
+    std::uint8_t wildlife_density = 1u;
 };
 
 struct AudioSettings {
@@ -610,6 +613,7 @@ struct GameHudView {
     bool enhanced_rules = true;
     bool free_build = false;
     bool allow_golondrina = false;
+    std::uint8_t wildlife_density = 1u;
 
     std::vector<CityHudInfo> own_cities;
     std::vector<std::pair<sim::BuildingId, std::string>> trade_partner_ports;
@@ -665,6 +669,7 @@ struct ActStartScenario {
     std::uint8_t ai_mode = 1;
     bool ai_subsidy = false;
     bool allow_golondrina = false;
+    std::uint8_t wildlife_density = 1u;
 };
 struct ActLoadSave {
     std::filesystem::path file;
@@ -930,9 +935,7 @@ struct UiState {
     }
 
     void prune_toasts(std::uint64_t now_ms) {
-        while (!toasts.empty() && toasts.front().expires_ms <= now_ms) {
-            toasts.pop_front();
-        }
+        std::erase_if(toasts, [now_ms](const ToastNotice& t) { return t.expires_ms <= now_ms; });
     }
 };
 

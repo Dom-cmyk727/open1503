@@ -52,6 +52,7 @@ struct GameSource {
     std::filesystem::path root;
     GameEdition edition = GameEdition::GogClassicAddon;
     std::string language = "Eng"; // "Eng" or "Ger" on History Edition
+    bool he_fenster_localized = false;
 
     /// Opens and classifies a game directory. Refuses unknown folders with a clear message.
     /// Empty `language` honours OPEN1503_LANG ("de"/"Ger" or "en"/"Eng") before defaulting to Eng/Ger.

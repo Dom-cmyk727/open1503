@@ -14,6 +14,7 @@ namespace anno::sim {
 
 class World;
 class CoastIndex;
+class WorldTileSource;
 
 /// Deterministic work counters of the navigation adapters (diagnostic, derived, never hashed or
 /// saved; copies start at zero). Locality tests assert on these, timings are only measurements.
@@ -59,13 +60,18 @@ class RouteCache {
     /// The index of `world`, built on first use. The reference stays valid until clear() or until
     /// the world is changed in a way that calls clear().
     [[nodiscard]] const CoastIndex& get(const World& world);
+    /// Cached WorldTileSource for `world` (reusing the active CoastIndex's source when present,
+    /// without forcing a CoastIndex build or altering NavWork::index_builds).
+    [[nodiscard]] const WorldTileSource& tile_source(const World& world);
 
   private:
     bool synced_ = false;
     std::uint64_t synced_tick_ = 0;
     struct Impl;
+    struct StandaloneWts;
     void build(World& world);
     std::unique_ptr<Impl> impl_;
+    std::unique_ptr<StandaloneWts> standalone_wts_;
 };
 
 } // namespace anno::sim

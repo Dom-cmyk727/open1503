@@ -93,7 +93,8 @@ class GameSessionDriver {
                    bool with_scene = true, bool multiplayer = false,
                    std::uint32_t mp_human_seat_mask = 0, std::uint8_t ai_mode = 0,
                    bool ai_subsidy = false, bool any_side_road_access = false,
-                   bool allow_golondrina = false);
+                   bool allow_golondrina = false,
+                   std::uint8_t wildlife_density = sim::kWildlifeDensityFaithful);
 
     [[nodiscard]] formats::Result<bool, std::string>
     load_save_file(const std::filesystem::path& save_path, bool with_scene = true);
@@ -123,6 +124,9 @@ class GameSessionDriver {
     /// part of its world, may be touched.
     void step_ahead(std::uint64_t until_ms);
     void join_steps();
+    void join_steps_nothrow() noexcept;
+    /// Pumps lightweight MP UDP keepalives during modal OS window drag/resize loops (throttled).
+    void pump_net_keepalive(std::uint64_t now_ms);
 
     // --- Commands & Controls ---
     bool submit_command(sim::Body body);
@@ -212,7 +216,8 @@ class GameSessionDriver {
     [[nodiscard]] sim::TileXY initial_camera_tile() const { return initial_camera_tile_; }
     [[nodiscard]] std::vector<LiveFigureSnapshot>
     figure_snapshots(std::optional<std::array<double, 4>> world_box = std::nullopt,
-                     std::span<const sim::FigureId> keep_ids = {}) const;
+                     std::span<const sim::FigureId> keep_ids = {},
+                     bool include_wildlife = true) const;
     [[nodiscard]] std::vector<StatusIconView> status_icon_views() const;
     [[nodiscard]] std::optional<sim::CityRef> own_city_at_tile(sim::TileXY tile) const;
     [[nodiscard]] std::optional<sim::BuildingId> building_at_tile(sim::TileXY tile) const;
@@ -371,8 +376,8 @@ class GameSessionDriver {
         bool is_error = false;
         std::uint16_t code = 0;
         std::uint32_t meta = 0;
-        std::optional<sim::FigureId> focus_figure;
-        std::optional<sim::TileXY> focus_tile;
+        std::optional<sim::FigureId> focus_figure = std::nullopt;
+        std::optional<sim::TileXY> focus_tile = std::nullopt;
     };
     [[nodiscard]] std::vector<SimNoticeItem> drain_sim_notices();
     [[nodiscard]] std::vector<sim::CombatVfxEvent> drain_combat_vfx();
@@ -409,6 +414,10 @@ class GameSessionDriver {
     start_world_from_lobby(const net::LobbyConfig& cfg, const std::vector<net::LobbySeat>& seats,
                            std::uint8_t local_seat, bool with_scene,
                            bool preserve_scene_policy = false);
+    /// Fast JIP metadata prep: populates island placement metadata without running World::create().
+    [[nodiscard]] formats::Result<bool, std::string>
+    prepare_jip_metadata_from_lobby(const net::LobbyConfig& cfg,
+                                    const std::vector<net::LobbySeat>& seats);
     void wire_mp_callbacks(bool with_scene);
     void drain_async_snapshots();
     void drain_client_staged_snapshot(std::string& out_notice, bool& major_change);
@@ -488,7 +497,7 @@ class GameSessionDriver {
     std::vector<LinkTemplate> scenario_links_;
     std::shared_ptr<const render::Scene> scene_;
     std::unique_ptr<ScenePicture> picture_;
-    std::vector<SceneBuilding> prev_buildings_;
+    std::vector<std::vector<SceneBuilding>> prev_island_buildings_;
     /// F3: per-island building_revision and owner_writes stamps last synced into ScenePicture.
     std::vector<std::uint64_t> seen_building_rev_;
     std::vector<std::uint64_t> seen_owner_writes_;
@@ -532,6 +541,8 @@ class GameSessionDriver {
     bool sp_menu_paused_ = false;
     std::uint32_t sp_speed_ = 100;
     std::uint64_t sp_last_turn_ms_ = 0;
+    std::uint32_t sp_pending_substeps_ = 0;
+    std::uint32_t sp_pending_step_ms_ = 20u;
     std::uint32_t last_step_real_ms_ = 20u;
     PumpTimes pump_times_, last_pump_times_;
     std::uint64_t sim_step_gen_ = 0;
@@ -593,6 +604,9 @@ class GameSessionDriver {
     };
     std::optional<ActiveMpTurn> mp_active_turn_;
     TurnClock mp_clock_;
+    std::uint64_t last_mp_worker_tick_ms_ = 0;
+    std::uint64_t last_net_keepalive_ms_ = 0;
+    std::chrono::steady_clock::time_point last_step_mp_wall_{};
     std::uint64_t own_commands_done_ = 0;
     bool applied_commands_ = false; // since the scene last looked at the plants and roads
     std::chrono::steady_clock::time_point growth_shown_at_{};
@@ -639,6 +653,8 @@ class GameSessionDriver {
     std::chrono::steady_clock::time_point last_naval_toast_wall_{};
     std::chrono::steady_clock::time_point last_unlock_toast_wall_{};
     std::chrono::steady_clock::time_point last_shortage_notice_wall_{};
+    std::map<std::uint64_t, std::uint64_t> last_fire_toast_tick_;
+    std::map<std::uint64_t, std::uint64_t> last_ruin_toast_tick_;
     // Pending MP auto-plant tracker (Review #3): retains per-tile expected crop across buildings
     // and multiple ticks until authoritative apply, snapshot/resync, or safety expiry.
     struct PendingAutoPlant {

@@ -132,7 +132,7 @@ class SeaFight {
     /// Nothing while it is being built.
     const Yard* yard(const Seen& seen, const View& view, const Art& art);
     /// The fight of a ship. A new one begins with the damage that goes with `hp`.
-    Fight& fight(sim::FigureId id, std::uint32_t hp, const Yard& yard, const View& view);
+    Fight* fight(sim::FigureId id, std::uint32_t hp, const Yard& yard, const View& view);
     /// Has what was reported happen. False if it has to wait for a yard.
     bool resolve(const Pending& pending, const View& view, const Art& art);
     /// Fires what is due, and lets it strike.

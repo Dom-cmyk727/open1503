@@ -2640,7 +2640,7 @@ FrameTotals figures_used_by_scene(const render::Scene& scene, std::uint32_t grou
     FrameTotals t;
     std::map<render::FrameKey, std::uint32_t> seen; // -> bytes
     for (const auto& u : scene.units) {
-        auto add = [&](const std::vector<std::optional<render::UnitFrame>>& frames, bool shadow) {
+        auto add = [&](const render::UnitFrameSlots& frames, bool shadow) {
             if (group >= frames.size() || !frames[group]) {
                 return;
             }
@@ -3245,7 +3245,7 @@ std::vector<render::AtlasFrameInput> collect_figures_all_groups(const render::Sc
                                                                 render::FrameTable& table) {
     std::vector<render::AtlasFrameInput> out;
     std::map<render::FrameId, bool> already;
-    auto add = [&](const std::vector<std::optional<render::UnitFrame>>& frames, std::uint32_t group,
+    auto add = [&](const render::UnitFrameSlots& frames, std::uint32_t group,
                    bool shadow) {
         if (group >= frames.size() || !frames[group]) {
             return;

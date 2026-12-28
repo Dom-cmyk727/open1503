@@ -1,4 +1,7 @@
 #include <algorithm>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <anno/sim/types.hpp>
 #include <anno/ui/screens.hpp>
 #include <anno/ui/version.hpp>
@@ -581,6 +584,26 @@ TEST_CASE("ui: 4h-6h gaps - multi-stop trade route editor, research tree, shipya
         }
     }
     CHECK(got_assign);
+
+    // 1b. Docked at own Kontor with leftover cargo: Unload All Now button emits UnloadCmd per hold.
+    sh.nearby_kontor = anno::sim::BuildingId{10};
+    sh.nearby_kontor_is_own = true;
+    sh.holds = {ShipHoldRow{0u, 42u, "Wood", 10u}, ShipHoldRow{1u, 41u, "Tools", 15u}};
+    game.selected_ship = sh;
+    UiInput unload_click;
+    unload_click.mouse_x = 384 + 218 + 66;
+    unload_click.mouse_y = 631;
+    unload_click.mouse_clicked = true;
+    r = render_and_handle_ui(target, st, game, mp, unload_click, 4080);
+    int unload_cmds = 0;
+    for (const auto& act : r.actions) {
+        if (const auto* sc = std::get_if<ActSimCommand>(&act)) {
+            if (std::holds_alternative<anno::sim::UnloadCmd>(sc->body)) {
+                ++unload_cmds;
+            }
+        }
+    }
+    CHECK(unload_cmds == 2);
 
     // 2. H2: Research Tree Panel renders branching decision tree & emits kWireResearch on node click
     st.overlay = InGameOverlay::ResearchPanel;
@@ -1968,7 +1991,7 @@ TEST_CASE("ui: enlarged menus take clicks where they are drawn, and long lists o
     };
     // Main menu: 576 units high, so everything is 1.875 times its size.
     st.screen = AppScreen::MainMenu;
-    auto res = at(1.875f, 640, 24 + 96 + 46 + 38 + 19, true, true);
+    auto res = at(1.875f, 640, 8 + 84 + 40 + 38 + 16, true, true);
     REQUIRE(res.actions.size() == 1u);
     CHECK(std::get<ActLoadSave>(res.actions[0]).file == "Save 1.o153save");
 
@@ -2013,4 +2036,222 @@ TEST_CASE("German messages and names of the original's English Texte.dat") {
     CHECK(original_text("Damaged  market building") == original_text("Damaged market building"));
     CHECK(original_text("Gold mine ") == "Goldmine");
     CHECK(original_text("no such name") == "no such name");
+}
+
+TEST_CASE("ui: Main Menu settings modal blocks click-through and prune_toasts is non-FIFO") {
+    anno::assets::Rgba target;
+    target.width = 1280;
+    target.height = 720;
+    target.pixels.assign(static_cast<std::size_t>(target.width) * target.height * 4u, 0u);
+
+    UiState st;
+    st.screen = AppScreen::MainMenu;
+    st.overlay = InGameOverlay::InGameMenu;
+    st.menu_tab = InGameMenuTab::GraphicsWater;
+    GameHudView game;
+    MpHudView mp;
+
+    // Click right on Main Menu's "Exit to Desktop" button region while Settings modal is open.
+    UiInput click;
+    click.mouse_x = 1280 / 2;
+    click.mouse_y = 720 / 2 + 190;
+    click.mouse_clicked = true;
+    auto r = render_and_handle_ui(target, st, game, mp, click, 1000);
+    bool emitted_quit = false;
+    for (const auto& act : r.actions) {
+        if (std::holds_alternative<ActQuit>(act)) {
+            emitted_quit = true;
+        }
+    }
+    CHECK_FALSE(emitted_quit);
+
+    // Long toast at front must not prevent shorter toast behind it from expiring.
+    st.push_toast("Long notice", 1000, false, 12000);
+    st.push_toast("Short notice", 1000, false, 2000);
+    REQUIRE(st.toasts.size() == 2u);
+    st.prune_toasts(4000);
+    REQUIRE(st.toasts.size() == 1u);
+    CHECK(st.toasts.front().text == "Long notice");
+}
+
+TEST_CASE("ui: 4-stage wildlife density bar defaults to Faithful, editable outside game, locked in-game") {
+    anno::assets::Rgba target;
+    target.width = 1280;
+    target.height = 720;
+    target.pixels.assign(std::size_t{1280} * 720 * 4u, 0u);
+    UiState st;
+    GameHudView game;
+    MpHudView mp;
+    const auto click = [&](int x, int y) {
+        UiInput in;
+        in.mouse_x = x;
+        in.mouse_y = y;
+        in.mouse_clicked = true;
+        return render_and_handle_ui(target, st, game, mp, in, 200);
+    };
+
+    // 1. Defaults to Faithful (1) everywhere.
+    CHECK(st.graphics.wildlife_density == 1u);
+    CHECK(st.endless_params.wildlife_density == 1u);
+
+    // 2. Main Menu bar is editable (outside active game) and syncs endless_params + ActApplyGraphics.
+    // Main Menu 1280x720: panel=(402,201,476,456), bx=430, bw=420, bar y=585..617, track x~516..850.
+    st.screen = AppScreen::MainMenu;
+    st.overlay = InGameOverlay::None;
+    {
+        // Click stage 0 (Less, left quarter of Main Menu bar)
+        const auto r0 = click(580, 601);
+        CHECK(st.graphics.wildlife_density == 0u);
+        CHECK(st.endless_params.wildlife_density == 0u);
+        CHECK(std::ranges::any_of(r0.actions, [](const auto& a) {
+            const auto* g = std::get_if<ActApplyGraphics>(&a);
+            return g != nullptr && g->settings.wildlife_density == 0u;
+        }));
+        // Click stage 3 (Lush, right quarter of Main Menu bar)
+        const auto r3 = click(810, 601);
+        CHECK(st.graphics.wildlife_density == 3u);
+        CHECK(st.endless_params.wildlife_density == 3u);
+        CHECK(std::ranges::any_of(r3.actions, [](const auto& a) {
+            const auto* g = std::get_if<ActApplyGraphics>(&a);
+            return g != nullptr && g->settings.wildlife_density == 3u;
+        }));
+    }
+
+    // 3. Settings modal from Main Menu (!in_game) allows changing Wildlife Density.
+    // Settings 1280x720: body y=160, GraphicsWater wildlife bar at y=528..558, track x~430..1018.
+    st.screen = AppScreen::MainMenu;
+    st.overlay = InGameOverlay::InGameMenu;
+    st.menu_tab = InGameMenuTab::GraphicsWater;
+    {
+        const auto r2 = click(800, 543);
+        CHECK(st.graphics.wildlife_density == 2u);
+        CHECK(st.endless_params.wildlife_density == 2u);
+        CHECK(std::ranges::any_of(r2.actions, [](const auto& a) {
+            const auto* g = std::get_if<ActApplyGraphics>(&a);
+            return g != nullptr && g->settings.wildlife_density == 2u;
+        }));
+    }
+
+    // 4. Inside an active game (AppScreen::InGame), the Settings Wildlife bar is STRICTLY locked.
+    st.screen = AppScreen::InGame;
+    st.overlay = InGameOverlay::InGameMenu;
+    st.menu_tab = InGameMenuTab::GraphicsWater;
+    game.wildlife_density = 1u;
+    for (int sx : {480, 620, 760, 900}) {
+        const auto locked_r = click(sx, 543);
+        CHECK(st.graphics.wildlife_density == 2u);
+        CHECK(locked_r.actions.empty());
+    }
+
+    // 5. Endless Setup screen bar lets the player choose any of the 4 stages and propagates to ActStartEndless.
+    // 1280x720 SP Setup: p=(142,40,620,640), x=170, rw=564, wildlife bar y=581..613, track x~338..734.
+    st.screen = AppScreen::SingleplayerSetup;
+    st.overlay = InGameOverlay::None;
+    st.sp_player_colour = 0u;
+    st.endless_params.wildlife_density = 1u;
+    (void)click(680, 597); // stage 3 (Lush)
+    CHECK(st.endless_params.wildlife_density == 3u);
+    const auto start = click(580, 648);
+    REQUIRE(start.actions.size() == 1u);
+    REQUIRE(std::holds_alternative<ActStartEndless>(start.actions.front()));
+    CHECK(std::get<ActStartEndless>(start.actions.front()).params.wildlife_density == 3u);
+
+    // 6. MP Lobby Tab 0 Row 7 bar: clients cannot edit; host edits and emits ActLobbyConfig.
+    st.screen = AppScreen::MultiplayerLobby;
+    st.mp_lobby_settings_tab = 0u;
+    mp.active = true;
+    mp.config.wildlife_density = 1u;
+    mp.is_host = false;
+    CHECK(click(1030, 478).actions.empty());
+    mp.is_host = true;
+    const auto mp_chg = click(1030, 478);
+    REQUIRE(mp_chg.actions.size() == 1u);
+    REQUIRE(std::holds_alternative<ActLobbyConfig>(mp_chg.actions.front()));
+    CHECK(std::get<ActLobbyConfig>(mp_chg.actions.front()).config.wildlife_density == 3u);
+
+    // 7. Render all 5 wildlife-bar screens in EN & DE at 1280x720 (1.0x / 1080p@1.5x) and
+    //    1092x614 (768p@1.25x) to verify zero crashes/clipping; optionally dump PPMs for visual QA.
+    const char* dump_dir = std::getenv("OPEN1503_UI_DUMP_DIR");
+    auto dump_ppm = [&](const std::string& name, const anno::assets::Rgba& img) {
+        if (dump_dir == nullptr || *dump_dir == '\0') {
+            return;
+        }
+        std::filesystem::create_directories(dump_dir);
+        std::ofstream f(std::filesystem::path(dump_dir) / (name + ".ppm"), std::ios::binary);
+        if (!f) {
+            return;
+        }
+        const std::string hdr =
+            "P6\n" + std::to_string(img.width) + " " + std::to_string(img.height) + "\n255\n";
+        f.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+        std::vector<char> rgb(static_cast<std::size_t>(img.width) * img.height * 3u);
+        for (std::size_t i = 0; i < static_cast<std::size_t>(img.width) * img.height; ++i) {
+            rgb[i * 3u + 0u] = static_cast<char>(img.pixels[i * 4u + 0u]);
+            rgb[i * 3u + 1u] = static_cast<char>(img.pixels[i * 4u + 1u]);
+            rgb[i * 3u + 2u] = static_cast<char>(img.pixels[i * 4u + 2u]);
+        }
+        f.write(rgb.data(), static_cast<std::streamsize>(rgb.size()));
+    };
+    for (const UiLanguage lang : {UiLanguage::English, UiLanguage::German}) {
+        const std::string ltag = (lang == UiLanguage::German) ? "de" : "en";
+        for (const auto [vw, vh] :
+             std::array<std::pair<std::uint16_t, std::uint16_t>, 2>{{{1280u, 720u}, {1092u, 614u}}}) {
+            anno::assets::Rgba fb;
+            fb.width = vw;
+            fb.height = vh;
+            fb.pixels.assign(static_cast<std::size_t>(vw) * vh * 4u, 0u);
+            const std::string rtag =
+                ltag + "_" + std::to_string(vw) + "x" + std::to_string(vh);
+
+            UiState s;
+            s.language = lang;
+            s.graphics.wildlife_density = 1u;
+            s.endless_params.wildlife_density = 2u;
+            s.sp_player_colour = 0u;
+            GameHudView g;
+            g.wildlife_density = 1u;
+            MpHudView m;
+            m.active = true;
+            m.is_host = true;
+            m.config.wildlife_density = 3u;
+            anno::net::LobbySeat hs{};
+            hs.seat_index = 0;
+            hs.kind = anno::net::SeatKind::Human;
+            hs.name = "Governor";
+            hs.colour = 0;
+            hs.connected = true;
+            hs.ready = true;
+            m.seats.push_back(std::move(hs));
+
+            s.screen = AppScreen::MainMenu;
+            s.overlay = InGameOverlay::None;
+            CHECK(render_and_handle_ui(fb, s, g, m, UiInput{}, 300).any_drawn);
+            dump_ppm("01_main_" + rtag, fb);
+
+            s.overlay = InGameOverlay::InGameMenu;
+            s.menu_tab = InGameMenuTab::GraphicsWater;
+            CHECK(render_and_handle_ui(fb, s, g, m, UiInput{}, 300).any_drawn);
+            dump_ppm("02_settings_main_" + rtag, fb);
+
+            s.screen = AppScreen::InGame;
+            std::fill(fb.pixels.begin(), fb.pixels.end(), std::uint8_t{28u});
+            CHECK(render_and_handle_ui(fb, s, g, m, UiInput{}, 300).any_drawn);
+            dump_ppm("03_settings_ingame_locked_" + rtag, fb);
+
+            s.screen = AppScreen::SingleplayerSetup;
+            s.overlay = InGameOverlay::None;
+            CHECK(render_and_handle_ui(fb, s, g, m, UiInput{}, 300).any_drawn);
+            dump_ppm("04_endless_setup_" + rtag, fb);
+
+            s.screen = AppScreen::MultiplayerLobby;
+            s.mp_lobby_settings_tab = 0u;
+            CHECK(render_and_handle_ui(fb, s, g, m, UiInput{}, 300).any_drawn);
+            dump_ppm("05_mp_lobby_" + rtag, fb);
+
+            m.is_host = false;
+            CHECK(render_and_handle_ui(fb, s, g, m, UiInput{}, 300).any_drawn);
+            dump_ppm("06_mp_lobby_client_" + rtag, fb);
+        }
+    }
+    set_active_language(UiLanguage::English);
 }

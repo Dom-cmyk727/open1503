@@ -937,10 +937,16 @@ void draw_ship_panel(assets::Rgba& canvas, int dx, UiTexCache& cache, const ui::
                 }
             }
             const std::size_t max_vis = (sh.holds.size() > 4u) ? 12u : 16u;
-            for (std::size_t i = 0; i < cat_goods.size() && i < max_vis; ++i) {
+            const std::size_t pages =
+                std::max<std::size_t>(1u, (cat_goods.size() + max_vis - 1u) / max_vis);
+            const std::size_t page = static_cast<std::size_t>(
+                std::clamp(st.ship_trade_page, 0, static_cast<int>(pages) - 1));
+            const std::size_t start_i = page * max_vis;
+            for (std::size_t i = 0; i < max_vis && start_i + i < cat_goods.size(); ++i) {
+                const sim::GoodsId gid = cat_goods[start_i + i];
                 const int gx = 805 + dx + static_cast<int>(i % 4) * 52;
                 const int gy = grid_y + static_cast<int>(i / 4) * 52;
-                const ui::CityGoodRow* cg = find_nearby_good(cat_goods[i]);
+                const ui::CityGoodRow* cg = find_nearby_good(gid);
                 std::uint32_t t = cg != nullptr ? cg->tons : 0u;
                 bool offered = true;
                 if (!sh.nearby_kontor_is_own) {
@@ -954,8 +960,19 @@ void draw_ship_panel(assets::Rgba& canvas, int dx, UiTexCache& cache, const ui::
                     (t > 0u) ? std::optional<int>(std::clamp(
                                    static_cast<int>((t * 100u) / nearby_cap), 1, 100))
                              : std::nullopt;
-                draw_good_slot(canvas, cache, gx, gy, cat_goods[i], t, bar_pct, false,
+                draw_good_slot(canvas, cache, gx, gy, gid, t, bar_pct, false,
                                !sh.nearby_kontor_is_own && t > 0u, !offered);
+            }
+            if (pages > 1u) {
+                const int py = 736;
+                fill_rect_rgba(canvas, 805 + dx, py, 44, 24, 70, 52, 34, 235);
+                draw_ui_text_in_rect_rgba(canvas, cache, "<", 805 + dx, py, 44, 24, kGold);
+                fill_rect_rgba(canvas, 853 + dx, py, 108, 24, 48, 36, 26, 225);
+                draw_ui_text_in_rect_rgba(canvas, cache,
+                                          std::to_string(page + 1) + " / " + std::to_string(pages),
+                                          853 + dx, py, 108, 24, kWhite);
+                fill_rect_rgba(canvas, 965 + dx, py, 44, 24, 70, 52, 34, 235);
+                draw_ui_text_in_rect_rgba(canvas, cache, ">", 965 + dx, py, 44, 24, kGold);
             }
         } else {
             draw_ui_text_rgba(canvas, cache, "Sail near own or", 806 + dx, plank_y + 20, true, 206,
@@ -964,18 +981,31 @@ void draw_ship_panel(assets::Rgba& canvas, int dx, UiTexCache& cache, const ui::
                               206, kMuted);
         }
     } else if (tab == 5) {
-        // S6: Ship list
+        // S6: Ship list (paginated 12/page so >12 ships remain reachable)
         blit_tex(canvas, cache, kFenster, kTexListPlate, 806 + dx, 320);
-        int row = 0;
-        for (const auto& os : hud.own_ships) {
-            if (row >= 12) {
-                break;
-            }
-            const int ry = 320 + row * 28;
+        constexpr std::size_t kPerPage = 12u;
+        const std::size_t pages =
+            std::max<std::size_t>(1u, (hud.own_ships.size() + kPerPage - 1u) / kPerPage);
+        const std::size_t page = static_cast<std::size_t>(
+            std::clamp(st.ship_list_page, 0, static_cast<int>(pages) - 1));
+        const std::size_t start_i = page * kPerPage;
+        for (std::size_t r = 0; r < kPerPage && start_i + r < hud.own_ships.size(); ++r) {
+            const auto& os = hud.own_ships[start_i + r];
+            const int ry = 320 + static_cast<int>(r) * 28;
             blit_tex(canvas, cache, kFenster, kTexListRow, 806 + dx, ry);
             draw_ui_text_rgba(canvas, cache, os.label, 814 + dx, ry + 3, false, 0,
                               os.id == sh.id ? kGold : kWhite);
-            ++row;
+        }
+        if (pages > 1u) {
+            const int py = 666;
+            fill_rect_rgba(canvas, 806 + dx, py, 44, 24, 70, 52, 34, 235);
+            draw_ui_text_in_rect_rgba(canvas, cache, "<", 806 + dx, py, 44, 24, kGold);
+            fill_rect_rgba(canvas, 854 + dx, py, 114, 24, 48, 36, 26, 225);
+            draw_ui_text_in_rect_rgba(canvas, cache,
+                                      std::to_string(page + 1) + " / " + std::to_string(pages),
+                                      854 + dx, py, 114, 24, kWhite);
+            fill_rect_rgba(canvas, 972 + dx, py, 44, 24, 70, 52, 34, 235);
+            draw_ui_text_in_rect_rgba(canvas, cache, ">", 972 + dx, py, 44, 24, kGold);
         }
     } else if (tab == 7) {
         // S8: Trade Route
@@ -1183,16 +1213,34 @@ void draw_city_panel(assets::Rgba& canvas, int dx, UiTexCache& cache, const ui::
             blit_tex(canvas, cache, kFenster, kTexCityBuildStop, 858 + dx, 674);
         }
     } else if (tab == 1) {
-        // City List
+        // City List (paginated 12/page so >12 cities remain reachable)
         blit_tex(canvas, cache, kFenster, kTexListPlate, 806 + dx, 320);
-        for (std::size_t i = 0; i < hud.own_cities.size() && i < 12; ++i) {
-            const int ry = 320 + static_cast<int>(i) * 28;
+        constexpr std::size_t kPerPage = 12u;
+        const std::size_t pages =
+            std::max<std::size_t>(1u, (hud.own_cities.size() + kPerPage - 1u) / kPerPage);
+        const std::size_t page = static_cast<std::size_t>(
+            std::clamp(st.city_list_page, 0, static_cast<int>(pages) - 1));
+        const std::size_t start_i = page * kPerPage;
+        for (std::size_t r = 0; r < kPerPage && start_i + r < hud.own_cities.size(); ++r) {
+            const std::size_t i = start_i + r;
+            const int ry = 320 + static_cast<int>(r) * 28;
             blit_tex(canvas, cache, kFenster, kTexListRow, 806 + dx, ry);
             const bool active = (city != nullptr && hud.own_cities[i].ref == city->ref);
             draw_ui_text_rgba(canvas, cache, hud.own_cities[i].name, 816 + dx, ry + 3, false, 0,
                               active ? kGold : kWhite);
             draw_ui_text_rgba(canvas, cache, std::to_string(hud.own_cities[i].population),
                               816 + dx, ry + 3, false, 188, kWhite, true);
+        }
+        if (pages > 1u) {
+            const int py = 666;
+            fill_rect_rgba(canvas, 806 + dx, py, 44, 24, 70, 52, 34, 235);
+            draw_ui_text_in_rect_rgba(canvas, cache, "<", 806 + dx, py, 44, 24, kGold);
+            fill_rect_rgba(canvas, 854 + dx, py, 114, 24, 48, 36, 26, 225);
+            draw_ui_text_in_rect_rgba(canvas, cache,
+                                      std::to_string(page + 1) + " / " + std::to_string(pages),
+                                      854 + dx, py, 114, 24, kWhite);
+            fill_rect_rgba(canvas, 972 + dx, py, 44, 24, 70, 52, 34, 235);
+            draw_ui_text_in_rect_rgba(canvas, cache, ">", 972 + dx, py, 44, 24, kGold);
         }
     } else if (tab == 2 || tab == 3) {
         // S-09/U-19: Inline Buy/Sell trade order editor inside VKEK_HINTERGRUND (855 at 781+dx, 301)
@@ -2436,6 +2484,7 @@ HePanelAction click_he_selection_panel(const ui::GameHudView& game_hud, HeSelect
                 for (int c = 0; c < 4; ++c) {
                     if (in_rect(rx, ry, 804 + c * 54, cat_y, 54, 58)) {
                         sel_state.ship_trade_cat = c;
+                        sel_state.ship_trade_page = 0;
                         out.kind = HePanelActionKind::ShipSelectTradeCat;
                         out.int_arg = c;
                         return out;
@@ -2444,23 +2493,68 @@ HePanelAction click_he_selection_panel(const ui::GameHudView& game_hud, HeSelect
                 const int cat = std::clamp(sel_state.ship_trade_cat, 0, 3);
                 const auto& cat_goods = warehouse_category_goods(4 + cat);
                 const std::size_t max_vis = (sh.holds.size() > 4u) ? 12u : 16u;
-                for (std::size_t i = 0; i < cat_goods.size() && i < max_vis; ++i) {
+                const std::size_t pages =
+                    std::max<std::size_t>(1u, (cat_goods.size() + max_vis - 1u) / max_vis);
+                const std::size_t page = static_cast<std::size_t>(
+                    std::clamp(sel_state.ship_trade_page, 0, static_cast<int>(pages) - 1));
+                if (pages > 1u) {
+                    if (in_rect(rx, ry, 805, 736, 44, 24)) {
+                        sel_state.ship_trade_page =
+                            (static_cast<int>(page) + static_cast<int>(pages) - 1) %
+                            static_cast<int>(pages);
+                        out.kind = HePanelActionKind::ShipSelectTradeCat;
+                        out.int_arg = cat;
+                        return out;
+                    }
+                    if (in_rect(rx, ry, 965, 736, 44, 24)) {
+                        sel_state.ship_trade_page =
+                            (static_cast<int>(page) + 1) % static_cast<int>(pages);
+                        out.kind = HePanelActionKind::ShipSelectTradeCat;
+                        out.int_arg = cat;
+                        return out;
+                    }
+                }
+                const std::size_t start_i = page * max_vis;
+                for (std::size_t i = 0; i < max_vis && start_i + i < cat_goods.size(); ++i) {
                     const int gx = 805 + static_cast<int>(i % 4) * 52;
                     const int gy = grid_y + static_cast<int>(i / 4) * 52;
                     if (in_rect(rx, ry, gx, gy, 50, 50)) {
                         out.kind = HePanelActionKind::ShipLoadGood;
                         out.ship_id = sh.id;
-                        out.goods_id = cat_goods[i];
+                        out.goods_id = cat_goods[start_i + i];
                         out.u32_arg = sel_state.ship_load_amount;
                         return out;
                     }
                 }
             }
         } else if (tab == 5) {
-            for (std::size_t i = 0; i < game_hud.own_ships.size() && i < 12; ++i) {
-                if (in_rect(rx, ry, 806, 320 + static_cast<int>(i) * 28, 210, 28)) {
+            constexpr std::size_t kPerPage = 12u;
+            const std::size_t pages =
+                std::max<std::size_t>(1u, (game_hud.own_ships.size() + kPerPage - 1u) / kPerPage);
+            const std::size_t page = static_cast<std::size_t>(
+                std::clamp(sel_state.ship_list_page, 0, static_cast<int>(pages) - 1));
+            if (pages > 1u) {
+                if (in_rect(rx, ry, 806, 666, 44, 24)) {
+                    sel_state.ship_list_page =
+                        (static_cast<int>(page) + static_cast<int>(pages) - 1) %
+                        static_cast<int>(pages);
+                    out.kind = HePanelActionKind::SwitchShipTab;
+                    out.int_arg = 5;
+                    return out;
+                }
+                if (in_rect(rx, ry, 972, 666, 44, 24)) {
+                    sel_state.ship_list_page =
+                        (static_cast<int>(page) + 1) % static_cast<int>(pages);
+                    out.kind = HePanelActionKind::SwitchShipTab;
+                    out.int_arg = 5;
+                    return out;
+                }
+            }
+            const std::size_t start_i = page * kPerPage;
+            for (std::size_t r = 0; r < kPerPage && start_i + r < game_hud.own_ships.size(); ++r) {
+                if (in_rect(rx, ry, 806, 320 + static_cast<int>(r) * 28, 210, 28)) {
                     out.kind = HePanelActionKind::SelectShipById;
-                    out.ship_id = game_hud.own_ships[i].id;
+                    out.ship_id = game_hud.own_ships[start_i + r].id;
                     return out;
                 }
             }
@@ -2543,10 +2637,33 @@ HePanelAction click_he_selection_panel(const ui::GameHudView& game_hud, HeSelect
             return out;
         }
         if (tab == 1) {
-            for (std::size_t i = 0; i < game_hud.own_cities.size() && i < 12; ++i) {
-                if (in_rect(rx, ry, 806, 320 + static_cast<int>(i) * 28, 210, 28)) {
+            constexpr std::size_t kPerPage = 12u;
+            const std::size_t pages =
+                std::max<std::size_t>(1u, (game_hud.own_cities.size() + kPerPage - 1u) / kPerPage);
+            const std::size_t page = static_cast<std::size_t>(
+                std::clamp(sel_state.city_list_page, 0, static_cast<int>(pages) - 1));
+            if (pages > 1u) {
+                if (in_rect(rx, ry, 806, 666, 44, 24)) {
+                    sel_state.city_list_page =
+                        (static_cast<int>(page) + static_cast<int>(pages) - 1) %
+                        static_cast<int>(pages);
+                    out.kind = HePanelActionKind::SwitchCityTab;
+                    out.int_arg = 1;
+                    return out;
+                }
+                if (in_rect(rx, ry, 972, 666, 44, 24)) {
+                    sel_state.city_list_page =
+                        (static_cast<int>(page) + 1) % static_cast<int>(pages);
+                    out.kind = HePanelActionKind::SwitchCityTab;
+                    out.int_arg = 1;
+                    return out;
+                }
+            }
+            const std::size_t start_i = page * kPerPage;
+            for (std::size_t r = 0; r < kPerPage && start_i + r < game_hud.own_cities.size(); ++r) {
+                if (in_rect(rx, ry, 806, 320 + static_cast<int>(r) * 28, 210, 28)) {
                     out.kind = HePanelActionKind::FocusCityByIndex;
-                    out.int_arg = static_cast<int>(i);
+                    out.int_arg = static_cast<int>(start_i + r);
                     return out;
                 }
             }
@@ -3055,7 +3172,41 @@ hover_he_selection_panel(const ui::GameHudView& game_hud, const HeSelectionState
         if (!sel_state.rename_active && in_rect(rx, ry, 783, 252, 197, 48)) {
             return trs("Double-click to rename ship");
         }
-        if (std::clamp(sel_state.ship_subtab, 0, 7) != 0) {
+        const int stab = std::clamp(sel_state.ship_subtab, 0, 7);
+        if (stab == 3 && sh.nearby_kontor.has_value()) {
+            const int bar_y = ship_tab4_bar_y(sh);
+            const int grid_y = bar_y + 162;
+            const int cat = std::clamp(sel_state.ship_trade_cat, 0, 3);
+            const auto& cat_goods = warehouse_category_goods(4 + cat);
+            const std::size_t max_vis = (sh.holds.size() > 4u) ? 12u : 16u;
+            const std::size_t pages =
+                std::max<std::size_t>(1u, (cat_goods.size() + max_vis - 1u) / max_vis);
+            const std::size_t page = static_cast<std::size_t>(
+                std::clamp(sel_state.ship_trade_page, 0, static_cast<int>(pages) - 1));
+            const std::size_t start_i = page * max_vis;
+            for (std::size_t i = 0; i < max_vis && start_i + i < cat_goods.size(); ++i) {
+                const int gx = 805 + static_cast<int>(i % 4) * 52;
+                const int gy = grid_y + static_cast<int>(i / 4) * 52;
+                if (in_rect(rx, ry, gx, gy, 50, 50)) {
+                    const sim::GoodsId gid = cat_goods[start_i + i];
+                    std::uint32_t t = 0u;
+                    for (const auto& cg : sh.nearby_city_goods) {
+                        if (cg.id == gid) {
+                            t = sh.nearby_kontor_is_own
+                                    ? cg.tons
+                                    : (cg.sell_slot != sim::kAppendIndex && cg.tons > cg.sell_above
+                                           ? cg.tons - cg.sell_above
+                                           : 0u);
+                            break;
+                        }
+                    }
+                    return warehouse_good_name(active_city_for(game_hud), gid) + ": " +
+                           std::to_string(t) + "t";
+                }
+            }
+            return std::nullopt;
+        }
+        if (stab != 0) {
             return std::nullopt;
         }
         const auto lay = ship_tab0_layout(sh);

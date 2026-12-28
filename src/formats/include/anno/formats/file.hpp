@@ -4,9 +4,10 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
-#include <optional>
 #include <memory>
+#include <optional>
 #include <span>
+#include <system_error>
 #include <vector>
 
 #ifdef __linux__ // Android too
@@ -22,6 +23,10 @@ namespace anno::formats {
 /// read: an istreambuf_iterator copy took about a second for the 200 MB Anlagen file.
 [[nodiscard]] inline std::optional<std::vector<std::uint8_t>>
 read_file(const std::filesystem::path& p) {
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(p, ec)) {
+        return std::nullopt;
+    }
     std::ifstream in(p, std::ios::binary | std::ios::ate);
     if (!in) {
         return std::nullopt;

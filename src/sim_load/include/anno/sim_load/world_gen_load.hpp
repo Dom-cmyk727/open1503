@@ -25,11 +25,23 @@ struct ResolvedEndlessWorld {
     std::vector<std::pair<std::uint32_t, std::vector<std::uint8_t>>> island_inline_bytes;
 };
 
+struct ResolvedEndlessLayout {
+    std::shared_ptr<const sim::TypeRegistry> types;
+    std::vector<sim::IslandLinkSpec> links;
+    std::vector<std::pair<std::uint32_t, std::filesystem::path>> island_template_paths;
+    std::vector<std::pair<std::uint32_t, std::vector<std::uint8_t>>> island_inline_bytes;
+};
+
 /// Generates an endless world for 1..8 players, resolves all island links against the real
 /// island templates in `game_dir`, places them, and creates a deterministic sim::World
 /// (with OPEN1503 Enhanced Mode rules, extensions, and seams enabled when `params.enhanced_rules`).
 [[nodiscard]] formats::Result<ResolvedEndlessWorld, std::string>
 create_endless_world(const std::filesystem::path& game_dir, const sim::EndlessGenParams& params);
+
+/// Resolves only the deterministic island template layout and inline bytes for `params` without
+/// populating tiles, native settlements, or constructing a throwaway `sim::World` (fast JIP path).
+[[nodiscard]] formats::Result<ResolvedEndlessLayout, std::string>
+resolve_endless_layout(const std::filesystem::path& game_dir, const sim::EndlessGenParams& params);
 
 /// Builds the new islands of such a world ahead, by far the longest part of its creation: the next
 /// create_endless_world() with the same islands finds them ready. Gives up when `stop` is set.

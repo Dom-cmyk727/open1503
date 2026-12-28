@@ -1,6 +1,8 @@
 // The original-data registry build. See original_registry.hpp.
 #include <fstream>
 #include <iterator>
+#include <map>
+#include <mutex>
 #include <utility>
 #include <vector>
 
@@ -24,6 +26,31 @@ std::vector<std::uint8_t> read_all(const fs::path& path) {
     return formats::read_file(path).value_or(std::vector<std::uint8_t>{});
 }
 
+struct RegistryCacheKey {
+    std::string canonical_dir;
+    int figures_mode = 0;
+    std::uint64_t stamp = 0;
+    friend bool operator<(const RegistryCacheKey& a, const RegistryCacheKey& b) {
+        return std::tie(a.canonical_dir, a.figures_mode, a.stamp) <
+               std::tie(b.canonical_dir, b.figures_mode, b.stamp);
+    }
+};
+
+std::uint64_t file_stamp(const fs::path& p) {
+    std::error_code ec;
+    const auto sz = fs::file_size(p, ec);
+    if (ec) {
+        return 0u;
+    }
+    const auto wt = fs::last_write_time(p, ec);
+    const std::uint64_t t =
+        ec ? 0u : static_cast<std::uint64_t>(wt.time_since_epoch().count());
+    return sz ^ (t * 0x9E3779B97F4A7C15ULL);
+}
+
+std::mutex g_registry_cache_mu;
+std::map<RegistryCacheKey, OriginalRegistryLoad> g_registry_cache;
+
 } // namespace
 
 OriginalRegistryLoad load_original_registry(const fs::path& game_dir, FigureEntries figures) {
@@ -36,6 +63,24 @@ OriginalRegistryLoad load_original_registry(const fs::path& game_dir, FigureEntr
     const formats::GameSource& gs = gs_res.value();
 
     const fs::path anlagen_path = gs.anlagen_path();
+    const fs::path figures_path = gs.figuren_header_path();
+    const fs::path annowelt_path = gs.annowelt_path();
+    const fs::path bgruppen_path = gs.data_path("BGruppen.dat");
+    std::error_code ec;
+    const fs::path canon = fs::weakly_canonical(game_dir, ec);
+    const std::uint64_t stamp = file_stamp(anlagen_path) ^
+                                (file_stamp(figures_path) * 0xBF58476D1CE4E5B9ULL) ^
+                                (file_stamp(annowelt_path) * 0x94D049BB133111EBULL) ^
+                                (file_stamp(bgruppen_path) * 0xD6E8FEB86659FD93ULL);
+    const RegistryCacheKey cache_key{
+        (ec ? game_dir : canon).generic_string(), static_cast<int>(figures), stamp};
+    if (stamp != 0u) {
+        const std::lock_guard lock(g_registry_cache_mu);
+        if (const auto it = g_registry_cache.find(cache_key); it != g_registry_cache.end()) {
+            return it->second;
+        }
+    }
+
     const std::vector<std::uint8_t> anlagen_bytes = read_all(anlagen_path);
     auto anlagen = formats::anlagen::AnlagenFile::parse(anlagen_bytes);
     if (!anlagen) {
@@ -44,7 +89,6 @@ OriginalRegistryLoad load_original_registry(const fs::path& game_dir, FigureEntr
     }
 
     std::vector<formats::figuren::Entry> figure_entries;
-    const fs::path figures_path = gs.figuren_header_path();
     const std::vector<std::uint8_t> figure_bytes = read_all(figures_path);
     auto header = formats::figuren::FigurenHeader::parse(figure_bytes);
     if (header) {
@@ -57,14 +101,14 @@ OriginalRegistryLoad load_original_registry(const fs::path& game_dir, FigureEntr
         out.figure_note = "no figure types (cannot read " + figures_path.string() + ")";
     }
 
-    const std::vector<std::uint8_t> walk_bytes = read_all(gs.annowelt_path());
+    const std::vector<std::uint8_t> walk_bytes = read_all(annowelt_path);
     auto walk = formats::annowelt::read_walk_tables(walk_bytes);
     if (!walk) {
         out.error = std::string("AnnoWelt.dll: ") + formats::annowelt::error_message(walk.error());
         return out;
     }
 
-    const std::vector<std::uint8_t> group_bytes = read_all(gs.data_path("BGruppen.dat"));
+    const std::vector<std::uint8_t> group_bytes = read_all(bgruppen_path);
     std::vector<sim::GoodsInfo> goods = sim::original_goods();
     if (const std::string problem = sim::apply_goods_metadata(group_bytes, goods);
         !problem.empty()) {
@@ -96,6 +140,10 @@ OriginalRegistryLoad load_original_registry(const fs::path& game_dir, FigureEntr
         return out;
     }
     out.types = std::move(built).value();
+    if (stamp != 0u) {
+        const std::lock_guard lock(g_registry_cache_mu);
+        g_registry_cache[cache_key] = out;
+    }
     return out;
 }
 
@@ -107,12 +155,11 @@ formats::Result<std::vector<std::string>, std::string>
 load_city_names(const std::filesystem::path& game_dir) {
     auto gs_res = formats::GameSource::open(game_dir);
     const fs::path texte_file = gs_res ? gs_res.value().texte_path() : (game_dir / "Texte.dat");
-    std::ifstream in(texte_file, std::ios::binary);
-    if (!in) {
+    const auto bytes_opt = formats::read_file(texte_file);
+    if (!bytes_opt) {
         return std::string("Texte.dat: cannot be opened in the game directory");
     }
-    const std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(in)),
-                                          std::istreambuf_iterator<char>());
+    const std::vector<std::uint8_t>& bytes = *bytes_opt;
     const formats::text::Texte texte = formats::text::Texte::parse(bytes);
     const formats::text::TextSection* section = texte.section("STAEDTE");
     if (section == nullptr) {

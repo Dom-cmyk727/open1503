@@ -382,7 +382,7 @@ TEST_CASE("N1 index: moving and removing ships keep every derived index equal to
     REQUIRE(sim::remove_figure(reg, sim::FigureId{1}).has_value());
     CHECK(reg.ship_cells.empty()); // the carried navigating child is not a sailing ship
     for (const auto& kv : reg.ship_cells) {
-        CHECK(kv.second.count(sim::FigureId{1}) == 0);
+        CHECK(std::find(kv.second.begin(), kv.second.end(), sim::FigureId{1}) == kv.second.end());
     }
     CHECK(sim::figure_index_problem(reg).empty());
     // A stale index is detected: edit a position without telling the registry.

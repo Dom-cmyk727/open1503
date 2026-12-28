@@ -365,3 +365,76 @@ TEST_CASE("review #12: AI forestry selects climate-compatible wet trees (201/202
         }
     }
 }
+
+TEST_CASE("AI monuments: Bathhouse picks South strip leaving 8x8 University North slot and material floor reaches 32t bricks") {
+    const auto o = tutorial_town::load_original();
+    if (!o) {
+        MESSAGE("skipping: ANNO1503_GAME_DIR not set");
+        return;
+    }
+    namespace ai = sim::ai_detail;
+    const sim::PlayerId owner{1};
+    sim::PlayerTable players = sim::make_player_table(o->cfg);
+    auto& player = players.slots[owner.v].emplace(sim::make_player(owner, o->cfg));
+    player.free_build = true;
+    player.flags = 0xffffffffu;
+    const sim::FigureRegistry figures;
+    std::vector<std::optional<sim::Island>> islands;
+    islands.emplace_back(make_flat_island(80, 80));
+    sim::Island& island = *islands.front();
+    sim::City city = sim::make_city(sim::CityNo{1}, owner, o->cfg);
+    city.stage_mask = 0xffffffffu;
+    for (std::size_t i = 0; i < island.tiles.tile_count(); ++i) {
+        island.tiles.set_owner(i, city.number.v);
+    }
+    sim::WorldRng rng;
+    sim::GlobalDraw draw(rng);
+    const sim::Rules rules;
+    const sim::WorldSettings settings;
+    const sim::Seams seams;
+    sim::TickContext tc{0, 0, o->cfg, rules, settings, *o->types,
+                        sim::PlayersView(players), sim::IslandsView(islands), draw, seams};
+    tc.ai_improved = true;
+    sim::Effects effects;
+    const sim::SerialWorld sw(islands, o->cfg.layout, figures, players, effects);
+
+    ai::CityCensus cc;
+    cc.city = &city;
+    cc.island = &island;
+    cc.ref = {island.index, city.number};
+    cc.is_capital = true;
+    cc.tier = ai::kAiCitizenTier;
+    cc.town_plan = sim::ai_compute_town_plan(island, *o->types, {104, 140});
+    REQUIRE(cc.town_plan.valid());
+    sim::Building house;
+    house.type = tutorial_town::kPioneer;
+    house.x = cc.town_plan.civic_center.x;
+    house.y = cc.town_plan.civic_center.y;
+    cc.houses.push_back(&house);
+
+    // Monument material floor must clear University (32t Bricks, 30t Wood, 25t Tools) and
+    // Bathhouse (10t Marble) so debt/surplus caps at 25t never starve monument construction.
+    CHECK(ai::ai_monument_material_floor_tons(cc, tc, player, ai::kGoodsBricks) >= 32u);
+    CHECK(ai::ai_monument_material_floor_tons(cc, tc, player, ai::kGoodsWood) >= 30u);
+    CHECK(ai::ai_monument_material_floor_tons(cc, tc, player, ai::kGoodsTools) >= 25u);
+    CHECK(ai::ai_monument_material_floor_tons(cc, tc, player, ai::kGoodsMarble) >= 10u);
+
+    // Bathhouse (5x6) must pick the South plaza strip, leaving the North strip open for 8x8 University.
+    std::vector<sim::Command> orders;
+    REQUIRE(ai::try_build_one(cc, tc, sw, player, ai::kTypeBathhouse, cc.town_plan.civic_center,
+                              ai::PlaceZone::PublicCenter, 0, 0, 0, "p6i_service", orders,
+                              nullptr));
+    REQUIRE(orders.size() == 1u);
+    const auto& bath = std::get<sim::BuildCmd>(orders.front().body).placements.front();
+    CHECK(bath.y >= cc.town_plan.south_y0);
+    CHECK(bath.y <= cc.town_plan.south_y1);
+
+    orders.clear();
+    REQUIRE(ai::try_build_one(cc, tc, sw, player, ai::kTypeUniversity, cc.town_plan.civic_center,
+                              ai::PlaceZone::PublicCenter, 0, 0, 0, "p6i_service", orders,
+                              nullptr));
+    REQUIRE(orders.size() == 1u);
+    const auto& univ = std::get<sim::BuildCmd>(orders.front().body).placements.front();
+    CHECK(univ.y >= cc.town_plan.north_y0);
+    CHECK(univ.y <= cc.town_plan.north_y1);
+}

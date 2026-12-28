@@ -243,15 +243,14 @@ bool run_ai_trade_lists(const TickContext& tc, const Player& pl, const AiProfile
             return true;
         };
 
+        const bool cash_pinched = bleeding_budget && pl.money < kAiAusteritySwitchGold;
         const bool needs_tools = tc.ai_improved && unavailable(kGoodsTools);
         const bool citizen_needs_tools =
-            tc.ai_improved && cc.is_capital && cc.tier >= kAiCitizenTier && !bleeding_budget &&
-            !defer_luxuries &&
-            pl.money >= kAiChainLuxuryFreeGold && needs_tools;
+            tc.ai_improved && cc.is_capital && cc.tier >= kAiCitizenTier && !cash_pinched &&
+            !defer_luxuries && pl.money >= kAiChainLuxuryFreeGold && needs_tools;
         const bool settler_needs_tools =
-            tc.ai_improved && cc.is_capital && cc.tier >= kAiSettlerTier && !bleeding_budget &&
-            !defer_luxuries &&
-            pl.money >= kAiBuySettlerLuxuryMinGold && needs_tools;
+            tc.ai_improved && cc.is_capital && cc.tier >= kAiSettlerTier && !cash_pinched &&
+            !defer_luxuries && pl.money >= kAiBuySettlerLuxuryMinGold && needs_tools;
         const std::uint32_t tools_min =
             tc.ai_improved
                 ? (citizen_needs_tools
@@ -262,7 +261,7 @@ bool run_ai_trade_lists(const TickContext& tc, const Player& pl, const AiProfile
             tc.ai_improved
                 ? (defer_luxuries
                        ? kAiBuyToolsMinTons
-                       : (bleeding_budget
+                       : (cash_pinched
                               ? kAiBuyToolsTargetTons
                               : ((citizen_needs_tools
                                       ? kAiBuyToolsCitizenTargetTons
@@ -271,11 +270,11 @@ bool run_ai_trade_lists(const TickContext& tc, const Player& pl, const AiProfile
                                  lager_mult * kAiBuyLagerStepTons)))
                 : (15u + lager_mult * 5u);
         const bool citizen_bricks_ok =
-            cc.tier >= kAiCitizenTier && !bleeding_budget && !defer_luxuries &&
+            cc.tier >= kAiCitizenTier && !cash_pinched && !defer_luxuries &&
             pl.money >= kAiChainLuxuryFreeGold;
         const std::uint32_t bricks_want =
             tc.ai_improved
-                ? (bleeding_budget || defer_luxuries
+                ? (cash_pinched || defer_luxuries
                        ? kAiBuyToolsMinTons
                        : ((citizen_bricks_ok ? kAiBuyBricksCitizenTargetTons
                                              : kAiBuyBricksTargetTons) +
@@ -359,7 +358,6 @@ bool run_ai_trade_lists(const TickContext& tc, const Player& pl, const AiProfile
         const bool settler_lux_ok =
             !tc.ai_improved ||
             (!defer_luxuries && pl.money >= kAiBuySettlerLuxuryMinGold &&
-             (!bleeding_budget || pl.money >= kAiAusteritySwitchGold) &&
              (has_church || cc.tier >= kAiCitizenTier));
         if (cc.is_capital && cc.tier >= 1u && settler_lux_ok) {
             if (cc.spice_farms == 0u && consider_buy(kGoodsSpices, 4u, need_want)) {
@@ -372,7 +370,6 @@ bool run_ai_trade_lists(const TickContext& tc, const Player& pl, const AiProfile
         const bool citizen_lux_ok =
             !tc.ai_improved ||
             (!defer_luxuries && pl.money >= kAiBuyCitizenLuxuryMinGold &&
-             (!bleeding_budget || pl.money >= kAiAusteritySwitchGold) &&
              cc.houses_by_tier[kAiCitizenTier] >= kAiBuyCitizenLuxuryMinHouses);
         if (cc.is_capital && cc.tier >= 2u && citizen_lux_ok) {
             if (tc.ai_improved && city_supply(cc, tc, kGoodsMarble).buildings == 0u) {
@@ -415,6 +412,9 @@ bool run_ai_trade_lists(const TickContext& tc, const Player& pl, const AiProfile
         for (const GoodsId g : kSellCandidates) {
             if (g >= city.stock.stock.size() || trade_list_has_good(city, 1u, g)) {
                 continue;
+            }
+            if (tc.ai_improved && g == kGoodsWood && cc.foresters == 0u) {
+                continue; // never sell off starter Wood before establishing a Forester
             }
             const std::uint32_t eff_keep =
                 tc.ai_improved ? std::max(keep_base, sale_floor_tons(cc, g)) : keep_base;

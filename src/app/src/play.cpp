@@ -405,53 +405,60 @@ DevToolSetup dev_tool_setup(const PlayLoad& load, sim::PlayerId player) {
     return s;
 }
 
+void play_buildings_for_island(const sim::World& world, std::size_t island_index,
+                               bool with_player_colours, std::vector<SceneBuilding>& out) {
+    const auto& islands = world.islands();
+    if (island_index >= islands.size() || !islands[island_index]) {
+        return;
+    }
+    const auto& isl = *islands[island_index];
+    const auto& players = world.players();
+    for (const std::optional<sim::City>& city : isl.cities) {
+        if (!city) {
+            continue;
+        }
+        std::uint8_t city_colour = 0u;
+        if (with_player_colours) {
+            if (const auto* pl = players.find(city->owner); pl != nullptr) {
+                const std::uint32_t col =
+                    pl->default_colour != sim::kNoColour ? pl->default_colour : pl->colour_slot;
+                if (col != sim::kNoColour) {
+                    city_colour = static_cast<std::uint8_t>(
+                        (col % assets::figure::kExtendedPlayerColours.size()) + 1u);
+                }
+            }
+        }
+        for (const sim::BuildingList& list : city->index.lists) {
+            for (const std::optional<sim::Building>& building : list.slots) {
+                if (!building) {
+                    continue;
+                }
+                // Building::x/y are world tiles (scenario_formats.cpp: x0 + the
+                // file's island-local item). The scene's objects are island-local.
+                const std::int32_t local_x = building->x - isl.tiles.x0();
+                const std::int32_t local_y = building->y - isl.tiles.y0();
+                if (local_x < 0 || local_y < 0 || local_x > 65535 || local_y > 65535) {
+                    continue;
+                }
+                SceneBuilding placed;
+                placed.island = static_cast<std::uint32_t>(island_index);
+                placed.type = building->type.v;
+                placed.x = static_cast<std::uint16_t>(local_x);
+                placed.y = static_cast<std::uint16_t>(local_y);
+                placed.rotation = building->rotation;
+                placed.height = building->byte0f;
+                placed.colour = city_colour;
+                out.push_back(placed);
+            }
+        }
+    }
+}
+
 std::vector<SceneBuilding> play_buildings(const sim::World& world, bool with_player_colours) {
     std::vector<SceneBuilding> out;
     const auto& islands = world.islands();
-    const auto& players = world.players();
     for (std::size_t i = 0; i < islands.size(); ++i) {
-        if (!islands[i]) {
-            continue;
-        }
-        for (const std::optional<sim::City>& city : islands[i]->cities) {
-            if (!city) {
-                continue;
-            }
-            std::uint8_t city_colour = 0u;
-            if (with_player_colours) {
-                if (const auto* pl = players.find(city->owner); pl != nullptr) {
-                    const std::uint32_t col =
-                        pl->default_colour != sim::kNoColour ? pl->default_colour : pl->colour_slot;
-                    if (col != sim::kNoColour) {
-                        city_colour = static_cast<std::uint8_t>(
-                            (col % assets::figure::kExtendedPlayerColours.size()) + 1u);
-                    }
-                }
-            }
-            for (const sim::BuildingList& list : city->index.lists) {
-                for (const std::optional<sim::Building>& building : list.slots) {
-                    if (!building) {
-                        continue;
-                    }
-                    // Building::x/y are world tiles (scenario_formats.cpp: x0 + the
-                    // file's island-local item). The scene's objects are island-local.
-                    const std::int32_t local_x = building->x - islands[i]->tiles.x0();
-                    const std::int32_t local_y = building->y - islands[i]->tiles.y0();
-                    if (local_x < 0 || local_y < 0 || local_x > 65535 || local_y > 65535) {
-                        continue;
-                    }
-                    SceneBuilding placed;
-                    placed.island = static_cast<std::uint32_t>(i);
-                    placed.type = building->type.v;
-                    placed.x = static_cast<std::uint16_t>(local_x);
-                    placed.y = static_cast<std::uint16_t>(local_y);
-                    placed.rotation = building->rotation;
-                    placed.height = building->byte0f;
-                    placed.colour = city_colour;
-                    out.push_back(placed);
-                }
-            }
-        }
+        play_buildings_for_island(world, i, with_player_colours, out);
     }
     return out;
 }

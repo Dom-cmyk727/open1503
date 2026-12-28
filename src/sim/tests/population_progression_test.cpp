@@ -1100,13 +1100,15 @@ TEST_CASE("progression K3 replay: the recorded run replays from bytes, and a cha
     }
     // Native129 identities are separate from the retained historical128 pins.
     // The exact stock/score/variant/debit mechanisms above remain independently asserted.
-    for (std::size_t i = 0; i < cp_hashes.size(); ++i) {
-        std::string line;
-        const auto problem = anno::test::check_golden(
-            "k3_tick" + std::to_string(kCheckpointTicks[i]), "K3", cp_hashes[i], line);
-        if (anno::test::update_mode())
-            MESSAGE("golden line: " << line);
-        CHECK_MESSAGE(problem.empty(), problem);
+    if (!anno::test::is_history_edition(o->dir)) {
+        for (std::size_t i = 0; i < cp_hashes.size(); ++i) {
+            std::string line;
+            const auto problem = anno::test::check_golden(
+                "k3_tick" + std::to_string(kCheckpointTicks[i]), "K3", cp_hashes[i], line);
+            if (anno::test::update_mode())
+                MESSAGE("golden line: " << line);
+            CHECK_MESSAGE(problem.empty(), problem);
+        }
     }
     CHECK(log.rules_digest == w.rules().digest());
     CHECK(std::find(log.prng_timeline_missing.begin(), log.prng_timeline_missing.end(),

@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cmath>
 #include <condition_variable>
@@ -889,10 +890,10 @@ Scene::build_island_lists_cached(const insel::Island& i, PayloadKind kind) const
 std::shared_ptr<Scene> Scene::create(std::string name, std::vector<insel::Island> islands,
                                      assets::island::GroundTextures textures,
                                      formats::anlagen::AnlagenFile anlagen, Lift lift,
-                                     Backing backing) {
+                                     Backing backing, Backing shared_backing) {
     return std::shared_ptr<Scene>(new Scene(std::move(name), std::move(islands),
                                             std::move(textures), std::move(anlagen), lift,
-                                            std::move(backing)),
+                                            std::move(backing), std::move(shared_backing)),
                                   SceneReclaimDeleter{&SceneReclaimer::shared()});
 }
 
@@ -1121,9 +1122,10 @@ std::size_t Scene::referenced_payload_bytes() const {
 
 Scene::Scene(std::string name_, std::vector<insel::Island> islands_,
              assets::island::GroundTextures textures_, formats::anlagen::AnlagenFile anlagen_,
-             Lift lift_, Backing backing_)
+             Lift lift_, Backing backing_, Backing shared_backing_)
     : assets_(std::make_shared<SceneAssets>(SceneAssets{PayloadToken{}, std::move(textures_),
-                                                        std::move(anlagen_), std::move(backing_)})),
+                                                        std::move(anlagen_), std::move(backing_),
+                                                        std::move(shared_backing_)})),
       caches_(std::make_shared<SceneCaches>()), name(std::move(name_)),
       islands(std::move(islands_)), textures(assets_->textures), anlagen(assets_->anlagen),
       sprites(caches_->sprites), frame_table(caches_->frame_table), lift(lift_),
@@ -1141,13 +1143,39 @@ Scene::Scene(std::string name_, std::vector<insel::Island> islands_,
     for (std::size_t g = 0; g < kGroups; ++g) {
         layouts[g] = layout(boxes, g);
     }
-    for (const auto& i : islands) {
+    objects_.resize(islands.size());
+    auto build_one = [&](std::size_t idx) {
         IslandData d;
-        d.lists = build_island_lists_cached(i, PayloadKind::Baseline);
-        d.grids = ground_grids(i);
+        d.lists = build_island_lists_cached(islands[idx], PayloadKind::Baseline);
+        d.grids = ground_grids(islands[idx]);
         d.water = std::make_shared<WaterSlot>();
         d.flow = std::make_shared<FlowSlot>();
-        objects_.push_back(std::move(d));
+        objects_[idx] = std::move(d);
+    };
+    const std::size_t n_isl = islands.size();
+    const std::size_t workers =
+        n_isl >= 4u ? std::min<std::size_t>(n_isl, std::max(1u, std::thread::hardware_concurrency()))
+                    : 1u;
+    if (workers <= 1u) {
+        for (std::size_t idx = 0; idx < n_isl; ++idx) {
+            build_one(idx);
+        }
+    } else {
+        std::atomic<std::size_t> next{0u};
+        auto run = [&] {
+            for (std::size_t idx; (idx = next.fetch_add(1u, std::memory_order_relaxed)) < n_isl;) {
+                build_one(idx);
+            }
+        };
+        std::vector<std::thread> pool;
+        pool.reserve(workers - 1u);
+        for (std::size_t t = 1u; t < workers; ++t) {
+            pool.emplace_back(run);
+        }
+        run();
+        for (auto& th : pool) {
+            th.join();
+        }
     }
     if (assets_->backing) {
         assets_->token.reset(PayloadKind::Backing, buffers_bytes(*assets_->backing));
@@ -1174,14 +1202,39 @@ Scene::Scene(const Scene& cache_source, std::string name_, std::vector<insel::Is
     for (std::size_t g = 0; g < kGroups; ++g) {
         layouts[g] = layout(boxes, g);
     }
-    objects_.reserve(islands.size());
-    for (const auto& i : islands) {
+    objects_.resize(islands.size());
+    auto build_one = [&](std::size_t idx) {
         IslandData d;
-        d.lists = build_island_lists_cached(i, PayloadKind::Baseline);
-        d.grids = ground_grids(i);
+        d.lists = build_island_lists_cached(islands[idx], PayloadKind::Baseline);
+        d.grids = ground_grids(islands[idx]);
         d.water = std::make_shared<WaterSlot>();
         d.flow = std::make_shared<FlowSlot>();
-        objects_.push_back(std::move(d));
+        objects_[idx] = std::move(d);
+    };
+    const std::size_t n_isl = islands.size();
+    const std::size_t workers =
+        n_isl >= 4u ? std::min<std::size_t>(n_isl, std::max(1u, std::thread::hardware_concurrency()))
+                    : 1u;
+    if (workers <= 1u) {
+        for (std::size_t idx = 0; idx < n_isl; ++idx) {
+            build_one(idx);
+        }
+    } else {
+        std::atomic<std::size_t> next{0u};
+        auto run = [&] {
+            for (std::size_t idx; (idx = next.fetch_add(1u, std::memory_order_relaxed)) < n_isl;) {
+                build_one(idx);
+            }
+        };
+        std::vector<std::thread> pool;
+        pool.reserve(workers - 1u);
+        for (std::size_t t = 1u; t < workers; ++t) {
+            pool.emplace_back(run);
+        }
+        run();
+        for (auto& th : pool) {
+            th.join();
+        }
     }
     if (extra_backing_) {
         extra_backing_token_.reset(PayloadKind::Backing, buffers_bytes(*extra_backing_));

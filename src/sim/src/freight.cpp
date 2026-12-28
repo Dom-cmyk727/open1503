@@ -672,6 +672,48 @@ void FreightRoutes::visit(World& w, const TickContext& ctx, Figure& ship, Effect
                 fail(reason);
                 return;
             }
+            if (w.rules().forestry_claim_hygiene && r.action_index == 0u) {
+                // Enhanced Mode QoL: when a freight ship arrives at one of its owner's warehouses,
+                // unload any non-route leftover cargo from prior routes before scanning/loading so
+                // holds never stay permanently clogged. Never dumps into foreign Kontors, and
+                // skips cleanly if this city's stock for that good is full.
+                const auto dest = ShipCargo::destination(w, ship, stop.warehouse, true);
+                if (dest.status == Reject::None) {
+                    const auto* city = w.islands()[dest.city.island.v]->city(dest.city.city);
+                    if (city != nullptr && city->owner == ship.owner) {
+                        auto route_uses_good = [&](GoodsId g) {
+                            for (const FreightStop& st : r.stops) {
+                                for (const FreightAction& act : st.actions) {
+                                    if (act.goods == g) {
+                                        return true;
+                                    }
+                                }
+                            }
+                            return false;
+                        };
+                        const auto hlimit = std::min<std::uint64_t>(
+                            ship.holds.size(), type->nav->hold_count_a);
+                        for (std::uint32_t hi = 0u; hi < hlimit; ++hi) {
+                            const GoodsId hg = ship.holds[hi].goods;
+                            const std::uint64_t raw = ship.holds[hi].amount_88;
+                            if (hg == 0u || raw < 256u || route_uses_good(hg)) {
+                                continue;
+                            }
+                            const auto tons = static_cast<std::uint32_t>(
+                                std::min<std::uint64_t>(raw / 256u, UINT32_MAX));
+                            const auto ures = ShipCargo::unload(
+                                w, {ship.owner, UnloadCmd{}},
+                                {ship.id, stop.warehouse, hi, hg, tons}, nullptr);
+                            if (ures.ok() && !ures.records.empty() &&
+                                ures.records[0].transferred_88 > 0u) {
+                                ++work.transfers;
+                                observe(w, ship, FreightSignal::Transferred, &fx, nullptr,
+                                        Reject::None, ures.records[0].transferred_88);
+                            }
+                        }
+                    }
+                }
+            }
             r.phase = FreightPhase::Scan;
             index_start(ship,
                         static_cast<std::size_t>(

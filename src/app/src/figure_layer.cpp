@@ -15,6 +15,7 @@
 #include <anno/app/view_rotate.hpp>
 #include <anno/assets/figure.hpp>
 #include <anno/formats/bytes.hpp>
+#include <anno/formats/file.hpp>
 #include <anno/render/iso.hpp>
 #include <anno/sim/enhanced_gameplay.hpp>
 #include <anno/sim/hunting.hpp>
@@ -69,8 +70,10 @@ constexpr std::uint32_t kJobFurTrapper = 0x0Du;
 render::UnitFrame make_ring_frame(std::size_t group, std::uint32_t rgb, std::uint32_t tenths) {
     const auto [tw, th] = render::kTile[group];
     const bool compact = tenths < 8u;
-    const int rx = std::max(compact ? 4 : 5, static_cast<int>(tw * tenths / 10));
-    const int ry = std::max(compact ? 2 : 3, static_cast<int>(th * tenths / 10));
+    const int rx =
+        std::max(compact ? 4 : 5, static_cast<int>(static_cast<std::uint32_t>(tw) * tenths / 10u));
+    const int ry =
+        std::max(compact ? 2 : 3, static_cast<int>(static_cast<std::uint32_t>(th) * tenths / 10u));
     const int thick = std::max(1, static_cast<int>(tw / (compact ? 28 : 24)));
     const int w = 2 * rx + 3, h = 2 * ry + 3;
     auto img = std::make_shared<render::Rgba>();
@@ -558,11 +561,11 @@ std::optional<FigureAction> figure_visible_action(const sim::Figure& f,
 FigureLayer::FigureLayer(std::filesystem::path game_dir) : game_dir_(std::move(game_dir)) {
     header_job_ = std::async(std::launch::async, [dir = game_dir_] {
         HeaderLoad load;
-        std::ifstream in(dir / "FigurenHeader.dat", std::ios::binary);
-        if (!in) {
+        auto bytes = formats::read_file(dir / "FigurenHeader.dat");
+        if (!bytes) {
             return load;
         }
-        load.bytes.assign(std::istreambuf_iterator<char>(in), {});
+        load.bytes = std::move(*bytes);
         if (auto parsed = formats::figuren::FigurenHeader::parse(load.bytes)) {
             load.header = std::move(parsed).value();
         } else {
@@ -657,7 +660,8 @@ void FigureLayer::worker_loop() {
 std::vector<LiveFigureSnapshot>
 FigureLayer::snapshot_world(const sim::World& world,
                             std::optional<std::array<double, 4>> world_box,
-                            std::span<const sim::FigureId> keep_ids) {
+                            std::span<const sim::FigureId> keep_ids,
+                            bool include_wildlife) {
     std::vector<LiveFigureSnapshot> out;
     const auto& types = world.types();
     const auto& players = world.players();
@@ -672,6 +676,9 @@ FigureLayer::snapshot_world(const sim::World& world,
     };
     const std::uint16_t world_t = static_cast<std::uint16_t>(world.clock().tick());
     auto emit_figure = [&](const sim::Figure& f, bool force_keep) {
+        if (!include_wildlife && f.job == kJobWildlife && !force_keep) {
+            return;
+        }
         if (world_box && !force_keep) {
             const double tx = static_cast<double>(f.pos.x) / 256.0;
             const double ty = static_cast<double>(f.pos.y) / 256.0;
@@ -1150,6 +1157,7 @@ bool FigureLayer::discover_world(const sim::World& world, std::size_t max_slots,
         return false;
     }
     const auto& slots = world.figures().list.slots;
+    const auto& active = world.figures().non_wildlife_slots;
     const auto& players = world.players();
     auto colour_of = [&](sim::PlayerId owner) -> std::uint8_t {
         if (const auto* pl = players.find(owner); pl != nullptr) {
@@ -1159,16 +1167,18 @@ bool FigureLayer::discover_world(const sim::World& world, std::size_t max_slots,
         }
         return static_cast<std::uint8_t>(owner.v % kExtPlayerPalette.size());
     };
-    if (!slots.empty()) {
+    // Wildlife species are warmed once per climate below; scan only active gameplay figures here.
+    if (!active.empty()) {
         const std::size_t count =
-            full_scan ? slots.size() : std::min<std::size_t>(slots.size(), std::max<std::size_t>(1u, max_slots));
-        const std::size_t start = full_scan ? 0u : (discover_cursor_ % slots.size());
+            full_scan ? active.size()
+                      : std::min<std::size_t>(active.size(), std::max<std::size_t>(1u, max_slots));
+        const std::size_t start = full_scan ? 0u : (discover_cursor_ % active.size());
         for (std::size_t i = 0; i < count; ++i) {
-            const auto& slot = slots[(start + i) % slots.size()];
-            if (!slot.has_value()) {
+            const sim::Slot sidx = active[(start + i) % active.size()];
+            if (sidx >= slots.size() || !slots[sidx].has_value()) {
                 continue;
             }
-            const sim::Figure& f = *slot;
+            const sim::Figure& f = *slots[sidx];
             const auto act = figure_visible_action(f);
             if (!act.has_value()) {
                 continue;
@@ -1192,7 +1202,7 @@ bool FigureLayer::discover_world(const sim::World& world, std::size_t max_slots,
             }
         }
         if (!full_scan) {
-            discover_cursor_ = (start + count) % slots.size();
+            discover_cursor_ = (start + count) % active.size();
         }
     }
     if (full_scan) {
@@ -1238,34 +1248,54 @@ void FigureLayer::prewarm_region(const sim::World& world, const std::array<doubl
         return;
     }
     const auto& players = world.players();
-    for (const auto& slot : world.figures().list.slots) {
-        if (!slot.has_value()) {
-            continue;
-        }
-        const sim::Figure& f = *slot;
-        const double tx = static_cast<double>(f.pos.x) / 256.0;
-        const double ty = static_cast<double>(f.pos.y) / 256.0;
-        if (tx < world_box[0] || ty < world_box[1] || tx > world_box[2] || ty > world_box[3]) {
-            continue;
-        }
-        const auto act = figure_visible_action(f);
-        if (!act.has_value()) {
-            continue;
-        }
-        std::uint8_t col = static_cast<std::uint8_t>(f.owner.v % kExtPlayerPalette.size());
-        if (const auto* pl = players.find(f.owner); pl != nullptr) {
-            const std::uint32_t c =
-                pl->default_colour != sim::kNoColour ? pl->default_colour : pl->colour_slot;
-            col = static_cast<std::uint8_t>(c % kExtPlayerPalette.size());
-        }
-        if (const auto key = canonical_key(f.kind, *act, col, 0u)) {
-            enqueue_key(*key, DecodePriority::Predicted);
-        }
-        if (f.kind == 220u) {
-            const FigureAction pact =
-                (*act == FigureAction::Idle) ? FigureAction::Idle : FigureAction::Walk;
-            if (const auto pkey = canonical_key(221u, pact, col, 0u)) {
-                enqueue_key(*pkey, DecodePriority::Predicted);
+    const auto& reg = world.figures();
+    const std::int32_t cx0 =
+        sim::figure_cell_of(static_cast<std::int32_t>(std::floor(world_box[0])) * 256);
+    const std::int32_t cy0 =
+        sim::figure_cell_of(static_cast<std::int32_t>(std::floor(world_box[1])) * 256);
+    const std::int32_t cx1 =
+        sim::figure_cell_of(static_cast<std::int32_t>(std::ceil(world_box[2])) * 256 + 255);
+    const std::int32_t cy1 =
+        sim::figure_cell_of(static_cast<std::int32_t>(std::ceil(world_box[3])) * 256 + 255);
+    for (std::int32_t cy = cy0; cy <= cy1; ++cy) {
+        for (std::int32_t cx = cx0; cx <= cx1; ++cx) {
+            const auto cit = reg.figure_cells.find({cy, cx});
+            if (cit == reg.figure_cells.end()) {
+                continue;
+            }
+            for (const sim::FigureId fid : cit->second) {
+                const sim::Figure* fp = sim::find_figure(reg, fid);
+                if (fp == nullptr) {
+                    continue;
+                }
+                const sim::Figure& f = *fp;
+                const double tx = static_cast<double>(f.pos.x) / 256.0;
+                const double ty = static_cast<double>(f.pos.y) / 256.0;
+                if (tx < world_box[0] || ty < world_box[1] || tx > world_box[2] ||
+                    ty > world_box[3]) {
+                    continue;
+                }
+                const auto act = figure_visible_action(f);
+                if (!act.has_value()) {
+                    continue;
+                }
+                std::uint8_t col = static_cast<std::uint8_t>(f.owner.v % kExtPlayerPalette.size());
+                if (const auto* pl = players.find(f.owner); pl != nullptr) {
+                    const std::uint32_t c = pl->default_colour != sim::kNoColour
+                                                ? pl->default_colour
+                                                : pl->colour_slot;
+                    col = static_cast<std::uint8_t>(c % kExtPlayerPalette.size());
+                }
+                if (const auto key = canonical_key(f.kind, *act, col, 0u)) {
+                    enqueue_key(*key, DecodePriority::Predicted);
+                }
+                if (f.kind == 220u) {
+                    const FigureAction pact =
+                        (*act == FigureAction::Idle) ? FigureAction::Idle : FigureAction::Walk;
+                    if (const auto pkey = canonical_key(221u, pact, col, 0u)) {
+                        enqueue_key(*pkey, DecodePriority::Predicted);
+                    }
+                }
             }
         }
     }
@@ -1451,7 +1481,7 @@ std::optional<FrameSides> FigureLayer::frame_sides(std::uint32_t kind, std::uint
     const auto frame = [&](std::size_t side) -> const render::UnitSprite& {
         return anim->frames[side * anim->frames_per_facing + step];
     };
-    const auto picture = [](const std::vector<std::optional<render::UnitFrame>>& from,
+    const auto picture = [](const render::UnitFrameSlots& from,
                             std::size_t group) -> ragdoll::Picture {
         if (group >= from.size() || !from[group]) {
             return {};
@@ -1680,8 +1710,7 @@ FigureLayer::decode_anim(const Key& key, const assets::unit::VolumeReader& read)
             }
         }
         if (!shared_shadows) {
-            auto built = std::make_shared<std::vector<std::vector<std::optional<render::UnitFrame>>>>(
-                total_slots);
+            auto built = std::make_shared<std::vector<render::UnitFrameSlots>>(total_slots);
             for (std::uint32_t d = 0; d < facings; ++d) {
                 for (std::uint32_t s = 0; s < sampled_fpf; ++s) {
                     const std::size_t raw_idx = static_cast<std::size_t>(d) * raw_fpf + s * stride;
@@ -1738,7 +1767,8 @@ FigureLayer::decode_anim(const Key& key, const assets::unit::VolumeReader& read)
                         auto dst = std::make_shared<render::Rgba>();
                         dst->width = static_cast<std::uint16_t>(nw);
                         dst->height = static_cast<std::uint16_t>(nh);
-                        dst->pixels.assign(static_cast<std::size_t>(nw) * nh * 4u, 0u);
+                        dst->pixels.assign(
+                            static_cast<std::size_t>(nw) * static_cast<std::size_t>(nh) * 4u, 0u);
                         for (int y = 0; y < nh; ++y) {
                             const int sy = std::min(static_cast<int>(src.height) - 1,
                                                     (y * static_cast<int>(src.height)) / nh);
@@ -1746,9 +1776,13 @@ FigureLayer::decode_anim(const Key& key, const assets::unit::VolumeReader& read)
                                 const int sx = std::min(static_cast<int>(src.width) - 1,
                                                         (x * static_cast<int>(src.width)) / nw);
                                 const std::size_t si =
-                                    (static_cast<std::size_t>(sy) * src.width + sx) * 4u;
+                                    (static_cast<std::size_t>(sy) * src.width +
+                                     static_cast<std::size_t>(sx)) *
+                                    4u;
                                 const std::size_t di =
-                                    (static_cast<std::size_t>(y) * nw + x) * 4u;
+                                    (static_cast<std::size_t>(y) * static_cast<std::size_t>(nw) +
+                                     static_cast<std::size_t>(x)) *
+                                    4u;
                                 std::copy_n(&src.pixels[si], 4, &dst->pixels[di]);
                             }
                         }
@@ -1819,6 +1853,12 @@ void FigureLayer::clear_ambient_cache() {
     fallen_.clear();
     sea_fight_.clear();
     burning_.clear();
+    burning_ms_ = 0;
+    fires_in_view_ = 0;
+    jets_.clear();
+    jets_ms_ = 0;
+    prewarm_at_ = 0;
+    discover_cursor_ = 0;
 }
 
 void FigureLayer::push_combat_vfx(std::span<const sim::CombatVfxEvent> events,
@@ -3179,8 +3219,8 @@ void FigureLayer::append_combat_vfx(std::vector<render::UnitSprite>& out, std::u
                 continue;
             }
             const std::uint64_t h0 = splitmix64(
-                bf.building.v ^ (static_cast<std::uint64_t>(b->x) * 73856093ULL) ^
-                (static_cast<std::uint64_t>(b->y) * 19349663ULL));
+                bf.building.v ^ (static_cast<std::uint64_t>(b->x) * std::uint64_t{73856093}) ^
+                (static_cast<std::uint64_t>(b->y) * std::uint64_t{19349663}));
             const float inten = std::clamp(static_cast<float>(bf.intensity) / 100.0f, 0.25f, 1.0f);
             const float spread_x = std::min(0.65f, static_cast<float>(fw) * 0.16f);
             const float spread_y = std::min(0.65f, static_cast<float>(fh) * 0.16f);
@@ -3930,6 +3970,9 @@ FigureLayer::build_sprites(const std::vector<LiveFigureSnapshot>& figs,
     last_stats_ = FrameStats{};
     published_.clear();
     published_by_id_.clear();
+    if (published_by_id_.bucket_count() < figs.size()) {
+        published_by_id_.reserve(figs.size());
+    }
     ++publish_rev_;
     ensure_rings();
     load_missing(figs);
@@ -3989,15 +4032,13 @@ FigureLayer::build_sprites(const std::vector<LiveFigureSnapshot>& figs,
             const std::pair<float, float> cur{static_cast<float>(f.pos.x) / 256.0f,
                                               static_cast<float>(f.pos.y) / 256.0f};
             if (!reset_tracks) {
-                if (auto it = interp_tracks_.find(f.id); it != interp_tracks_.end()) {
+                if (auto it = interp_tracks_.find(f.id.v); it != interp_tracks_.end()) {
                     InterpTrack& old = it->second;
-                    // If this figure was hidden on the previous sim step (e.g. a resident inside a
-                    // Tavern/House/Chapel re-emerging at its doorway), SNAP directly to `cur` so it
-                    // never pops outside and gets pulled backward into the building!
-                    // Measured against the step drawn last, not against sim_gen - 1: below 50 frames
-                    // a second several steps pass between two frames, and nobody was hidden then.
+                    // If this figure was absent on the previous build_sprites sim_gen (e.g. a
+                    // resident inside a Tavern/House/Chapel re-emerging at its doorway), SNAP
+                    // directly to `cur`; multi-step sim_gen jumps while continuously visible keep gliding.
                     const bool reappeared =
-                        (old.last_sim_gen > 0u && old.last_sim_gen < last_sim_gen_);
+                        (old.last_sim_gen > 0u && old.last_sim_gen != last_sim_gen_);
                     old.last_seen_ms = now_ms;
                     old.last_sim_gen = sim_gen;
                     if (reappeared) {
@@ -4008,17 +4049,17 @@ FigureLayer::build_sprites(const std::vector<LiveFigureSnapshot>& figs,
                         const auto start_p = track_pos(old, now_ms, 1.0f);
                         const double raw_dt =
                             (now_ms > old.start_ms && old.start_ms > 0)
-                                ? std::clamp(static_cast<double>(now_ms - old.start_ms), 25.0, 320.0)
+                                ? std::clamp(static_cast<double>(now_ms - old.start_ms), 4.0, 320.0)
                                 : old.ema_dt_ms;
                         const double ema = 0.80 * old.ema_dt_ms + 0.20 * raw_dt;
                         const std::uint64_t dur = static_cast<std::uint64_t>(
-                            std::clamp(std::lround(ema * 1.08), 30l, 300l));
+                            std::clamp(std::lround(ema * 1.08), 6l, 300l));
                         old = InterpTrack{start_p, cur, now_ms, dur, ema, now_ms, sim_gen};
                     }
                     continue;
                 }
             }
-            interp_tracks_.emplace(f.id, InterpTrack{cur, cur, now_ms, 100u, 100.0, now_ms, sim_gen});
+            interp_tracks_.emplace(f.id.v, InterpTrack{cur, cur, now_ms, 100u, 100.0, now_ms, sim_gen});
         }
         // Prune only genuinely stale tracks (> 6s unseen) so frustum panning never resets motion.
         if (now_ms > 6000u) {
@@ -4148,7 +4189,7 @@ FigureLayer::build_sprites(const std::vector<LiveFigureSnapshot>& figs,
         }
         if (f.is_ship && now_ms > 0) {
             auto [it, ins] = ship_headings_.emplace(
-                f.id, ShipHeadingTrack{draw_dir16, now_ms, draw_action, now_ms});
+                f.id.v, ShipHeadingTrack{draw_dir16, now_ms, draw_action, now_ms});
             if (!ins) {
                 std::uint8_t cur_d = it->second.shown_dir16 & 15u;
                 const bool still_turning = (cur_d != draw_dir16);
@@ -4216,14 +4257,14 @@ FigureLayer::build_sprites(const std::vector<LiveFigureSnapshot>& figs,
                 x = ex->first;
                 y = ex->second;
             } else if (sim_gen != 0) {
-                if (auto it = interp_tracks_.find(f.id); it != interp_tracks_.end()) {
+                if (auto it = interp_tracks_.find(f.id.v); it != interp_tracks_.end()) {
                     const auto [ix, iy] = track_pos(it->second, now_ms, interp_alpha);
                     x = ix;
                     y = iy;
                 }
             }
         } else if (sim_gen != 0) {
-            if (auto it = interp_tracks_.find(f.id); it != interp_tracks_.end()) {
+            if (auto it = interp_tracks_.find(f.id.v); it != interp_tracks_.end()) {
                 const auto [ix, iy] = track_pos(it->second, now_ms, interp_alpha);
                 x = ix;
                 y = iy;
@@ -4440,6 +4481,11 @@ FigureLayer::build_sprites(const std::vector<LiveFigureSnapshot>& figs,
     append_ambient_birds(out, scene, world, ambient_ms, cam_rot);
     fire_wanted_ = world != nullptr && !has_building_fire() &&
                    !world->extension_rules().fires.fires.empty();
+    // Mark ONLY ambient wildlife/birds as decorative (droppable under hot-atlas pressure);
+    // burning buildings, water jets, ragdolls, sea battles, and combat VFX stay non-decorative.
+    for (auto i = first_ambient; i < out.size(); ++i) {
+        out[i].decorative = true;
+    }
     if (world != nullptr && has_building_fire()) {
         append_burning_buildings(out, ambient_ms, scene, *world, cam_rot);
     }
@@ -4456,9 +4502,6 @@ FigureLayer::build_sprites(const std::vector<LiveFigureSnapshot>& figs,
              return frame_sides(kSailorFigKind, colour, {FigureAction::Idle, 0, 0}, cam_rot, never);
          }});
     append_combat_vfx(out, ambient_ms, scene, world, cam_rot);
-    for (auto i = first_ambient; i < out.size(); ++i) {
-        out[i].decorative = true;
-    }
     return out;
 }
 
@@ -4466,7 +4509,8 @@ std::vector<render::fluid::ShipWake>
 FigureLayer::compute_wakes(const std::vector<LiveFigureSnapshot>& figs, double dt_seconds) {
     std::vector<render::fluid::ShipWake> wakes;
     const double dt = std::clamp(dt_seconds, 0.005, 0.25);
-    std::map<sim::FigureId, ShipWakeTrack> next_wakes;
+    std::unordered_map<std::uint64_t, ShipWakeTrack> next_wakes;
+    next_wakes.reserve(ship_wakes_.size() + 8u);
     for (const auto& f : figs) {
         if (!f.is_ship) {
             continue;
@@ -4474,7 +4518,7 @@ FigureLayer::compute_wakes(const std::vector<LiveFigureSnapshot>& figs, double d
         const float raw_x = static_cast<float>(f.pos.x) / 256.0f;
         const float raw_y = static_cast<float>(f.pos.y) / 256.0f;
         ShipWakeTrack tr;
-        if (auto it = ship_wakes_.find(f.id); it != ship_wakes_.end()) {
+        if (auto it = ship_wakes_.find(f.id.v); it != ship_wakes_.end()) {
             tr = it->second;
             const float dx = raw_x - tr.last_raw_x;
             const float dy = raw_y - tr.last_raw_y;
@@ -4553,7 +4597,7 @@ FigureLayer::compute_wakes(const std::vector<LiveFigureSnapshot>& figs, double d
             w.vy = emit_vy * gain;
             wakes.push_back(w);
         }
-        next_wakes[f.id] = tr;
+        next_wakes[f.id.v] = tr;
     }
     ship_wakes_ = std::move(next_wakes);
     return wakes;

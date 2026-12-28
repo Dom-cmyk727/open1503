@@ -67,6 +67,38 @@ TEST_CASE("net protocol: snapshot compression round-trip and ratio on sparse sav
     auto corrupt = comp;
     corrupt.resize(corrupt.size() - 5);
     CHECK(!decompress_bytes(corrupt).ok());
+
+    // Edge cases: empty, 1..7 bytes, overlapping RLE strides (1, 2, 3, 4), incompressible noise,
+    // and legacy v1 stream backwards compatibility.
+    for (std::size_t sz : {std::size_t{0}, std::size_t{1}, std::size_t{3}, std::size_t{7},
+                           std::size_t{64}}) {
+        std::vector<std::uint8_t> small(sz);
+        for (std::size_t i = 0; i < sz; ++i) {
+            small[i] = static_cast<std::uint8_t>((i * 37u + 11u) & 0xFFu);
+        }
+        const auto c = compress_bytes(small);
+        const auto d = decompress_bytes(c);
+        REQUIRE(d.ok());
+        CHECK(d.value() == small);
+    }
+    for (std::size_t stride : {std::size_t{1}, std::size_t{2}, std::size_t{3}, std::size_t{4}}) {
+        std::vector<std::uint8_t> rle(8192);
+        for (std::size_t i = 0; i < rle.size(); ++i) {
+            rle[i] = static_cast<std::uint8_t>(0x30u + (i % stride));
+        }
+        const auto c = compress_bytes(rle);
+        CHECK(c.size() < 128u);
+        const auto d = decompress_bytes(c);
+        REQUIRE(d.ok());
+        CHECK(d.value() == rle);
+    }
+    // Legacy v1 stream: orig_sz=6, literal 3 bytes {1,2,3}, zero-run 3 bytes {0,0,0}
+    const std::vector<std::uint8_t> legacy_v1 = {6, 0, 0, 0, 0x02, 1, 2, 3, 0x80};
+    const auto d_v1 = decompress_bytes(legacy_v1);
+    REQUIRE(d_v1.ok());
+    CHECK(d_v1.value() == std::vector<std::uint8_t>{1, 2, 3, 0, 0, 0});
+    // Zip-bomb guard: rejects declared size > max_output_bytes
+    CHECK(!decompress_bytes(comp, 1024u).ok());
 }
 
 TEST_CASE("net protocol: ReliableChannel out-of-order, duplicates, and loss recovery") {

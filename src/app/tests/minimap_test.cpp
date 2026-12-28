@@ -1137,8 +1137,8 @@ TEST_CASE("minimap base cache: apply_minimap_owners matches build_minimap_image 
     tv.neutral_owner = 15u;
     app::TerritoryIsland tis;
     tis.index = 0;
-    tis.x0 = isl.x;
-    tis.y0 = isl.y;
+    tis.x0 = static_cast<std::int32_t>(isl.x);
+    tis.y0 = static_cast<std::int32_t>(isl.y);
     tis.w = isl.w;
     tis.h = isl.h;
     tis.owner.assign(std::size_t{isl.w} * isl.h, 15u);
@@ -1245,4 +1245,41 @@ TEST_CASE("the interface redrawn in parts equals a whole redraw (game files)") {
                                                 counters, false, false, false, false, nullptr,
                                                 nullptr, nullptr, parts)
                     .empty());
+}
+
+TEST_CASE("build_minimap_base disjoint fast path matches build_minimap_image on Huge world") {
+    app::MinimapConfig cfg;
+    app::MinimapWorld world;
+    world.w = 2008;
+    world.h = 2008;
+    const std::array<std::array<std::uint32_t, 4>, 4> rects = {{
+        {17, 23, 180, 140},
+        {900, 110, 260, 220},
+        {420, 1210, 195, 210},
+        {1850, 1860, 200, 200}, // clips past world edge
+    }};
+    for (std::size_t k = 0; k < rects.size(); ++k) {
+        app::MinimapIsland isl;
+        isl.x = rects[k][0];
+        isl.y = rects[k][1];
+        isl.w = rects[k][2];
+        isl.h = rects[k][3];
+        isl.heights.resize(std::size_t{isl.w} * isl.h);
+        isl.owners.resize(std::size_t{isl.w} * isl.h);
+        for (std::uint32_t y = 0; y < isl.h; ++y) {
+            for (std::uint32_t x = 0; x < isl.w; ++x) {
+                const std::size_t i = std::size_t{y} * isl.w + x;
+                isl.heights[i] = static_cast<std::uint8_t>(((x * 7u + y * 13u + k * 29u) & 0x7fu));
+                isl.owners[i] = (x + y + k) % 3u == 0u ? static_cast<std::uint32_t>(k + 1u)
+                                                       : cfg.no_owner;
+            }
+        }
+        world.islands.push_back(std::move(isl));
+    }
+    const auto expected = app::build_minimap_image(cfg, world, nullptr);
+    const auto base = app::build_minimap_base(cfg, world);
+    app::TerritoryView empty_tv;
+    app::MinimapOwnerRule rule;
+    const auto actual = app::apply_minimap_owners(cfg, base, empty_tv, rule);
+    CHECK(actual == expected);
 }

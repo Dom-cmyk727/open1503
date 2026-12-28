@@ -529,7 +529,11 @@ build_statistics_hud(const sim::World& w, sim::PlayerId player, const Statistics
                              any_line_switched);
                 } else if (const auto* fm = std::get_if<sim::Farm>(&sl->payload)) {
                     const bool paused = !fm->switched_on || fm->suspended;
-                    const bool blk_in = !paused && fm->blocked && fm->status.code == sim::Status::MissingInput;
+                    const auto fdiag = diagnose_farm_live(w, oc.isl, *sl, *bt, *fm, false);
+                    const bool blk_in = !paused &&
+                                        (fdiag.kind == FarmDiagKind::MissingResource ||
+                                         fdiag.kind == FarmDiagKind::Inaccessible ||
+                                         fdiag.kind == FarmDiagKind::Reserved);
                     const std::uint32_t cap0 =
                         (bt->has_prod && !bt->prod.capacity.empty()) ? bt->prod.capacity[0] : 0u;
                     const bool blk_full = !paused && cap0 > 0u && fm->out >= cap0;
@@ -597,7 +601,9 @@ build_statistics_hud(const sim::World& w, sim::PlayerId player, const Statistics
                         const std::uint32_t raw_j = j < sf->raw.size() ? sf->raw[j] : 0u;
                         const std::uint32_t q_j =
                             (need_j == 0u) ? 128u : ((raw_j << 7) / need_j);
-                        const bool missing_in_j = on && !loc_full_j && q_j < 64u;
+                        const bool missing_in_j =
+                            on && !loc_full_j && q_j < 64u &&
+                            (max_o <= 1e-6 || live_o < max_o * 0.5);
                         const bool wh_full_j = loc_full_j && wh_full_for(og);
                         if (on && !loc_full_j && !missing_in_j) any_active_line = true;
                         if (missing_in_j) any_missing_in = true;
@@ -618,8 +624,10 @@ build_statistics_hud(const sim::World& w, sim::PlayerId player, const Statistics
                         tot_max += max_o;
                     }
                     const double ratio = (tot_max > 1e-6) ? std::clamp(tot_live / tot_max, 0.0, 1.0) : 0.0;
-                    add_bldg(any_active_line, paused, any_missing_in, any_loc_full, any_wh_full,
-                             ratio * 100.0, live0, primary, live1, secondary, any_on);
+                    const bool bldg_blk_in = !any_active_line && any_missing_in;
+                    add_bldg(any_active_line, paused, bldg_blk_in, !any_active_line && any_loc_full,
+                             !any_active_line && any_wh_full, ratio * 100.0, live0, primary, live1,
+                             secondary, any_on);
                 } else if (const auto* mn = std::get_if<sim::Mine>(&sl->payload)) {
                     const bool paused = !mn->switched_on;
                     const bool blk_in = !paused && mn->blocked && mn->status.code == sim::Status::MissingInput;

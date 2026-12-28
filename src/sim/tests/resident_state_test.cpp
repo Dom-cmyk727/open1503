@@ -636,6 +636,7 @@ TEST_CASE("stream 128: the invariants name a broken walker or resident fact") {
         sim::World w = p.world;
         house_of(w).walkers[1] = sim::FigureId{};
         sim::find_figure(sim::WorldTestAccess::figures(w), p.figure)->home = sim::BuildingId{};
+        sim::rebuild_figure_index(sim::WorldTestAccess::figures(w));
         CHECK(w.check_invariants() == "");
     }
 }

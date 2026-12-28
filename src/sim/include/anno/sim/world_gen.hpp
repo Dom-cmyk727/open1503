@@ -64,6 +64,8 @@ struct EndlessGenParams {
     /// enable goods pickup and delivery (header tag 5 road_access_rules).
     bool any_side_road_access = false;
     bool allow_golondrina = false;
+    /// 4-stage wildlife population setting (0=Less, 1=Faithful default, 2=More, 3=Very High).
+    std::uint8_t wildlife_density = kWildlifeDensityFaithful;
 };
 
 struct GeneratedEndlessSpec {

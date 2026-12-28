@@ -868,19 +868,12 @@ void Island::rect_query(const ListLayout& layout, CityNo no, const TileRect& rec
     // appended, then that segment is sorted by (y, x, id) in place and made unique;
     // the lists follow in layout.rect_order, so the segments are already in the order
     // of the first key.
-    const auto before = [this](BuildingId a, BuildingId b) {
-        const Building* ba = find_building(a);
-        const Building* bb = find_building(b);
-        if (ba != nullptr && bb != nullptr) {
-            if (ba->y != bb->y) {
-                return ba->y < bb->y;
-            }
-            if (ba->x != bb->x) {
-                return ba->x < bb->x;
-            }
-        }
-        return a < b;
+    struct SortedBuilding {
+        std::int32_t y = 0;
+        std::int32_t x = 0;
+        BuildingId id;
     };
+    std::vector<SortedBuilding> keyed;
     for (const ListId lid : layout.rect_order) {
         if (lid >= layout.lists.size() || lid >= cache.grids.size() ||
             (layout.lists[lid].lookup_mask & list_mask) == 0 || cache.grids[lid].empty()) {
@@ -899,20 +892,43 @@ void Island::rect_query(const ListLayout& layout, CityNo no, const TileRect& rec
                 if (out.size() > static_cast<std::size_t>(segment) && out.back() == id) {
                     continue; // the next tile of the footprint just taken
                 }
-                const auto it = cache.by_id.find(id);
-                if (it == cache.by_id.end() || it->second.city.city != no ||
-                    find_building(id) == nullptr) {
-                    continue;
-                }
                 out.push_back(id);
             }
         }
-        // The same building is met once per footprint tile in the box: the duplicates go
-        // first (by id, no lookup), then the unique ids take the (y, x, id) order.
+        // Deduplicate raw IDs first so every multi-tile building is looked up at most once.
         const auto first = out.begin() + segment;
         std::sort(first, out.end());
         out.erase(std::unique(first, out.end()), out.end());
-        std::sort(out.begin() + segment, out.end(), before);
+        keyed.clear();
+        keyed.reserve(static_cast<std::size_t>(out.end() - first));
+        for (auto it_id = first; it_id != out.end(); ++it_id) {
+            const auto it = cache.by_id.find(*it_id);
+            if (it == cache.by_id.end() || it->second.city.city != no) {
+                continue;
+            }
+            const BuildingKey& key = it->second;
+            const City* c = city(key.city.city);
+            if (c == nullptr || key.list >= c->index.lists.size() ||
+                key.slot >= c->index.lists[key.list].slots.size() ||
+                !c->index.lists[key.list].slots[key.slot].has_value()) {
+                continue;
+            }
+            const Building& b = *c->index.lists[key.list].slots[key.slot];
+            keyed.push_back(SortedBuilding{b.y, b.x, *it_id});
+        }
+        std::sort(keyed.begin(), keyed.end(), [](const SortedBuilding& a, const SortedBuilding& b) {
+            if (a.y != b.y) {
+                return a.y < b.y;
+            }
+            if (a.x != b.x) {
+                return a.x < b.x;
+            }
+            return a.id < b.id;
+        });
+        out.resize(static_cast<std::size_t>(segment));
+        for (const SortedBuilding& sb : keyed) {
+            out.push_back(sb.id);
+        }
     }
 }
 
@@ -932,6 +948,29 @@ const Building* City::building_at(const Island& island, const ListLayout& layout
 void City::rect_query(const Island& island, const ListLayout& layout, const TileRect& rect,
                       std::uint32_t list_mask, std::vector<BuildingId>& out) const {
     island.rect_query(layout, number, rect, list_mask, out);
+}
+
+std::uint64_t
+IslandGrid::compute_fingerprint(const std::vector<std::optional<Island>>& islands) {
+    std::uint64_t h = 14695981039346656037ULL;
+    auto mix = [&](std::uint64_t v) {
+        h ^= v;
+        h *= 1099511628211ULL;
+    };
+    mix(islands.size());
+    for (const auto& opt : islands) {
+        if (!opt.has_value()) {
+            mix(0u);
+            continue;
+        }
+        const TileRect r = opt->rect();
+        mix(1u);
+        mix(static_cast<std::uint64_t>(static_cast<std::uint32_t>(r.x0)));
+        mix(static_cast<std::uint64_t>(static_cast<std::uint32_t>(r.y0)));
+        mix(r.w);
+        mix(r.h);
+    }
+    return h;
 }
 
 void IslandGrid::rebuild(const std::vector<std::optional<Island>>& islands, std::uint32_t world_w,
@@ -965,14 +1004,7 @@ void IslandGrid::rebuild(const std::vector<std::optional<Island>>& islands, std:
     cols = static_cast<std::uint32_t>(c);
     rows = static_cast<std::uint32_t>(r);
     island_count = static_cast<std::uint32_t>(islands.size());
-    first_present = islands[0].has_value();
-    if (first_present) {
-        const TileRect r0 = islands[0]->rect();
-        first_x0 = r0.x0;
-        first_y0 = r0.y0;
-        first_w = r0.w;
-        first_h = r0.h;
-    }
+    fingerprint = compute_fingerprint(islands);
     cells.assign(static_cast<std::size_t>(cols) * rows, std::uint16_t{0xFFFFu});
     for (std::size_t i = 0; i < islands.size(); ++i) {
         if (!islands[i].has_value() || i >= 0xFFFEu) {

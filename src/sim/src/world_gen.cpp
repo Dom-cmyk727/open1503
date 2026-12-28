@@ -171,6 +171,7 @@ generate_endless_world(const EndlessGenParams& params, const TypeRegistry& types
     spec.settings.world_width = edge;
     spec.settings.world_height = edge;
     spec.settings.speed_percent = 100;
+    spec.settings.prop2 = 2;  // Generated worlds use default AI difficulty (kAiDefaultDifficulty).
     spec.settings.prop10 = 1; // Start Endless worlds on Normal market prices (matching scenarios).
 
     // 1. Choose target island count and size mix scaled to player count & options.
@@ -478,6 +479,12 @@ generate_endless_world(const EndlessGenParams& params, const TypeRegistry& types
         }
         ps.money = params.starting_gold;
         ps.flags = 1u; // Pioneer stage unlocked
+        ps.research.assign(config.research_entries, 0u);
+        for (const ResearchSpec& rs : research_catalog()) {
+            if (rs.id < ps.research.size() && rs.pre1 == 0u && rs.pre2 == 0u) {
+                ps.research[rs.id] |= 0x01u;
+            }
+        }
         spec.players.push_back(std::move(ps));
     }
     const std::uint32_t npc_base = endless_npc_base_slot(params.player_count);
@@ -601,6 +608,7 @@ generate_endless_world(const EndlessGenParams& params, const TypeRegistry& types
                 scout.dir16 = static_cast<std::uint8_t>((p * 2) % 16);
                 scout.parent = ship_idx;
                 scout.crew_slot = 0u;
+                scout.hp = land_unit_max_hp(717u, nullptr);
                 const auto scout_idx = static_cast<std::uint32_t>(spec.figures.size());
                 spec.figures.push_back(std::move(scout));
                 if (types.find_figure_type(718u) != nullptr) {
@@ -610,6 +618,7 @@ generate_endless_world(const EndlessGenParams& params, const TypeRegistry& types
                     mule.pos = FixedPos{start.x * 256 + 128, start.y * 256 + 128};
                     mule.dir16 = static_cast<std::uint8_t>((p * 2) % 16);
                     mule.parent = scout_idx;
+                    mule.hp = land_unit_max_hp(718u, nullptr);
                     spec.figures.push_back(std::move(mule));
                 }
             }

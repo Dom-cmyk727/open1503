@@ -88,6 +88,11 @@ std::uint32_t place_object_record(TileLayer&, const TypeRegistry&, const Buildin
 void clear_object_record(TileLayer&, const TypeRegistry&, std::int32_t x, std::int32_t y,
                          std::vector<std::uint64_t>* cleared = nullptr,
                          const Terrain* fisher_terrain = nullptr);
+/// Restores an active building's tile record on any tile in `cleared` covered by an active
+/// building footprint (prevents clearing a multi-tile scenery object skipped by an overlay
+/// building from leaving an active building footprint tile with object == 0).
+void restore_building_tiles_after_clear(Island& island, const TypeRegistry& types,
+                                        const std::vector<std::uint64_t>& cleared);
 /// MAP-ECON-1 E3, enhanced only: with Rules::forestry_claim_hygiene
 /// every tile of `tiles` loses the claim bit and its owner entry; with the rule off (the original:
 /// placement and clearing keep bit 29) nothing changes.
@@ -134,20 +139,28 @@ class WalkCells {
     bool set(TileXY, WalkCell);
     [[nodiscard]] TileRect rect() const { return rect_; }
     [[nodiscard]] bool complete() const { return complete_; }
-    [[nodiscard]] std::size_t allocated_chunks() const { return chunks_.size(); }
+    [[nodiscard]] std::size_t allocated_chunks() const {
+        return static_cast<std::size_t>(chunk_count_);
+    }
 
   private:
-    std::vector<WalkCell>* chunk(TileXY);
+    WalkCell* chunk(TileXY);
     const Island& island_;
     const TypeRegistry& types_;
     const WalkTables& tables_;
     TileRect rect_;
     std::uint32_t edge_;
+    std::uint32_t chunk_w_ = 0;
+    std::uint32_t chunk_h_ = 0;
+    std::uint32_t grid_w_ = 0;
+    std::uint32_t grid_h_ = 0;
     bool complete_ = true;
     std::optional<SearchArea> disc_;
     WalkCellMode mode_ = WalkCellMode::Land;
     std::uint8_t water_threshold_ = kFisherWaterThreshold;
     std::optional<TileRect> exclude_home_rect_;
-    std::map<TileXY, std::vector<WalkCell>> chunks_;
+    std::uint64_t chunk_count_ = 0;
+    std::vector<std::uint32_t> chunk_slots_;
+    std::vector<WalkCell> cell_pool_;
 };
 } // namespace anno::sim

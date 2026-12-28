@@ -68,7 +68,7 @@ TEST_CASE("AI projection: a new citizen tier cannot bypass the next four-house s
     e.city.stock.stock[ai::kGoodsFood] = 10u * sim::kTon;
     e.city.stock.stock[ai::kGoodsCloth] = 0u;
     auto player = *pl;
-    player.money = ai::kAiAusteritySwitchGold;
+    player.money = ai::kAiAusterityWeighGold;
     const auto target = [&] { return ai::city_target_houses(e.cc, tc, player, ai::AiProfile{}); };
     CHECK(target() == houses);
     REQUIRE(e.cc.growth_funded.has_value());

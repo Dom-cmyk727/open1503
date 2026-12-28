@@ -534,6 +534,7 @@ TEST_CASE("harvest state: validators refuse impossible states and never repair v
         f.home = sim::BuildingId{};
         f.expiry_stamp = 1;
         sim::WorldTestAccess::figures(w).expiry.push_back(f.id);
+        sim::rebuild_figure_index(sim::WorldTestAccess::figures(w));
         farm_at(w, 0, kForester).workers_out = 0;
         CHECK(contains(w.check_invariants(), "but the figure has ended"));
         CHECK(contains(load_problem(w), "but the figure has ended"));
@@ -553,6 +554,7 @@ TEST_CASE("harvest state: validators refuse impossible states and never repair v
         // A home id that no longer resolves (demolished): valid in Start and on the way, never
         // repaired. (The counter fact only counts existing buildings.)
         f.home = sim::make_building_id(sim::IslandId{0}, 77); // never issued, resolves to nothing
+        sim::rebuild_figure_index(sim::WorldTestAccess::figures(w));
         sim::WorldTestAccess::islands(w)[0]->next_serial = 78;
         farm_at(w, 0, kForester).workers_out = 0;
         CHECK(w.check_invariants() == "");

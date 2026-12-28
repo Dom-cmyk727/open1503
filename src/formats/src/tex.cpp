@@ -157,6 +157,10 @@ const Palette* TexFile::palette(std::uint32_t id) const {
 }
 
 Result<Pixels, std::string> decode_rle(Bytes data, std::size_t width, std::size_t height) {
+    constexpr std::size_t kMaxTexPixels = 32u * 1024u * 1024u;
+    if (width > 16384u || height > 16384u || (height > 0u && width > kMaxTexPixels / height)) {
+        return std::string("texture dimensions exceed limit");
+    }
     Pixels out(width * height);
     std::size_t i = 0, x = 0, y = 0;
     while (true) {

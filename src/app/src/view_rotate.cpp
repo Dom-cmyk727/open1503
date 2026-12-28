@@ -380,8 +380,7 @@ update_rotated_scene_islands(const std::shared_ptr<const render::Scene>& prev_ro
         }
         render::Buffers storage;
         append_rotated_object_records(src, prev_rot->anlagen, iw, ih, vw, vh, rot, dst, storage);
-        auto lists = render::Scene::build_island_lists(dst, prev_rot->anlagen,
-                                                       render::PayloadKind::Incremental);
+        auto lists = prev_rot->build_island_lists_cached(dst, render::PayloadKind::Incremental);
         const auto ckeys =
             island_change_chunk_keys(*prev_rot, idx, prev_rot->island_lists(idx), *lists);
         keys.insert(ckeys.begin(), ckeys.end());

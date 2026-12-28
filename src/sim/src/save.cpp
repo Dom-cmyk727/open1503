@@ -128,7 +128,7 @@ std::size_t World::repair_legacy_native_coastal_posts() {
                         continue;
                     }
                     const site::Origin origin{b.x, b.y};
-                    if (min_v > 16u) {
+                    if (min_v >= 32u) {
                         // No corner in the water: a coast only if the site rule accepts it, as it
                         // does when the shore drops to 24 at the post and to the sea just outside.
                         bool fits_coast = false;
@@ -166,7 +166,7 @@ std::size_t World::repair_legacy_native_coastal_posts() {
                                 break;
                             }
                             const auto v = grid.at(sx, sy);
-                            if (v && *v <= 16u) {
+                            if (v && *v < 32u) {
                                 ++water_cnt;
                             }
                         }

@@ -199,7 +199,8 @@ bool city_exports_by_route(const SerialWorld& sw, PlayerId owner, const CityCens
     if (cc.kontor == nullptr) {
         return false;
     }
-    for (const auto& sl : sw.figures().list.slots) {
+    for (const Slot si : sw.figures().non_wildlife_slots) {
+        const auto& sl = sw.figures().list.slots[si];
         if (!sl.has_value() || sl->expiry_stamp.has_value() || sl->owner != owner ||
             !sl->freight.has_value() || sl->freight->status != FreightStatus::Running) {
             continue;
@@ -240,7 +241,8 @@ bool city_is_vital_colony(const SerialWorld& sw, PlayerId owner, const CityCensu
         return true;
     }
     if (col.kontor != nullptr && col.city != nullptr) {
-        for (const auto& sl : sw.figures().list.slots) {
+        for (const Slot si : sw.figures().non_wildlife_slots) {
+            const auto& sl = sw.figures().list.slots[si];
             if (!sl.has_value() || sl->expiry_stamp.has_value() || sl->owner != owner ||
                 !sl->freight.has_value() || sl->freight->status != FreightStatus::Running) {
                 continue;
@@ -478,8 +480,16 @@ void run_ai_debt(const TickContext& tc, const SerialWorld& sw, const Player& pl,
                 const bool protected_sell = step == AiDebtStep::None && city_sells(*cc.city, g) &&
                                             cc.stock_tons(g) < kAiSellOverflowTons;
                 const bool exported = city_exports_by_route(sw, pl.index, cc, g);
-                const bool surplus =
-                    pause_store_at_least(cc, g, pause_q) && !protected_sell && !exported;
+                // Keep construction-material lines running up to an unlocked unbuilt monument's
+                // cost (e.g. University 32t Bricks / 30t Wood / 25t Tools, Theatre 35t Tools /
+                // 20t Marble) even when SwitchOff caps other goods at 25t.
+                const std::uint32_t mon_floor_t =
+                    tc.ai_improved ? ai_monument_material_floor_tons(cc, tc, pl, g) : 0u;
+                const bool need_monument_mat =
+                    mon_floor_t > 0u && cc.stock_tons(g) < mon_floor_t;
+                const bool surplus = !need_monument_mat &&
+                                     pause_store_at_least(cc, g, pause_q) && !protected_sell &&
+                                     !exported;
                 const bool staple =
                     (g == kGoodsFood || g == kGoodsCloth || g == kGoodsSalt || g == kGoodsWood);
                 const std::uint32_t excess_min_t =
@@ -489,11 +499,14 @@ void run_ai_debt(const TickContext& tc, const SerialWorld& sw, const Player& pl,
                 const std::uint64_t need_88 = good_need_88(g);
                 // Restart a paused line when stock dips low, but in austerity/debt only wake ONE
                 // line at a time while active supply lags demand (prevents 6-farm ping-pong).
-                const bool low_stock = step == AiDebtStep::None
-                                           ? !pause_store_at_least(cc, g, kAiRestartQuarters)
-                                           : (cc.stock_tons(g) < restart_t);
+                const bool low_stock =
+                    need_monument_mat ||
+                    (step == AiDebtStep::None
+                         ? !pause_store_at_least(cc, g, kAiRestartQuarters)
+                         : (cc.stock_tons(g) < restart_t));
                 const bool needs_wakeup =
                     step == AiDebtStep::None || (g < ngoods && active_rate[g] < need_88) ||
+                    (g < ngoods && active_cnt[g] == 0u && need_monument_mat) ||
                     (g < ngoods && active_rate[g] == 0u &&
                      cc.stock_tons(g) < kAiStarvationBypassTons);
                 const bool toggle_held =
@@ -564,7 +577,8 @@ void run_ai_debt(const TickContext& tc, const SerialWorld& sw, const Player& pl,
                 const bool excess_active =
                     tc.ai_improved && bleeding && !exported && g < ngoods &&
                     (orphaned_dead ||
-                     ((active_cnt[g] > 1u || (!staple && need_88 == 0u)) &&
+                     ((active_cnt[g] > 1u ||
+                       (!staple && !need_monument_mat && need_88 == 0u)) &&
                       active_rate[g] >= need_88 + my_rate &&
                       (cc.stock_tons(g) >= excess_min_t || need_88 == 0u)));
                 const std::uint32_t min_keep_cnt =
@@ -577,8 +591,10 @@ void run_ai_debt(const TickContext& tc, const SerialWorld& sw, const Player& pl,
                     tc.ai_improved && bleeding && !exported && !colony_protected && g < ngoods &&
                     bt->cls != RuntimeClass::Mine && bt->cls != RuntimeClass::Quarry &&
                     (orphaned_dead ||
-                     ((total_cnt[g] > min_keep_cnt || (!core_chain && need_88 == 0u)) &&
-                      (active_cnt[g] >= 1u || need_88 == 0u) && active_rate[g] >= need_88));
+                     ((total_cnt[g] > min_keep_cnt ||
+                       (!core_chain && !need_monument_mat && need_88 == 0u)) &&
+                      (active_cnt[g] >= 1u || (!need_monument_mat && need_88 == 0u)) &&
+                      active_rate[g] >= need_88));
                 if (*on) {
                     if ((!surplus && !excess_active) ||
                         (toggle_held && !orphaned_dead && step != AiDebtStep::Demolish)) {
@@ -633,6 +649,9 @@ void run_ai_debt(const TickContext& tc, const SerialWorld& sw, const Player& pl,
                     emit_trace(trace, tc.tick, pl.index, cc.ref, "debt_demolish", b->type.v, b->x,
                                b->y,
                                excess_idle ? "excess_cap" : (needed ? "idle_cost" : "unneeded"));
+                    if (tc.ai_improved) {
+                        memory.hold(cc, kAiHoldDebtDemolish, tc.tick + kAiLockTicks, b->type.v);
+                    }
                     for (const GoodsId og : bt->output_goods) {
                         if (og < ngoods && total_cnt[og] > 0u) {
                             --total_cnt[og];
@@ -651,10 +670,11 @@ void run_ai_debt(const TickContext& tc, const SerialWorld& sw, const Player& pl,
     // Garrison soldiers beyond what the capital keeps go home.
     const std::uint32_t keep = wanted_garrison(prof, cities[0]);
     std::uint32_t soldiers = 0;
-    for (const auto& sl : sw.figures().list.slots) {
+    for (const Slot si : sw.figures().non_wildlife_slots) {
         if (!room()) {
             break;
         }
+        const auto& sl = sw.figures().list.slots[si];
         if (sl.has_value() && !sl->expiry_stamp.has_value() && !sl->nav.has_value() &&
             !sl->parent.valid() && sl->owner == pl.index && sl->job == kJobSoldierPatrol) {
             if (++soldiers > keep) {
@@ -702,6 +722,7 @@ void run_ai_debt(const TickContext& tc, const SerialWorld& sw, const Player& pl,
                             Command{pl.index, DemolishCmd{cc.ref, {{slot->x, slot->y}}}});
                         emit_trace(trace, tc.tick, pl.index, cc.ref, "debt_demolish", tid,
                                    slot->x, slot->y, "peacetime_mil");
+                        memory.hold(cc, kAiHoldDebtDemolish, tc.tick + kAiLockTicks, tid);
                         ++actions;
                         break;
                     }

@@ -41,6 +41,10 @@ std::string validate_walk_tables(const WalkTables& t) {
         if (l.size() < 0x400) {
             return "walk tables: short admission block";
         }
+        // O(1) fast path: when the layer holds all 256 byte-code cost rows, every check passes.
+        if (l.size() >= 0x400 + 8 * 256) {
+            continue;
+        }
         // Fresh record codes are bytes; marked codes are never admitted.
         for (std::size_t c = 0; c < 256; ++c) {
             if (l[c] != 0 && l.size() < 0x400 + 8 * (c + 1)) {
@@ -407,6 +411,53 @@ void clear_object_record(TileLayer& layer, const TypeRegistry& types, std::int32
                 true));
     }
 }
+void restore_building_tiles_after_clear(Island& island, const TypeRegistry& types,
+                                        const std::vector<std::uint64_t>& cleared) {
+    if (cleared.empty() || island.tiles.width() == 0u) {
+        return;
+    }
+    const std::int32_t x0 = island.tiles.x0();
+    const std::int32_t y0 = island.tiles.y0();
+    const std::uint32_t w = island.tiles.width();
+    for (const std::uint64_t idx : cleared) {
+        if (idx >= island.tiles.tile_count() || island.tiles.object(idx) != 0u) {
+            continue;
+        }
+        std::uint32_t serial = 0u;
+        for (const std::vector<std::uint32_t>& grid : island.cache.grids) {
+            if (idx < grid.size() && grid[static_cast<std::size_t>(idx)] != 0u) {
+                serial = grid[static_cast<std::size_t>(idx)];
+                break;
+            }
+        }
+        if (serial == 0u) {
+            continue;
+        }
+        const Building* b = island.find_building(make_building_id(island.index, serial));
+        const BuildingType* bt = b != nullptr ? types.find(b->type) : nullptr;
+        if (b == nullptr || bt == nullptr) {
+            continue;
+        }
+        const std::int32_t tx = x0 + static_cast<std::int32_t>(idx % w);
+        const std::int32_t ty = y0 + static_cast<std::int32_t>(idx / w);
+        const auto [fw, fh] = footprint(*bt, b->rotation);
+        if (tx < b->x || ty < b->y || tx >= b->x + static_cast<std::int32_t>(fw) ||
+            ty >= b->y + static_cast<std::int32_t>(fh)) {
+            continue;
+        }
+        const auto dx = static_cast<std::uint32_t>(tx - b->x);
+        const auto dy = static_cast<std::uint32_t>(ty - b->y);
+        island.tiles.set_object(idx, bt->id.v);
+        island.tiles.set_foot_dx(idx, static_cast<std::uint16_t>(dx));
+        island.tiles.set_foot_dy(idx, static_cast<std::uint16_t>(dy));
+        island.tiles.set_foot_rotation(idx, b->rotation);
+        island.tiles.set_foot_anchor(idx, 0u);
+        island.tiles.set_phase(idx, 0u);
+        island.tiles.set_item_height(idx, b->byte0f);
+        island.tiles.set_walk_code(idx, walk_code(*bt, b->rotation));
+        island.tiles.set_walk_mask(idx, walk_mask(*bt, dx, dy, b->rotation));
+    }
+}
 WalkRecord walk_record(const Island& island, const TypeRegistry& types, TileXY p) {
     static_cast<void>(types); // kept for API compatibility; the record is read from the tile layer
     const auto i = island.tiles.index_of(p.x, p.y);
@@ -430,6 +481,12 @@ WalkCells::WalkCells(const Island& island, const TypeRegistry& types, const Walk
                                           std::int64_t{island.tiles.y0()} + island.tiles.height()));
     rect_ = {static_cast<std::int32_t>(x0), static_cast<std::int32_t>(y0),
              static_cast<std::uint32_t>(x1 - x0), static_cast<std::uint32_t>(y1 - y0)};
+    if (edge_ > 0 && edge_ <= kWorldEdgeBound && rect_.w > 0 && rect_.h > 0) {
+        chunk_w_ = std::min(edge_, rect_.w);
+        chunk_h_ = std::min(edge_, rect_.h);
+        grid_w_ = (rect_.w + edge_ - 1u) / edge_;
+        grid_h_ = (rect_.h + edge_ - 1u) / edge_;
+    }
 }
 namespace {
 // Each mask bit denotes one blocked subcell of a 3x3 tile. Opening only
@@ -666,20 +723,29 @@ WalkRecord WalkCells::record(TileXY p) const {
     }
     return {static_cast<std::uint16_t>(cell->walkable_water ? 0 : 7), cell->blocked_mask, true};
 }
-std::vector<WalkCell>* WalkCells::chunk(TileXY p) {
+WalkCell* WalkCells::chunk(TileXY p) {
     const std::int64_t x = std::int64_t{p.x} - rect_.x0, y = std::int64_t{p.y} - rect_.y0;
     if (edge_ == 0 || edge_ > kWorldEdgeBound || x < 0 || y < 0 || x >= rect_.w || y >= rect_.h) {
         return nullptr;
     }
-    const TileXY key{static_cast<std::int32_t>(x / edge_), static_cast<std::int32_t>(y / edge_)};
-    auto [it, fresh] = chunks_.try_emplace(key);
-    if (fresh) {
-        const auto width = std::min(edge_, rect_.w), height = std::min(edge_, rect_.h);
-        it->second.resize(std::size_t{width} * height);
+    const auto cx = static_cast<std::uint32_t>(x / edge_);
+    const auto cy = static_cast<std::uint32_t>(y / edge_);
+    const std::size_t stride = std::size_t{chunk_w_} * chunk_h_;
+    const std::uint32_t empty_slot = ~std::uint32_t{0};
+    if (chunk_slots_.empty()) {
+        chunk_slots_.assign(std::size_t{grid_w_} * grid_h_, empty_slot);
+    }
+    std::uint32_t& slot = chunk_slots_[std::size_t{cy} * grid_w_ + cx];
+    if (slot == empty_slot) {
+        const std::size_t ordinal = static_cast<std::size_t>(chunk_count_++);
+        slot = static_cast<std::uint32_t>(ordinal);
+        const std::size_t base = ordinal * stride;
+        cell_pool_.resize(base + stride);
+        const std::uint32_t width = chunk_w_, height = chunk_h_;
         for (std::uint32_t dy = 0; dy < height; ++dy) {
             for (std::uint32_t dx = 0; dx < width; ++dx) {
-                const std::int64_t px = std::int64_t{rect_.x0} + std::int64_t{key.x} * edge_ + dx;
-                const std::int64_t py = std::int64_t{rect_.y0} + std::int64_t{key.y} * edge_ + dy;
+                const std::int64_t px = std::int64_t{rect_.x0} + std::int64_t{cx} * edge_ + dx;
+                const std::int64_t py = std::int64_t{rect_.y0} + std::int64_t{cy} * edge_ + dy;
                 if (px >= std::int64_t{rect_.x0} + rect_.w ||
                     py >= std::int64_t{rect_.y0} + rect_.h) {
                     continue;
@@ -724,29 +790,29 @@ std::vector<WalkCell>* WalkCells::chunk(TileXY p) {
                 if (mode_ != WalkCellMode::FisherSea && disc_ && !disc_->contains(world.x, world.y)) {
                     c.high = static_cast<std::uint16_t>((c.high & 0xfc07) | 7);
                 }
-                it->second[std::size_t{dy} * width + dx] = c;
+                cell_pool_[base + std::size_t{dy} * width + dx] = c;
             }
         }
     }
-    return &it->second;
+    return &cell_pool_[std::size_t{slot} * stride];
 }
 WalkCell WalkCells::get(TileXY p) {
-    auto* c = chunk(p);
+    WalkCell* c = chunk(p);
     if (!c) {
         return {};
     }
     const auto x = static_cast<std::uint32_t>(std::int64_t{p.x} - rect_.x0) % edge_;
     const auto y = static_cast<std::uint32_t>(std::int64_t{p.y} - rect_.y0) % edge_;
-    return (*c)[std::size_t{y} * std::min(edge_, rect_.w) + x];
+    return c[std::size_t{y} * chunk_w_ + x];
 }
 bool WalkCells::set(TileXY p, WalkCell value) {
-    auto* c = chunk(p);
+    WalkCell* c = chunk(p);
     if (!c) {
         return false;
     }
     const auto x = static_cast<std::uint32_t>(std::int64_t{p.x} - rect_.x0) % edge_;
     const auto y = static_cast<std::uint32_t>(std::int64_t{p.y} - rect_.y0) % edge_;
-    (*c)[std::size_t{y} * std::min(edge_, rect_.w) + x] = value;
+    c[std::size_t{y} * chunk_w_ + x] = value;
     return true;
 }
 void invalidate_claims(Island& island, const Rules& rules,

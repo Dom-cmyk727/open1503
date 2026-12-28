@@ -2027,6 +2027,13 @@ struct HumanBot {
         auto hb_cap_tons = [&](std::size_t g) -> std::uint32_t {
             return g < city->stock.stock.size() ? (city->stock.stock[g] / sim::kTon) : 0u;
         };
+        auto hb_in_dock_range = [&](const sim::Figure& sh, const sim::Building& wh) -> bool {
+            const auto* wbt = w.types().find(wh.type);
+            if (wbt == nullptr) return false;
+            const auto [wfw, wfh] = sim::footprint(*wbt, wh.rotation);
+            return sim::ShipCargo::footprint_in_range(sh.pos.x >> 8, sh.pos.y >> 8, wh.x, wh.y,
+                                                      wfw, wfh, w.rules().cargo);
+        };
 
         // Step 2a: Shipbuilding at Capital Shipyard -> build up to 4 trade ships (only when affordable!).
         if (shipyards > 0u && my_ships.size() < 4u) {
@@ -2138,16 +2145,18 @@ struct HumanBot {
                     }
                 }
                 if (fship != nullptr) {
-                    // Unload any founding leftovers at the colony first
-                    for (std::uint32_t hi = 0; hi < fship->holds.size(); ++hi) {
-                        const auto& hd = fship->holds[hi];
-                        if (hd.goods == 0u || hd.amount_88 < sim::kTon) continue;
-                        const std::uint64_t room = col.city->stock.free_88(hd.goods);
-                        if (room < sim::kTon) continue;
-                        const std::uint32_t tons = static_cast<std::uint32_t>(
-                            std::min<std::uint64_t>(hd.amount_88, room) / sim::kTon);
-                        if (w.apply(sim::Command{pid, sim::UnloadCmd{fship->id, col.kontor->id, hi, hd.goods, tons}}).ok()) {
-                            return;
+                    // Unload any founding leftovers at the colony first (only when within dock range)
+                    if (hb_in_dock_range(*fship, *col.kontor)) {
+                        for (std::uint32_t hi = 0; hi < fship->holds.size(); ++hi) {
+                            const auto& hd = fship->holds[hi];
+                            if (hd.goods == 0u || hd.amount_88 < sim::kTon) continue;
+                            const std::uint64_t room = col.city->stock.free_88(hd.goods);
+                            if (room < sim::kTon) continue;
+                            const std::uint32_t tons = static_cast<std::uint32_t>(
+                                std::min<std::uint64_t>(hd.amount_88, room) / sim::kTon);
+                            if (w.apply(sim::Command{pid, sim::UnloadCmd{fship->id, col.kontor->id, hi, hd.goods, tons}}).ok()) {
+                                return;
+                            }
                         }
                     }
                     const auto* kt_cap = w.types().find(kontor->type);
@@ -2267,12 +2276,14 @@ struct HumanBot {
                     const sim::GoodsId lg = (sw < 12u) ? 42u : 41u;
                     const std::uint32_t need = (lg == 42u) ? (14u - sw) : (8u - st);
                     bool loaded = false;
-                    for (std::uint32_t hi = 0; hi < colony_ship->holds.size(); ++hi) {
-                        const auto& hd = colony_ship->holds[hi];
-                        if (hd.goods == 0u || hd.goods == lg) {
-                            if (w.apply(sim::Command{pid, sim::LoadCmd{colony_ship->id, kontor->id, hi, lg, need}}).ok()) {
-                                loaded = true;
-                                break;
+                    if (hb_in_dock_range(*colony_ship, *kontor)) {
+                        for (std::uint32_t hi = 0; hi < colony_ship->holds.size(); ++hi) {
+                            const auto& hd = colony_ship->holds[hi];
+                            if (hd.goods == 0u || hd.goods == lg) {
+                                if (w.apply(sim::Command{pid, sim::LoadCmd{colony_ship->id, kontor->id, hi, lg, need}}).ok()) {
+                                    loaded = true;
+                                    break;
+                                }
                             }
                         }
                     }
@@ -2306,11 +2317,13 @@ struct HumanBot {
                     continue; // Warehouse already at cap for this good
                 }
                 has_unloadable = true;
-                const std::uint32_t tons =
-                    static_cast<std::uint32_t>(std::min<std::uint64_t>(hd.amount_88, room) / sim::kTon);
-                sim::UnloadCmd uc{ship->id, kontor->id, hi, hd.goods, tons};
-                if (w.apply(sim::Command{pid, uc}).ok()) {
-                    return;
+                if (hb_in_dock_range(*ship, *kontor)) {
+                    const std::uint32_t tons =
+                        static_cast<std::uint32_t>(std::min<std::uint64_t>(hd.amount_88, room) / sim::kTon);
+                    sim::UnloadCmd uc{ship->id, kontor->id, hi, hd.goods, tons};
+                    if (w.apply(sim::Command{pid, uc}).ok()) {
+                        return;
+                    }
                 }
                 break;
             }

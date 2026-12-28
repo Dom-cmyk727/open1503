@@ -391,6 +391,7 @@ bool ore_matches_mine(const TypeRegistry& types, const OreObject& ore, const Bui
 bool island_has_mountain(const Island& isl);
 bool island_has_ore(const Island& isl, const TypeRegistry& types, bool salt);
 bool island_has_undiscovered_ore(const Island& isl, PlayerId pl);
+bool colony_needs_ore_market(const CityCensus& cc, const TickContext& tc, PlayerId owner);
 std::vector<const Island*> collect_island_ptrs(const TickContext& tc, const SerialWorld& sw);
 bool ship_in_warehouse_dock_range(const Island& island, const City& city, const Building& wh,
                                   const BuildingType& wht, const CargoRules& cargo,
@@ -428,7 +429,7 @@ std::uint32_t crop_tile_for_farm(std::uint32_t farm_type);
 std::uint32_t resolve_ai_crop_tile(const Island& isl, const TypeRegistry& types,
                                    std::uint32_t farm_type);
 CityCensus build_city_census(const TickContext& tc, const Island& isl, const City& city,
-                             const Player& pl);
+                             const Player& pl, LandPathCache* cache = nullptr);
 UncoveredResult find_uncovered_houses_for_type(const CityCensus& cc, const TickContext& tc,
                                                std::uint32_t supplier_tid,
                                                std::uint32_t alt_tid,
@@ -469,7 +470,8 @@ std::uint32_t wanted_garrison(const AiProfile& prof, const CityCensus& capital);
 bool run_ai_fleet_and_colonies(const TickContext& tc, const SerialWorld& sw,
                                const WorldTileSource& wts, const Player& pl, const AiProfile& prof,
                                const std::vector<CityCensus>& cities, AiMemoryTurn& memory,
-                               std::vector<Command>& out, AiTraceSink* trace);
+                               std::vector<Command>& out, AiTraceSink* trace,
+                               LandPathPool* land_paths = nullptr);
 
 // ai_city.cpp
 std::int64_t run_ai_research(const TickContext& tc, const Player& pl,
@@ -548,6 +550,10 @@ std::uint32_t producer_line_rate(const BuildingType& bt, std::size_t line);
 /// Read only the producer and its city's stocks. No transport diagnostics are required.
 void observe_supply(CitySupply& s, const CityCensus& cc, const TickContext& tc, const Building& b,
                     const BuildingType& bt, std::size_t line, GoodsId good, std::uint32_t rate_88);
+/// Maximum whole-ton requirement of `good` for any unlocked, unbuilt stage monument (or
+/// Aristocrat residence) in `cc`, clamped to warehouse capacity (ai_needs.cpp).
+std::uint32_t ai_monument_material_floor_tons(const CityCensus& cc, const TickContext& tc,
+                                              const Player& pl, GoodsId good);
 /// What the city's own buildings make of `good` (ai_needs.cpp).
 CitySupply city_supply(const CityCensus& cc, const TickContext& tc, GoodsId good);
 /// Shortfall in whole tons for the current funded outpost stage. Zero for unrelated goods.
@@ -646,7 +652,8 @@ void run_ai_trade_buffers(const TickContext& tc, const Player& pl, const CityCen
 /// `find_land_unit_path` when a route of >= 2 waypoints exists, else nullopt.
 std::optional<TileXY> land_unit_path_end(const Island& isl, const TypeRegistry& types,
                                          const SimConfig& cfg, FixedPos start_pos,
-                                         std::int32_t tx, std::int32_t ty);
+                                         std::int32_t tx, std::int32_t ty,
+                                         LandPathCache* cache = nullptr);
 
 // ai_memory.cpp
 /// One computer player's turn in the improved mode: holds its memory (AiPlayerState) for the
@@ -754,7 +761,8 @@ inline FixedPos find_naval_standoff_point(const SerialWorld& sw, const WorldTile
     auto radii = kAiStandoffRadii;
     radii.front() = preferred_rad;
     auto ship_crowded = [&](std::int32_t qx, std::int32_t qy) -> bool {
-        for (const auto& sl : sw.figures().list.slots) {
+        for (const Slot si : sw.figures().ship_slots) {
+            const auto& sl = sw.figures().list.slots[si];
             if (!sl.has_value() || sl->expiry_stamp.has_value() || sl->parent.valid() ||
                 !sl->nav.has_value() || sl->id == self_id) {
                 continue;

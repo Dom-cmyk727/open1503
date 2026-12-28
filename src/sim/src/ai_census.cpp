@@ -45,7 +45,7 @@ std::uint32_t resolve_ai_crop_tile(const Island& isl, const TypeRegistry& types,
 }
 
 CityCensus build_city_census(const TickContext& tc, const Island& isl, const City& city,
-                             const Player& pl) {
+                             const Player& pl, LandPathCache* cache) {
     CityCensus cc;
     cc.ref = CityRef{isl.index, city.number};
     cc.island = &isl;
@@ -213,48 +213,97 @@ CityCensus build_city_census(const TickContext& tc, const Island& isl, const Cit
         cc.tier = std::max(cc.tier, 1u);
     }
 
-    // Compute owned flat land count, roads, and inland hub centroid
+    // Compute owned flat land count, roads, and inland hub centroid (cached per island/city
+    // against walk_writes + owner_writes + building_revision to avoid 200k-tile rescans every turn).
     const TileRect r = isl.rect();
-    const auto vgrid = VertexGrid::of(isl);
     std::int64_t sum_x = 0, sum_y = 0, flat_cnt = 0;
-    for (std::uint32_t ly = 0; ly < r.h; ++ly) {
-        for (std::uint32_t lx = 0; lx < r.w; ++lx) {
-            const std::int32_t wx = r.x0 + static_cast<std::int32_t>(lx);
+    const std::uint64_t cur_walk_w = isl.tiles.walk_writes();
+    const std::uint64_t cur_owner_w = isl.tiles.owner_writes();
+    const std::uint64_t cur_bldg_rev = isl.cache.building_revision;
+    if (cache != nullptr && cache->city_tiles.valid &&
+        cache->city_tiles.city_no == city.number.v &&
+        cache->city_tiles.terrain == isl.terrain &&
+        cache->city_tiles.walk_writes == cur_walk_w &&
+        cache->city_tiles.owner_writes == cur_owner_w &&
+        cache->city_tiles.building_revision == cur_bldg_rev) {
+        cc.roads = cache->city_tiles.roads;
+        cc.owned_flat = cache->city_tiles.owned_flat;
+        cc.free_flat = cache->city_tiles.free_flat;
+        sum_x = cache->city_tiles.sum_x;
+        sum_y = cache->city_tiles.sum_y;
+        flat_cnt = cache->city_tiles.flat_cnt;
+    } else {
+        const auto vgrid = VertexGrid::of(isl);
+        const std::uint32_t w = r.w;
+        const std::uint32_t h = r.h;
+        const bool fast_h = vgrid.ok() && isl.terrain != nullptr &&
+                            isl.terrain->height.size() == std::size_t{w} * h;
+        const std::uint8_t* heights = fast_h ? isl.terrain->height.data() : nullptr;
+        for (std::uint32_t ly = 0; ly < h; ++ly) {
             const std::int32_t wy = r.y0 + static_cast<std::int32_t>(ly);
-            const Slot idx = isl.tile_index(wx, wy);
-            if (idx == kNoSlot || isl.tiles.owner(idx) != city.number.v) {
-                continue;
-            }
-            const std::uint32_t obj = isl.tiles.object(idx);
-            if (obj != 0u) {
-                if (const BuildingType* obt = tc.types.find(TypeId{obj});
-                    obt != nullptr && is_any_road_type(*obt)) {
-                    ++cc.roads;
+            const std::size_t row_base = static_cast<std::size_t>(ly) * w;
+            for (std::uint32_t lx = 0; lx < w; ++lx) {
+                const auto idx = static_cast<Slot>(row_base + lx);
+                if (isl.tiles.owner(idx) != city.number.v) {
+                    continue;
+                }
+                const std::uint32_t obj = isl.tiles.object(idx);
+                if (obj != 0u) {
+                    if (const BuildingType* obt = tc.types.find(TypeId{obj});
+                        obt != nullptr && is_any_road_type(*obt)) {
+                        ++cc.roads;
+                    }
+                }
+                if (isl.tiles.walk_code(idx) != 2u) {
+                    continue;
+                }
+                const std::int32_t wx = r.x0 + static_cast<std::int32_t>(lx);
+                bool flat = true;
+                if (fast_h) {
+                    if (lx + 1u >= w || ly + 1u >= h) {
+                        flat = false;
+                    } else {
+                        const std::uint8_t h00 = heights[row_base + lx];
+                        if (h00 < 32u || h00 != heights[row_base + lx + 1u] ||
+                            h00 != heights[row_base + w + lx] ||
+                            h00 != heights[row_base + w + lx + 1u]) {
+                            flat = false;
+                        }
+                    }
+                } else if (vgrid.ok()) {
+                    const auto h00 = vgrid.at(wx, wy);
+                    const auto h10 = vgrid.at(wx + 1, wy);
+                    const auto h01 = vgrid.at(wx, wy + 1);
+                    const auto h11 = vgrid.at(wx + 1, wy + 1);
+                    if (!h00 || !h10 || !h01 || !h11 || *h00 < 32u || *h00 != *h10 ||
+                        *h00 != *h01 || *h00 != *h11) {
+                        flat = false;
+                    }
+                }
+                if (flat) {
+                    ++cc.owned_flat;
+                    if (!tile_has_any_building(isl, idx)) {
+                        ++cc.free_flat;
+                    }
+                    sum_x += wx;
+                    sum_y += wy;
+                    ++flat_cnt;
                 }
             }
-            if (isl.tiles.walk_code(idx) != 2u) {
-                continue;
-            }
-            bool flat = true;
-            if (vgrid.ok()) {
-                const auto h00 = vgrid.at(wx, wy);
-                const auto h10 = vgrid.at(wx + 1, wy);
-                const auto h01 = vgrid.at(wx, wy + 1);
-                const auto h11 = vgrid.at(wx + 1, wy + 1);
-                if (!h00 || !h10 || !h01 || !h11 || *h00 < 32u || *h00 != *h10 || *h00 != *h01 ||
-                    *h00 != *h11) {
-                    flat = false;
-                }
-            }
-            if (flat) {
-                ++cc.owned_flat;
-                if (!tile_has_any_building(isl, idx)) {
-                    ++cc.free_flat;
-                }
-                sum_x += wx;
-                sum_y += wy;
-                ++flat_cnt;
-            }
+        }
+        if (cache != nullptr) {
+            cache->city_tiles.terrain = isl.terrain;
+            cache->city_tiles.walk_writes = cur_walk_w;
+            cache->city_tiles.owner_writes = cur_owner_w;
+            cache->city_tiles.building_revision = cur_bldg_rev;
+            cache->city_tiles.city_no = city.number.v;
+            cache->city_tiles.roads = cc.roads;
+            cache->city_tiles.owned_flat = cc.owned_flat;
+            cache->city_tiles.free_flat = cc.free_flat;
+            cache->city_tiles.sum_x = sum_x;
+            cache->city_tiles.sum_y = sum_y;
+            cache->city_tiles.flat_cnt = flat_cnt;
+            cache->city_tiles.valid = true;
         }
     }
 
@@ -283,7 +332,35 @@ CityCensus build_city_census(const TickContext& tc, const Island& isl, const Cit
             cc.kontor != nullptr
                 ? TileXY{cc.kontor->x, cc.kontor->y}
                 : (!cc.markets.empty() ? TileXY{cc.markets[0]->x, cc.markets[0]->y} : cc.hub);
-        cc.town_plan = ai_compute_town_plan(isl, tc.types, anchor);
+        if (cache != nullptr && cache->town_plan.valid &&
+            cache->town_plan.terrain == isl.terrain && cache->town_plan.anchor_x == anchor.x &&
+            cache->town_plan.anchor_y == anchor.y) {
+            cc.town_plan.civic_center = TileXY{cache->town_plan.civic_x, cache->town_plan.civic_y};
+            cc.town_plan.plaza = cache->town_plan.plaza;
+            cc.town_plan.north_y0 = cache->town_plan.north_y0;
+            cc.town_plan.north_y1 = cache->town_plan.north_y1;
+            cc.town_plan.core_y0 = cache->town_plan.core_y0;
+            cc.town_plan.core_y1 = cache->town_plan.core_y1;
+            cc.town_plan.south_y0 = cache->town_plan.south_y0;
+            cc.town_plan.south_y1 = cache->town_plan.south_y1;
+        } else {
+            cc.town_plan = ai_compute_town_plan(isl, tc.types, anchor);
+            if (cache != nullptr) {
+                cache->town_plan.terrain = isl.terrain;
+                cache->town_plan.anchor_x = anchor.x;
+                cache->town_plan.anchor_y = anchor.y;
+                cache->town_plan.civic_x = cc.town_plan.civic_center.x;
+                cache->town_plan.civic_y = cc.town_plan.civic_center.y;
+                cache->town_plan.plaza = cc.town_plan.plaza;
+                cache->town_plan.north_y0 = cc.town_plan.north_y0;
+                cache->town_plan.north_y1 = cc.town_plan.north_y1;
+                cache->town_plan.core_y0 = cc.town_plan.core_y0;
+                cache->town_plan.core_y1 = cc.town_plan.core_y1;
+                cache->town_plan.south_y0 = cc.town_plan.south_y0;
+                cache->town_plan.south_y1 = cc.town_plan.south_y1;
+                cache->town_plan.valid = true;
+            }
+        }
     }
     return cc;
 }

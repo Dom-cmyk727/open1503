@@ -26,7 +26,7 @@ bool sails(const Figure& f) {
 }
 
 bool is_land_combat(const Figure& f) {
-    return !f.nav.has_value() && !f.parent.valid() && !f.expiry_stamp.has_value() && f.hp > 0u &&
+    return !f.nav.has_value() && !f.parent.valid() && !f.expiry_stamp.has_value() &&
            (f.job == 0x3Bu || f.job == 0x3Cu);
 }
 
@@ -69,6 +69,51 @@ void map_vec_erase(Map& m, const Key& k, FigureId id) {
     }
 }
 
+bool is_wildlife_job(const Figure& f) {
+    return f.job == 0x3Eu;
+}
+
+void slot_vec_insert(std::vector<Slot>& v, Slot s) {
+    if (v.empty() || v.back() < s) {
+        v.push_back(s);
+        return;
+    }
+    const auto it = std::lower_bound(v.begin(), v.end(), s);
+    if (it == v.end() || *it != s) {
+        v.insert(it, s);
+    }
+}
+
+void slot_vec_erase(std::vector<Slot>& v, Slot s) {
+    const auto it = std::lower_bound(v.begin(), v.end(), s);
+    if (it != v.end() && *it == s) {
+        v.erase(it);
+    }
+}
+
+void index_slot_kind(FigureRegistry& r, Slot s, const Figure& f) {
+    if (is_wildlife_job(f)) {
+        slot_vec_insert(r.wildlife_slots, s);
+    } else {
+        slot_vec_insert(r.non_wildlife_slots, s);
+    }
+    if (f.nav.has_value()) {
+        slot_vec_insert(r.ship_slots, s);
+    }
+}
+
+void unindex_slot_kind(FigureRegistry& r, Slot s, const Figure& f) {
+    if (is_wildlife_job(f)) {
+        slot_vec_erase(r.wildlife_slots, s);
+        r.wildlife_gc_dirty = true;
+    } else {
+        slot_vec_erase(r.non_wildlife_slots, s);
+    }
+    if (f.nav.has_value()) {
+        slot_vec_erase(r.ship_slots, s);
+    }
+}
+
 void index_figure(FigureRegistry& r, const Figure& f) {
     if (f.parent.valid()) {
         map_vec_insert(r.children, f.parent, f.id);
@@ -76,7 +121,7 @@ void index_figure(FigureRegistry& r, const Figure& f) {
         const auto ck = cell_key(f.pos);
         map_vec_insert(r.figure_cells, ck, f.id);
         if (f.nav.has_value()) {
-            r.ship_cells[ck].insert(f.id);
+            map_vec_insert(r.ship_cells, ck, f.id);
         } else if (is_land_combat(f)) {
             map_vec_insert(r.combat_cells, ck, f.id);
         }
@@ -99,13 +144,7 @@ void unindex_figure(FigureRegistry& r, const Figure& f) {
         const auto ck = cell_key(f.pos);
         map_vec_erase(r.figure_cells, ck, f.id);
         if (f.nav.has_value()) {
-            const auto it = r.ship_cells.find(ck);
-            if (it != r.ship_cells.end()) {
-                it->second.erase(f.id);
-                if (it->second.empty()) {
-                    r.ship_cells.erase(it);
-                }
-            }
+            map_vec_erase(r.ship_cells, ck, f.id);
         } else if (is_land_combat(f)) {
             map_vec_erase(r.combat_cells, ck, f.id);
         }
@@ -129,6 +168,7 @@ std::int32_t figure_cell_of(std::int32_t q8) {
 
 FigureIndexKey capture_figure_index_key(const Figure& f) {
     FigureIndexKey k;
+    k.parent = f.parent;
     k.in_cells = !f.parent.valid();
     if (k.in_cells) {
         k.cell = cell_key(f.pos);
@@ -145,6 +185,14 @@ void sync_figure_index(FigureRegistry& r, const Figure& f, const FigureIndexKey&
     if (before == after) {
         return;
     }
+    if (before.parent != after.parent) {
+        if (before.parent.valid()) {
+            map_vec_erase(r.children, before.parent, f.id);
+        }
+        if (after.parent.valid()) {
+            map_vec_insert(r.children, after.parent, f.id);
+        }
+    }
     if (before.in_cells != after.in_cells || (before.in_cells && before.cell != after.cell)) {
         if (before.in_cells) {
             map_vec_erase(r.figure_cells, before.cell, f.id);
@@ -155,16 +203,10 @@ void sync_figure_index(FigureRegistry& r, const Figure& f, const FigureIndexKey&
     }
     if (before.in_ships != after.in_ships || (before.in_ships && before.cell != after.cell)) {
         if (before.in_ships) {
-            const auto it = r.ship_cells.find(before.cell);
-            if (it != r.ship_cells.end()) {
-                it->second.erase(f.id);
-                if (it->second.empty()) {
-                    r.ship_cells.erase(it);
-                }
-            }
+            map_vec_erase(r.ship_cells, before.cell, f.id);
         }
         if (after.in_ships) {
-            r.ship_cells[after.cell].insert(f.id);
+            map_vec_insert(r.ship_cells, after.cell, f.id);
         }
     }
     if (before.in_combat != after.in_combat || (before.in_combat && before.cell != after.cell)) {
@@ -215,14 +257,8 @@ void note_ship_moved(FigureRegistry& registry, const Figure& ship, FixedPos befo
     if (from == to) {
         return;
     }
-    const auto it = registry.ship_cells.find(from);
-    if (it != registry.ship_cells.end()) {
-        it->second.erase(ship.id);
-        if (it->second.empty()) {
-            registry.ship_cells.erase(it);
-        }
-    }
-    registry.ship_cells[to].insert(ship.id);
+    map_vec_erase(registry.ship_cells, from, ship.id);
+    map_vec_insert(registry.ship_cells, to, ship.id);
     map_vec_erase(registry.figure_cells, from, ship.id);
     map_vec_insert(registry.figure_cells, to, ship.id);
 }
@@ -247,6 +283,24 @@ std::string figure_index_problem(const FigureRegistry& registry) {
     if (fresh.combat_cells != registry.combat_cells) {
         return "figure index: combat_cells differs from a fresh reconstruction";
     }
+    if (fresh.figure_cells != registry.figure_cells) {
+        return "figure index: figure_cells differs from a fresh reconstruction";
+    }
+    if (fresh.by_home != registry.by_home) {
+        return "figure index: by_home differs from a fresh reconstruction";
+    }
+    if (fresh.by_resident_target != registry.by_resident_target) {
+        return "figure index: by_resident_target differs from a fresh reconstruction";
+    }
+    if (fresh.non_wildlife_slots != registry.non_wildlife_slots) {
+        return "figure index: non_wildlife_slots differs from a fresh reconstruction";
+    }
+    if (fresh.wildlife_slots != registry.wildlife_slots) {
+        return "figure index: wildlife_slots differs from a fresh reconstruction";
+    }
+    if (fresh.ship_slots != registry.ship_slots) {
+        return "figure index: ship_slots differs from a fresh reconstruction";
+    }
     return {};
 }
 
@@ -262,6 +316,7 @@ Slot add_figure(FigureRegistry& registry, Figure f, const SimConfig& cfg, const 
     }
     registry.by_id[id] = slot;
     index_figure(registry, *registry.list.slots[slot]);
+    index_slot_kind(registry, slot, *registry.list.slots[slot]);
     return slot;
 }
 
@@ -284,6 +339,7 @@ Slot add_figure_at(FigureRegistry& registry, Figure f, Slot slot, const SimConfi
     registry.list.hint = slot;
     registry.by_id[id] = slot;
     index_figure(registry, *registry.list.slots[slot]);
+    index_slot_kind(registry, slot, *registry.list.slots[slot]);
     return slot;
 }
 
@@ -324,10 +380,16 @@ void rebuild_figure_index(FigureRegistry& registry) {
     registry.combat_cells.clear();
     registry.by_home.clear();
     registry.by_resident_target.clear();
+    registry.non_wildlife_slots.clear();
+    registry.wildlife_slots.clear();
+    registry.ship_slots.clear();
+    registry.wildlife_gc_dirty = false;
     for (std::size_t s = 0; s < registry.list.slots.size(); ++s) {
         if (registry.list.slots[s].has_value()) {
-            registry.by_id[registry.list.slots[s]->id] = static_cast<Slot>(s);
+            const Slot sl = static_cast<Slot>(s);
+            registry.by_id[registry.list.slots[s]->id] = sl;
             index_figure(registry, *registry.list.slots[s]);
+            index_slot_kind(registry, sl, *registry.list.slots[s]);
         }
     }
 }
@@ -425,6 +487,7 @@ std::optional<Figure> remove_figure(FigureRegistry& registry, FigureId id) {
     std::optional<Figure> out;
     out.swap(registry.list.slots[s]);
     unindex_figure(registry, *out);
+    unindex_slot_kind(registry, s, *out);
     registry.list.remove(s);
     registry.by_id.erase(id);
     return out;
@@ -447,6 +510,9 @@ void end_figure(FigureRegistry& registry, Figure& figure, std::uint32_t t, Effec
     if (end_figure(figure, t, fx)) {
         sync_figure_index(registry, figure, before);
         registry.expiry.push_back(figure.id);
+        if (is_wildlife_job(figure)) {
+            registry.wildlife_gc_dirty = true;
+        }
     }
 }
 
@@ -465,6 +531,9 @@ void sync_figure_lists(FigureRegistry& registry, Figure& figure, bool had_stamp,
     sync_figure_index(registry, figure, before);
     if (has_stamp && !had_stamp) {
         registry.expiry.push_back(figure.id);
+        if (is_wildlife_job(figure)) {
+            registry.wildlife_gc_dirty = true;
+        }
     } else if (!has_stamp && had_stamp) {
         erase_id(registry.expiry, figure.id);
     }

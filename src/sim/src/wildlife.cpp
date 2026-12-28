@@ -98,10 +98,9 @@ constexpr std::array<WildlifeSpeciesInfo, 36> kWildlifeSpecies = {{
     {1206u, false, false, 0u,               0u,    40u,  0u},   // Seal / Walrus (decorative)
 }};
 
-// Generous chunk spawn-record count for n=0..16 qualifying odd cells (always <= n),
-// providing abundant huntable game across every island size.
+// Authentic chunk spawn-record count for n=0..16 qualifying odd cells.
 constexpr std::array<std::uint8_t, 17> kChunkDensityTable = {
-    0u, 1u, 2u, 3u, 3u, 4u, 4u, 5u, 5u, 6u, 6u, 7u, 7u, 8u, 8u, 8u, 8u};
+    0u, 1u, 1u, 1u, 2u, 2u, 2u, 2u, 3u, 3u, 3u, 3u, 4u, 4u, 5u, 5u, 5u};
 
 std::uint64_t det_hash(std::uint64_t a, std::uint64_t b, std::uint64_t c) noexcept {
     std::uint64_t h = a * 0x9E3779B97F4A7C15ULL ^ (b * 0xBF58476D1CE4E5B9ULL) ^
@@ -222,16 +221,18 @@ bool fauna_cell_qualifies_tile(const Island& isl, const TypeRegistry& types, con
             }
         }
     }
-    // Open biomes (Prairie, Steppe, Desert) qualify on single copses/trees; dense forest biomes
-    // qualify on any grove of >=2 trees so Hunting Lodges find rich game on all climates & sizes.
+    // Match History Edition's empirical HIRSCH forest-core distribution (90%+ of HE HIRSCH spawns
+    // occur in dense woodland cores, yielding ~15-18 animals / 1,000 land tiles uniformly across
+    // 64x64 through 448x448): forest biomes require a 3x3 woodland core (>=6 trees), open biomes
+    // (Prairie, Steppe, Desert) require a copse (>=3 trees).
     const std::uint32_t min_score =
-        (isl.climate == 3u || isl.climate == 5u || isl.climate == 6u) ? 1u : 2u;
+        (isl.climate == 3u || isl.climate == 5u || isl.climate == 6u) ? 3u : 6u;
     return score >= min_score;
 }
 
 std::vector<TileXY> compute_chunk_spawn_tiles(const Island& isl, const TypeRegistry& types,
                                               const SimConfig& cfg, std::int32_t cx,
-                                              std::int32_t cy) {
+                                              std::int32_t cy, std::uint8_t density_level) {
     const TileRect r = isl.rect();
     const std::int32_t base_x = r.x0 + cx * 8;
     const std::int32_t base_y = r.y0 + cy * 8;
@@ -246,10 +247,33 @@ std::vector<TileXY> compute_chunk_spawn_tiles(const Island& isl, const TypeRegis
             }
         }
     }
-    std::uint8_t k = kChunkDensityTable[n];
-    // A little less game on islands larger than 256x256: at most 5 per 8x8 chunk instead of 8.
-    if (std::uint64_t{r.w} * std::uint64_t{r.h} > 65536u && k > 5u) {
-        k = 5u;
+    const std::uint8_t base_k = kChunkDensityTable[n];
+    if (base_k == 0u) {
+        return {};
+    }
+    const auto ux = static_cast<std::uint32_t>(cx);
+    const auto uy = static_cast<std::uint32_t>(cy);
+    std::uint8_t k = base_k;
+    switch (density_level) {
+    case kWildlifeDensityLess: // ~0.5x faithful density (checkerboard half on base_k=1)
+        if (base_k == 1u) {
+            k = (((ux + uy) & 1u) == 0u) ? 1u : 0u;
+        } else {
+            k = static_cast<std::uint8_t>((base_k + ((ux ^ uy) & 1u)) / 2u);
+        }
+        break;
+    case kWildlifeDensityMore: // ~1.5x faithful density (capped by qualifying forest tiles in chunk)
+        k = static_cast<std::uint8_t>(
+            std::min<std::size_t>(n, (static_cast<std::size_t>(base_k) * 3u + ((ux + uy) & 1u)) / 2u));
+        break;
+    case kWildlifeDensityLush: // ~2.0x faithful density (capped by qualifying forest tiles in chunk)
+        k = static_cast<std::uint8_t>(
+            std::min<std::size_t>(n, static_cast<std::size_t>(base_k) * 2u));
+        break;
+    case kWildlifeDensityFaithful:
+    default:
+        k = base_k;
+        break;
     }
     std::vector<TileXY> out;
     out.reserve(k);
@@ -725,6 +749,23 @@ void WildlifeState::release_spawn_for_figure(FigureId fig, std::uint64_t ready_t
     }
 }
 
+void WildlifeState::release_spawn_at(IslandId island, std::int32_t x, std::int32_t y, FigureId fig,
+                                     std::uint64_t ready_tick) {
+    if (!fig.valid()) {
+        return;
+    }
+    if (island.valid()) {
+        const auto target = std::tuple{island, y, x};
+        const auto it = std::ranges::lower_bound(spawns, target, {}, spawn_key);
+        if (it != spawns.end() && spawn_key(*it) == target && it->figure == fig) {
+            it->figure = FigureId{};
+            it->ready_tick = ready_tick;
+            return;
+        }
+    }
+    release_spawn_for_figure(fig, ready_tick);
+}
+
 std::string WildlifeState::validate() const {
     IslandId prev_seed;
     for (const IslandId id : seeded_islands) {
@@ -952,12 +993,12 @@ bool WildlifeIndex::near_civilization(const Island& isl, const TypeRegistry& typ
 
 void WildlifeIndex::sync_herds(const WildlifeState& ws) {
     const FigureId last = ws.agents.empty() ? FigureId{} : ws.agents.back().figure;
-    if (herd_agents_ == ws.agents.size() && herd_last_ == last) {
+    if (herd_built_ && herd_agents_ == ws.agents.size() && herd_last_ == last) {
         return;
     }
+    herd_built_ = true;
     herd_agents_ = ws.agents.size();
     herd_last_ = last;
-    // One pass for each island's extent, one to count the cells, one to fill them.
     struct Extent {
         std::int32_t x1 = 0, y1 = 0;
         bool any = false;
@@ -982,34 +1023,55 @@ void WildlifeIndex::sync_herds(const WildlifeState& ws) {
     extent.resize(herds_.size());
     for (std::size_t i = 0; i < herds_.size(); ++i) {
         Herd& h = herds_[i];
-        h.members.clear();
         h.columns = extent[i].any ? (extent[i].x1 - h.x0) / kCell + 1 : 0;
         h.rows = extent[i].any ? (extent[i].y1 - h.y0) / kCell + 1 : 0;
-        h.start.assign(static_cast<std::size_t>(h.columns) * static_cast<std::size_t>(h.rows) + 2u,
-                       0u);
+        h.cells.assign(static_cast<std::size_t>(h.columns) * static_cast<std::size_t>(h.rows), {});
     }
-    auto cell_of = [](const Herd& h, const WildlifeAgent& a) {
-        return static_cast<std::size_t>(h.row(a.home_y) * h.columns + h.column(a.home_x));
-    };
     for (const WildlifeAgent& a : ws.agents) {
         if (a.island.valid()) {
             Herd& h = herds_[a.island.v];
-            ++h.start[cell_of(h, a) + 2u];
+            const auto cell = static_cast<std::size_t>(h.row(a.home_y) * h.columns +
+                                                       h.column(a.home_x));
+            h.cells[cell].push_back(HerdEntry{a.figure, a.home_x, a.home_y});
         }
     }
-    for (Herd& h : herds_) {
-        for (std::size_t c = 1; c < h.start.size(); ++c) {
-            h.start[c] += h.start[c - 1u];
-        }
-        h.members.resize(h.start.back());
+}
+
+void WildlifeIndex::on_agent_added(const WildlifeState& ws, const WildlifeAgent& ag) {
+    if (!herd_built_ || herd_agents_ + 1u != ws.agents.size() || !ag.island.valid() ||
+        ag.island.v >= herds_.size()) {
+        return;
     }
-    // start[c + 1] runs from the cell's first member to its end, which is the next cell's start.
-    for (std::size_t i = 0; i < ws.agents.size(); ++i) {
-        if (ws.agents[i].island.valid()) {
-            Herd& h = herds_[ws.agents[i].island.v];
-            h.members[h.start[cell_of(h, ws.agents[i]) + 1u]++] = static_cast<std::uint32_t>(i);
+    Herd& h = herds_[ag.island.v];
+    if (!h.contains(ag.home_x, ag.home_y)) {
+        return;
+    }
+    const auto cell = static_cast<std::size_t>(h.row(ag.home_y) * h.columns + h.column(ag.home_x));
+    h.cells[cell].push_back(HerdEntry{ag.figure, ag.home_x, ag.home_y});
+    herd_agents_ = ws.agents.size();
+    herd_last_ = ws.agents.empty() ? FigureId{} : ws.agents.back().figure;
+}
+
+void WildlifeIndex::on_agent_removed(const WildlifeState& ws, const WildlifeAgent& ag) {
+    if (!herd_built_ || herd_agents_ != ws.agents.size() + 1u || !ag.island.valid() ||
+        ag.island.v >= herds_.size()) {
+        return;
+    }
+    Herd& h = herds_[ag.island.v];
+    if (!h.contains(ag.home_x, ag.home_y)) {
+        return;
+    }
+    const auto cell = static_cast<std::size_t>(h.row(ag.home_y) * h.columns + h.column(ag.home_x));
+    auto& bucket = h.cells[cell];
+    for (std::size_t i = 0; i < bucket.size(); ++i) {
+        if (bucket[i].figure == ag.figure) {
+            bucket[i] = bucket.back();
+            bucket.pop_back();
+            break;
         }
     }
+    herd_agents_ = ws.agents.size();
+    herd_last_ = ws.agents.empty() ? FigureId{} : ws.agents.back().figure;
 }
 
 std::optional<FigureId> find_nearest_huntable_prey(const Island& isl, const TypeRegistry& types,
@@ -1017,7 +1079,7 @@ std::optional<FigureId> find_nearest_huntable_prey(const Island& isl, const Type
                                                    const FigureRegistry& figs,
                                                    const WildlifeState& ws, FixedPos origin,
                                                    TileXY start_tile, std::int32_t radius_tiles,
-                                                   GoodsId want_ware) {
+                                                   GoodsId want_ware, WildlifeIndex* idx) {
     const std::int32_t rad = std::max<std::int32_t>(1, radius_tiles);
     const std::int64_t r_q8 = static_cast<std::int64_t>(rad) * 256LL;
     const std::int64_t r_sq = r_q8 * r_q8;
@@ -1027,39 +1089,45 @@ std::optional<FigureId> find_nearest_huntable_prey(const Island& isl, const Type
         std::int64_t d2 = 0;
     };
     std::vector<Candidate> cands;
-    for (const WildlifeAgent& ag : ws.agents) {
+    auto consider = [&](const WildlifeAgent& ag) {
         if (ag.island != isl.index || ag.corpse_until != 0u) {
-            continue;
+            return;
         }
-        const Figure* f = find_figure(figs, ag.figure);
+        const Figure* f = idx != nullptr ? idx->figure_of(figs, ag.figure) : find_figure(figs, ag.figure);
         if (f == nullptr || f->expiry_stamp.has_value() || f->hp == 0u ||
             (f->state_word & kWildlifeDeadStateBit) != 0u || f->job != kJobWildlife) {
-            continue;
+            return;
         }
         const WildlifeSpeciesInfo* sp = wildlife_species_info(f->kind);
         if (sp == nullptr || sp->ware != want_ware) {
-            continue;
+            return;
         }
         const std::int64_t dx = static_cast<std::int64_t>(f->pos.x) - origin.x;
         const std::int64_t dy = static_cast<std::int64_t>(f->pos.y) - origin.y;
         if (dx < -r_q8 || dx > r_q8 || dy < -r_q8 || dy > r_q8) {
-            continue;
+            return;
         }
         const std::int64_t d2 = dx * dx + dy * dy;
         if (d2 > r_sq) {
-            continue;
+            return;
         }
-        bool claimed = false;
         for (const HunterMission& m : ws.missions) {
             if (m.prey == f->id && m.phase != HuntPhase::ReturnHome) {
-                claimed = true;
-                break;
+                return;
             }
         }
-        if (claimed) {
-            continue;
-        }
         cands.push_back(Candidate{f->id, TileXY{tile_of_q8(f->pos.x), tile_of_q8(f->pos.y)}, d2});
+    };
+    if (idx != nullptr) {
+        idx->any_near(ws, isl.index, tile_of_q8(origin.x), tile_of_q8(origin.y),
+                      rad + kWildlifeHomeRadius + 2, [&](const WildlifeAgent& ag) {
+                          consider(ag);
+                          return false;
+                      });
+    } else {
+        for (const WildlifeAgent& ag : ws.agents) {
+            consider(ag);
+        }
     }
     std::sort(cands.begin(), cands.end(), [](const Candidate& a, const Candidate& b) {
         return a.d2 != b.d2 ? a.d2 < b.d2 : a.id < b.id;
@@ -1128,7 +1196,8 @@ void enhanced_wildlife_sweep(void* /*ctx*/, const TickContext& tc, Island& islan
             for (std::uint32_t x = 0u; x < chunks_x; ++x) {
                 auto slots = compute_chunk_spawn_tiles(island, tc.types, tc.cfg,
                                                        static_cast<std::int32_t>(x),
-                                                       static_cast<std::int32_t>(y));
+                                                       static_cast<std::int32_t>(y),
+                                                       tc.wildlife_density);
                 seed_op.chunk_slots.insert(seed_op.chunk_slots.end(), slots.begin(), slots.end());
             }
         }
@@ -1137,16 +1206,23 @@ void enhanced_wildlife_sweep(void* /*ctx*/, const TickContext& tc, Island& islan
     }
     const std::int32_t icx = static_cast<std::int32_t>(cx / edge);
     const std::int32_t icy = static_cast<std::int32_t>(cy / edge);
+    if (tc.wildlife_index != nullptr &&
+        !tc.wildlife_index->island_may_spawn(island.index, tc.tick) &&
+        tc.wildlife_index->chunk_clean_since_sync(island, icx, icy)) {
+        return;
+    }
     WildlifeOp op;
     op.kind = WildlifeOp::Kind::SyncChunk;
     op.island = island.index;
     op.cx = icx;
     op.cy = icy;
-    op.chunk_slots = compute_chunk_spawn_tiles(island, tc.types, tc.cfg, icx, icy);
+    op.chunk_slots =
+        compute_chunk_spawn_tiles(island, tc.types, tc.cfg, icx, icy, tc.wildlife_density);
     fx.wildlife_ops.push_back(std::move(op));
 }
 
-bool rest_wildlife(std::uint32_t t, Figure& fig) noexcept {
+bool rest_wildlife(std::uint64_t tick, std::uint32_t t, Figure& fig, const WildlifeState* ws,
+                   WildlifeIndex* idx) {
     TransportState& tr = fig.transport;
     const auto ticks = static_cast<std::uint16_t>(t - fig.stamp);
     if (tr.wait <= ticks || tr.next < tr.route.size() || fig.hp == 0u ||
@@ -1154,8 +1230,19 @@ bool rest_wildlife(std::uint32_t t, Figure& fig) noexcept {
         return false;
     }
     const WildlifeSpeciesInfo* sp = wildlife_species_info(fig.kind);
-    if (sp == nullptr || sp->is_predator) {
+    if (sp == nullptr) {
         return false;
+    }
+    if (sp->is_predator) {
+        if (ws == nullptr) {
+            return false;
+        }
+        const WildlifeAgent* ag =
+            idx != nullptr ? idx->agent_of(*ws, fig.id) : ws->find_agent(fig.id);
+        if (ag == nullptr || ag->corpse_until != 0u || ag->attack_timer > 0u || ag->prey.valid() ||
+            tick >= ag->next_hunt_tick) {
+            return false;
+        }
     }
     tr.wait -= ticks;
     fig.stamp = static_cast<std::uint16_t>(t);
@@ -1253,7 +1340,8 @@ void tick_wildlife_agent(const TickContext& tc, SerialWorld& sw, Figure& fig) {
             sw.fx.wildlife_ops.push_back(std::move(dmg));
         }
         ag.prey = FigureId{};
-        ag.next_hunt_tick = tc.tick + kPredatorSatietyTicks;
+        const std::uint64_t jh = det_hash(fig.id.v, tc.tick, 0x5A71ULL);
+        ag.next_hunt_tick = tc.tick + kPredatorSatietyTicks + (jh % 30000u);
         agent_dirty = true;
         tr.route.clear();
         tr.next = 0u;
@@ -1267,8 +1355,10 @@ void tick_wildlife_agent(const TickContext& tc, SerialWorld& sw, Figure& fig) {
     // 3. Predator chase logic (RAUBTIER: 116, 126, 131, 201, 503, 529, 530).
     if (sp != nullptr && sp->is_predator) {
         if (ag.prey.valid()) {
-            const Figure* prey = sw.find_figure(ag.prey);
-            const WildlifeAgent* pag = tc.wildlife->find_agent(ag.prey);
+            const Figure* prey = figure_of(ag.prey);
+            const WildlifeAgent* pag = tc.wildlife_index != nullptr
+                                           ? tc.wildlife_index->agent_of(*tc.wildlife, ag.prey)
+                                           : tc.wildlife->find_agent(ag.prey);
             if (prey == nullptr || prey->expiry_stamp.has_value() || prey->hp == 0u ||
                 (prey->state_word & kWildlifeDeadStateBit) != 0u ||
                 (pag != nullptr && pag->corpse_until != 0u)) {
@@ -2082,7 +2172,7 @@ void tick_hunter_worker(const TickContext& tc, SerialWorld& sw, Figure& fig) {
         // Acquire a fresh live prey in reach if initial target vanished.
         const auto next_prey = find_nearest_huntable_prey(
             *isl, tc.types, tc.cfg, sw.figures(), *tc.wildlife, box.center_q8(), here(), lodge_rad,
-            want_ware);
+            want_ware, tc.wildlife_index);
         if (!next_prey) {
             start_return_home();
             return;

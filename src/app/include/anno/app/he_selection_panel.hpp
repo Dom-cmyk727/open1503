@@ -32,6 +32,9 @@ struct HeSelectionState {
     int last_goods_subtab = 4;
     int unit_subtab = 0;                 // 0=Overview (?), 1=Trade/Explore (->)
     int ship_trade_cat = 1;              // 0=Raw, 1=Building, 2=Consumer, 3=Weapons
+    int ship_trade_page = 0;             // pagination for >12/16 goods in Ship Tab 3
+    int ship_list_page = 0;              // pagination for >12 ships in Ship Tab 5
+    int city_list_page = 0;              // pagination for >12 cities in City Tab 1
     std::uint32_t ship_hold_sel = 0;
     std::uint32_t ship_load_amount = 10; // 1, 5, 10, or 50 tons
     // Authentic HE in-sidebar Shipyard staging state (resets when switching shipyards)

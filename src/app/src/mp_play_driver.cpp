@@ -28,6 +28,7 @@
 #include <anno/sim/site_checks.hpp>
 #include <anno/sim/transport.hpp>
 #include <anno/sim/walk_search.hpp>
+#include <anno/sim_load/island_builder.hpp>
 #include <anno/sim_load/original_registry.hpp>
 #include <anno/ui/i18n.hpp>
 #include <anno/sim_load/world_gen_load.hpp>
@@ -174,7 +175,19 @@ std::string good_display_name(const sim::TypeRegistry& reg, sim::GoodsId g) {
         if (auto it = tbl.find(info->name); it != tbl.end()) {
             return it->second;
         }
-        return info->name;
+        // Raw Anlagen/Waren identifiers are Windows-1252 (e.g. "KR\xC4UTER"); transcode high bytes
+        // to valid UTF-8 so fallback UI text never renders replacement glyphs.
+        std::string utf8;
+        utf8.reserve(info->name.size());
+        for (const unsigned char ch : info->name) {
+            if (ch < 0x80u) {
+                utf8.push_back(static_cast<char>(ch));
+            } else {
+                utf8.push_back(static_cast<char>(0xC0u | (ch >> 6)));
+                utf8.push_back(static_cast<char>(0x80u | (ch & 0x3Fu)));
+            }
+        }
+        return utf8;
     }
     return (ui::is_german() ? "Ware #" : "Good #") + std::to_string(g);
 }
@@ -394,6 +407,8 @@ sim::EndlessGenParams lobby_to_endless_params(const net::LobbyConfig& cfg,
     ep.ai_subsidy = cfg.ai_subsidy;
     ep.any_side_road_access = cfg.any_side_road_access;
     ep.allow_golondrina = cfg.allow_golondrina;
+    ep.wildlife_density =
+        std::min<std::uint8_t>(cfg.wildlife_density, sim::kWildlifeDensityMax);
     ep.multiplayer = true;
 
     // Preserve strict 1:1 mapping seat_index -> PlayerId{seat_index + 1} across ALL max_players
@@ -582,6 +597,7 @@ GameSessionDriver::compute_match_digests(const net::LobbyConfig& cfg) const {
     fnv_mix(rules_h, cfg.ai_subsidy ? 1u : 0u);
     fnv_mix(rules_h, cfg.any_side_road_access ? 1u : 0u);
     fnv_mix(rules_h, cfg.allow_golondrina ? 1u : 0u);
+    fnv_mix(rules_h, std::min<std::uint8_t>(cfg.wildlife_density, sim::kWildlifeDensityMax));
     fnv_mix(rules_h, cfg.sandbox_mode ? 1u : 0u);
     fnv_mix(rules_h, cfg.resources);
     fnv_mix(rules_h, static_cast<std::uint64_t>(cfg.starting_gold));
@@ -1000,13 +1016,21 @@ bool GameSessionDriver::rebuild_scene() {
     loaded.value().scene->river_cfg.reference =
         render::river::RiverConfig::Reference::MedianCell;
     scene_ = std::move(loaded.value().scene);
+    const std::size_t pic_workers = std::clamp<std::size_t>(
+        std::max<unsigned>(1u, std::thread::hardware_concurrency()) / 4u, 2u, 4u);
     picture_ = std::make_unique<ScenePicture>(scene_, buildings, std::move(tile_objs), is_bldg,
-                                               is_tile, 2, PictureLimits{}, std::move(templates),
-                                               is_removable);
-    prev_buildings_ = std::move(buildings);
+                                               is_tile, pic_workers, PictureLimits{},
+                                               std::move(templates), is_removable);
+    prev_island_buildings_.clear();
     seen_building_rev_.clear();
     seen_owner_writes_.clear();
     if (world_) {
+        prev_island_buildings_.resize(world_->islands().size());
+        for (const auto& b : buildings) {
+            if (b.island < prev_island_buildings_.size()) {
+                prev_island_buildings_[b.island].push_back(b);
+            }
+        }
         seen_building_rev_.resize(world_->islands().size(), 0u);
         seen_owner_writes_.resize(world_->islands().size(), 0u);
         for (std::size_t i = 0; i < world_->islands().size(); ++i) {
@@ -1053,14 +1077,17 @@ void GameSessionDriver::check_scene_dirty() {
     }
     const auto& islands = world_->islands();
     bool owners_changed = seen_owner_writes_.size() != islands.size();
-    bool buildings_changed = seen_building_rev_.size() != islands.size();
+    bool buildings_changed = seen_building_rev_.size() != islands.size() ||
+                             prev_island_buildings_.size() != islands.size();
     if (owners_changed) {
         seen_owner_writes_.assign(islands.size(), 0u);
     }
     if (buildings_changed) {
         seen_building_rev_.assign(islands.size(), 0u);
+        prev_island_buildings_.resize(islands.size());
     }
     std::vector<bool> look(islands.size(), owners_changed || buildings_changed);
+    std::vector<bool> bldg_dirty(islands.size(), owners_changed || buildings_changed);
     std::uint64_t disc_hash = 14695981039346656037ULL;
     for (std::size_t i = 0; i < islands.size(); ++i) {
         const std::uint64_t ow = islands[i].has_value() ? islands[i]->tiles.owner_writes() : 0u;
@@ -1085,11 +1112,11 @@ void GameSessionDriver::check_scene_dirty() {
         }
         if (seen_owner_writes_[i] != ow) {
             seen_owner_writes_[i] = ow;
-            owners_changed = look[i] = true;
+            owners_changed = look[i] = bldg_dirty[i] = true;
         }
         if (seen_building_rev_[i] != br) {
             seen_building_rev_[i] = br;
-            buildings_changed = look[i] = true;
+            buildings_changed = look[i] = bldg_dirty[i] = true;
         }
     }
     if (owners_changed || disc_hash != seen_discovery_hash_) {
@@ -1102,16 +1129,32 @@ void GameSessionDriver::check_scene_dirty() {
     // Periodic equivalence cross-check every 2048 calls (F3) catches any unexpected non-indexed change.
     const bool periodic_verify = (++scene_dirty_checks_ & 2047u) == 0u;
     std::vector<BuildingDelta> b_deltas;
-    std::vector<SceneBuilding> cur_b;
     if (buildings_changed || owners_changed || periodic_verify) {
-        cur_b = play_buildings(*world_, /*with_player_colours=*/true);
-        sort_buildings(cur_b);
-        b_deltas = diff_sorted_buildings(prev_buildings_, cur_b);
+        std::vector<SceneBuilding> cur_isl;
+        for (std::size_t i = 0; i < islands.size(); ++i) {
+            if (!periodic_verify && !bldg_dirty[i]) {
+                continue;
+            }
+            cur_isl.clear();
+            play_buildings_for_island(*world_, i, /*with_player_colours=*/true, cur_isl);
+            sort_buildings(cur_isl);
+            auto isl_deltas = diff_sorted_buildings(prev_island_buildings_[i], cur_isl);
+            if (!isl_deltas.empty()) {
+                b_deltas.insert(b_deltas.end(), isl_deltas.begin(), isl_deltas.end());
+            }
+            prev_island_buildings_[i] = std::move(cur_isl);
+        }
     }
     // Plants grow somewhere in every step, and each change copies its island's plant list: growth
-    // shows on one island after the other, everything that is built or ordered at once.
+    // shows on one island after the other, while command-mutated islands update immediately without
+    // forcing clean islands to scan.
     if (std::exchange(applied_commands_, false)) {
-        look.assign(look.size(), true);
+        for (std::size_t i = 0; i < look.size(); ++i) {
+            if (islands[i] && i < tile_scan_.size() &&
+                islands[i]->tiles.writes() != tile_scan_[i].seen) {
+                look[i] = true;
+            }
+        }
     }
     const auto now = std::chrono::steady_clock::now();
     if (!look.empty() && now - growth_shown_at_ >= std::chrono::milliseconds(50)) {
@@ -1134,14 +1177,11 @@ void GameSessionDriver::check_scene_dirty() {
     batch->deltas = std::move(b_deltas);
     batch->tile_deltas = std::move(t_deltas);
     (void)picture_->apply({batch});
-    if (!cur_b.empty() || buildings_changed || owners_changed || periodic_verify) {
-        prev_buildings_ = std::move(cur_b);
-    }
 }
 
 void GameSessionDriver::reset_world_caches() {
     picture_.reset();
-    prev_buildings_.clear();
+    prev_island_buildings_.clear();
     seen_building_rev_.clear();
     seen_owner_writes_.clear();
     tile_scan_.clear();
@@ -1162,6 +1202,8 @@ void GameSessionDriver::reset_world_caches() {
     last_shortage_notice_sec_ = 0;
     last_shortage_notice_wall_ = {};
     last_shortage_good_.clear();
+    last_fire_toast_tick_.clear();
+    last_ruin_toast_tick_.clear();
 }
 
 void GameSessionDriver::prepare_endless(const sim::EndlessGenParams* chosen, std::uint64_t now_ms) {
@@ -1211,6 +1253,7 @@ void GameSessionDriver::prepare_endless(const sim::EndlessGenParams* chosen, std
 
 formats::Result<bool, std::string>
 GameSessionDriver::start_endless(const sim::EndlessGenParams& params, bool with_scene) {
+    join_steps();
     with_scene_ = with_scene;
     enhanced_rules_ = params.enhanced_rules;
     sandbox_mode_ = params.sandbox_mode;
@@ -1268,18 +1311,35 @@ GameSessionDriver::start_endless(const sim::EndlessGenParams& params, bool with_
     sp_menu_paused_ = false;
     sp_speed_ = 100;
     sp_last_turn_ms_ = 0;
-    last_pop_milestone_ = 0;
-    last_stage_mask_ = 0;
-    last_highest_house_tier_ = 0;
-    seen_unlocked_types_.clear();
+    sp_pending_substeps_ = 0;
+    seed_milestone_and_stage_baselines();
     auto_plant_cache_.valid = false;
     last_shortage_notice_sec_ = 0;
     last_shortage_notice_wall_ = {};
     last_shortage_good_.clear();
+    last_fire_toast_tick_.clear();
+    last_ruin_toast_tick_.clear();
     refresh_initial_camera();
-    if (with_scene_ && !rebuild_scene()) {
-        return std::string("failed to build render scene for endless world");
+    if (with_scene_) {
+        bool scene_ok = false;
+        if (wait_hook_) {
+            auto scene_job = std::async(std::launch::async, [&] { return rebuild_scene(); });
+            while (scene_job.wait_for(std::chrono::milliseconds(15)) != std::future_status::ready) {
+                const std::uint64_t now_ms = wait_hook_();
+                if (mp_) {
+                    mp_->tick(now_ms);
+                }
+            }
+            scene_ok = scene_job.get();
+        } else {
+            scene_ok = rebuild_scene();
+        }
+        if (!scene_ok) {
+            sim_load::clear_island_builder_cache();
+            return std::string("failed to build render scene for endless world");
+        }
     }
+    sim_load::clear_island_builder_cache();
     return true;
 }
 
@@ -1288,7 +1348,8 @@ GameSessionDriver::start_scenario(const std::filesystem::path& scenario_file, bo
                                   bool with_scene, bool multiplayer,
                                   std::uint32_t mp_human_seat_mask, std::uint8_t ai_mode,
                                   bool ai_subsidy, bool any_side_road_access,
-                                  bool allow_golondrina) {
+                                  bool allow_golondrina, std::uint8_t wildlife_density) {
+    join_steps();
     with_scene_ = with_scene;
     enhanced_rules_ = enhanced_rules;
     sandbox_mode_ = false;
@@ -1311,7 +1372,22 @@ GameSessionDriver::start_scenario(const std::filesystem::path& scenario_file, bo
     }
     opt.extensions.road_access_rules.any_side = any_side_road_access ? 1u : 0u;
     opt.extensions.golondrina.enabled = allow_golondrina ? 1u : 0u;
-    auto loaded = load_play(game_dir_, scenario_file, opt);
+    opt.extensions.wildlife_rules.density =
+        std::min<std::uint8_t>(wildlife_density, sim::kWildlifeDensityMax);
+    auto loaded = [&] {
+        if (wait_hook_) {
+            auto job = std::async(std::launch::async,
+                                  [&] { return load_play(game_dir_, scenario_file, opt); });
+            while (job.wait_for(std::chrono::milliseconds(15)) != std::future_status::ready) {
+                const std::uint64_t now_ms = wait_hook_();
+                if (mp_) {
+                    mp_->tick(now_ms);
+                }
+            }
+            return job.get();
+        }
+        return load_play(game_dir_, scenario_file, opt);
+    }();
     if (!loaded) {
         return loaded.error();
     }
@@ -1337,6 +1413,7 @@ GameSessionDriver::start_scenario(const std::filesystem::path& scenario_file, bo
     sp_menu_paused_ = false;
     sp_speed_ = 100;
     sp_last_turn_ms_ = 0;
+    sp_pending_substeps_ = 0;
     seed_milestone_and_stage_baselines();
     last_shortage_notice_sec_ = 0;
     last_shortage_notice_wall_ = {};
@@ -1423,7 +1500,7 @@ GameSessionDriver::save_game_file(const std::string& slot_name) const {
 
 formats::Result<bool, std::string>
 GameSessionDriver::load_save_file(const std::filesystem::path& save_path, bool with_scene) {
-    with_scene_ = with_scene;
+    join_steps();
     auto read = formats::read_file(save_path);
     if (!read) {
         return "cannot open save file: " + save_path.string();
@@ -1435,16 +1512,18 @@ GameSessionDriver::load_save_file(const std::filesystem::path& save_path, bool w
     if (!r.ok() || magic != kSaveMagic || (ver != 1u && ver != kSaveVersion)) {
         return std::string("invalid or unsupported OPEN1503 save file header");
     }
-    map_origin_ = static_cast<MapOrigin>(r.u8());
-    enhanced_rules_ = r.u8() != 0;
-    local_player_ = sim::PlayerId{r.u32()};
-    map_name_ = r.str(256);
-    scenario_path_ = r.str(512);
+    // Parse into locals first so a corrupt or incompatible save leaves the live session untouched.
+    const MapOrigin staged_origin = static_cast<MapOrigin>(r.u8());
+    const bool staged_enhanced = r.u8() != 0;
+    const sim::PlayerId staged_local_player{r.u32()};
+    std::string staged_map_name = r.str(256);
+    std::string staged_scenario_path = r.str(512);
     const std::uint32_t np = r.u32();
     if (!r.ok() || np > 512) {
         return std::string("corrupt placed islands table in save");
     }
-    placed_islands_.clear();
+    std::vector<PlacedIsland> staged_placed;
+    staged_placed.reserve(np);
     for (std::uint32_t i = 0; i < np; ++i) {
         PlacedIsland pi;
         pi.number = r.u32();
@@ -1464,18 +1543,19 @@ GameSessionDriver::load_save_file(const std::filesystem::path& save_path, bool w
                 pi.inline_bytes = std::move(dec).value();
             }
         }
-        placed_islands_.push_back(std::move(pi));
+        staged_placed.push_back(std::move(pi));
     }
     const std::uint32_t nl = r.u32();
     if (!r.ok() || nl > 512) {
         return std::string("corrupt scenario links table in save");
     }
-    scenario_links_.clear();
+    std::vector<LinkTemplate> staged_links;
+    staged_links.reserve(nl);
     for (std::uint32_t i = 0; i < nl; ++i) {
         LinkTemplate lk;
         lk.number = r.u32();
         lk.file = r.str(512);
-        scenario_links_.push_back(std::move(lk));
+        staged_links.push_back(std::move(lk));
     }
     const std::uint32_t sim_len = r.u32();
     if (!r.ok() || r.remaining() < sim_len) {
@@ -1491,9 +1571,9 @@ GameSessionDriver::load_save_file(const std::filesystem::path& save_path, bool w
         registry_ = std::move(reg.types);
     }
     const sim::SimConfig cfg;
-    const sim::Seams seams = enhanced_rules_ ? sim::enhanced_seams(cfg) : sim::Seams{};
+    const sim::Seams seams = staged_enhanced ? sim::enhanced_seams(cfg) : sim::Seams{};
     auto loaded_w = sim::World::load(sim_span, registry_, seams);
-    if (!loaded_w && enhanced_rules_ &&
+    if (!loaded_w && staged_enhanced &&
         loaded_w.error().find("seam names differ") != std::string::npos) {
         // Legacy seam fallback: pre-wildlife enhanced saves recorded default wildlife_sweep,
         // pre-a578cee saves also recorded default drought_tiles, and older saves default on_placed.
@@ -1517,7 +1597,16 @@ GameSessionDriver::load_save_file(const std::filesystem::path& save_path, bool w
     if (!loaded_w) {
         return "sim world load failed: " + loaded_w.error();
     }
+    // Commit atomically only after full validation succeeds.
     cancel_async_snapshot();
+    with_scene_ = with_scene;
+    map_origin_ = staged_origin;
+    enhanced_rules_ = staged_enhanced;
+    local_player_ = staged_local_player;
+    map_name_ = std::move(staged_map_name);
+    scenario_path_ = std::move(staged_scenario_path);
+    placed_islands_ = std::move(staged_placed);
+    scenario_links_ = std::move(staged_links);
     world_.emplace(std::move(loaded_w).value());
     (void)world_->repair_legacy_native_coastal_posts();
     reset_world_caches();
@@ -1526,6 +1615,7 @@ GameSessionDriver::load_save_file(const std::filesystem::path& save_path, bool w
     sp_menu_paused_ = false;
     sp_speed_ = world_->settings().speed_percent;
     sp_last_turn_ms_ = 0;
+    sp_pending_substeps_ = 0;
     seed_milestone_and_stage_baselines();
     refresh_initial_camera();
     if (with_scene_ && !rebuild_scene()) {
@@ -1570,7 +1660,8 @@ GameSessionDriver::start_world_from_lobby(const net::LobbyConfig& cfg,
         }
         auto r = start_scenario(game_dir_ / cfg.scenario_rel, cfg.enhanced_rules, with_scene,
                                 /*multiplayer=*/true, human_mask, cfg.ai_mode, cfg.ai_subsidy,
-                                cfg.any_side_road_access, cfg.allow_golondrina);
+                                cfg.any_side_road_access, cfg.allow_golondrina,
+                                cfg.wildlife_density);
         if (preserve_scene_policy) {
             with_scene_ = saved_with_scene;
         }
@@ -1598,8 +1689,77 @@ GameSessionDriver::start_world_from_lobby(const net::LobbyConfig& cfg,
     return true;
 }
 
+formats::Result<bool, std::string>
+GameSessionDriver::prepare_jip_metadata_from_lobby(const net::LobbyConfig& cfg,
+                                                   const std::vector<net::LobbySeat>& seats) {
+    if (cfg.map_mode == net::MapMode::AuthoredScenario && !cfg.scenario_rel.empty()) {
+        return start_world_from_lobby(cfg, seats, mp_ ? mp_->local_seat() : 0u,
+                                      /*with_scene=*/false,
+                                      /*preserve_scene_policy=*/true);
+    }
+    sim_fault_.clear();
+    enhanced_rules_ = cfg.enhanced_rules;
+    sandbox_mode_ = cfg.sandbox_mode;
+    const sim::EndlessGenParams ep = lobby_to_endless_params(cfg, seats);
+    auto job = std::async(std::launch::async,
+                          [&] { return sim_load::resolve_endless_layout(game_dir_, ep); });
+    while (wait_hook_ && job.wait_for(std::chrono::milliseconds(15)) != std::future_status::ready) {
+        const std::uint64_t now_ms = wait_hook_();
+        if (mp_) {
+            mp_->tick(now_ms);
+        }
+    }
+    auto res = job.get();
+    if (!res) {
+        return res.error();
+    }
+    auto rl = std::move(res).value();
+    registry_ = std::move(rl.types);
+    map_origin_ = MapOrigin::Endless;
+    map_name_ = "Endless Archipelago (Seed " + std::to_string(ep.seed) + ")";
+    placed_islands_.clear();
+    for (const auto& [num, path] : rl.island_template_paths) {
+        for (const auto& link : rl.links) {
+            if (link.number == num) {
+                PlacedIsland pi;
+                pi.number = num;
+                pi.x = static_cast<std::int32_t>(link.x);
+                pi.y = static_cast<std::int32_t>(link.y);
+                pi.file = path;
+                for (auto& [inum, ibytes] : rl.island_inline_bytes) {
+                    if (inum == num) {
+                        pi.inline_bytes = std::move(ibytes);
+                        break;
+                    }
+                }
+                placed_islands_.push_back(std::move(pi));
+                break;
+            }
+        }
+    }
+    scenario_links_.clear();
+    scenario_path_.clear();
+    seat_to_player_.clear();
+    sp_paused_ = false;
+    sp_menu_paused_ = false;
+    sp_speed_ = 100;
+    sp_last_turn_ms_ = 0;
+    sp_pending_substeps_ = 0;
+    last_pop_milestone_ = 0;
+    last_stage_mask_ = 0;
+    last_highest_house_tier_ = 0;
+    seen_unlocked_types_.clear();
+    auto_plant_cache_.valid = false;
+    last_shortage_notice_sec_ = 0;
+    last_shortage_notice_wall_ = {};
+    last_shortage_good_.clear();
+    mp_world_started_ = true;
+    sim_load::clear_island_builder_cache();
+    return true;
+}
+
 GameSessionDriver::~GameSessionDriver() {
-    join_steps();
+    join_steps_nothrow();
     if (step_worker_.joinable()) {
         {
             std::lock_guard<std::mutex> lk(step_mu_);
@@ -1786,11 +1946,10 @@ void GameSessionDriver::drain_client_staged_snapshot(std::string& out_notice, bo
             world_.reset();
         }
 
-        // Fresh late join (N1): prepare island/scenario metadata WITHOUT clobbering `with_scene_`!
+        // Fresh late join (N1): resolve island placement metadata WITHOUT throwaway World::create()
+        // and WITHOUT clobbering `with_scene_`!
         if (!had_world && !mp_->seats().empty()) {
-            auto meta = start_world_from_lobby(mp_->config(), mp_->seats(), mp_->local_seat(),
-                                               /*with_scene=*/false,
-                                               /*preserve_scene_policy=*/true);
+            auto meta = prepare_jip_metadata_from_lobby(mp_->config(), mp_->seats());
             if (!meta) {
                 world_.reset();
                 mp_->reject_snapshot(staged.snapshot_id, "metadata prep failed: " + meta.error());
@@ -1810,16 +1969,42 @@ void GameSessionDriver::drain_client_staged_snapshot(std::string& out_notice, bo
         refresh_initial_camera();
         with_scene_ = want_scene;
 
+        auto rebuild_scene_pumped = [&]() -> bool {
+            if (!wait_hook_) {
+                return rebuild_scene();
+            }
+            auto scene_job = std::async(std::launch::async, [&] { return rebuild_scene(); });
+            while (scene_job.wait_for(std::chrono::milliseconds(15)) != std::future_status::ready) {
+                const std::uint64_t now_ms = wait_hook_();
+                if (mp_) {
+                    mp_->tick(now_ms);
+                }
+            }
+            return scene_job.get();
+        };
+
         bool scene_ok = true;
         if (want_scene) {
-            scene_ok = rebuild_scene() && scene() != nullptr;
+            scene_ok = rebuild_scene_pumped() && scene() != nullptr;
+        }
+        // Re-check snapshot currency in case a retry or host migration arrived while pumping
+        // network ticks during the asynchronous scene build.
+        if (!mp_->is_snapshot_current(staged.snapshot_id)) {
+            world_.reset();
+            if (previous_world) {
+                world_.emplace(std::move(*previous_world));
+                if (want_scene) {
+                    (void)rebuild_scene_pumped();
+                }
+            }
+            return;
         }
         if (!scene_ok) {
             world_.reset();
             if (previous_world) {
                 world_.emplace(std::move(*previous_world));
                 if (want_scene) {
-                    (void)rebuild_scene();
+                    (void)rebuild_scene_pumped();
                 }
             }
             mp_->reject_snapshot(staged.snapshot_id, "failed to build render scene for snapshot");
@@ -1833,7 +2018,7 @@ void GameSessionDriver::drain_client_staged_snapshot(std::string& out_notice, bo
             if (previous_world) {
                 world_.emplace(std::move(*previous_world));
                 if (want_scene) {
-                    (void)rebuild_scene();
+                    (void)rebuild_scene_pumped();
                 }
             }
             out_notice = "Snapshot commit rejected: " + mp_->last_error();
@@ -2018,9 +2203,11 @@ GameSessionDriver::join_multiplayer(const std::string& host_ip, std::uint16_t po
 }
 
 void GameSessionDriver::leave_multiplayer() {
+    join_steps_nothrow();
     cancel_async_snapshot();
     mp_active_turn_.reset();
     mp_clock_ = {};
+    last_step_mp_wall_ = {};
     if (mp_) {
         mp_->disconnect();
         mp_.reset();
@@ -2034,9 +2221,11 @@ void GameSessionDriver::leave_multiplayer() {
 }
 
 void GameSessionDriver::stop_world() {
+    join_steps_nothrow();
     cancel_async_snapshot();
     mp_active_turn_.reset();
     mp_clock_ = {};
+    last_step_mp_wall_ = {};
     seat_to_player_.clear();
     reset_world_caches();
     world_.reset();
@@ -2046,15 +2235,23 @@ void GameSessionDriver::stop_world() {
     mp_world_started_ = false;
     sandbox_mode_ = false;
     sp_last_turn_ms_ = 0;
+    sp_pending_substeps_ = 0;
 }
 
 void GameSessionDriver::step_mp(std::uint64_t now_ms) {
     using PumpClock = std::chrono::steady_clock;
     const auto adv0 = PumpClock::now();
+    const double frame_dt_ms =
+        (last_step_mp_wall_.time_since_epoch().count() > 0)
+            ? std::chrono::duration<double, std::milli>(adv0 - last_step_mp_wall_).count()
+            : 0.0;
+    last_step_mp_wall_ = adv0;
     const int before = pump_times_.advances;
     const bool fast_catchup = (mp_->phase() == net::SessionPhase::CatchingUp);
     int substep_budget = fast_catchup ? 200 : 24;
     const double max_pump_ms = fast_catchup ? 16.0 : 10.0;
+    bool hit_time_slice = false;
+    std::uint64_t last_backlog = 0u;
 
     auto begin_next_turn = [&]() -> bool {
         auto turn = mp_->poll_ready_turn();
@@ -2092,7 +2289,9 @@ void GameSessionDriver::step_mp(std::uint64_t now_ms) {
             const bool is_found = std::holds_alternative<sim::FoundCmd>(cmd.body);
             const auto res = world_->apply(cmd);
             applied_commands_ = true;
-            own_commands_done_ += cmd.issuer == local_player_ ? 1u : 0u;
+            if (cmd.issuer == local_player_ && res.status == sim::Reject::None) {
+                ++own_commands_done_;
+            }
             if (sandbox_mode_ && is_found && res.status == sim::Reject::None) {
                 sim::sandbox_grant_resources(*world_, cmd.issuer, 10000000, 5000u, false);
             }
@@ -2114,11 +2313,14 @@ void GameSessionDriver::step_mp(std::uint64_t now_ms) {
     };
 
     world_->set_host_hooks(&host_hooks_);
+    const double spent_before_ms = pump_times_.advance_ms;
     while (substep_budget > 0 && sim_fault_.empty()) {
-        if (pump_times_.advances > before &&
-            std::chrono::duration<double, std::milli>(PumpClock::now() - adv0).count() >=
+        if (pump_times_.advances > 0 &&
+            spent_before_ms +
+                    std::chrono::duration<double, std::milli>(PumpClock::now() - adv0).count() >=
                 max_pump_ms) {
-            break; // F3: time-slice strictly between indivisible deterministic advances
+            hit_time_slice = true;
+            break; // F3: shared single-frame budget across step_ahead() and pump()
         }
         if (!mp_active_turn_) {
             if (!begin_next_turn()) {
@@ -2133,6 +2335,7 @@ void GameSessionDriver::step_mp(std::uint64_t now_ms) {
             (mp_->current_turn() > mp_active_turn_->turn)
                 ? (mp_->current_turn() - mp_active_turn_->turn)
                 : 0u;
+        last_backlog = backlog;
         if (backlog >= 1u) {
             mp_clock_.ready(now_ms);
         }
@@ -2153,7 +2356,11 @@ void GameSessionDriver::step_mp(std::uint64_t now_ms) {
         ++pump_times_.advances;
         const double took =
             std::chrono::duration<double, std::milli>(PumpClock::now() - a0).count();
-        mp_->report_local_advance_ms(took);
+        if (sub == 20u) {
+            mp_->report_local_advance_ms(took);
+        } else if (sub > 0u) {
+            mp_->report_local_advance_ms(took * (20.0 / static_cast<double>(sub)));
+        }
         if (took > pump_times_.advance_max_ms) {
             pump_times_.advance_max_ms = took;
             for (std::size_t k = 0; k < pump_times_.slowest_phases.size(); ++k) {
@@ -2183,6 +2390,13 @@ void GameSessionDriver::step_mp(std::uint64_t now_ms) {
             drain_async_snapshots();
         }
     }
+    const int ran = pump_times_.advances - before;
+    if (!fast_catchup && hit_time_slice && last_backlog >= 2u && ran > 0 && frame_dt_ms >= 8.0 &&
+        frame_dt_ms <= 200.0) {
+        // Couple frame-budget ceiling (e.g. 30 FPS weak GPU hitting max_pump_ms) into the governor
+        // so the host paces to our true sustainable substep rate instead of letting backlog grow.
+        mp_->report_local_advance_ms(frame_dt_ms / static_cast<double>(ran));
+    }
     pump_times_.advance_ms +=
         std::chrono::duration<double, std::milli>(PumpClock::now() - adv0).count();
 }
@@ -2191,7 +2405,7 @@ void GameSessionDriver::step_sp(std::uint64_t now_ms) {
     if (sp_last_turn_ms_ == 0 || sp_paused_ || sp_menu_paused_) {
         sp_last_turn_ms_ = now_ms;
     } else {
-        if (now_ms > sp_last_turn_ms_ + 200u) {
+        if (now_ms > sp_last_turn_ms_ + 100u) {
             sp_last_turn_ms_ = now_ms - 20u;
         }
         // Game-time 20 ms advances per 20 ms of real time (0.5x: one 10 ms advance; 8x: two
@@ -2200,10 +2414,18 @@ void GameSessionDriver::step_sp(std::uint64_t now_ms) {
         const std::uint32_t substeps = sp_speed_ >= 800u ? 2u : 1u;
         const std::uint32_t period = sp_period_ms();
         const std::uint32_t step_ms = sp_speed_ <= 50u ? 10u : 20u;
-        int max_steps = static_cast<int>(160u / period); // catch-up bound: 160 ms real
+        int max_steps = static_cast<int>(100u / period); // catch-up bound: 100 ms real
+        constexpr double kMaxSpFrameSimMs = 6.5;
         using PumpClock = std::chrono::steady_clock;
         const auto adv0 = PumpClock::now();
-        const int before = pump_times_.advances;
+        const double spent_before_ms = pump_times_.advance_ms;
+        auto budget_exhausted = [&]() {
+            return pump_times_.advances > 0 &&
+                   spent_before_ms +
+                           std::chrono::duration<double, std::milli>(PumpClock::now() - adv0)
+                               .count() >=
+                       kMaxSpFrameSimMs;
+        };
         world_->set_host_hooks(&host_hooks_);
         auto advance = [&](std::uint32_t ms) -> bool {
             const auto a0 = PumpClock::now();
@@ -2225,21 +2447,41 @@ void GameSessionDriver::step_sp(std::uint64_t now_ms) {
             }
             return true;
         };
-        while (now_ms >= sp_last_turn_ms_ + period && max_steps-- > 0 && sim_fault_.empty()) {
-            if (pump_times_.advances > before &&
-                std::chrono::duration<double, std::milli>(PumpClock::now() - adv0).count() >=
-                    8.0) {
-                break; // F3: time-slice catch-up strictly between indivisible advances
+        // Finish any substep deferred from the previous frame's time-slice cap first.
+        while (sp_pending_substeps_ > 0u && sim_fault_.empty()) {
+            if (budget_exhausted()) {
+                break;
             }
-            sp_last_turn_ms_ += period;
-            for (std::uint32_t sub = 0; sub < substeps; ++sub) {
-                if (!advance(step_ms)) {
-                    break;
-                }
+            --sp_pending_substeps_;
+            if (!advance(sp_pending_step_ms_)) {
+                sp_pending_substeps_ = 0u;
+                break;
             }
             ++sim_step_gen_;
             last_step_real_ms_ = period;
             stepped_ = turn_done_ = true;
+        }
+        while (sp_pending_substeps_ == 0u && now_ms >= sp_last_turn_ms_ + period &&
+               max_steps-- > 0 && sim_fault_.empty()) {
+            if (budget_exhausted()) {
+                break; // Shared single-frame cap across step_ahead() + pump(); no double-budget
+            }
+            sp_last_turn_ms_ += period;
+            sp_pending_substeps_ = substeps;
+            sp_pending_step_ms_ = step_ms;
+            while (sp_pending_substeps_ > 0u && sim_fault_.empty()) {
+                if (budget_exhausted()) {
+                    break;
+                }
+                --sp_pending_substeps_;
+                if (!advance(sp_pending_step_ms_)) {
+                    sp_pending_substeps_ = 0u;
+                    break;
+                }
+                ++sim_step_gen_;
+                last_step_real_ms_ = period;
+                stepped_ = turn_done_ = true;
+            }
         }
         pump_times_.advance_ms +=
             std::chrono::duration<double, std::milli>(PumpClock::now() - adv0).count();
@@ -2258,7 +2500,13 @@ void GameSessionDriver::step_worker_loop() {
         std::exception_ptr err;
         try {
             if (mp_) {
-                step_mp(until_ms);
+                mp_->tick(until_ms);
+                last_mp_worker_tick_ms_ = until_ms;
+                if (world_ && sim_fault_.empty() && !client_snap_busy_ &&
+                    !pending_lobby_start_cfg_) {
+                    step_mp(until_ms);
+                    drain_async_snapshots();
+                }
             } else {
                 step_sp(until_ms);
             }
@@ -2277,12 +2525,17 @@ void GameSessionDriver::step_ahead(std::uint64_t until_ms) {
         return;
     }
     if (mp_) {
+        if (client_snap_busy_ || pending_lobby_start_cfg_) {
+            return;
+        }
         const std::uint32_t period = mp_active_turn_ ? mp_active_turn_->substep_period_ms : 1u;
-        if (!mp_clock_.due(until_ms, period) || client_snap_busy_ || pending_lobby_start_cfg_) {
+        const bool net_due =
+            last_mp_worker_tick_ms_ == 0u || until_ms >= last_mp_worker_tick_ms_ + 15u;
+        if (!mp_clock_.due(until_ms, period) && pending_async_snap_reqs_.empty() && !net_due) {
             return;
         }
     } else if (is_paused() || sp_menu_paused_ || sp_last_turn_ms_ == 0 ||
-               until_ms < sp_last_turn_ms_ + sp_period_ms()) {
+               (sp_pending_substeps_ == 0u && until_ms < sp_last_turn_ms_ + sp_period_ms())) {
         return;
     }
     std::unique_lock<std::mutex> lk(step_mu_);
@@ -2312,6 +2565,26 @@ void GameSessionDriver::join_steps() {
     if (err) {
         std::rethrow_exception(err);
     }
+}
+
+void GameSessionDriver::join_steps_nothrow() noexcept {
+    std::unique_lock<std::mutex> lk(step_mu_);
+    if (step_busy_) {
+        step_done_cv_.wait(lk, [&] { return !step_busy_; });
+    }
+    step_err_ = nullptr;
+}
+
+void GameSessionDriver::pump_net_keepalive(std::uint64_t now_ms) {
+    if (!mp_) {
+        return;
+    }
+    if (last_net_keepalive_ms_ != 0u && now_ms < last_net_keepalive_ms_ + 50u) {
+        return;
+    }
+    join_steps_nothrow();
+    last_net_keepalive_ms_ = now_ms;
+    mp_->tick(now_ms);
 }
 
 void GameSessionDriver::settle_steps(std::string& out_notice) {
@@ -2400,6 +2673,7 @@ float GameSessionDriver::sim_interp_alpha(std::uint64_t now_ms) const {
 }
 
 bool GameSessionDriver::submit_command(sim::Body body) {
+    join_steps();
     if (!sim_fault_.empty()) {
         pending_driver_notices_.push_back(
             SimNoticeItem{"Cannot issue orders: simulation faulted (" + sim_fault_ + ")", true, 0});
@@ -2440,8 +2714,8 @@ bool GameSessionDriver::submit_command(sim::Body body) {
         const bool is_found = std::holds_alternative<sim::FoundCmd>(body);
         const auto res = world_->apply(sim::Command{local_player_, std::move(body)});
         applied_commands_ = true;
-        ++own_commands_done_;
         if (res.status == sim::Reject::None) {
+            ++own_commands_done_;
             ++stats_cmd_gen_;
         }
         if (sandbox_mode_ && is_found && res.status == sim::Reject::None) {
@@ -2501,11 +2775,12 @@ void GameSessionDriver::set_speed(std::uint32_t percent) {
 
 std::vector<LiveFigureSnapshot>
 GameSessionDriver::figure_snapshots(std::optional<std::array<double, 4>> world_box,
-                                    std::span<const sim::FigureId> keep_ids) const {
+                                    std::span<const sim::FigureId> keep_ids,
+                                    bool include_wildlife) const {
     if (!world_) {
         return {};
     }
-    return FigureLayer::snapshot_world(*world_, world_box, keep_ids);
+    return FigureLayer::snapshot_world(*world_, world_box, keep_ids, include_wildlife);
 }
 
 std::vector<StatusIconView> GameSessionDriver::status_icon_views() const {
@@ -3595,6 +3870,45 @@ sim::TileXY GameSessionDriver::snap_ship_move_target(sim::TileXY clicked) const 
         }
         if (best) {
             return *best;
+        }
+    }
+    // On Huge 384x384 / 448x448 continents, clicking >12 tiles inland still wants the nearest
+    // navigable coastal tile rather than silently failing on dry land. Expand with coarse rings
+    // and refine locally around the closest hit.
+    for (int r = 16; r <= 240; r += 4) {
+        std::optional<sim::TileXY> best;
+        int best_d2 = std::numeric_limits<int>::max();
+        for (int dy = -r; dy <= r; dy += 4) {
+            for (int dx = -r; dx <= r; dx += 4) {
+                if (std::abs(dx) < r - 3 && std::abs(dy) < r - 3) {
+                    continue;
+                }
+                const int d2 = dx * dx + dy * dy;
+                if (d2 >= best_d2) {
+                    continue;
+                }
+                if (is_clear_deep_water(clicked.x + dx, clicked.y + dy)) {
+                    best_d2 = d2;
+                    best = sim::TileXY{clicked.x + dx, clicked.y + dy};
+                }
+            }
+        }
+        if (best) {
+            sim::TileXY refined = *best;
+            int ref_d2 = best_d2;
+            for (int oy = -4; oy <= 4; ++oy) {
+                for (int ox = -4; ox <= 4; ++ox) {
+                    const int tx = best->x + ox;
+                    const int ty = best->y + oy;
+                    const int d2 = (tx - clicked.x) * (tx - clicked.x) +
+                                   (ty - clicked.y) * (ty - clicked.y);
+                    if (d2 < ref_d2 && is_clear_deep_water(tx, ty)) {
+                        ref_d2 = d2;
+                        refined = {tx, ty};
+                    }
+                }
+            }
+            return refined;
         }
     }
     return clicked;
@@ -4914,6 +5228,9 @@ std::string GameSessionDriver::unlock_hint(sim::TypeId type, bool short_label) c
         return (de ? "Geb\xC3\xA4ude #" : "Building #") + std::to_string(type.v);
     }();
     const auto elig = w.construction_eligibility(local_player_, type);
+    if (elig.status == sim::BuildEligibilityStatus::Allowed) {
+        return {};
+    }
     const std::uint32_t stg = bt->construction.stage;
     if (elig.status == sim::BuildEligibilityStatus::ResearchRequired || stg == 31u) {
         return short_label
@@ -5223,7 +5540,9 @@ std::vector<MapFigure> GameSessionDriver::build_map_figures() const {
     if (!world_) {
         return out;
     }
-    for (const auto& slot : world_->figures().list.slots) {
+    const auto& slots = world_->figures().list.slots;
+    for (const sim::Slot si : world_->figures().non_wildlife_slots) {
+        const auto& slot = slots[si];
         if (!slot.has_value() || slot->expiry_stamp.has_value() || slot->parent.valid()) {
             continue;
         }
@@ -5822,9 +6141,13 @@ std::vector<GameSessionDriver::SimNoticeItem> GameSessionDriver::drain_sim_notic
                 msg = de ? "Nicht genug Gold oder Baumaterial im Lager"
                          : "Not enough gold or materials in city warehouse";
                 break;
+            case sim::Reject::InsufficientKnowledge:
+                msg = de ? "Nicht genug Wissen in Schule / Hochschule"
+                         : "Not enough Knowledge in School / University";
+                break;
             case sim::Reject::NoBuildingAtTile:
-                msg = de ? "Benötigtes Gebäude fehlt (Werft oder Festung)"
-                         : "Requires required building (Small / Large Shipyard or Fortress)";
+                msg = de ? "Ben\xC3\xB6tigtes Geb\xC3\xA4ude fehlt am Ziel"
+                         : "Required building not found at target";
                 break;
             case sim::Reject::NotResearched:
                 msg = de ? "Forschung erforderlich (Schule oder Hochschule)"
@@ -5860,9 +6183,27 @@ std::vector<GameSessionDriver::SimNoticeItem> GameSessionDriver::drain_sim_notic
                 msg = de ? "K\xC3\xBCste geh\xC3\xB6rt bereits einer anderen Siedlung"
                          : "Coast is already claimed by another settlement";
                 break;
+            case sim::Reject::HoldGoodsMismatch:
+                msg = de ? "Ladung im Frachtraum stimmt nicht \xC3\xBC""berein"
+                         : "Cargo hold does not contain that good";
+                break;
+            case sim::Reject::StockFull:
+                msg = de ? "Lager der Stadt ist voll" : "City warehouse is full";
+                break;
+            case sim::Reject::HoldsFull:
+                msg = de ? "Schiffsfrachtr\xC3\xA4ume sind voll" : "Ship cargo holds are full";
+                break;
+            case sim::Reject::StockShort:
+                msg = de ? "Nicht genug Ware im Lager vorhanden"
+                         : "Not enough stock in city warehouse";
+                break;
+            case sim::Reject::NotAWarehouse:
+                msg = de ? "Ziel ist kein Kontor oder Lagerhaus"
+                         : "Target is not a Kontor or warehouse";
+                break;
             default:
-                msg = de ? "Aktion nicht m\xC3\xB6glich (Voraussetzungen pr\xC3\xBC""fen)"
-                         : "Action refused (check requirements, shipyard tier, or research)";
+                msg = de ? "Aktion abgelehnt (Voraussetzungen nicht erf\xC3\xBCllt)"
+                         : "Action refused (requirements not met)";
                 break;
             }
             out.push_back({std::move(msg), true, 0});
@@ -5894,8 +6235,12 @@ std::vector<GameSessionDriver::SimNoticeItem> GameSessionDriver::drain_sim_notic
                                   : "A marble quarry deposit has been discovered!",
                                false, code16});
             } else if (ev.code == 0x0AE0u) {
-                out.push_back({de ? "Insel erkundet: keine weiteren Erzvorkommen."
-                                  : "Island surveyed: no undiscovered ore deposits remain.",
+                const bool local_survey = (ev.x != 0 || ev.y != 0);
+                out.push_back({local_survey
+                                   ? (de ? "Keine unentdeckten Erzvorkommen in der N\xC3\xA4he."
+                                         : "No undiscovered ore deposits nearby.")
+                                   : (de ? "Insel erkundet: keine weiteren Erzvorkommen."
+                                         : "Island surveyed: no undiscovered ore deposits remain."),
                                false, code16});
             } else if (ev.code == 0x7A0Eu) {
                 if (ev.x != 0 && ev.y > 0) {
@@ -5948,9 +6293,32 @@ std::vector<GameSessionDriver::SimNoticeItem> GameSessionDriver::drain_sim_notic
                                   : "One of your buildings was destroyed by enemy troops!",
                                true, code16});
             } else if (ev.code == 0xF1AFu) {
-                out.push_back({de ? "Ein Geb\xC3\xA4ude ist bis auf die Grundmauern abgebrannt!"
-                                  : "A building burned down to ruins!",
-                               true, code16});
+                std::uint64_t ckey = 0;
+                std::string cname;
+                if (const auto* isl = world_->island_at(ev.x, ev.y)) {
+                    if (const auto tidx = isl->tile_index(ev.x, ev.y); tidx != sim::kNoSlot) {
+                        const auto owner_cno = isl->tiles.owner(tidx);
+                        for (std::size_t ci = 0; ci < isl->cities.size(); ++ci) {
+                            if (isl->cities[ci].has_value() &&
+                                isl->cities[ci]->number.v == owner_cno) {
+                                ckey = (std::uint64_t{isl->index.v} << 32) | owner_cno;
+                                cname = city_display_name(*isl, *isl->cities[ci], ci);
+                                break;
+                            }
+                        }
+                    }
+                }
+                const auto it = last_ruin_toast_tick_.find(ckey);
+                if (it == last_ruin_toast_tick_.end() || ev.tick >= it->second + 7500u) {
+                    last_ruin_toast_tick_[ckey] = ev.tick;
+                    std::string msg =
+                        cname.empty()
+                            ? (de ? "Ein Geb\xC3\xA4ude ist bis auf die Grundmauern abgebrannt!"
+                                  : "A building burned down to ruins!")
+                            : (de ? ("Ein Geb\xC3\xA4ude in " + cname + " ist abgebrannt!")
+                                  : ("A building in " + cname + " burned down to ruins!"));
+                    out.push_back({std::move(msg), true, code16});
+                }
             } else if (ev.code == 0x5110u) {
                 out.push_back({de ? "Ein neues Schiff segelt unter Ihrer Flagge!"
                                   : "A new ship sails under your flag!",
@@ -6037,60 +6405,125 @@ std::vector<GameSessionDriver::SimNoticeItem> GameSessionDriver::drain_sim_notic
                                   : "Bankruptcy! Your treasury remained below -3000g past the grace period.",
                                true, code16});
             } else if (ev.code == 0xF1AEu || ev.code == 0xF1FEu) {
-                out.push_back({de ? "Feuer! Ein Brand zerstört Ihre Häuser!"
-                                  : "Fire! A fire is destroying your houses!",
-                               true, code16});
+                std::uint64_t ckey = 0;
+                std::string cname;
+                if (const auto* isl = world_->island_at(ev.x, ev.y)) {
+                    if (const auto tidx = isl->tile_index(ev.x, ev.y); tidx != sim::kNoSlot) {
+                        const auto owner_cno = isl->tiles.owner(tidx);
+                        for (std::size_t ci = 0; ci < isl->cities.size(); ++ci) {
+                            if (isl->cities[ci].has_value() &&
+                                isl->cities[ci]->number.v == owner_cno) {
+                                ckey = (std::uint64_t{isl->index.v} << 32) | owner_cno;
+                                cname = city_display_name(*isl, *isl->cities[ci], ci);
+                                break;
+                            }
+                        }
+                    }
+                }
+                const auto it = last_fire_toast_tick_.find(ckey);
+                if (it == last_fire_toast_tick_.end() || ev.tick >= it->second + 7500u) {
+                    last_fire_toast_tick_[ckey] = ev.tick;
+                    std::string msg =
+                        cname.empty()
+                            ? (de ? "Feuer! Ein Brand zerst\xC3\xB6rt Ihre H\xC3\xA4user!"
+                                  : "Fire! A fire is destroying your houses!")
+                            : (de ? ("Feuer in " + cname + "! Ein Brand breitet sich aus!")
+                                  : ("Fire in " + cname + "! A fire is destroying your houses!"));
+                    out.push_back({std::move(msg), true, code16});
+                }
             } else if (ev.code == 0xDEADu) {
                 out.push_back({de ? "Eine gegnerische Partei wurde besiegt!"
                                   : "A rival faction has been defeated!",
                                false, code16});
-            } else if (ev.code == 0xD101u) {
-                out.push_back({de ? "Krieg wurde erklärt!" : "War has been declared!",
-                               true, code16});
-            } else if (ev.code == 0xD102u) {
-                out.push_back({de ? "Ein Friedensvertrag wurde geschlossen!"
-                                  : "A peace treaty has been signed!",
-                               false, code16});
-            } else if (ev.code == 0xD103u) {
-                out.push_back({de ? "Handelsvertrag geschlossen! Kontorhandel ist geöffnet."
-                                  : "A Trade Agreement has been signed! Foreign Kontor trade is open.",
-                               false, code16});
-            } else if (ev.code == 0xD104u) {
-                out.push_back({de ? "Ein Militärbündnis wurde geschlossen!"
-                                  : "A Military Alliance has been forged!",
-                               false, code16});
-            } else if (ev.code == 0xD105u) {
-                out.push_back({de ? "Tribut übergeben — Beziehungen verbessert!"
-                                  : "Diplomatic tribute exchanged — relations improved!",
-                               false, code16});
-            } else if (ev.code == 0xD106u) {
-                out.push_back({de ? "Ein diplomatischer Vertrag wurde aufgekündigt."
-                                  : "A diplomatic treaty has been cancelled.",
-                               false, code16});
-            } else if (ev.code == 0xD107u) {
-                out.push_back({de ? "Ihr diplomatischer Vorschlag wurde abgelehnt."
-                                  : "Your diplomatic proposal was declined.",
-                               false, code16});
-            } else if (ev.code == 0xD112u) {
-                out.push_back({de ? "Neues Friedensangebot! Diplomatie (F11) öffnen."
-                                  : "Incoming Peace Treaty offer! Open Diplomacy (F11) to respond.",
-                               false, code16});
-            } else if (ev.code == 0xD113u) {
-                out.push_back({de ? "Neues Handelsangebot! Diplomatie (F11) öffnen."
-                                  : "Incoming Trade Agreement offer! Open Diplomacy (F11) to respond.",
-                               false, code16});
-            } else if (ev.code == 0xD114u) {
-                out.push_back({de ? "Neues Bündnisangebot! Diplomatie (F11) öffnen."
-                                  : "Incoming Military Alliance offer! Open Diplomacy (F11) to respond.",
-                               false, code16});
-            } else if (ev.code == 0xD115u) {
-                out.push_back({de ? "Vorschlag gesendet — warte auf Antwort."
-                                  : "Diplomatic proposal sent — awaiting partner response.",
-                               false, code16});
-            } else if (ev.code == 0xD120u) {
-                out.push_back({de ? "Vorschlag abgelehnt — erst Ansehen durch Tribut/Handel stärken!"
-                                  : "Proposal refused — build standing with tribute or trade first!",
-                               true, code16});
+            } else if (ev.code >= 0xD101u && ev.code <= 0xD120u) {
+                std::string who;
+                if (ev.order_id != 0u) {
+                    if (const auto* opp =
+                            world_->players().find(sim::PlayerId{static_cast<std::uint32_t>(ev.order_id)})) {
+                        who = player_display_name(*opp);
+                    }
+                }
+                const auto with_who = [&](const char* base_en, const char* base_de,
+                                          const char* prep_en, const char* prep_de) -> std::string {
+                    if (who.empty()) {
+                        return de ? base_de : base_en;
+                    }
+                    return std::string(de ? base_de : base_en) + (de ? prep_de : prep_en) + who + "!";
+                };
+                if (ev.code == 0xD101u) {
+                    out.push_back({who.empty() ? (de ? "Krieg wurde erkl\xC3\xA4rt!" : "War has been declared!")
+                                               : (de ? ("Krieg mit " + who + " erkl\xC3\xA4rt!")
+                                                     : ("War declared with " + who + "!")),
+                                   true, code16});
+                } else if (ev.code == 0xD102u) {
+                    out.push_back({with_who("Peace treaty signed", "Friedensvertrag geschlossen",
+                                            " with ", " mit "),
+                                   false, code16});
+                } else if (ev.code == 0xD103u) {
+                    out.push_back({who.empty()
+                                       ? (de ? "Handelsvertrag geschlossen! Kontorhandel ist ge\xC3\xB6""ffnet."
+                                             : "A Trade Agreement has been signed! Foreign Kontor trade is open.")
+                                       : (de ? ("Handelsvertrag mit " + who + " geschlossen! Kontorhandel ist ge\xC3\xB6""ffnet.")
+                                             : ("Trade Agreement signed with " + who + "! Foreign Kontor trade is open.")),
+                                   false, code16});
+                } else if (ev.code == 0xD104u) {
+                    out.push_back({with_who("Military Alliance forged", "Milit\xC3\xA4rb\xC3\xBCndnis geschlossen",
+                                            " with ", " mit "),
+                                   false, code16});
+                } else if (ev.code == 0xD105u) {
+                    out.push_back({who.empty()
+                                       ? (de ? "Tribut \xC3\xBC""bergeben \xE2\x80\x94 Beziehungen verbessert!"
+                                             : "Diplomatic tribute exchanged — relations improved!")
+                                       : (de ? ("Tribut mit " + who + " ausgetauscht \xE2\x80\x94 Beziehungen verbessert!")
+                                             : ("Diplomatic tribute with " + who + " — relations improved!")),
+                                   false, code16});
+                } else if (ev.code == 0xD106u) {
+                    out.push_back({with_who("Diplomatic treaty cancelled", "Diplomatischer Vertrag aufgek\xC3\xBCndigt",
+                                            " with ", " mit "),
+                                   false, code16});
+                } else if (ev.code == 0xD107u) {
+                    out.push_back({who.empty()
+                                       ? (de ? "Ihr diplomatischer Vorschlag wurde abgelehnt."
+                                             : "Your diplomatic proposal was declined.")
+                                       : (de ? (who + " hat Ihren diplomatischen Vorschlag abgelehnt.")
+                                             : (who + " declined your diplomatic proposal.")),
+                                   false, code16});
+                } else if (ev.code == 0xD112u) {
+                    out.push_back({who.empty()
+                                       ? (de ? "Neues Friedensangebot! Diplomatie (F11) \xC3\xB6""ffnen."
+                                             : "Incoming Peace Treaty offer! Open Diplomacy (F11) to respond.")
+                                       : (de ? ("Friedensangebot von " + who + "! Diplomatie (F11) \xC3\xB6""ffnen.")
+                                             : ("Incoming Peace Treaty offer from " + who + "! Open Diplomacy (F11).")),
+                                   false, code16});
+                } else if (ev.code == 0xD113u) {
+                    out.push_back({who.empty()
+                                       ? (de ? "Neues Handelsangebot! Diplomatie (F11) \xC3\xB6""ffnen."
+                                             : "Incoming Trade Agreement offer! Open Diplomacy (F11) to respond.")
+                                       : (de ? ("Handelsangebot von " + who + "! Diplomatie (F11) \xC3\xB6""ffnen.")
+                                             : ("Incoming Trade Agreement offer from " + who + "! Open Diplomacy (F11).")),
+                                   false, code16});
+                } else if (ev.code == 0xD114u) {
+                    out.push_back({who.empty()
+                                       ? (de ? "Neues B\xC3\xBCndnisangebot! Diplomatie (F11) \xC3\xB6""ffnen."
+                                             : "Incoming Military Alliance offer! Open Diplomacy (F11) to respond.")
+                                       : (de ? ("B\xC3\xBCndnisangebot von " + who + "! Diplomatie (F11) \xC3\xB6""ffnen.")
+                                             : ("Incoming Military Alliance offer from " + who + "! Open Diplomacy (F11).")),
+                                   false, code16});
+                } else if (ev.code == 0xD115u) {
+                    out.push_back({who.empty()
+                                       ? (de ? "Vorschlag gesendet \xE2\x80\x94 warte auf Antwort."
+                                             : "Diplomatic proposal sent — awaiting partner response.")
+                                       : (de ? ("Vorschlag an " + who + " gesendet \xE2\x80\x94 warte auf Antwort.")
+                                             : ("Diplomatic proposal sent to " + who + " — awaiting response.")),
+                                   false, code16});
+                } else if (ev.code == 0xD120u) {
+                    out.push_back({who.empty()
+                                       ? (de ? "Vorschlag abgelehnt \xE2\x80\x94 erst Ansehen durch Tribut/Handel st\xC3\xA4rken!"
+                                             : "Proposal refused — build standing with tribute or trade first!")
+                                       : (de ? (who + " lehnte ab \xE2\x80\x94 erst Ansehen durch Tribut/Handel st\xC3\xA4rken!")
+                                             : (who + " refused — build standing with tribute or trade first!")),
+                                   true, code16});
+                }
             }
         }
     }
@@ -6280,6 +6713,10 @@ std::vector<GameSessionDriver::SimNoticeItem> GameSessionDriver::drain_sim_notic
         std::vector<std::string> newly_unlocked;
         for (const auto& [tid, allowed] : construction_eligibility()) {
             if (allowed && seen_unlocked_types_.insert(tid.v).second) {
+                const auto* bt = w.types().find(tid);
+                if (bt == nullptr || bt->construction.stage == 0u) {
+                    continue; // never announce stage-0 terrain/starter types on later stage advances
+                }
                 const auto nit = building_names().find(tid.v);
                 const std::string nm =
                     nit != building_names().end() ? nit->second : std::string{};
@@ -6361,6 +6798,7 @@ ui::GameHudView GameSessionDriver::build_game_hud_view(
     v.speed_percent = mp_ ? mp_->speed_percent() : sp_speed_;
     v.enhanced_rules = w.rules().forestry_claim_hygiene;
     v.allow_golondrina = w.allow_golondrina();
+    v.wildlife_density = w.wildlife_density();
 
     if (const auto* pl = w.players().find(local_player_); pl != nullptr) {
         v.gold = pl->money;
@@ -7986,9 +8424,11 @@ ui::GameHudView GameSessionDriver::build_game_hud_view(
                 hr.tons = static_cast<std::uint32_t>(slot->holds[hi].amount_88 / sim::kTon);
                 sh.holds.push_back(std::move(hr));
             }
-            // Check nearby island (for Prospect Ore) and own OR trade-partner Kontor (within 12 tiles)
+            // Check nearby island (actual land within 12 tiles, not just bounding box) and own OR
+            // trade-partner Kontor (within 12 tiles).
             const sim::Player* ship_lpl = w.players().find(local_player_);
             int best_kontor_d2 = 145;
+            int best_land_d2 = 145;
             for (const auto& isl : w.islands()) {
                 if (!isl.has_value()) {
                     continue;
@@ -7996,7 +8436,34 @@ ui::GameHudView GameSessionDriver::build_game_hud_view(
                 const auto ir = isl->rect();
                 if (stx >= ir.x0 - 12 && stx <= ir.x0 + static_cast<std::int32_t>(ir.w) + 12 &&
                     sty >= ir.y0 - 12 && sty <= ir.y0 + static_cast<std::int32_t>(ir.h) + 12) {
-                    sh.nearby_island = isl->index;
+                    const auto grid = sim::VertexGrid::of(*isl);
+                    if (!grid.ok()) {
+                        if (best_land_d2 > 144) {
+                            best_land_d2 = 144;
+                            sh.nearby_island = isl->index;
+                        }
+                    } else {
+                        const std::int32_t x0 = std::max(ir.x0, stx - 12);
+                        const std::int32_t y0 = std::max(ir.y0, sty - 12);
+                        const std::int32_t x1 =
+                            std::min(ir.x0 + static_cast<std::int32_t>(ir.w) - 1, stx + 12);
+                        const std::int32_t y1 =
+                            std::min(ir.y0 + static_cast<std::int32_t>(ir.h) - 1, sty + 12);
+                        for (std::int32_t wy = y0; wy <= y1; ++wy) {
+                            const int dy = wy - sty;
+                            for (std::int32_t wx = x0; wx <= x1; ++wx) {
+                                const int dx = wx - stx;
+                                const int d2 = dx * dx + dy * dy;
+                                if (d2 >= best_land_d2) {
+                                    continue;
+                                }
+                                if (grid.at(wx, wy).value_or(0u) > 0u) {
+                                    best_land_d2 = d2;
+                                    sh.nearby_island = isl->index;
+                                }
+                            }
+                        }
+                    }
                 }
                 for (const auto& city : isl->cities) {
                     if (!city.has_value()) {

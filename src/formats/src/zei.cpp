@@ -44,7 +44,12 @@ Result<GlyphImage, std::string> Glyph::decode() const {
     if (i != data.size()) {
         return bad;
     }
-    GlyphImage img{extent, row + 1, std::vector<std::optional<std::uint8_t>>(extent * (row + 1))};
+    const std::size_t rows = row + 1;
+    constexpr std::size_t kMaxGlyphPixels = 16u * 1024u * 1024u;
+    if (extent > 16384u || rows > 16384u || extent > kMaxGlyphPixels / rows) {
+        return bad;
+    }
+    GlyphImage img{extent, rows, std::vector<std::optional<std::uint8_t>>(extent * rows)};
     for (const auto& r : runs) {
         for (std::size_t k = 0; k < r.px.size(); ++k) {
             img.levels[r.row * extent + r.x + k] = r.px[k];

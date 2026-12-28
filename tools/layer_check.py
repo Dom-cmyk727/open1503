@@ -112,9 +112,21 @@ NAMED_EXCEPTIONS = {
         "the private header of sim_load whose islands this test checks; src/sim/CMakeLists.txt adds "
         "src/sim_load/src to the include path for it"
     ),
-    ("src/sim_load/src/island_painter.hpp", "emmintrin.h"): (
-        "SSE2 for the seam search, guarded by #if defined(_M_X64) || defined(__SSE2__), with a "
-        "portable branch beside it"
+    ("src/formats/include/anno/formats/file.hpp", "fcntl.h"): (
+        "maps large game files instead of reading them (view_file), guarded by #ifdef __linux__ "
+        "with a plain read as the fallback"
+    ),
+    ("src/formats/include/anno/formats/file.hpp", "sys/mman.h"): (
+        "maps large game files instead of reading them (view_file), guarded by #ifdef __linux__ "
+        "with a plain read as the fallback"
+    ),
+    ("src/formats/include/anno/formats/file.hpp", "sys/stat.h"): (
+        "maps large game files instead of reading them (view_file), guarded by #ifdef __linux__ "
+        "with a plain read as the fallback"
+    ),
+    ("src/formats/include/anno/formats/file.hpp", "unistd.h"): (
+        "maps large game files instead of reading them (view_file), guarded by #ifdef __linux__ "
+        "with a plain read as the fallback"
     ),
     ("src/sim/tests/founding_assets_test.cpp", "sys/resource.h"): (
         "POSIX getrusage() for the test's own peak-RSS report; no Windows equivalent header, "
@@ -124,11 +136,10 @@ NAMED_EXCEPTIONS = {
         "a generated fixture (original-data component projection), not a header; included once, "
         "textually, the same as a fixture array literal would be written inline"
     ),
-}
-
-# Link targets outside the stack, by library: the C++ threads need them, no window or GPU code does.
-LINK_EXCEPTIONS = {
-    "anno_sim_load": {"Threads::Threads"},  # builds the islands of a world in parallel
+    ("src/sim_load/src/island_painter.hpp", "emmintrin.h"): (
+        "x86 SSE2 SAD acceleration for island seam matching, guarded by "
+        "#if defined(_M_X64) || defined(__SSE2__) with a bit-exact scalar fallback"
+    ),
 }
 
 SUFFIXES = (".hpp", ".cpp", ".h", ".inl", ".ipp")
@@ -240,12 +251,17 @@ def parse_link_list(text):
 
 def check_links(links):
     """[(library, bad target)] for every link LIBS's table does not allow."""
+    # anno_sim_load runs procedural island generation on host cores (std::thread needs -lpthread on
+    # Linux). anno_formats and anno_sim stay strictly thread-free.
+    extra_allowed_links = {
+        "anno_sim_load": {"Threads::Threads"},
+    }
     violations = []
     for lib, linked in links.items():
         if lib not in LIBS:
             continue
         index = STACK.index(lib)
-        allowed = set(STACK[:index]) | LINK_EXCEPTIONS.get(lib, set())  # strictly below, not itself
+        allowed = set(STACK[:index]) | extra_allowed_links.get(lib, set())  # strictly below, not itself
         for target in linked:
             if target not in allowed:
                 violations.append((lib, target))

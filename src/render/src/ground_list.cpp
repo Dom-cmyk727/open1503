@@ -77,15 +77,18 @@ std::optional<Rect> chunk_river_box(const Scene& scene, std::size_t group, Rect 
                       static_cast<float>(x + w) + kPieceReachTiles,
                       static_cast<float>(y + h) + kPieceReachTiles);
         }
-        if (const sea::IslandWater* iw = scene.island_water_info(p.index);
-            iw != nullptr && iw->w > 0) {
-            for (std::size_t i = 0; i < iw->river.size(); ++i) {
-                if (std::isnan(iw->river[i])) {
-                    continue;
+        if (!scene.river_pieces(p.index).empty()) {
+            if (const sea::IslandWater* iw = scene.island_water_info(p.index);
+                iw != nullptr && iw->w > 0) {
+                for (std::size_t i = 0; i < iw->river.size(); ++i) {
+                    if (std::isnan(iw->river[i])) {
+                        continue;
+                    }
+                    const float x = static_cast<float>(i % iw->w),
+                                y = static_cast<float>(i / iw->w);
+                    tiles_box(x - kCornerReachTiles, y - kCornerReachTiles,
+                              x + kCornerReachTiles, y + kCornerReachTiles);
                 }
-                const float x = static_cast<float>(i % iw->w), y = static_cast<float>(i / iw->w);
-                tiles_box(x - kCornerReachTiles, y - kCornerReachTiles, x + kCornerReachTiles,
-                          y + kCornerReachTiles);
             }
         }
     }

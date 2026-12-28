@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <bit>
 #include <cstring>
 
 #include <anno/formats/bytes.hpp>
@@ -83,99 +84,58 @@ formats::Result<Packet, std::string> decode_packet(std::span<const std::uint8_t>
     return pkt;
 }
 
-// Fast deterministic LZ77 + zero-run codec for World::save() snapshots.
-// Header: u32 original_size.
-// Tokens:
-//   0x00..0x7F: literal run of (token + 1) raw bytes
-//   0x80..0xBF: zero run of ((token & 0x3F) + 3) zero bytes (3..66)
-//   0xC0..0xFF: back-reference match: len = ((token & 0x3F) + 4) (4..67), followed by u16 LE dist (1..65535)
-std::vector<std::uint8_t> compress_bytes(std::span<const std::uint8_t> input) {
-    std::vector<std::uint8_t> out;
-    out.reserve(input.size() / 2 + 16);
-    put_u32(out, static_cast<std::uint32_t>(input.size()));
+// Fast deterministic LZ4-style block + extended zero-run codec (v2) for World::save() snapshots,
+// with 100% backwards-compatible v1 decoding.
+//
+// v2 header (12 bytes):
+//   u32 sentinel = 0xFFFFFFFFu (never valid as a v1 original_size)
+//   u32 magic    = 0x31345A4Cu ("LZ41")
+//   u32 orig_sz  = uncompressed byte count
+//
+// v2 sequence format:
+//   tok = (min(lit_len, 15) << 4) | min(match_code, 15)
+//   optional lit_len extension bytes (255, ..., rem) when lit_len >= 15
+//   lit_len raw literal bytes
+//   if at end of stream -> done (trailing literals, no match follows)
+//   u16 LE offset:
+//     offset == 0: zero run of length (match_code + 4) + optional extension bytes
+//     offset >= 1: back-reference match of length (match_code + 4) + optional extension bytes
+namespace {
 
-    constexpr std::size_t kHashSize = 1u << 14;
-    std::vector<std::int32_t> head(kHashSize, -1);
-    auto hash4 = [&](std::size_t pos) -> std::size_t {
-        const std::uint32_t v = static_cast<std::uint32_t>(input[pos]) |
-                                (static_cast<std::uint32_t>(input[pos + 1]) << 8) |
-                                (static_cast<std::uint32_t>(input[pos + 2]) << 16) |
-                                (static_cast<std::uint32_t>(input[pos + 3]) << 24);
-        return ((v * 2654435761u) >> 18) & (kHashSize - 1);
-    };
+constexpr std::uint32_t kLz4V2Sentinel = 0xFFFFFFFFu;
+constexpr std::uint32_t kLz4V2Magic = 0x31345A4Cu; // "LZ41"
 
-    std::size_t pos = 0;
-    std::size_t lit_start = 0;
-    auto flush_literals = [&](std::size_t up_to) {
-        while (lit_start < up_to) {
-            const std::size_t chunk = std::min<std::size_t>(128, up_to - lit_start);
-            out.push_back(static_cast<std::uint8_t>(chunk - 1));
-            out.insert(out.end(), input.begin() + static_cast<std::ptrdiff_t>(lit_start),
-                       input.begin() + static_cast<std::ptrdiff_t>(lit_start + chunk));
-            lit_start += chunk;
-        }
-    };
+inline std::uint32_t read_u32_unaligned(const std::uint8_t* p) {
+    std::uint32_t v = 0;
+    std::memcpy(&v, p, sizeof(v));
+    return v;
+}
 
-    while (pos < input.size()) {
-        // Check zero run first (very common in tile/island/city buffers)
-        if (input[pos] == 0) {
-            std::size_t z = 1;
-            const std::size_t zmax = std::min<std::size_t>(66, input.size() - pos);
-            while (z < zmax && input[pos + z] == 0) {
-                ++z;
-            }
-            if (z >= 3) {
-                flush_literals(pos);
-                out.push_back(static_cast<std::uint8_t>(0x80u | (z - 3)));
-                pos += z;
-                lit_start = pos;
-                continue;
-            }
-        }
-        // Check 4+ byte LZ match
-        if (pos + 4 <= input.size()) {
-            const std::size_t h = hash4(pos);
-            const std::int32_t prev = head[h];
-            head[h] = static_cast<std::int32_t>(pos);
-            if (prev >= 0) {
-                const std::size_t dist = pos - static_cast<std::size_t>(prev);
-                if (dist >= 1 && dist <= 65535 &&
-                    input[static_cast<std::size_t>(prev)] == input[pos] &&
-                    input[static_cast<std::size_t>(prev) + 1] == input[pos + 1] &&
-                    input[static_cast<std::size_t>(prev) + 2] == input[pos + 2] &&
-                    input[static_cast<std::size_t>(prev) + 3] == input[pos + 3]) {
-                    std::size_t len = 4;
-                    const std::size_t max_len = std::min<std::size_t>(67, input.size() - pos);
-                    while (len < max_len &&
-                           input[static_cast<std::size_t>(prev) + len] == input[pos + len]) {
-                        ++len;
-                    }
-                    flush_literals(pos);
-                    out.push_back(static_cast<std::uint8_t>(0xC0u | (len - 4)));
-                    put_u16(out, static_cast<std::uint16_t>(dist));
-                    pos += len;
-                    lit_start = pos;
-                    continue;
-                }
-            }
-        }
-        ++pos;
+inline std::uint64_t read_u64_unaligned(const std::uint8_t* p) {
+    std::uint64_t v = 0;
+    std::memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+inline void emit_ext_len(std::vector<std::uint8_t>& out, std::size_t rem) {
+    while (rem >= 255u) {
+        out.push_back(255u);
+        rem -= 255u;
     }
-    flush_literals(input.size());
-    return out;
+    out.push_back(static_cast<std::uint8_t>(rem));
 }
 
 formats::Result<std::vector<std::uint8_t>, std::string>
-decompress_bytes(std::span<const std::uint8_t> compressed, std::size_t max_output_bytes) {
-    if (compressed.size() < 4) {
-        return std::string("compressed stream truncated before header");
-    }
-    const std::size_t expected = formats::u32_le(compressed, 0);
+decompress_v1(std::span<const std::uint8_t> compressed, std::size_t expected,
+              std::size_t max_output_bytes) {
     if (expected > max_output_bytes) {
         return std::string("decompressed size exceeds limit");
     }
     std::vector<std::uint8_t> out;
-    out.reserve(expected);
+    const std::size_t safe_reserve = (compressed.size() <= max_output_bytes / 8u)
+                                         ? (compressed.size() * 8u + 4096u)
+                                         : max_output_bytes;
+    out.reserve(std::min<std::size_t>(expected, safe_reserve));
     std::size_t pos = 4;
     while (pos < compressed.size()) {
         const std::uint8_t tok = compressed[pos++];
@@ -212,6 +172,247 @@ decompress_bytes(std::span<const std::uint8_t> compressed, std::size_t max_outpu
         return std::string("decompressed length mismatch");
     }
     return out;
+}
+
+formats::Result<std::vector<std::uint8_t>, std::string>
+decompress_v2(std::span<const std::uint8_t> compressed, std::size_t max_output_bytes) {
+    if (compressed.size() < 12u || formats::u32_le(compressed, 4) != kLz4V2Magic) {
+        return std::string("invalid v2 compressed header");
+    }
+    const std::size_t expected = formats::u32_le(compressed, 8);
+    if (expected > max_output_bytes) {
+        return std::string("decompressed size exceeds limit");
+    }
+    std::vector<std::uint8_t> out;
+    const std::size_t safe_reserve = (compressed.size() <= max_output_bytes / 16u)
+                                         ? (compressed.size() * 16u + 4096u)
+                                         : max_output_bytes;
+    out.reserve(std::min<std::size_t>(expected, safe_reserve));
+
+    const std::uint8_t* const src = compressed.data();
+    const std::size_t src_end = compressed.size();
+    std::size_t pos = 12u;
+
+    while (pos < src_end) {
+        const std::uint8_t tok = src[pos++];
+        std::size_t lit_len = static_cast<std::size_t>(tok >> 4);
+        if (lit_len == 15u) {
+            std::uint8_t b = 255u;
+            while (b == 255u) {
+                if (pos >= src_end) {
+                    return std::string("literal length extension truncated");
+                }
+                b = src[pos++];
+                if (lit_len > expected - out.size()) {
+                    return std::string("literal length overflow");
+                }
+                lit_len += b;
+            }
+        }
+        if (lit_len > src_end - pos || lit_len > expected - out.size()) {
+            return std::string("literal run out of bounds");
+        }
+        if (lit_len > 0u) {
+            const std::size_t cur = out.size();
+            out.resize(cur + lit_len);
+            std::memcpy(out.data() + cur, src + pos, lit_len);
+            pos += lit_len;
+        }
+        if (pos == src_end) {
+            break; // trailing literals terminate the block
+        }
+        if (src_end - pos < 2u) {
+            return std::string("match offset truncated");
+        }
+        const std::size_t dist =
+            static_cast<std::size_t>(src[pos]) | (static_cast<std::size_t>(src[pos + 1]) << 8);
+        pos += 2u;
+
+        std::size_t match_len = static_cast<std::size_t>(tok & 0x0Fu) + 4u;
+        if ((tok & 0x0Fu) == 15u) {
+            std::uint8_t b = 255u;
+            while (b == 255u) {
+                if (pos >= src_end) {
+                    return std::string("match length extension truncated");
+                }
+                b = src[pos++];
+                if (match_len > expected - out.size()) {
+                    return std::string("match length overflow");
+                }
+                match_len += b;
+            }
+        }
+        if (match_len > expected - out.size()) {
+            return std::string("match output out of bounds");
+        }
+        const std::size_t cur = out.size();
+        if (dist == 0u) {
+            // Fast extended zero run
+            out.resize(cur + match_len);
+            std::memset(out.data() + cur, 0, match_len);
+        } else {
+            if (dist > cur) {
+                return std::string("match back-reference out of bounds");
+            }
+            out.resize(cur + match_len);
+            std::uint8_t* dst = out.data() + cur;
+            const std::uint8_t* ref = dst - dist;
+            if (dist >= match_len) {
+                std::memcpy(dst, ref, match_len);
+            } else if (dist == 1u) {
+                std::memset(dst, *ref, match_len);
+            } else {
+                // Doubling memcpy handles overlapping matches (e.g. stride-4 repeating patterns)
+                std::size_t copied = 0u;
+                std::size_t span = dist;
+                while (copied < match_len) {
+                    const std::size_t chunk = std::min(span, match_len - copied);
+                    std::memcpy(dst + copied, ref, chunk);
+                    copied += chunk;
+                    ref = dst;
+                    span = copied;
+                }
+            }
+        }
+    }
+    if (out.size() != expected) {
+        return std::string("decompressed length mismatch");
+    }
+    return out;
+}
+
+} // namespace
+
+std::vector<std::uint8_t> compress_bytes(std::span<const std::uint8_t> input) {
+    std::vector<std::uint8_t> out;
+    out.reserve(input.size() / 3u + 64u);
+    put_u32(out, kLz4V2Sentinel);
+    put_u32(out, kLz4V2Magic);
+    put_u32(out, static_cast<std::uint32_t>(input.size()));
+    if (input.empty()) {
+        return out;
+    }
+
+    constexpr std::size_t kHashBits = 16u;
+    constexpr std::size_t kHashSize = std::size_t{1} << kHashBits;
+    std::vector<std::int32_t> head(kHashSize, -1);
+
+    const std::uint8_t* const data = input.data();
+    const std::size_t n = input.size();
+    auto hash4 = [](const std::uint8_t* p) -> std::size_t {
+        const std::uint32_t v = read_u32_unaligned(p);
+        return (static_cast<std::size_t>(v * 2654435761u) >> (32u - kHashBits)) & (kHashSize - 1u);
+    };
+
+    auto emit_seq = [&](std::size_t lit_start, std::size_t lit_len, std::uint16_t offset,
+                        std::size_t match_len) {
+        const std::size_t ml_code = match_len - 4u;
+        const std::uint8_t tok =
+            static_cast<std::uint8_t>((std::min<std::size_t>(lit_len, 15u) << 4) |
+                                      std::min<std::size_t>(ml_code, 15u));
+        out.push_back(tok);
+        if (lit_len >= 15u) {
+            emit_ext_len(out, lit_len - 15u);
+        }
+        if (lit_len > 0u) {
+            const std::size_t cur = out.size();
+            out.resize(cur + lit_len);
+            std::memcpy(out.data() + cur, data + lit_start, lit_len);
+        }
+        put_u16(out, offset);
+        if (ml_code >= 15u) {
+            emit_ext_len(out, ml_code - 15u);
+        }
+    };
+
+    std::size_t anchor = 0u;
+    std::size_t pos = 0u;
+    std::size_t miss = 0u;
+
+    while (pos + 4u <= n) {
+        // Fast path: 4+ byte zero run (very common in island/city/figure save buffers)
+        if (read_u32_unaligned(data + pos) == 0u) {
+            std::size_t z = 4u;
+            const std::size_t rem = n - pos;
+            while (z + 8u <= rem && read_u64_unaligned(data + pos + z) == 0u) {
+                z += 8u;
+            }
+            while (z < rem && data[pos + z] == 0u) {
+                ++z;
+            }
+            emit_seq(anchor, pos - anchor, /*offset=*/0u, z);
+            pos += z;
+            anchor = pos;
+            miss = 0u;
+            continue;
+        }
+
+        const std::size_t h = hash4(data + pos);
+        const std::int32_t prev = head[h];
+        head[h] = static_cast<std::int32_t>(pos);
+
+        if (prev >= 0) {
+            const std::size_t dist = pos - static_cast<std::size_t>(prev);
+            if (dist >= 1u && dist <= 65535u &&
+                read_u32_unaligned(data + prev) == read_u32_unaligned(data + pos)) {
+                // Extend match 8 bytes at a time via XOR + countr_zero
+                std::size_t len = 4u;
+                const std::size_t max_len = n - pos;
+                const std::uint8_t* const p_prev = data + prev;
+                const std::uint8_t* const p_cur = data + pos;
+                while (len + 8u <= max_len) {
+                    const std::uint64_t diff =
+                        read_u64_unaligned(p_prev + len) ^ read_u64_unaligned(p_cur + len);
+                    if (diff != 0u) {
+                        len += static_cast<std::size_t>(std::countr_zero(diff) >> 3);
+                        goto match_done;
+                    }
+                    len += 8u;
+                }
+                while (len < max_len && p_prev[len] == p_cur[len]) {
+                    ++len;
+                }
+            match_done:
+                emit_seq(anchor, pos - anchor, static_cast<std::uint16_t>(dist), len);
+                pos += len;
+                if (pos >= 2u && pos + 4u <= n) {
+                    head[hash4(data + pos - 2u)] = static_cast<std::int32_t>(pos - 2u);
+                }
+                anchor = pos;
+                miss = 0u;
+                continue;
+            }
+        }
+        ++miss;
+        pos += 1u + (miss >> 6);
+    }
+
+    // Emit trailing literals (no match follows at end-of-block)
+    const std::size_t tail_lit = n - anchor;
+    if (tail_lit > 0u) {
+        const std::uint8_t tok =
+            static_cast<std::uint8_t>(std::min<std::size_t>(tail_lit, 15u) << 4);
+        out.push_back(tok);
+        if (tail_lit >= 15u) {
+            emit_ext_len(out, tail_lit - 15u);
+        }
+        const std::size_t cur = out.size();
+        out.resize(cur + tail_lit);
+        std::memcpy(out.data() + cur, data + anchor, tail_lit);
+    }
+    return out;
+}
+
+formats::Result<std::vector<std::uint8_t>, std::string>
+decompress_bytes(std::span<const std::uint8_t> compressed, std::size_t max_output_bytes) {
+    if (compressed.size() < 4u) {
+        return std::string("compressed stream truncated before header");
+    }
+    const std::uint32_t first = formats::u32_le(compressed, 0);
+    if (first == kLz4V2Sentinel) {
+        return decompress_v2(compressed, max_output_bytes);
+    }
+    return decompress_v1(compressed, first, max_output_bytes);
 }
 
 void WireWriter::u8(std::uint8_t v) { buf_.push_back(v); }
@@ -360,7 +561,7 @@ ReliableChannel::poll_tx(std::uint64_t now_ms, std::uint64_t rtt_ms) {
                 noted_loss = true;
                 last_loss_ms_ = now_ms;
                 const std::size_t floor =
-                    std::min<std::size_t>(max_window_, max_window_ >= 128u ? 64u : 16u);
+                    std::min<std::size_t>(max_window_, max_window_ >= 128u ? 8u : 4u);
                 const std::size_t next_cwnd = rto_due ? ((cwnd_ * 3u) / 4u) : ((cwnd_ * 7u) / 8u);
                 cwnd_ = std::max<std::size_t>(floor, next_cwnd);
                 cwnd_ack_acc_ = 0;

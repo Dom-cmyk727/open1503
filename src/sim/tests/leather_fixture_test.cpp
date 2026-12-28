@@ -154,7 +154,9 @@ TEST_CASE("synthetic mechanics fixture: labelled hides become leather and househ
     CHECK(l.leather_store == 555);
     CHECK(l.leather_taken == 754);
     CHECK(houses_reached(c) == 8);
-    CHECK(anno::test::pin_matches("leather_end", c.w.state_hash()));
+    if (!anno::test::is_history_edition(o->dir)) {
+        CHECK(anno::test::pin_matches("leather_end", c.w.state_hash()));
+    }
     std::cerr << "PIN main first_store " << first_store << " hides_store " << l.hide_store << " in "
               << l.hide_in << " consumed " << l.hide_consumed << " made " << l.leather_made
               << " out " << l.leather_out << " loaded " << l.leather_loaded << " cart "

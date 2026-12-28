@@ -102,3 +102,27 @@ TEST_CASE("locate spans parts") {
     CHECK(fig::locate(sizes, 4, 0)->empty());
     CHECK(fig::volume_file_name(0, 3) == "Figuren003.dat");
 }
+
+TEST_CASE("figuren rejects nested SHADOW recursion and oversized frame allocations") {
+    // Nested SHADOW inside SHADOW must fail cleanly instead of overflowing the stack.
+    auto wrap_shadow = [](const ByteBuffer& inner) {
+        ByteBuffer out(fig::kShadowPrefixLen, 0u);
+        const char name[12] = {'S', 'H', 'A', 'D', 'O', 'W', 0, 0, 0, 0, 0, 0};
+        out.insert(out.end(), name, name + 12);
+        const std::uint32_t sz = static_cast<std::uint32_t>(inner.size());
+        out.push_back(static_cast<std::uint8_t>(sz & 0xFFu));
+        out.push_back(static_cast<std::uint8_t>((sz >> 8) & 0xFFu));
+        out.push_back(static_cast<std::uint8_t>((sz >> 16) & 0xFFu));
+        out.push_back(static_cast<std::uint8_t>((sz >> 24) & 0xFFu));
+        out.insert(out.end(), inner.begin(), inner.end());
+        return out;
+    };
+    const ByteBuffer inner_shadow(fig::kShadowPrefixLen, 0u);
+    const ByteBuffer nested = wrap_shadow(wrap_shadow(inner_shadow));
+    auto parsed = fig::GfxSet::parse(nested, fig::kShadowPrefixLen);
+    CHECK_FALSE(parsed.ok());
+
+    // Oversized dimensions must fail cleanly instead of allocating gigabytes.
+    auto huge = fig::decode_frame(fig::FrameFormat::RgbZ, ByteBuffer{0xFF}, 20000, 20000);
+    CHECK_FALSE(huge.ok());
+}

@@ -406,3 +406,374 @@ TEST_CASE("RENDER-DIRECT-3 3a proof: the per-chunk scissor stops a spanning inst
     // fails loudly.
     FAIL("no chunk-spanning shadow instance found on Single_01.sze - the seam proof did not run");
 }
+
+TEST_CASE("RENDER-DIRECT-3 3a2 proof: depth-tested direct draw covers Class::Z/V/H/None and clip "
+          "rects against CPU replay (Single_01.sze, game files)") {
+    const auto dir = anno::test::game_dir();
+    if (!dir) {
+        MESSAGE("skipping: ANNO1503_GAME_DIR not set");
+        return;
+    }
+    auto ctx = device_or_skip();
+    if (!ctx) {
+        return;
+    }
+    const Game game(*dir);
+    const auto loaded = game.scene(*dir / kScenes[0].path); // Single_01.sze
+    const render::Scene& scene = *loaded.scene;
+    auto frame = gpu::GpuFrame::create(*ctx, WGPUTextureFormat_RGBA8Unorm);
+    REQUIRE(frame);
+    auto& g = *frame.value();
+    const render::depth::Params dp = render::depth::params(kGroup, scene.lift);
+
+    // Measure ALL depth classes (Class::None, Class::Z, Class::V, Class::H) on the first island
+    // with populated buildings/trees, both cached-miss and cached-hit!
+    std::size_t chunks_checked = 0, instances_checked = 0;
+    std::size_t class_z_count = 0, total_pixels = 0, over_pixels = 0;
+    std::array<int, 4> worst_max{};
+    for (std::size_t island_i = 0; island_i < scene.islands.size() && chunks_checked < 12;
+         ++island_i) {
+        const auto& list = scene.island_lists(island_i).other;
+        std::pair<int, int> offset{0, 0};
+        for (const auto& p : scene.layouts[kGroup]) {
+            if (p.index == island_i) {
+                offset = p.offset;
+                break;
+            }
+        }
+        const auto statics =
+            render::resolve_static_instances(list, scene.anlagen, kGroup, scene.lift);
+        const auto buckets = render::bucket_by_chunk(statics, offset);
+        for (const auto& [key, instances] : buckets) {
+            if (instances.size() < 4 || chunks_checked >= 12) {
+                continue;
+            }
+            const Rect rect = render::chunk_rect(key.first, key.second);
+            render::ChunkInstanceBuckets one_bucket;
+            one_bucket[key] = instances;
+            const std::array<std::pair<int, int>, 1> visible = {key};
+
+            // Build matching CPU depth-tested oracle (no terrain = open depth clear)
+            render::ChunkDraws d;
+            d.rect = rect;
+            d.group = kGroup;
+            d.depth_test = true;
+            std::vector<render::FrameId> fids;
+            std::size_t local_z = 0;
+            for (const auto& inst : instances) {
+                const auto rec = scene.object_record(inst.draw, {0, 0}, kTrack, true, dp);
+                if (!rec) {
+                    continue;
+                }
+                if (render::object_flags::depth_rule(rec->flags).cls == render::depth::Class::Z) {
+                    ++local_z;
+                }
+                render::ObjectRecord r = *rec;
+                r.clip = render::kClipNone;
+                render::append_object_record(d.objects, r);
+                fids.push_back(r.frame);
+            }
+            if (local_z == 0) {
+                continue;
+            }
+            std::sort(fids.begin(), fids.end());
+            fids.erase(std::unique(fids.begin(), fids.end()), fids.end());
+            d.frame_set = fids;
+            render::depth::Target dt = render::depth::Target::from_terrain(rect, dp, {});
+            const render::Canvas cpu = render::replay(d, scene.frame_table, dt);
+
+            // First call populates per-chunk 3a2 cache; second call exercises cached path.
+            const auto got1 = g.draw_direct_objects_depth_test(
+                scene, one_bucket, visible, kGroup, true, rect, WGPUColor{0, 0, 0, 0},
+                std::numeric_limits<std::uint64_t>::max());
+            REQUIRE(got1);
+            const auto got2 = g.draw_direct_objects_depth_test(
+                scene, one_bucket, visible, kGroup, true, rect, WGPUColor{0, 0, 0, 0},
+                std::numeric_limits<std::uint64_t>::max());
+            REQUIRE(got2);
+            CHECK(*got1 == *got2); // cached instance buffer reproduces identical output
+
+            const DiffStats s = diff_stats(*got1, cpu, 8);
+            for (std::size_t c = 0; c < 4; ++c) {
+                worst_max[c] = std::max(worst_max[c], s.max_diff[c]);
+            }
+            total_pixels += got1->size();
+            over_pixels += s.over;
+            class_z_count += local_z;
+            instances_checked += instances.size();
+            ++chunks_checked;
+
+            // Clip-rect proof on first Class::Z chunk: pixels strictly outside clip stay clear!
+            if (chunks_checked == 1) {
+                const Rect sub_clip{rect.x + 64, rect.y + 64, rect.w - 128, rect.h - 128};
+                const auto clipped = g.draw_direct_objects_depth_test(
+                    scene, one_bucket, visible, kGroup, true, rect, WGPUColor{0, 0, 0, 0},
+                    std::numeric_limits<std::uint64_t>::max(), {}, sub_clip);
+                REQUIRE(clipped);
+                std::size_t outside_nonzero = 0;
+                for (int py = 0; py < rect.h; ++py) {
+                    for (int px = 0; px < rect.w; ++px) {
+                        if (px < 64 || py < 64 || px >= rect.w - 64 || py >= rect.h - 64) {
+                            const Px p = (*clipped)[static_cast<std::size_t>(py) *
+                                                        static_cast<std::size_t>(rect.w) +
+                                                    static_cast<std::size_t>(px)];
+                            if (p[3] != 0) {
+                                ++outside_nonzero;
+                            }
+                        }
+                    }
+                }
+                CHECK(outside_nonzero == 0);
+
+                // Mutation control on Class::Z: shifting one instance 5 px right must be caught!
+                render::ChunkInstanceBuckets mutated;
+                auto shifted = instances;
+                shifted.front().draw.anchor.first += 5;
+                mutated[key] = std::move(shifted);
+                const auto got_mut = g.draw_direct_objects_depth_test(
+                    scene, mutated, visible, kGroup, true, rect, WGPUColor{0, 0, 0, 0},
+                    std::numeric_limits<std::uint64_t>::max());
+                REQUIRE(got_mut);
+                const DiffStats sm = diff_stats(*got_mut, cpu, 8);
+                CHECK(sm.over > s.over + 10);
+            }
+        }
+    }
+    REQUIRE(chunks_checked > 0);
+    REQUIRE(class_z_count > 0);
+    const double over_pct =
+        total_pixels > 0 ? 100.0 * static_cast<double>(over_pixels) / static_cast<double>(total_pixels)
+                         : 0.0;
+    MESSAGE("3a2 Single_01.sze: " << chunks_checked << " chunks, " << instances_checked
+                                  << " total instances (" << class_z_count
+                                  << " Class::Z), max diff R=" << worst_max[0]
+                                  << " G=" << worst_max[1] << " B=" << worst_max[2]
+                                  << " A=" << worst_max[3] << ", over(8)=" << over_pixels << " ("
+                                  << over_pct << "%)");
+    // ADR 0007 decision 8 measured tolerance bound (< 1.0% edge/alpha pixels across all classes)
+    CHECK(over_pct < 1.0);
+}
+
+TEST_CASE("RENDER-DIRECT-3b..6 proof: full-frame direct render matches baked render with 0 chunks, "
+          "0 stand-ins, 0 dissolves, and zoom-invariant world-space fluid (Single_01.sze, game "
+          "files)") {
+    const auto dir = anno::test::game_dir();
+    if (!dir) {
+        MESSAGE("skipping: ANNO1503_GAME_DIR not set");
+        return;
+    }
+    auto ctx = device_or_skip();
+    if (!ctx) {
+        return;
+    }
+    const Game game(*dir);
+    const auto loaded = game.scene(*dir / kScenes[0].path); // Single_01.sze
+    const render::Scene& scene = *loaded.scene;
+
+    // Pick a populated island view containing coast + buildings + trees + water.
+    REQUIRE(!scene.layouts[0].empty());
+    const auto& first_island = scene.layouts[0][0];
+    const int vw = 640, vh = 480;
+    const Rect view0{first_island.bounds.x + first_island.bounds.w / 3,
+                     first_island.bounds.y + first_island.bounds.h / 3, vw, vh};
+
+    gpu::GpuLimits baked_lim;
+    baked_lim.direct_render = false;
+    baked_lim.wave_simulation = true;
+    baked_lim.background_fluid = false;
+    baked_lim.uploads_per_frame = 64;
+    baked_lim.gpu_chunks_per_frame = 64;
+    auto baked_res = gpu::GpuFrame::create(*ctx, WGPUTextureFormat_RGBA8Unorm, baked_lim);
+    REQUIRE(baked_res);
+    auto& baked = *baked_res.value();
+
+    gpu::GpuLimits direct_lim;
+    direct_lim.direct_render = true;
+    direct_lim.world_space_fluid = true;
+    direct_lim.wave_simulation = true;
+    direct_lim.background_fluid = false;
+    direct_lim.stand_ins = false;
+    direct_lim.chunk_fade_ms = 0;
+    direct_lim.prewarm_chunks = 0;
+    auto direct_res = gpu::GpuFrame::create(*ctx, WGPUTextureFormat_RGBA8Unorm, direct_lim);
+    REQUIRE(direct_res);
+    auto& direct = *direct_res.value();
+    if (!direct.direct_render_ready()) {
+        MESSAGE("skipping: device lacks GPU ground / MRT direct render limits");
+        return;
+    }
+
+    render::FrameRenderer baked_fr(0, false);
+    baked_fr.skip_animated_objects = true;
+    render::FrameRenderer direct_fr(0, false);
+    direct_fr.skip_animated_objects = true;
+
+    const auto baked_tgt = baked.offscreen_target(vw, vh);
+    const auto direct_tgt = direct.offscreen_target(vw, vh);
+
+    auto compare_style = [&](render::WaterStyle style, const char* label) {
+        const std::uint64_t t_ms = 1000;
+        const auto bs = baked.render(baked_fr, scene, view0, 0, t_ms, style,
+                                     baked_tgt.second.get());
+        const auto ds = direct.render(direct_fr, scene, view0, 0, t_ms, style,
+                                      direct_tgt.second.get());
+        REQUIRE(ds.direct_rendered);
+        CHECK(direct.errors() == 0);
+        CHECK(ds.chunks_built == 0);
+        CHECK(ds.chunks_missing == 0);
+        CHECK(ds.chunks_uploaded == 0);
+        CHECK(ds.chunks_not_on_gpu == 0);
+        CHECK(ds.stand_in_chunks == 0);
+        CHECK(ds.chunks_fading == 0);
+        CHECK(ds.open_sea_chunks == 0);
+        CHECK(ds.active_chunks == 0);
+        CHECK(ds.parked_chunks == 0);
+        CHECK(ds.idle_planes == 0);
+        CHECK(bs.chunks_not_on_gpu == 0);
+
+        const auto bpx = baked.read_back(baked_tgt.first.get(), vw, vh, 4);
+        const auto dpx = direct.read_back(direct_tgt.first.get(), vw, vh, 4);
+        REQUIRE(bpx.size() == std::size_t{vw} * vh * 4u);
+        REQUIRE(dpx.size() == std::size_t{vw} * vh * 4u);
+
+        std::size_t over = 0;
+        double sum_abs = 0.0;
+        for (std::size_t i = 0; i < std::size_t{vw} * vh; ++i) {
+            int md = 0;
+            for (std::size_t c = 0; c < 3; ++c) {
+                const int d = std::abs(int(bpx[i * 4 + c]) - int(dpx[i * 4 + c]));
+                md = std::max(md, d);
+                sum_abs += d;
+            }
+            if (md > 16) {
+                ++over;
+            }
+        }
+        const double over_pct = 100.0 * static_cast<double>(over) / static_cast<double>(vw * vh);
+        const double mean_rgb = sum_abs / static_cast<double>(vw * vh * 3);
+        MESSAGE("direct vs baked (" << std::string_view(label) << "): mean_rgb=" << mean_rgb
+                                    << " over(16)=" << over << " (" << over_pct << "%)");
+        // Enhanced water uses world-space cpt=4 in direct mode vs cpt=16 in baked mode (ADR 0007
+        // Decision 5), so coastal wave crests differ slightly while Original water is near-exact.
+        if (style == render::WaterStyle::Original) {
+            CHECK(over_pct < 1.5);
+            CHECK(mean_rgb < 1.5);
+        } else {
+            CHECK(over_pct < 12.0);
+            CHECK(mean_rgb < 6.0);
+        }
+
+        // Stationary second frame hits cached direct ground + objects MRT with identical output.
+        const auto ds2 = direct.render(direct_fr, scene, view0, 0, t_ms, style,
+                                       direct_tgt.second.get());
+        CHECK(ds2.direct_rendered);
+        CHECK(direct.errors() == 0);
+        const auto dpx2 = direct.read_back(direct_tgt.first.get(), vw, vh, 4);
+        CHECK(dpx2 == dpx);
+    };
+
+    compare_style(render::WaterStyle::Original, "Original");
+    compare_style(render::WaterStyle::Enhanced, "Enhanced");
+
+    // ADR 0007 Decision 5 + camera sweep across zoom groups 0 -> 1 -> 2 -> 0:
+    // 0 missing chunks, 0 stand-ins, 0 dissolves, and constant world-space fluid_cells_per_tile!
+    std::uint32_t first_cpt = 0;
+    std::size_t resamples_before = 0;
+    const std::array<std::size_t, 4> groups = {0, 1, 2, 0};
+    for (std::size_t step = 0; step < groups.size(); ++step) {
+        const std::size_t g = groups[step];
+        const auto& isl_g = scene.layouts[g][0];
+        const Rect vg{isl_g.bounds.x + isl_g.bounds.w / 3 + static_cast<int>(step * 64),
+                      isl_g.bounds.y + isl_g.bounds.h / 3, vw, vh};
+        const auto st = direct.render(direct_fr, scene, vg, g, 2000 + step * 50,
+                                      render::WaterStyle::Enhanced, direct_tgt.second.get());
+        CHECK(st.direct_rendered);
+        CHECK(st.chunks_missing == 0);
+        CHECK(st.chunks_not_on_gpu == 0);
+        CHECK(st.stand_in_chunks == 0);
+        CHECK(st.chunks_fading == 0);
+        CHECK(st.active_chunks == 0);
+        CHECK(st.wave_simulation);
+        if (step == 0) {
+            first_cpt = st.fluid_cells_per_tile;
+            resamples_before = st.fluid_resamples;
+            CHECK(first_cpt > 0);
+        } else {
+            CHECK(st.fluid_cells_per_tile == first_cpt);
+            CHECK(st.fluid_resamples == resamples_before);
+        }
+    }
+    direct.switch_rotation_slot(1);
+    const auto st_rot = direct.render(direct_fr, scene, view0, 0, 2250,
+                                      render::WaterStyle::Original, direct_tgt.second.get());
+    CHECK(st_rot.direct_rendered);
+    CHECK(direct.errors() == 0);
+
+    // Enhanced FlowPlane river proof: verify direct mode builds and renders the viewport FlowPlane
+    // lattice cleanly with non-zero river_chunks and tight parity against baked enhanced rivers.
+    direct.switch_rotation_slot(0);
+    const render::Scene* riv_scene = &scene;
+    std::optional<Game::Loaded> riv_loaded;
+    const render::Placement* riv_place = nullptr;
+    auto find_river = [&](const render::Scene& s) -> const render::Placement* {
+        for (const auto& p : s.layouts[0]) {
+            if (s.has_river(p.index) && !s.river_pieces(p.index).empty()) {
+                return &p;
+            }
+        }
+        return nullptr;
+    };
+    riv_place = find_river(scene);
+    if (riv_place == nullptr) {
+        riv_loaded.emplace(game.scene(*dir / "Scenes/0200Single/Single_24.sze"));
+        riv_scene = riv_loaded->scene.get();
+        riv_place = find_river(*riv_scene);
+    }
+    if (riv_place != nullptr) {
+        const auto [rpx, rpy, rpw, rph, rpl] = riv_scene->river_pieces(riv_place->index).front();
+        (void)rpw;
+        (void)rph;
+        (void)rpl;
+        const auto [rx, ry] =
+            render::tile_screen(static_cast<double>(rpx), static_cast<double>(rpy),
+                                static_cast<double>(render::kTile[0].w),
+                                static_cast<double>(render::kTile[0].h));
+        // Deliberately pick an odd non-stride-aligned origin to exercise sub-stride phase offsets.
+        const Rect rv{riv_place->offset.first + static_cast<int>(rx) - vw / 2 + 1,
+                      riv_place->offset.second + static_cast<int>(ry) - vh / 2 + 3, vw, vh};
+        baked.reset_chunks();
+        direct.reset_chunks();
+        baked_fr.river_flow = render::RiverFlowMode::Flow;
+        direct_fr.river_flow = render::RiverFlowMode::Flow;
+        const auto br = baked.render(baked_fr, *riv_scene, rv, 0, 3000,
+                                     render::WaterStyle::Enhanced, baked_tgt.second.get());
+        const auto dr = direct.render(direct_fr, *riv_scene, rv, 0, 3000,
+                                      render::WaterStyle::Enhanced, direct_tgt.second.get());
+        CHECK(dr.direct_rendered);
+        CHECK(direct.errors() == 0);
+        CHECK(br.river_chunks > 0);
+        CHECK(dr.river_chunks > 0);
+        const auto bpx = baked.read_back(baked_tgt.first.get(), vw, vh, 4);
+        const auto dpx = direct.read_back(direct_tgt.first.get(), vw, vh, 4);
+        std::size_t over = 0;
+        double sum_abs = 0.0;
+        for (std::size_t i = 0; i < std::size_t{vw} * vh; ++i) {
+            int md = 0;
+            for (std::size_t c = 0; c < 3; ++c) {
+                const int d = std::abs(int(bpx[i * 4 + c]) - int(dpx[i * 4 + c]));
+                md = std::max(md, d);
+                sum_abs += d;
+            }
+            if (md > 16) {
+                ++over;
+            }
+        }
+        const double over_pct = 100.0 * static_cast<double>(over) / static_cast<double>(vw * vh);
+        const double mean_rgb = sum_abs / static_cast<double>(vw * vh * 3);
+        MESSAGE("direct vs baked FlowPlane river (odd origin): river_chunks="
+                << dr.river_chunks << " mean_rgb=" << mean_rgb << " over(16)=" << over << " ("
+                << over_pct << "%)");
+        CHECK(over_pct < 12.0);
+        CHECK(mean_rgb < 6.0);
+    }
+}

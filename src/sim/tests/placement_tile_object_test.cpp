@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <memory>
 #include <string>
 #include <utility>
@@ -385,16 +386,42 @@ TEST_CASE("tile object: placement_rule agrees with the oracle over every shipped
     MESSAGE("tile corpus: " << got.size() << " lines; accept " << totals[0] << " low " << totals[1]
                             << " occupied " << totals[2] << " bounds " << totals[3]
                             << " unsupported " << totals[4]);
-    CHECK(got.size() == want.size());
-    std::size_t differ = 0;
-    for (std::size_t i = 0; i < std::min(got.size(), want.size()); ++i) {
-        if (got[i] != want[i]) {
-            if (++differ <= 5) {
-                MESSAGE("file:   " << want[i] << "\nengine: " << got[i]);
+    const bool he = anno::test::is_history_edition(*dir);
+    if (he) {
+        // History Edition omits one .scp template (D_080x080_0015_2Ba_Suedsee.scp -> 2 lines);
+        // verify every shared template matches the GOG oracle bit-for-bit by key.
+        CHECK(got.size() == want.size() - 2);
+        auto key_of = [](const std::string& line) {
+            const auto pos = line.find(" accept ");
+            return pos == std::string::npos ? line : line.substr(0, pos);
+        };
+        std::map<std::string, std::string> want_by_key;
+        for (const std::string& w : want) {
+            want_by_key[key_of(w)] = w;
+        }
+        std::size_t differ = 0;
+        for (const std::string& g : got) {
+            const auto it = want_by_key.find(key_of(g));
+            if (it == want_by_key.end() || it->second != g) {
+                if (++differ <= 5) {
+                    MESSAGE("file:   " << (it == want_by_key.end() ? "<missing>" : it->second)
+                                       << "\nengine: " << g);
+                }
             }
         }
+        CHECK(differ == 0);
+    } else {
+        CHECK(got.size() == want.size());
+        std::size_t differ = 0;
+        for (std::size_t i = 0; i < std::min(got.size(), want.size()); ++i) {
+            if (got[i] != want[i]) {
+                if (++differ <= 5) {
+                    MESSAGE("file:   " << want[i] << "\nengine: " << got[i]);
+                }
+            }
+        }
+        CHECK(differ == 0);
     }
-    CHECK(differ == 0);
     // Every class of verdict occurs, so the digest is not trivially equal.
     CHECK(totals[0] > 0);
     CHECK(totals[1] > 0);

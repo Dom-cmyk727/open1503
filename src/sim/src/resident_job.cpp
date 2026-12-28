@@ -476,7 +476,9 @@ struct Body {
             }
             if (const auto* obt = ctx.types.find(TypeId{isl->tiles.object(ti)});
                 obt != nullptr &&
-                (obt->cls == RuntimeClass::MarketStall || obt->cls == RuntimeClass::House)) {
+                (obt->cls == RuntimeClass::MarketStall || obt->cls == RuntimeClass::House ||
+                 obt->cls == RuntimeClass::Market || obt->cls == RuntimeClass::MarketCombi ||
+                 is_enterable_service_building(obt->cls))) {
                 return false;
             }
             return true;
@@ -652,15 +654,19 @@ struct Body {
             ++stats->arrivals;
         }
         const House* house = std::get_if<House>(&home->payload);
-        const Building* stand =
-            city ? world.building_at(*city, tile_of_q8(fig.pos.x), tile_of_q8(fig.pos.y),
-                                     resident_stand_mask(world.layout()))
-                 : nullptr;
-        if (stand == nullptr && ctx.rules.forestry_claim_hygiene && city && r.target.valid()) {
+        // In enhanced mode, shoppers at open-air MarketStalls park on an adjacent exterior tile
+        // which may belong to a neighbouring service building (e.g. Tavern beside Cloth Stand).
+        // Resolve the chosen r.target first so adjacent buildings never hijack stall purchases.
+        const Building* stand = nullptr;
+        if (ctx.rules.forestry_claim_hygiene && city && r.target.valid()) {
             if (const Building* cand = world.find_building(r.target); cand != nullptr) {
                 stand = world.building_at(*city, cand->x, cand->y,
                                           resident_stand_mask(world.layout()));
             }
+        }
+        if (stand == nullptr && city) {
+            stand = world.building_at(*city, tile_of_q8(fig.pos.x), tile_of_q8(fig.pos.y),
+                                      resident_stand_mask(world.layout()));
         }
         const BuildingType* st = stand != nullptr ? ctx.types.find(stand->type) : nullptr;
         const City* c = city ? world.city(*city) : nullptr;

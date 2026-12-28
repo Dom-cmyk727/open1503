@@ -40,6 +40,7 @@
 namespace anno::sim {
 
 class WildlifeIndex; // wildlife_index.hpp
+class WorldTileSource; // route_world.hpp
 struct TransportStats; // transport.hpp (T29, measurement only; not sim state)
 
 // Opaque declarations of the typed population faults (house_transition.hpp, resident.hpp,
@@ -164,7 +165,7 @@ class IslandsView {
         if (islands_ == nullptr) {
             return std::nullopt;
         }
-        if (grid_ != nullptr && grid_->matches(*islands_)) {
+        if (grid_ != nullptr && grid_->cols != 0u && grid_->island_count == islands_->size()) {
             const std::uint16_t c = grid_->cell_at(x, y);
             if (c == 0xFFFFu) {
                 return std::nullopt;
@@ -252,9 +253,18 @@ struct TickContext {
     /// Header tag 5: when true, roads touching ANY orthogonal side of a production/market building
     /// enable goods pickup & delivery.
     bool any_side_road_access = false;
+    /// Header tag 7: 4-stage wildlife density multiplier (0=Less, 1=Faithful, 2=More, 3=Very High).
+    std::uint8_t wildlife_density = kWildlifeDensityFaithful;
     /// The figure phase only (it is filled while it is read); null elsewhere and in contexts that
     /// have no world behind them. Changes no answer (wildlife_index.hpp).
     WildlifeIndex* wildlife_index = nullptr;
+    /// Serial figure phase only: reusable land A* scratch + route cache (never shared across
+    /// threads; parallel AI tasks use task-local scratch).
+    LandPathPool* land_paths = nullptr;
+    /// AI pass only: borrowed WorldTileSource from World::route_cache_ (zero per-pass rebuild).
+    const WorldTileSource* world_tile_source = nullptr;
+    /// AI pass only: per-worker reusable LandPathPool slots for parallel multi-AI ticks.
+    std::vector<LandPathPool>* parallel_land_paths = nullptr;
 };
 
 /// A figure a building asks for. The building's own counter was already raised in
@@ -604,6 +614,38 @@ struct Effects {
     /// Diagnostic (TransportStats::forestry.raw_lost_88, never state): the cargo of harvest workers
     /// that the shared end path ended before their delivery (MAP-ECON-1-CLOSE-1).
     std::uint64_t harvest_lost_88 = 0;
+
+    /// Resets all effect buffers while keeping vector capacities warm across visits.
+    void clear() {
+        hunt.reset();
+        whaler.reset();
+        cannonworks.clear();
+        fire_actions.clear();
+        wildlife_ops.clear();
+        spawns.clear();
+        releases.clear();
+        money.clear();
+        goods_moves.clear();
+        billed_deltas.clear();
+        city_bookings.clear();
+        tavern_debits.clear();
+        knowledge_deltas.clear();
+        reserves.clear();
+        deliveries.clear();
+        store_deltas.clear();
+        events.clear();
+        ui.clear();
+        figure_moves.clear();
+        draws.clear();
+        tile_edits.clear();
+        quarry_claims.clear();
+        house_deliveries.clear();
+        faults.clear();
+        war_ship_losses.clear();
+        combat_effects.clear();
+        reconcile_cost_players.clear();
+        harvest_lost_88 = 0;
+    }
 };
 
 /// The world as a serial-phase seam sees it (event handlers, figure behaviour,

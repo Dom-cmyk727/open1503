@@ -580,8 +580,13 @@ constexpr std::uint64_t kAiMissedDeliveryLimit = 2u;
 /// Stock threshold (tons) below which a secondary colony requests construction material backhaul
 /// (Wood/Tools/Bricks) from the capital.
 constexpr std::uint32_t kAiColonyBackhaulNeedTons = 12u;
-/// Minimum stock (tons) the capital keeps before sending construction material backhaul to a colony.
+/// Minimum stock (tons) the capital keeps before sending construction material backhaul to a colony
+/// (lower thresholds for Tools and Bricks so young Spice/Tobacco/Salt colonies receive build mats
+/// without waiting for 22t surplus at the capital).
 constexpr std::uint32_t kAiCapitalBackhaulSurplusTons = 22u;
+constexpr std::uint32_t kAiCapitalBackhaulToolsMinTons = 14u;
+constexpr std::uint32_t kAiCapitalBackhaulBricksMinTons = 16u;
+constexpr std::uint32_t kAiColonyHomeKeepBricks = 8u;
 /// Strategic colony valuation (gold/min equivalent) for building materials (Bricks/Tools/Marble)
 /// that residents do not buy directly via BGruppen prices but that gate monuments & upgrades.
 constexpr std::uint32_t kAiStrategicMaterialPrice = 120u;
@@ -592,6 +597,15 @@ constexpr std::uint32_t kAiStrategicColonyDemand88 = 384u;
 constexpr std::uint32_t kAiColonyWoodTargetTons = 20u;
 /// Maximum markets a secondary extraction colony builds to reach inland ores/fields.
 constexpr std::uint32_t kAiColonyMaxMarkets = 3u;
+/// Expanded market cap for a secondary colony stepping inland toward a discovered ore deposit
+/// (e.g. a Salt/Iron mountain 80-110 tiles from a coastal Kontor on a large/huge island).
+constexpr std::uint32_t kAiColonyOreMaxMarkets = 6u;
+/// Chebyshev radius within which a colony market covers a discovered ore deposit for mining.
+constexpr std::int32_t kAiColonyOreCoverRadius = 20;
+/// Smooth directional gradient bonus (base - slope * dist) guiding PlaceZone::MarketExpand
+/// toward distant discovered unowned ore deposits beyond the immediate 24-tile claim bonus.
+constexpr std::int64_t kAiMarketOreGradBase = 240;
+constexpr std::int64_t kAiMarketOreGradSlope = 2;
 /// Exact FigurenHeader.dat ship build requirements (gold, wood, cloth, ropes) matching
 /// enhanced_gameplay.cpp ship_build_spec so AI ship orders never reject (0xf103).
 constexpr std::int64_t kAiSmallTraderGold = 1500;
@@ -727,9 +741,16 @@ constexpr std::int64_t kAiAusterityDemolishGold = -500;
 /// debt demolition so recovering cities never lose their Wood supply.
 constexpr std::uint32_t kAiDebtMinCapitalForesters = 2u;
 constexpr std::size_t kAiCapitalKeepWoodMinHouses = 12u;
-/// Minimum treasury (12,000g) for the first resource-colony expedition to bypass the 30-min
-/// runway check at Settler tier (healthy capitals sit at 22k-29k; low-cash capitals stay solvent).
+/// Minimum treasury (12,000g) for extra expansion colonies beyond the core ascent cap, and the
+/// lean solvency floor (3,500g, well above kAiAusterityWeighGold) + city cap (4 = capital + 3
+/// specialized resource colonies: e.g. Salt, Spices, Tobacco/Silk/Wine) so Settler/Citizen
+/// empires sitting on the 5k subsidy floor are never permanently frozen at 2 cities.
 constexpr std::int64_t kAiFirstColonyMinGold = 12000;
+constexpr std::int64_t kAiColonyExpeditionMinGold = 3500;
+constexpr std::size_t kAiEssentialColonyCap = 4u;
+/// Extended essential colony cap once a capital reaches Citizen tier (5 = capital + up to 4
+/// specialized colonies for Salt, Spices, Tobacco, and Merchant luxuries like Silk/Lamp Oil/Wine).
+constexpr std::size_t kAiCitizenEssentialColonyCap = 5u;
 /// Maximum buildings per chain link on a secondary extraction colony so outposts stay lean
 /// (1-2 Spice/Tobacco farms + 1 factory, ~50 g/min instead of 200 g/min).
 constexpr std::uint32_t kAiColonyMaxPerLink = 2u;
@@ -762,7 +783,7 @@ constexpr std::uint32_t kAiSheepActualWoolRate88 = 160u;
 /// (open >= 4,500g / 5,500g, compatible with both 5k-subsidy and unsubsidized play), and clear
 /// non-emergency Tools/Bricks buys below 1,500g. Buy offer minimum 106% (Venetian accepts >= 105%).
 constexpr std::int64_t kAiBuySettlerLuxuryMinGold = 4500;
-constexpr std::int64_t kAiBuyCitizenLuxuryMinGold = 5500;
+constexpr std::int64_t kAiBuyCitizenLuxuryMinGold = 4800;
 constexpr std::int64_t kAiClearLuxuryBuyGold = 2500;
 constexpr std::int64_t kAiClearAllBuyGold = 1500;
 constexpr std::uint32_t kAiBuyCitizenLuxuryMinHouses = 6u;
@@ -928,7 +949,6 @@ constexpr std::uint8_t kFootprintVariants = 2u;
 constexpr std::uint32_t kPlantBatch = 6u;
 constexpr std::uint64_t kAiDebtLineDwellTicks = 45000u;
 constexpr std::int64_t kAiMonumentHighUpkeep = 30;
-constexpr std::int64_t kAiFirstColonyMaxDeficit = -100;
 constexpr std::size_t kAiBuyAlcoholMinHouses = 6u;
 constexpr std::uint32_t kAiBuyAlcoholMinTons = 4u;
 constexpr std::uint32_t kAiBuyAlcoholEmergencyMinTons = 2u;
@@ -957,5 +977,12 @@ constexpr std::uint32_t kAiProfileSampleIslands = 4u;
 /// distance of another ship's position or target so AI/trader ships fan out along the dock arc).
 constexpr std::int32_t kAiDockShipClearTiles = 3;
 constexpr std::int64_t kAiDockOccupiedPenalty = 1200;
+
+/// Pirate AI target acquisition, white-flag plunder radius, and pursuit-timer bit packing
+/// Pirate controller timing and state thresholds.
+constexpr std::int32_t kPirateScanRadius = 41;
+constexpr std::int32_t kPiratePlunderRadius = 11;
+constexpr std::uint32_t kPursuitActiveBit = 0x100000u;
+constexpr std::uint32_t kPursuitSecMask = 0x0FFFFFu;
 
 } // namespace anno::sim::ai_detail

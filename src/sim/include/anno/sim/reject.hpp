@@ -116,7 +116,9 @@ enum class Reject : std::uint16_t {
     NoDepositInReach,
     /// ROADS-1: trailing placement in a kind-9 road drag not attempted after an earlier refusal or
     /// drag_cap cutoff.
-    PrefixStopped
+    PrefixStopped,
+    /// Research command refused because the school/university has not accumulated enough Knowledge.
+    InsufficientKnowledge
 };
 
 /// What one record of a command did: the status and, for
@@ -250,6 +252,8 @@ struct ApplyResult {
         return "NoDepositInReach";
     case Reject::PrefixStopped:
         return "PrefixStopped";
+    case Reject::InsufficientKnowledge:
+        return "InsufficientKnowledge";
     }
     return "?";
 }

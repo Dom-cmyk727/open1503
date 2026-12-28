@@ -22,11 +22,14 @@
 #include <array>
 #include <compare>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
 
 namespace anno::sim {
+
+class Executor;
 
 // ---------------------------------------------------------------------------------------------
 // Limits and costs
@@ -131,6 +134,10 @@ class TileSource {
     /// that reproduces the original's block min/max records overrides it (the shortcut can differ
     /// from the tiles: an object whose footprint reaches into a neighbouring block).
     [[nodiscard]] virtual CellClass classify_cell(std::int32_t cx, std::int32_t cz) const;
+    /// Fast O(1) cell classification without scanning all 64 tiles; returns std::nullopt when
+    /// tile-level scanning is required so CoastIndex::build_cell scans mixed cells once, not twice.
+    [[nodiscard]] virtual std::optional<CellClass> classify_cell_fast(std::int32_t cx,
+                                                                      std::int32_t cz) const;
     /// The island block record under the world cell (cx, cz): the minimum and maximum vertex height
     /// of its 9 x 9 vertices (the maximum raised by object tops), both halved (`>> 1`), as the
     /// original's block records at island +0x94 hold them. Returns false when no island covers the
@@ -192,7 +199,9 @@ class CoastIndex {
     CoastIndex() = default;
     /// Full build over the source: every cell classified, mixed cells packed, band cells typed.
     /// Cells outside the world read as land; a cell partly outside is packed with outside = land.
-    CoastIndex(const TileSource& source, std::span<const CellCoord> shore_cells);
+    /// When `executor` is non-null, sector rows build in parallel with bit-identical results.
+    CoastIndex(const TileSource& source, std::span<const CellCoord> shore_cells,
+               const Executor* executor = nullptr);
 
     /// Recomputes the cells that overlap the half-open tile rectangle after the source changed
     /// inside it (the original's per-rectangle rebuild when a coast or road object is placed or

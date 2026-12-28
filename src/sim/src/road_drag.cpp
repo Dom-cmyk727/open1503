@@ -68,7 +68,8 @@ Reject check_road_figure_veto(const World& w, PlayerId placing, std::int64_t x, 
     std::set<FigureId> parents;
     bool parents_built = false;
 
-    for (const std::optional<Figure>& slot : w.figures().list.slots) {
+    for (const Slot si : w.figures().non_wildlife_slots) {
+        const std::optional<Figure>& slot = w.figures().list.slots[si];
         if (!slot.has_value()) {
             continue;
         }
@@ -104,7 +105,8 @@ Reject check_road_figure_veto(const World& w, PlayerId placing, std::int64_t x, 
         n.hull_half_88 = gt->hull_half_88;
         if (gt->bewohntype >= vrules.crew_kind_min && gt->bewohntype <= vrules.crew_kind_max) {
             if (!parents_built) {
-                for (const std::optional<Figure>& s2 : w.figures().list.slots) {
+                for (const Slot s2i : w.figures().non_wildlife_slots) {
+                    const std::optional<Figure>& s2 = w.figures().list.slots[s2i];
                     if (s2.has_value() && s2->parent.valid() && s2->crew_slot.has_value()) {
                         parents.insert(s2->parent);
                     }

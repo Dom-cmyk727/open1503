@@ -44,11 +44,21 @@ std::vector<IslandPrint> prints_of(const World& world) {
 struct RouteCache::Impl {
     explicit Impl(const World& w)
         : prints(prints_of(w)), enhanced_clearance(w.rules().forestry_claim_hygiene),
-          source(w, ship_route_terrain_options(enhanced_clearance)), index(source, {}) {}
+          source(w, ship_route_terrain_options(enhanced_clearance)),
+          index(source, {}, w.host_hooks_ != nullptr ? w.host_hooks_->executor : nullptr) {}
     std::vector<IslandPrint> prints;
     bool enhanced_clearance = false;
     WorldTileSource source;
     CoastIndex index;
+};
+
+struct RouteCache::StandaloneWts {
+    explicit StandaloneWts(const World& w)
+        : prints(prints_of(w)), enhanced_clearance(w.rules().forestry_claim_hygiene),
+          source(w, ship_route_terrain_options(enhanced_clearance)) {}
+    std::vector<IslandPrint> prints;
+    bool enhanced_clearance = false;
+    WorldTileSource source;
 };
 
 RouteCache::RouteCache() = default;
@@ -56,23 +66,29 @@ RouteCache::~RouteCache() = default;
 RouteCache::RouteCache(const RouteCache&) {}
 RouteCache& RouteCache::operator=(const RouteCache&) {
     impl_.reset();
+    standalone_wts_.reset();
     return *this;
 }
 RouteCache::RouteCache(RouteCache&& other) noexcept {
     other.impl_.reset(); // the source points into the old owner
+    other.standalone_wts_.reset();
 }
 RouteCache& RouteCache::operator=(RouteCache&& other) noexcept {
     impl_.reset();
+    standalone_wts_.reset();
     other.impl_.reset();
+    other.standalone_wts_.reset();
     return *this;
 }
 
 void RouteCache::clear() {
     synced_ = false;
     impl_.reset();
+    standalone_wts_.reset();
 }
 
 void RouteCache::build(World& world) {
+    standalone_wts_.reset();
     impl_ = std::make_unique<Impl>(world);
     ++work.index_builds;
     // The index was built from the current tiles: whatever was pending is included.
@@ -133,9 +149,23 @@ void RouteCache::sync(World& world) {
 
 const CoastIndex& RouteCache::get(const World& world) {
     if (impl_ == nullptr) {
+        standalone_wts_.reset();
         impl_ = std::make_unique<Impl>(world);
     }
     return impl_->index;
+}
+
+const WorldTileSource& RouteCache::tile_source(const World& world) {
+    const bool enh = world.rules().forestry_claim_hygiene;
+    const auto prints = prints_of(world);
+    if (impl_ != nullptr && impl_->enhanced_clearance == enh && impl_->prints == prints) {
+        return impl_->source;
+    }
+    if (standalone_wts_ == nullptr || standalone_wts_->enhanced_clearance != enh ||
+        standalone_wts_->prints != prints) {
+        standalone_wts_ = std::make_unique<StandaloneWts>(world);
+    }
+    return standalone_wts_->source;
 }
 
 } // namespace anno::sim

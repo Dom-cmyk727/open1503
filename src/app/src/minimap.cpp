@@ -343,6 +343,126 @@ MinimapBase build_minimap_base(const MinimapConfig& cfg, const MinimapWorld& wor
         return out;
     }
     const std::size_t ww = world.w, wh = world.h;
+    const float sxf = static_cast<float>(world.w) / static_cast<float>(cfg.image_w);
+    const float syf = static_cast<float>(world.h) / static_cast<float>(cfg.image_h);
+    const double sx = sxf, sy = syf;
+    const double nominal = sx * sy * static_cast<double>(cfg.shade_window * cfg.shade_window);
+    const auto clamp_tile = [](double v, std::size_t limit) {
+        const double t = std::trunc(v);
+        return t <= 0.0 ? std::size_t{0} : std::min(static_cast<std::size_t>(t), limit);
+    };
+    const std::size_t cells = std::size_t{cfg.image_w} * cfg.image_h;
+    out.world_w = world.w;
+    out.world_h = world.h;
+    out.image_w = cfg.image_w;
+    out.image_h = cfg.image_h;
+    out.shades.assign(cells, 0u);
+    out.base_owners.assign(cells, cfg.no_owner);
+
+    bool disjoint = true;
+    for (std::size_t i = 0; i < world.islands.size() && disjoint; ++i) {
+        const auto& a = world.islands[i];
+        if (a.w == 0 || a.h == 0) {
+            continue;
+        }
+        for (std::size_t j = i + 1; j < world.islands.size(); ++j) {
+            const auto& b = world.islands[j];
+            if (b.w == 0 || b.h == 0) {
+                continue;
+            }
+            if (std::uint64_t{a.x} < std::uint64_t{b.x} + b.w &&
+                std::uint64_t{b.x} < std::uint64_t{a.x} + a.w &&
+                std::uint64_t{a.y} < std::uint64_t{b.y} + b.h &&
+                std::uint64_t{b.y} < std::uint64_t{a.y} + a.h) {
+                disjoint = false;
+                break;
+            }
+        }
+    }
+
+    if (disjoint) {
+        std::vector<std::size_t> tx0_v(cfg.image_w), tx1_v(cfg.image_w), ox_v(cfg.image_w);
+        std::vector<std::size_t> ty0_v(cfg.image_h), ty1_v(cfg.image_h), oy_v(cfg.image_h);
+        for (std::uint32_t x = 0; x < cfg.image_w; ++x) {
+            tx0_v[x] = clamp_tile(static_cast<double>(x) * sx, ww);
+            tx1_v[x] = clamp_tile(static_cast<double>(x + cfg.shade_window) * sx, ww);
+            ox_v[x] = std::min(clamp_tile((static_cast<double>(x) + 0.5) * sx, ww), ww - 1);
+        }
+        for (std::uint32_t y = 0; y < cfg.image_h; ++y) {
+            ty0_v[y] = clamp_tile(static_cast<double>(y) * sy, wh);
+            ty1_v[y] = clamp_tile(static_cast<double>(y + cfg.shade_window) * sy, wh);
+            oy_v[y] = std::min(clamp_tile((static_cast<double>(y) + 0.5) * sy, wh), wh - 1);
+        }
+        // Accumulate island contributions per minimap cell without allocating ww*wh dense grids.
+        std::vector<std::uint64_t> cell_sums(cells, 0u);
+        std::vector<std::uint32_t> row_pref;
+        for (const MinimapIsland& is : world.islands) {
+            if (is.w == 0 || is.h == 0 || is.x >= ww || is.y >= wh) {
+                continue;
+            }
+            const std::size_t ix0 = is.x;
+            const std::size_t iy0 = is.y;
+            const std::size_t cw = std::min<std::size_t>(is.w, ww - ix0);
+            const std::size_t ch = std::min<std::size_t>(is.h, wh - iy0);
+            const std::size_t ix1 = ix0 + cw;
+            const std::size_t iy1 = iy0 + ch;
+            const std::size_t stride = cw + 1u;
+            row_pref.assign(ch * stride, 0u);
+            if (!is.heights.empty()) {
+                for (std::size_t ry = 0; ry < ch; ++ry) {
+                    const std::size_t row_off = ry * is.w;
+                    std::uint32_t run = 0u;
+                    std::uint32_t* dst_row = row_pref.data() + ry * stride;
+                    for (std::size_t rx = 0; rx < cw; ++rx) {
+                        const std::size_t src = row_off + rx;
+                        if (src < is.heights.size()) {
+                            run += is.heights[src];
+                        }
+                        dst_row[rx + 1u] = run;
+                    }
+                }
+            }
+            for (std::uint32_t y = 0; y < cfg.image_h; ++y) {
+                const bool y_sum = (ty1_v[y] > iy0 && ty0_v[y] < iy1);
+                const bool y_own = (oy_v[y] >= iy0 && oy_v[y] < iy1);
+                if (!y_sum && !y_own) {
+                    continue;
+                }
+                const std::size_t ay0 = y_sum ? (std::max(ty0_v[y], iy0) - iy0) : 0u;
+                const std::size_t ay1 = y_sum ? (std::min(ty1_v[y], iy1) - iy0) : 0u;
+                const std::size_t own_ry = y_own ? (oy_v[y] - iy0) : 0u;
+                for (std::uint32_t x = 0; x < cfg.image_w; ++x) {
+                    const std::size_t idx = std::size_t{y} * cfg.image_w + x;
+                    if (y_sum && tx1_v[x] > ix0 && tx0_v[x] < ix1 && tx1_v[x] > tx0_v[x]) {
+                        const std::size_t ax0 = std::max(tx0_v[x], ix0) - ix0;
+                        const std::size_t ax1 = std::min(tx1_v[x], ix1) - ix0;
+                        std::uint64_t add = 0u;
+                        for (std::size_t ry = ay0; ry < ay1; ++ry) {
+                            const std::uint32_t* rptr = row_pref.data() + ry * stride;
+                            add += rptr[ax1] - rptr[ax0];
+                        }
+                        cell_sums[idx] += add;
+                    }
+                    if (y_own && ox_v[x] >= ix0 && ox_v[x] < ix1) {
+                        const std::size_t src = own_ry * is.w + (ox_v[x] - ix0);
+                        if (src < is.owners.size()) {
+                            out.base_owners[idx] = is.owners[src];
+                        }
+                    }
+                }
+            }
+        }
+        for (std::size_t idx = 0; idx < cells; ++idx) {
+            const auto v = static_cast<std::uint64_t>(
+                std::trunc(static_cast<double>(cell_sums[idx]) / nominal));
+            const std::uint32_t shade =
+                (static_cast<std::uint32_t>((v & 0xffU) + cfg.shade_round) >> cfg.shade_shift) %
+                cfg.shades;
+            out.shades[idx] = static_cast<std::uint8_t>(shade);
+        }
+        return out;
+    }
+
     std::vector<std::uint8_t> height(ww * wh, 0);
     std::vector<std::uint32_t> owner(ww * wh, cfg.no_owner);
     for (const MinimapIsland& is : world.islands) {
@@ -375,21 +495,6 @@ MinimapBase build_minimap_base(const MinimapConfig& cfg, const MinimapWorld& wor
             prefix[y * (ww + 1) + x + 1] = run;
         }
     }
-    const float sxf = static_cast<float>(world.w) / static_cast<float>(cfg.image_w);
-    const float syf = static_cast<float>(world.h) / static_cast<float>(cfg.image_h);
-    const double sx = sxf, sy = syf;
-    const double nominal = sx * sy * static_cast<double>(cfg.shade_window * cfg.shade_window);
-    const auto clamp_tile = [](double v, std::size_t limit) {
-        const double t = std::trunc(v);
-        return t <= 0.0 ? std::size_t{0} : std::min(static_cast<std::size_t>(t), limit);
-    };
-    const std::size_t cells = std::size_t{cfg.image_w} * cfg.image_h;
-    out.world_w = world.w;
-    out.world_h = world.h;
-    out.image_w = cfg.image_w;
-    out.image_h = cfg.image_h;
-    out.shades.assign(cells, 0u);
-    out.base_owners.assign(cells, cfg.no_owner);
     for (std::uint32_t y = 0; y < cfg.image_h; ++y) {
         const std::size_t ty0 = clamp_tile(static_cast<double>(y) * sy, wh);
         const std::size_t ty1 = clamp_tile(static_cast<double>(y + cfg.shade_window) * sy, wh);
@@ -468,9 +573,11 @@ std::vector<std::uint16_t> apply_minimap_owners(const MinimapConfig& cfg, const 
 
         // Narrow [px0, px1) and [py0, py1) via lower/upper_bound on monotonic ox_of / oy_of.
         const std::size_t cx0 = static_cast<std::size_t>(std::max<std::int64_t>(0, ix0));
-        const std::size_t cx1 = static_cast<std::size_t>(std::min<std::int64_t>(ww, ix1));
+        const std::size_t cx1 =
+            static_cast<std::size_t>(std::min<std::int64_t>(static_cast<std::int64_t>(ww), ix1));
         const std::size_t cy0 = static_cast<std::size_t>(std::max<std::int64_t>(0, iy0));
-        const std::size_t cy1 = static_cast<std::size_t>(std::min<std::int64_t>(wh, iy1));
+        const std::size_t cy1 =
+            static_cast<std::size_t>(std::min<std::int64_t>(static_cast<std::int64_t>(wh), iy1));
         const auto px0 =
             static_cast<std::size_t>(std::lower_bound(ox_of.begin(), ox_of.end(), cx0) - ox_of.begin());
         const auto px1 =

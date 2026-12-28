@@ -2446,6 +2446,7 @@ TEST_CASE("a world with figures and events saves loads and continues") {
     sim::WorldTestAccess::figures(w).list.cursor = 4;
     sim::WorldTestAccess::figures(w).list.slots[1]->expiry_stamp = 1234;
     sim::WorldTestAccess::figures(w).list.slots[1]->home = sim::BuildingId{};
+    sim::rebuild_figure_index(sim::WorldTestAccess::figures(w));
     sim::WorldTestAccess::figures(w).list.slots[0]->cargo_goods = 9;
     sim::WorldTestAccess::figures(w).list.slots[0]->cargo_88 = 300;
     REQUIRE(w.check_invariants() == "");

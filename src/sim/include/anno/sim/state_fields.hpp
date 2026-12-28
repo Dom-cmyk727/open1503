@@ -1421,9 +1421,10 @@ template <class A, Same<SlotList<Figure>> S> void fields(A& a, S& s) {
     }
 }
 
-// `by_id`, `children`, `tickets`, `ship_cells`, `figure_cells`, `combat_cells`, `by_home` and
-// `by_resident_target` are derived (rebuilt after a read) and are not in the stream.
-static_assert(field_count<FigureRegistry>() == 11,
+// `by_id`, `children`, `tickets`, `ship_cells`, `figure_cells`, `combat_cells`, `by_home`,
+// `by_resident_target`, `non_wildlife_slots`, `wildlife_slots`, `ship_slots` and
+// `wildlife_gc_dirty` are derived (rebuilt after a read) and are not in the stream.
+static_assert(field_count<FigureRegistry>() == 15,
               "a FigureRegistry member needs a line in fields(FigureRegistry) or a derived note");
 
 template <class A, Same<FigureRegistry> S> void fields(A& a, S& s) {
@@ -1957,6 +1958,8 @@ struct StateIO {
                 w.ids_ = ids;
                 w.players_ = std::move(players);
                 w.islands_ = std::move(islands);
+                w.island_grid_.rebuild(w.islands_, w.settings_.world_width,
+                                       w.settings_.world_height);
                 w.figures_ = std::move(figures);
                 w.events_ = std::move(events);
                 w.timers_ = std::move(timers);

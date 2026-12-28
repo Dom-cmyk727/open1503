@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <limits>
 
+#include <anno/sim/executor.hpp>
 #include <anno/sim/route.hpp>
 
 namespace anno::sim {
@@ -104,6 +105,10 @@ CellClass classify_cell_by_tiles(const TileSource& src, std::int32_t cx, std::in
 
 CellClass TileSource::classify_cell(std::int32_t cx, std::int32_t cz) const {
     return classify_cell_by_tiles(*this, cx, cz);
+}
+
+std::optional<CellClass> TileSource::classify_cell_fast(std::int32_t, std::int32_t) const {
+    return std::nullopt;
 }
 
 bool TileSource::block_range(std::int32_t, std::int32_t, std::uint8_t&, std::uint8_t&) const {
@@ -246,20 +251,28 @@ std::vector<std::uint8_t> disc_half_widths(std::int32_t r) {
 // ---------------------------------------------------------------------------------------------
 
 std::uint32_t CoastIndex::build_cell(std::int32_t cx, std::int32_t cz) const {
-    switch (source_->classify_cell(cx, cz)) {
-    case CellClass::AllWater:
-        return kOpenWord;
-    case CellClass::AllLand:
-        return 0;
-    case CellClass::Mixed:
-        break;
+    if (const auto fast = source_->classify_cell_fast(cx, cz); fast.has_value()) {
+        if (*fast == CellClass::AllWater) {
+            return kOpenWord;
+        }
+        if (*fast == CellClass::AllLand) {
+            return 0;
+        }
     }
     std::array<std::uint8_t, 64> tiles{};
+    std::uint32_t water = 0;
     for (std::int32_t dz = 0; dz < 8; ++dz) {
         for (std::int32_t dx = 0; dx < 8; ++dx) {
-            tiles[static_cast<std::uint64_t>(dx + 8 * dz)] =
-                source_->tile_is_water(cx * 8 + dx, cz * 8 + dz) ? 1 : 0;
+            const std::uint8_t w = source_->tile_is_water(cx * 8 + dx, cz * 8 + dz) ? 1u : 0u;
+            tiles[static_cast<std::uint64_t>(dx + 8 * dz)] = w;
+            water += w;
         }
+    }
+    if (water == 64u) {
+        return kOpenWord;
+    }
+    if (water == 0u) {
+        return 0;
     }
     return pack_edge_mask(std::span<const std::uint8_t, 64>(tiles));
 }
@@ -341,7 +354,8 @@ bool CoastIndex::derived_shore(std::int32_t cx, std::int32_t cz) const {
     return straddles && sector_has_island(cx / 8, cz / 8);
 }
 
-CoastIndex::CoastIndex(const TileSource& source, std::span<const CellCoord> shore_cells)
+CoastIndex::CoastIndex(const TileSource& source, std::span<const CellCoord> shore_cells,
+                       const Executor* executor)
     : source_(&source), w_(std::max(source.width(), 0)), h_(std::max(source.height(), 0)) {
     sectors_x_ = (cells_x() + 7) / 8;
     sectors_z_ = (cells_z() + 7) / 8;
@@ -363,15 +377,29 @@ CoastIndex::CoastIndex(const TileSource& source, std::span<const CellCoord> shor
         range_cache_.clear(); // nothing to derive: range_at would only repeat the empty answers
         range_cache_.shrink_to_fit();
     }
-    for (std::int32_t cz = 0; cz < cells_z(); ++cz) {
-        for (std::int32_t cx = 0; cx < cells_x(); ++cx) {
-            std::uint32_t w = build_cell(cx, cz);
-            if (any_record && derived_shore(cx, cz)) {
-                w |= 3u << 16;
+    // Each sector row owns disjoint entries in `sectors_` so parallelizing over sector rows is
+    // race-free and bit-identical to serial execution.
+    auto build_sector_row = [&](std::uint64_t row) {
+        const auto sz = static_cast<std::int32_t>(row);
+        const std::int32_t cz0 = sz * 8;
+        const std::int32_t cz1 = std::min(cz0 + 8, cells_z());
+        for (std::int32_t cz = cz0; cz < cz1; ++cz) {
+            for (std::int32_t cx = 0; cx < cells_x(); ++cx) {
+                std::uint32_t w = build_cell(cx, cz);
+                if (any_record && derived_shore(cx, cz)) {
+                    w |= 3u << 16;
+                }
+                if (w != kOpenWord) {
+                    store_word(cx, cz, w);
+                }
             }
-            if (w != kOpenWord) {
-                store_word(cx, cz, w);
-            }
+        }
+    };
+    if (executor != nullptr && sectors_z_ > 1) {
+        parallel_for(*executor, static_cast<std::uint64_t>(sectors_z_), build_sector_row);
+    } else {
+        for (std::int32_t sz = 0; sz < sectors_z_; ++sz) {
+            build_sector_row(static_cast<std::uint64_t>(sz));
         }
     }
     range_cache_.clear();

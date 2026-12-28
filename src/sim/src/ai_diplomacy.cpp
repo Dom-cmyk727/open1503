@@ -18,7 +18,8 @@ void run_ai_diplomacy(const TickContext& tc, const SerialWorld& sw, const Player
         return;
     }
     std::uint32_t my_warships = 0;
-    for (const auto& sl : sw.figures().list.slots) {
+    for (const Slot si : sw.figures().ship_slots) {
+        const auto& sl = sw.figures().list.slots[si];
         if (sl.has_value() && !sl->expiry_stamp.has_value() && sl->nav.has_value() &&
             sl->owner == pl.index && is_warship_kind(sl->kind)) {
             ++my_warships;
@@ -54,7 +55,8 @@ void run_ai_diplomacy(const TickContext& tc, const SerialWorld& sw, const Player
             if (!other_has_city) {
                 continue;
             }
-            for (const auto& sl : sw.figures().list.slots) {
+            for (const Slot si : sw.figures().non_wildlife_slots) {
+                const auto& sl = sw.figures().list.slots[si];
                 if (sl.has_value() && !sl->expiry_stamp.has_value() && sl->nav.has_value() &&
                     sl->owner == other->index && is_warship_kind(sl->kind)) {
                     ++other_warships;
@@ -161,7 +163,8 @@ void run_ai_diplomacy(const TickContext& tc, const SerialWorld& sw, const Player
             }
         }
         if (!known_rival) {
-            for (const auto& sl : sw.figures().list.slots) {
+            for (const Slot si : sw.figures().non_wildlife_slots) {
+                const auto& sl = sw.figures().list.slots[si];
                 if (sl.has_value() && !sl->expiry_stamp.has_value() && !sl->parent.valid() &&
                     sl->nav.has_value() && sl->owner == other->index &&
                     ship_sighted_by(sw, pl.index, my_cities, *sl)) {
@@ -176,7 +179,8 @@ void run_ai_diplomacy(const TickContext& tc, const SerialWorld& sw, const Player
 
         // Fair fleet knowledge: count only hostile warships within sight of our ships/cities.
         std::uint32_t other_warships = 0u;
-        for (const auto& sl : sw.figures().list.slots) {
+        for (const Slot si : sw.figures().non_wildlife_slots) {
+            const auto& sl = sw.figures().list.slots[si];
             if (sl.has_value() && !sl->expiry_stamp.has_value() && !sl->parent.valid() &&
                 sl->nav.has_value() && sl->owner == other->index && is_warship_kind(sl->kind) &&
                 ship_sighted_by(sw, pl.index, my_cities, *sl)) {

@@ -9,6 +9,7 @@
 #include <utility>
 #include <vector>
 
+#include <anno/app/sim_pool.hpp>
 #include <anno/app/ui_transform.hpp>
 
 namespace anno::app {
@@ -207,37 +208,40 @@ void stretch_row(const assets::Rgba& layer, const UiTransform& t, const Stretch&
     }
 }
 
-/// Runs `fn(begin, end)` across row bands in parallel when `pixels` is large enough (>= 512K px
-/// per thread, up to 12 threads); smaller work stays on the caller thread. Byte-identical output.
+/// Runs `fn(begin, end)` across row bands on `pool` when `pixels` is large enough (>= 512K px
+/// per band, up to 8 bands); smaller work or calls without a pool stay on the caller thread.
 template <class Fn>
-void run_row_bands(std::size_t count, std::size_t pixels, Fn&& fn) {
+void run_row_bands(std::size_t count, std::size_t pixels, SimPool* pool, Fn&& fn) {
     const std::size_t by_size = pixels >> 19;
     const std::size_t cores = std::max(1u, std::thread::hardware_concurrency() / 2);
-    const std::size_t bands = std::clamp<std::size_t>(std::min(by_size, cores), 1, 12);
-    if (bands <= 1 || count < bands) {
+    const std::size_t bands = std::clamp<std::size_t>(std::min(by_size, cores), 1, 8);
+    if (pool == nullptr || bands <= 1 || count < bands) {
         fn(std::size_t{0}, count);
         return;
     }
-    std::vector<std::thread> workers;
-    workers.reserve(bands - 1);
-    for (std::size_t b = 1; b < bands; ++b) {
-        workers.emplace_back(fn, count * b / bands, count * (b + 1) / bands);
-    }
-    fn(std::size_t{0}, count / bands);
-    for (auto& w : workers) {
-        w.join();
-    }
+    struct BandCtx {
+        std::size_t count;
+        std::size_t bands;
+        Fn* fn;
+    } ctx{count, bands, &fn};
+    pool->run(bands,
+              [](void* p, std::uint64_t b) {
+                  auto* c = static_cast<BandCtx*>(p);
+                  (*c->fn)(c->count * static_cast<std::size_t>(b) / c->bands,
+                           c->count * static_cast<std::size_t>(b + 1) / c->bands);
+              },
+              &ctx);
 }
 
 /// Client pixels [x0, x1) x [y0, y1) (inside the draw rectangle) of the stretched layer, written
 /// into `out` (client-sized; the pixels are overwritten, transparent ones with 0).
 void stretch_box(const assets::Rgba& layer, const UiTransform& t, const Stretch& s, int x0,
-                 int x1, int y0, int y1, assets::Rgba& out) {
+                 int x1, int y0, int y1, assets::Rgba& out, SimPool* pool) {
     if (x0 >= x1 || y0 >= y1)
         return;
     const std::size_t rows = static_cast<std::size_t>(y1 - y0);
     const std::size_t pixels = rows * static_cast<std::size_t>(x1 - x0);
-    run_row_bands(rows, pixels, [&](std::size_t b0, std::size_t b1) {
+    run_row_bands(rows, pixels, pool, [&](std::size_t b0, std::size_t b1) {
         for (std::size_t i = b0; i < b1; ++i) {
             stretch_row(layer, t, s, y0 + static_cast<int>(i), x0, x1, out);
         }
@@ -266,9 +270,14 @@ assets::Rgba scale_ui_layer(const assets::Rgba& layer, const UiTransform& t) {
         static_cast<std::size_t>(t.client_w) * static_cast<std::size_t>(t.client_h) * 4, 0);
     const Stretch s = stretch_of(layer, t);
     if (s.ok)
-        stretch_box(layer, t, s, s.x_lo, s.x_hi, s.y_lo, s.y_hi, out);
+        stretch_box(layer, t, s, s.x_lo, s.x_hi, s.y_lo, s.y_hi, out, nullptr);
     return out;
 }
+
+UiLayerScaler::UiLayerScaler() = default;
+UiLayerScaler::~UiLayerScaler() = default;
+UiLayerScaler::UiLayerScaler(UiLayerScaler&&) noexcept = default;
+UiLayerScaler& UiLayerScaler::operator=(UiLayerScaler&&) noexcept = default;
 
 const assets::Rgba& UiLayerScaler::scale(const assets::Rgba& layer, const UiTransform& t) {
     last_dirty_bands_.clear();
@@ -341,12 +350,20 @@ const assets::Rgba& UiLayerScaler::scale(const assets::Rgba& layer, const UiTran
             if (!dirty_rows.empty()) {
                 last_dirty_rows_ = {static_cast<std::uint32_t>(dirty_rows.front().y),
                                     static_cast<std::uint32_t>(dirty_rows.back().y + 1)};
-                run_row_bands(dirty_rows.size(), dirty_pixels, [&](std::size_t b0, std::size_t b1) {
-                    for (std::size_t i = b0; i < b1; ++i) {
-                        const auto& dr = dirty_rows[i];
-                        stretch_row(layer, t, s, dr.y, dr.x0, dr.x1, out_);
+                if (!pool_ && (dirty_pixels >> 19) > 1u) {
+                    const std::size_t helpers =
+                        std::clamp<std::size_t>(std::thread::hardware_concurrency() / 2, 1, 7);
+                    if (helpers > 1u) {
+                        pool_ = std::make_unique<SimPool>(helpers - 1u);
                     }
-                });
+                }
+                run_row_bands(dirty_rows.size(), dirty_pixels, pool_.get(),
+                              [&](std::size_t b0, std::size_t b1) {
+                                  for (std::size_t i = b0; i < b1; ++i) {
+                                      const auto& dr = dirty_rows[i];
+                                      stretch_row(layer, t, s, dr.y, dr.x0, dr.x1, out_);
+                                  }
+                              });
             }
         }
         for (int y = 0; y < lh; ++y) {
@@ -358,7 +375,26 @@ const assets::Rgba& UiLayerScaler::scale(const assets::Rgba& layer, const UiTran
         ++resampled_;
         return out_;
     }
-    out_ = scale_ui_layer(layer, t);
+    out_ = {};
+    if (client_ok(t)) {
+        out_.width = static_cast<std::uint16_t>(t.client_w);
+        out_.height = static_cast<std::uint16_t>(t.client_h);
+        out_.pixels.assign(
+            static_cast<std::size_t>(t.client_w) * static_cast<std::size_t>(t.client_h) * 4, 0);
+        const Stretch s = stretch_of(layer, t);
+        if (s.ok) {
+            const std::size_t full_px =
+                static_cast<std::size_t>(s.y_hi - s.y_lo) * static_cast<std::size_t>(s.x_hi - s.x_lo);
+            if (!pool_ && (full_px >> 19) > 1u) {
+                const std::size_t helpers =
+                    std::clamp<std::size_t>(std::thread::hardware_concurrency() / 2, 1, 7);
+                if (helpers > 1u) {
+                    pool_ = std::make_unique<SimPool>(helpers - 1u);
+                }
+            }
+            stretch_box(layer, t, s, s.x_lo, s.x_hi, s.y_lo, s.y_hi, out_, pool_.get());
+        }
+    }
     layer_ = layer;
     t_ = t;
     valid_ = true;

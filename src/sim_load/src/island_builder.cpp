@@ -99,6 +99,111 @@ void place_massifs(Canvas& cv, const Plan& p, double budget, i32 barren_cap) {
     double left = budget;
     const double small = std::min(250.0, budget / 5);
     i32 ores = std::max(4, i32(budget / 250)); // mines the island must have at least
+    auto commit_massif = [&](i32 mi, i32 ox, i32 oy) {
+        const Massif& m = cv.lib.massifs[z(mi)];
+        ++used[{m.src / 2, m.area}];
+        left -= m.area;
+        ores -= m.ores;
+        const i32 id = i32(cv.pl.size());
+        cv.pl.push_back({m.src, ox - m.x0, oy - m.y0});
+        for (i32 y = 0; y < m.h; ++y)
+            for (i32 x = 0; x < m.w; ++x) {
+                if (!m.cells[z(y * m.w + x)])
+                    continue;
+                const i32 cx = x + ox, cy = y + oy;
+                cv.cell[z(cy * W + cx)] = id;
+                cv.locked[z(cy * W + cx)] = 1;
+                for (i32 dy = -4; dy <= 4; ++dy)
+                    for (i32 dx = -4; dx <= 4; ++dx)
+                        taken[z((cy + dy) * W + cx + dx)] = 1;
+            }
+    };
+    // On Huge continents (384x384 / 448x448), tectonic ridges sit deep inland (70-130 tiles from
+    // shore). Seed one authentic ore-bearing coastal foothill massif per land quadrant (10-30 tiles
+    // inland, keeping a 9+ tile flat coastal beach intact) so any coastal Kontor has practical
+    // access to Stone Quarries and early-game Mines without marching 4 Market Halls inland.
+    if (W >= 384) {
+        std::vector<u8> sea(z(W * W));
+        std::int64_t sum_x = 0, sum_y = 0, land_n = 0;
+        for (i32 c = 0; c < W * W; ++c) {
+            sea[z(c)] = !p.land[z(c)];
+            if (p.land[z(c)]) {
+                sum_x += c % W;
+                sum_y += c / W;
+                ++land_n;
+            }
+        }
+        if (land_n > 0) {
+            const auto sea_dist = chamfer(sea, W); // exact 5 * tiles from water
+            const i32 lcx = i32(sum_x / land_n), lcy = i32(sum_y / land_n);
+            std::array<std::vector<i32>, 4> q_cands;
+            for (i32 c = 0; c < W * W; ++c) {
+                if (!p.land[z(c)])
+                    continue;
+                const i32 d = sea_dist[z(c)];
+                if (d < 12 * 5 || d > 38 * 5)
+                    continue;
+                const i32 q = ((c % W) >= lcx ? 1 : 0) | ((c / W) >= lcy ? 2 : 0);
+                q_cands[z(q)].push_back(c);
+            }
+            for (i32 q = 0; q < 4 && left > 200; ++q) {
+                const auto& bucket = q_cands[z(q)];
+                if (bucket.empty())
+                    continue;
+                double best = 0;
+                std::array<i32, 3> pick{-1, 0, 0};
+                const double max_coastal_area = std::min(left * 0.35, 1900.0);
+                for (i32 t = 0; t < 500; ++t) {
+                    const i32 mi = i32(cv.rng.range(std::uint32_t(cv.lib.massifs.size())));
+                    const Massif& m = cv.lib.massifs[z(mi)];
+                    if (m.ores <= 0 || m.area < 120 || m.area > max_coastal_area)
+                        continue;
+                    if (barren_cap > 0 && m.bare > barren_cap)
+                        continue;
+                    const auto it = used.find({m.src / 2, m.area});
+                    const i32 before = it == used.end() ? 0 : it->second;
+                    if (before * m.area >= 150)
+                        continue;
+                    const i32 c = bucket[z(cv.rng.range(std::uint32_t(bucket.size())))];
+                    const i32 ox = c % W - m.w / 2, oy = c / W - m.h / 2;
+                    double rel_sum = 0;
+                    i32 n = 0, min_sea = W * 5;
+                    bool ok = true;
+                    for (i32 y = 0; y < m.h && ok; ++y)
+                        for (i32 x = 0; x < m.w; ++x) {
+                            if (!m.cells[z(y * m.w + x)])
+                                continue;
+                            const i32 cx = x + ox, cy = y + oy;
+                            if (cx < 0 || cy < 0 || cx >= W || cy >= W ||
+                                p.coast[z(cy * W + cx)] < 9 || taken[z(cy * W + cx)]) {
+                                ok = false;
+                                break;
+                            }
+                            min_sea = std::min(min_sea, sea_dist[z(cy * W + cx)]);
+                            rel_sum += double(p.relief[z(cy * W + cx)]);
+                            ++n;
+                        }
+                    if (!ok || n == 0 || min_sea > 30 * 5)
+                        continue;
+                    const double coast_fit = 1.0 / (1.0 + double(std::max(0, min_sea - 11 * 5)) / 40.0);
+                    const double ore_bonus = m.ores >= 2 ? 2.6 : 1.0;
+                    const double borrow_pen = m.borrowed ? (cv.lib.narrow ? 0.7 : 0.3) : 1.0;
+                    const i32 liking = i32(
+                        SplitMix64(taste + std::uint64_t(m.src / 2 * 65536 + m.area)).range(1024));
+                    const double score = (0.35 + rel_sum / n) * coast_fit * ore_bonus * borrow_pen *
+                                         std::sqrt(double(m.area)) *
+                                         (0.45 + 0.55 * double(liking) / 1024) /
+                                         (1.0 + 3.0 * before);
+                    if (score > best) {
+                        best = score;
+                        pick = {mi, ox, oy};
+                    }
+                }
+                if (pick[0] >= 0)
+                    commit_massif(pick[0], pick[1], pick[2]);
+            }
+        }
+    }
     for (i32 round = 0; round < 80 && (left > 40 || ores > 0); ++round) {
         double best = 0;
         std::array<i32, 3> pick{-1, 0, 0};
@@ -153,23 +258,7 @@ void place_massifs(Canvas& cv, const Plan& p, double budget, i32 barren_cap) {
         }
         if (pick[0] < 0)
             break;
-        const Massif& m = cv.lib.massifs[z(pick[0])];
-        ++used[{m.src / 2, m.area}];
-        left -= m.area;
-        ores -= m.ores;
-        const i32 id = i32(cv.pl.size());
-        cv.pl.push_back({m.src, pick[1] - m.x0, pick[2] - m.y0});
-        for (i32 y = 0; y < m.h; ++y)
-            for (i32 x = 0; x < m.w; ++x) {
-                if (!m.cells[z(y * m.w + x)])
-                    continue;
-                const i32 cx = x + pick[1], cy = y + pick[2];
-                cv.cell[z(cy * W + cx)] = id;
-                cv.locked[z(cy * W + cx)] = 1;
-                for (i32 dy = -4; dy <= 4; ++dy)
-                    for (i32 dx = -4; dx <= 4; ++dx)
-                        taken[z((cy + dy) * W + cx + dx)] = 1;
-            }
+        commit_massif(pick[0], pick[1], pick[2]);
     }
 }
 
@@ -362,8 +451,8 @@ void dig_through(const Canvas& cv, std::vector<u8>& H) {
 std::vector<LoadedScpTemplate::OreRec> choose_ores(std::vector<LoadedScpTemplate::OreRec> all,
                                                    const std::vector<u8>& H,
                                                    const IslandRequest& req) {
-    const i32 W = req.size, apart = W >= 384 ? 20 : 12;
-    const std::size_t most = W >= 384 ? 24 : 16;
+    const i32 W = req.size, apart = W >= 384 ? 10 : 12;
+    const std::size_t most = W >= 384 ? 32 : 16;
     std::vector<LoadedScpTemplate::OreRec> out;
     const auto away = [&](i32 x, i32 y) {
         i32 d = 2 * W;
@@ -371,6 +460,38 @@ std::vector<LoadedScpTemplate::OreRec> choose_ores(std::vector<LoadedScpTemplate
             d = std::min(d, std::max(std::abs(i32(o.x) - x), std::abs(i32(o.y) - y)));
         return d;
     };
+    std::vector<i32> sea_dist;
+    if (W >= 384) {
+        std::vector<u8> sea(H.size(), 0);
+        for (std::size_t k = 0; k < H.size(); ++k)
+            sea[k] = H[k] <= 16;
+        sea_dist = chamfer(sea, W); // exact 5 * tiles from water
+        // Preserve up to 2 well-separated coastal ores per quadrant first so coastal foothill
+        // massifs keep both Iron and Salt faces instead of being crowded out by deep highlands.
+        const i32 half = W / 2;
+        for (i32 q = 0; q < 4; ++q) {
+            const i32 qx0 = (q % 2) * half, qy0 = (q / 2) * half;
+            for (i32 slot = 0; slot < 2 && out.size() < most; ++slot) {
+                std::size_t best_i = all.size();
+                i32 best_d = 46 * 5;
+                for (std::size_t i = 0; i < all.size(); ++i) {
+                    const i32 ox = std::clamp(i32(all[i].x), 0, W - 1);
+                    const i32 oy = std::clamp(i32(all[i].y), 0, W - 1);
+                    if (ox / half * half != qx0 || oy / half * half != qy0)
+                        continue;
+                    const i32 sd = sea_dist[z(oy * W + ox)];
+                    if (sd <= best_d && away(ox, oy) >= apart) {
+                        best_d = sd;
+                        best_i = i;
+                    }
+                }
+                if (best_i >= all.size())
+                    break;
+                out.push_back(all[best_i]);
+                all.erase(all.begin() + std::ptrdiff_t(best_i));
+            }
+        }
+    }
     while (out.size() < most && !all.empty()) {
         std::size_t pick = 0;
         i32 far = -1;
@@ -385,16 +506,40 @@ std::vector<LoadedScpTemplate::OreRec> choose_ores(std::vector<LoadedScpTemplate
         all.erase(all.begin() + std::ptrdiff_t(pick));
     }
     // a new one on the highest rock of the area, if there are at least `rocks` cells of it
-    const auto add = [&](i32 x0, i32 y0, i32 size, i32 rocks) {
-        i32 n = 0, top = -1;
+    const auto add = [&](i32 x0, i32 y0, i32 size, i32 rocks, i32 max_sea_5) {
+        i32 n = 0, top = -1, top_score = -1;
+        const i32 min_sep = W >= 384 ? 10 : 12;
         for (i32 y = y0; y < y0 + size; ++y)
             for (i32 x = x0; x < x0 + size; ++x) {
-                const u8 h = H[z(y * W + x)];
+                const std::size_t idx = z(y * W + x);
+                const u8 h = H[idx];
                 if (h < 64)
                     continue;
+                if (max_sea_5 > 0 && !sea_dist.empty() && sea_dist[idx] > max_sea_5)
+                    continue;
                 ++n;
-                if (h <= 144 && (top < 0 || h > H[z(top)]) && away(x, y) >= 12)
+                if (h > 144 || away(x, y) < min_sep)
+                    continue;
+                if (max_sea_5 > 0 && !sea_dist.empty()) {
+                    // Prefer buildable mountain flanks near flat ground (h==48) and close to coast.
+                    bool near_flat = false;
+                    for (i32 dy = -3; dy <= 3 && !near_flat; ++dy)
+                        for (i32 dx = -3; dx <= 3; ++dx) {
+                            const i32 nx = x + dx, ny = y + dy;
+                            if (nx >= 0 && ny >= 0 && nx < W && ny < W && H[z(ny * W + nx)] == 48) {
+                                near_flat = true;
+                                break;
+                            }
+                        }
+                    const i32 sc = (near_flat ? 10000 : 0) + (max_sea_5 - sea_dist[idx]) * 4 +
+                                   i32(h <= 128 ? h : 128);
+                    if (top < 0 || sc > top_score) {
+                        top = y * W + x;
+                        top_score = sc;
+                    }
+                } else if (top < 0 || h > H[z(top)]) {
                     top = y * W + x;
+                }
             }
         if (n < rocks || top < 0)
             return false;
@@ -405,12 +550,27 @@ std::vector<LoadedScpTemplate::OreRec> choose_ores(std::vector<LoadedScpTemplate
     const i32 half = W / 2;
     for (i32 q = 0; q < 4 && W >= 256; ++q) {
         const i32 x0 = q % 2 * half, y0 = q / 2 * half;
+        if (W >= 384 && !sea_dist.empty()) {
+            auto coastal_in_q = [&]() {
+                i32 cnt = 0;
+                for (const auto& o : out) {
+                    const i32 ox = std::clamp(i32(o.x), 0, W - 1);
+                    const i32 oy = std::clamp(i32(o.y), 0, W - 1);
+                    if (ox / half * half == x0 && oy / half * half == y0 &&
+                        sea_dist[z(oy * W + ox)] <= 48 * 5)
+                        ++cnt;
+                }
+                return cnt;
+            };
+            while (coastal_in_q() < 2 && out.size() < most && add(x0, y0, half, 30, 48 * 5)) {
+            }
+        }
         if (std::none_of(out.begin(), out.end(), [&](const auto& o) {
                 return i32(o.x) / half * half == x0 && i32(o.y) / half * half == y0;
             }))
-            add(x0, y0, half, 40);
+            add(x0, y0, half, 40, 0);
     }
-    while (out.size() < req.min_ores && add(0, 0, W, 1)) {
+    while (out.size() < req.min_ores && add(0, 0, W, 1, 0)) {
     }
     return out;
 }
@@ -599,7 +759,17 @@ std::optional<std::vector<u8>> build_island(const IslandRequest& req, const Libr
     return finish(cv, req, types);
 }
 
+std::mutex g_island_builder_mu;
+std::map<IslandRequest, std::vector<u8>> g_island_builder_kept;
+std::filesystem::path g_island_builder_kept_from;
+
 } // namespace
+
+void clear_island_builder_cache() {
+    const std::scoped_lock lock(g_island_builder_mu);
+    g_island_builder_kept.clear();
+    g_island_builder_kept_from.clear();
+}
 
 formats::Result<std::vector<std::vector<std::uint8_t>>, std::string>
 build_islands(const std::filesystem::path& game_dir, const IslandTemplates& templates,
@@ -608,15 +778,18 @@ build_islands(const std::filesystem::path& game_dir, const IslandTemplates& temp
     std::vector<std::vector<u8>> out(requests.size());
     if (requests.empty())
         return out;
-    static std::mutex one_at_a_time;
-    static std::map<IslandRequest, std::vector<u8>> kept;
-    static std::filesystem::path kept_from;
-    const std::scoped_lock lock(one_at_a_time);
-    if (std::exchange(kept_from, game_dir) != game_dir)
-        kept.clear();
+    const auto stopped = [&] { return stop != nullptr && stop->load(); };
+    if (stopped())
+        return std::string("not wanted any more");
+    const std::scoped_lock lock(g_island_builder_mu);
+    if (stopped())
+        return std::string("not wanted any more");
+    if (std::exchange(g_island_builder_kept_from, game_dir) != game_dir)
+        g_island_builder_kept.clear();
     std::vector<std::size_t> order; // of the islands to build
     for (std::size_t i = 0; i < requests.size(); ++i) {
-        if (const auto it = kept.find(requests[i]); it != kept.end())
+        if (const auto it = g_island_builder_kept.find(requests[i]);
+            it != g_island_builder_kept.end())
             out[i] = it->second;
         else
             order.push_back(i);
@@ -646,6 +819,8 @@ build_islands(const std::filesystem::path& game_dir, const IslandTemplates& temp
     };
     std::vector<Original> originals(std::min(templates.summaries.size(), templates.files.size()));
     on_all_cores(originals.size(), [&](std::size_t i) {
+        if (stopped())
+            return;
         const auto& s = templates.summaries[i];
         const u8 climate = s.info[0];
         if (climate >= 6 || s.w != s.h || s.w < 64 || s.w > 256 || s.w % 4 != 0 ||
@@ -661,11 +836,15 @@ build_islands(const std::filesystem::path& game_dir, const IslandTemplates& temp
             o.sources.push_back(make_source(*t, half_turn, climate >= 3, types, *gc));
         o.heights = std::move(t->heights);
     });
+    if (stopped())
+        return std::string("not wanted any more");
     std::array<Library, 6> libraries;
     on_all_cores(6, [&](std::size_t c) {
-        if (wanted[c])
+        if (wanted[c] && !stopped())
             libraries[c] = build_library(originals, u8(c));
     });
+    if (stopped())
+        return std::string("not wanted any more");
     for (std::size_t c = 0; c < 6; ++c)
         if (wanted[c] && (libraries[c].own == 0 || libraries[c].spots[15].empty()))
             return "no original islands of climate " + std::to_string(c);
@@ -674,7 +853,6 @@ build_islands(const std::filesystem::path& game_dir, const IslandTemplates& temp
     std::stable_sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
         return requests[a].size > requests[b].size;
     });
-    const auto stopped = [&] { return stop != nullptr && stop->load(); };
     on_all_cores(
         order.size(),
         [&](std::size_t k) {
@@ -690,9 +868,9 @@ build_islands(const std::filesystem::path& game_dir, const IslandTemplates& temp
     for (const auto& bytes : out)
         if (bytes.empty())
             return std::string("an island could not be written");
-    kept.clear();
+    g_island_builder_kept.clear();
     for (std::size_t i = 0; i < requests.size(); ++i)
-        kept.emplace(requests[i], out[i]);
+        g_island_builder_kept.emplace(requests[i], out[i]);
     return out;
 }
 

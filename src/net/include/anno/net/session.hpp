@@ -30,7 +30,7 @@ inline constexpr std::size_t kMaxTurnBundleBytes = 480u * 1024u;
 
 // Bump when deterministic gameplay changes, even if packet and save formats stay compatible.
 // The game driver checks this on join (including JIP) and in the Turn-0 rules digest.
-inline constexpr std::uint64_t kGameplayRevision = 0x1503A010u; // 0x1503E010 and the doorsteps of hunters
+inline constexpr std::uint64_t kGameplayRevision = 0x1503A011u; // upstream's 0x1503E010 at 6e70839 and the doorsteps of hunters
 
 /// Edition-neutral simulation identity checked during handshake (ADR 0005 / ADR 0006).
 struct ContentIdentity {
@@ -85,6 +85,7 @@ struct LobbyConfig {
     bool ai_subsidy = false;  // AI gold bonus (handicap; off by default after Phase C gate)
     bool any_side_road_access = false; // Connect roads to any side of production buildings
     bool allow_golondrina = false; // Allow construction of the optional fast trader
+    std::uint8_t wildlife_density = 1; // 0=Less, 1=Faithful (default), 2=More, 3=Very High
 };
 
 struct ChatMessage {
@@ -161,6 +162,7 @@ struct SessionTuning {
     bool fast_lan_turns_at_4x = true;        // use 50ms turn cadence at 4x when all peers RTT < 60ms
     std::uint64_t recovery_timeout_ms = 60000;
     std::uint8_t max_recovery_retries = 3;
+    std::size_t max_concurrent_snapshot_transfers = 2; // 0 = unlimited; queues extra JIP/resyncs
     std::uint64_t hash_stale_ms = 15000;     // mark peer unverified when hash reports go stale
     bool require_start_barrier = false;      // wait for all peers' Turn-0 digest/hash before turn 1
     std::uint64_t start_barrier_timeout_ms = 15000;
@@ -314,6 +316,13 @@ class MpSession {
     [[nodiscard]] const std::vector<LobbySeat>& seats() const { return seats_; }
     [[nodiscard]] const std::deque<ChatMessage>& chat_log() const { return chat_log_; }
     [[nodiscard]] const std::string& last_error() const { return last_error_; }
+    [[nodiscard]] const std::string& last_desync_diagnostic() const {
+        return last_desync_diagnostic_;
+    }
+    [[nodiscard]] std::uint64_t local_auth_token() const { return local_auth_token_; }
+    void set_rejoin_token(std::uint64_t token) { rejoin_token_ = token; }
+    [[nodiscard]] std::size_t active_snapshot_transfers() const;
+    [[nodiscard]] std::size_t queued_snapshot_transfers() const;
     [[nodiscard]] std::uint32_t host_migrations() const { return host_migrations_; }
     [[nodiscard]] std::uint32_t resync_count() const { return resync_count_; }
     [[nodiscard]] Endpoint local_endpoint() const {
@@ -344,6 +353,9 @@ class MpSession {
         std::uint32_t recovery_gen = 0;
         std::optional<std::uint32_t> awaiting_snapshot_ack;
         std::optional<std::uint64_t> awaiting_capture;
+        bool queued_snapshot = false;
+        bool queued_snapshot_is_jip = false;
+        std::uint64_t queued_snapshot_since_ms = 0;
         std::uint64_t recovery_started_ms = 0;
         std::uint64_t last_recovery_progress_ms = 0;
         std::uint8_t recovery_retries = 0;
@@ -395,7 +407,9 @@ class MpSession {
         std::uint32_t total_bytes = 0;
         std::uint32_t chunk_count = 0;
         bool is_jip = false;
-        std::map<std::uint32_t, std::vector<std::uint8_t>> chunks;
+        std::vector<std::uint8_t> data;
+        std::vector<std::uint8_t> got_chunk;
+        std::uint32_t received_chunks = 0;
     };
 
     struct StagedSnapshotMeta {
@@ -431,7 +445,9 @@ class MpSession {
     void send_snapshot_ack(std::uint32_t snap_id, std::uint32_t recovery_gen, std::uint64_t turn,
                            std::uint64_t hash, bool accepted);
     [[nodiscard]] std::uint32_t player_id_for_seat(std::uint8_t seat) const;
-    void flush_peer(PeerState& peer, std::uint64_t now_ms);
+    [[nodiscard]] std::uint64_t effective_max_client_lag_turns() const;
+    void flush_peer_ch0(PeerState& peer, std::uint64_t now_ms);
+    void flush_peer_ch1(PeerState& peer, std::uint64_t now_ms);
     void enqueue_ch0(PeerState& peer, MsgType type, std::vector<std::uint8_t> payload);
     [[nodiscard]] std::string
     deduplicate_name(std::string_view desired,
@@ -449,6 +465,7 @@ class MpSession {
     void host_check_desync(std::uint64_t turn, std::uint64_t now_ms);
     void host_check_buffered_reports(PeerState& peer, std::uint64_t now_ms);
     void host_begin_snapshot_transfer(PeerState& peer, bool is_jip, std::uint64_t now_ms);
+    void host_pump_snapshot_queue(std::uint64_t now_ms);
     void host_check_client_timeouts(std::uint64_t now_ms);
     void host_update_lan_listing();
 
@@ -482,6 +499,7 @@ class MpSession {
     std::uint8_t host_seat_ = 0;
     std::uint32_t local_peer_id_ = 0;
     std::uint64_t local_auth_token_ = 0;
+    std::uint64_t rejoin_token_ = 0;
     std::uint64_t session_secret_ = 0;
     std::uint32_t next_peer_id_ = 2;
     std::string local_name_;
@@ -494,6 +512,7 @@ class MpSession {
     std::vector<LobbySeat> seats_;
     std::map<std::uint32_t, PeerState> peers_; // keyed by peer_id (on client: single host entry id=1)
     std::map<std::uint8_t, Endpoint> seat_endpoints_; // known endpoints for host migration
+    std::map<std::uint8_t, std::uint64_t> seat_rejoin_tokens_; // seat -> auth token for rejoin
 
     // Turn & command state
     std::uint64_t current_turn_ = 0;  // latest scheduled/received turn
@@ -510,6 +529,7 @@ class MpSession {
     std::uint32_t speed_percent_ = 100;
     std::uint32_t effective_speed_percent_ = 100;
     std::uint32_t active_turn_interval_ms_ = 100;
+    std::uint64_t last_turn_iv_switch_ms_ = 0;
     std::uint32_t governed_step_ms_ = 0;
     std::uint32_t governor_ramp_counter_ = 0;
     std::uint16_t local_advance_ema_0p1ms_ = 0;
@@ -546,6 +566,7 @@ class MpSession {
     std::uint32_t local_recovery_gen_ = 0;
     std::uint32_t committed_recovery_gen_ = 0;
     std::uint64_t recovery_started_ms_ = 0;
+    std::uint64_t last_rx_snapshot_progress_ms_ = 0;
     std::uint32_t verify_sent_gen_ = 0;
     std::uint64_t verify_sent_ms_ = 0;
     std::optional<std::uint64_t> pending_activation_turn_;
@@ -565,6 +586,7 @@ class MpSession {
 
     std::deque<ChatMessage> chat_log_;
     std::string last_error_;
+    std::string last_desync_diagnostic_;
     std::uint32_t host_migrations_ = 0;
     std::uint32_t resync_count_ = 0;
 };

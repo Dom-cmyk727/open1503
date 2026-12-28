@@ -14,6 +14,7 @@ test_videos/
 # Compiled binaries & build artifacts
 *.exe
 *.dll
+!fixtures/synthetic/annowelt_synthetic/tiny.dll
 *.so
 *.dylib
 *.pdb

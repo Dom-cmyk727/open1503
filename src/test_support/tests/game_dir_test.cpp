@@ -24,6 +24,10 @@ TEST_CASE("game_dir_problem names why a folder is not the game folder") {
     CHECK(anno::test::game_dir_problem(root) ==
           "no Anlagen.dat here, but in " + (root / "inner").string());
     CHECK(anno::test::game_dir_problem(root / "inner").empty());
+    CHECK_FALSE(anno::test::is_history_edition(root / "inner"));
+
+    std::ofstream(root / "inner" / "Anlagen.addon") << "x";
+    CHECK(anno::test::is_history_edition(root / "inner"));
 
     fs::remove_all(root);
 }

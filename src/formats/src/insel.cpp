@@ -184,6 +184,10 @@ namespace {
 Result<std::vector<std::uint16_t>, std::string> grid(const Island& i, std::string_view name,
                                                      std::size_t cell) {
     const std::size_t w = i.width, h = i.height;
+    constexpr std::size_t kMaxIslandTiles = 16u * 1024u * 1024u;
+    if (w > 4096u || h > 4096u || (h > 0u && w > kMaxIslandTiles / h)) {
+        return std::string("island dimensions exceed limit");
+    }
     std::vector<std::uint16_t> out(w * h, 0);
     std::vector<bool> covered(w * h, false);
     auto bs = i.blocks(name);

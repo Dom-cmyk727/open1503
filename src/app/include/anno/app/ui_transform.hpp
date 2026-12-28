@@ -21,6 +21,7 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -28,6 +29,8 @@
 #include <anno/assets/texture.hpp>
 
 namespace anno::app {
+
+class SimPool;
 
 /// The numbers of the scale rule, as data with the original/HE values as defaults (CLAUDE.md "no
 /// hardcoded limits"); each default's evidence is in this header's top comment.
@@ -104,6 +107,13 @@ struct UiTransform {
 /// window draws). One per window; not thread-safe.
 class UiLayerScaler {
   public:
+    UiLayerScaler();
+    ~UiLayerScaler();
+    UiLayerScaler(UiLayerScaler&&) noexcept;
+    UiLayerScaler& operator=(UiLayerScaler&&) noexcept;
+    UiLayerScaler(const UiLayerScaler&) = delete;
+    UiLayerScaler& operator=(const UiLayerScaler&) = delete;
+
     const assets::Rgba& scale(const assets::Rgba& layer, const UiTransform& t);
     /// How many calls actually resampled (the others reused the previous result).
     [[nodiscard]] std::uint64_t resampled() const { return resampled_; }
@@ -121,6 +131,7 @@ class UiLayerScaler {
     std::uint64_t resampled_ = 0;
     std::pair<std::uint32_t, std::uint32_t> last_dirty_rows_{0u, 0u};
     std::vector<std::pair<std::uint32_t, std::uint32_t>> last_dirty_bands_;
+    std::unique_ptr<SimPool> pool_;
 };
 
 /// Draws the straight-alpha `overlay` (exactly `w` x `h`) over the XRGB frame `dst` (0x00RRGGBB
