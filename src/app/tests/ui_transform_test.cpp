@@ -110,6 +110,24 @@ TEST_CASE("ui transform: the step-down is float32 and not decimal") {
     CHECK(q.ui_h == 800);
 }
 
+TEST_CASE("ui transform: the largest scale that fits is reached without a step down") {
+    CHECK(app::largest_ui_scale(2400, 1080, 3.0f) == 1.40f);
+    CHECK(app::largest_ui_scale(2560, 1600, 3.0f) == 2.08f);
+    CHECK(app::largest_ui_scale(2960, 1848, 3.0f) == 2.40f);
+    CHECK(app::largest_ui_scale(2184, 1968, 3.0f) == 2.13f); // the width is the limit
+    CHECK(app::largest_ui_scale(1280, 720, 3.0f) == 1.0f);
+    CHECK(app::largest_ui_scale(7680, 4320, 3.0f) == 3.0f);
+    for (int h = 768; h <= 2400; ++h) {
+        app::UiScaleRule rule;
+        rule.force_one_max_h = 0;
+        rule.max_setting = app::largest_ui_scale(h * 2, h, 3.0f, rule);
+        const auto t = app::he_ui_transform(h * 2, h, 9.0f, rule);
+        CAPTURE(h);
+        CHECK(t.s == rule.max_setting);
+        CHECK(t.ui_h >= rule.ref_h);
+    }
+}
+
 TEST_CASE("ui transform: the original rule is 1:1 at 1024 x 768 and up and fitted below it") {
     for (const auto& [w, h] : {std::pair{1024, 768}, std::pair{2542, 1351}, std::pair{1920, 1080},
                                std::pair{3840, 2160}, std::pair{1280, 1024}}) {

@@ -829,6 +829,8 @@ struct UiState {
     std::optional<SaveGrab> save_grab; // the list of saves is being dragged
     /// Largest enlargement of menus and panels, for touch screens; each uses what fits it.
     float max_zoom = 1.0f;
+    /// Upper end of the interface scale slider (the History Edition's 2.0; Android: what fits).
+    float max_ui_scale = 2.0f;
     std::string save_overwrite_pending;
     int diplomacy_scroll = 0;
 

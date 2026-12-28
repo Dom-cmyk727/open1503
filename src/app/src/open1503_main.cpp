@@ -884,6 +884,14 @@ void draw_ore_badge_under(anno::assets::Rgba& dst, std::pair<int, int> position,
 /// Android: the picture's pixels as a share of the screen's, per axis (GraphicsSettings::render_percent).
 [[maybe_unused]] float g_render_share = 1.0f;
 
+/// The highest interface scale a profile may hold. Android goes past the History Edition's 2.0 on
+/// large tablets; the screen's own limit is largest_ui_scale.
+#ifdef __ANDROID__
+constexpr float kMaxUiScale = 3.0f;
+#else
+constexpr float kMaxUiScale = 2.0f;
+#endif
+
 /// How many times larger the hints over the map are written (1; by touch, a readable size).
 int g_hint_scale = 1;
 
@@ -1720,6 +1728,7 @@ struct HeHudShell {
 #ifdef __ANDROID__
         rule.force_one_max_h = 0; // phones are dense: scale below 1200 lines too, as far as it fits
         setting *= g_render_share; // the same size on the screen, whatever the picture's resolution
+        rule.max_setting = anno::app::largest_ui_scale(win_w, win_h, kMaxUiScale, rule);
 #endif
         return anno::app::he_ui_transform(win_w, win_h, setting, rule);
     }
@@ -4270,15 +4279,16 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
     }
     if (const auto saved_scale = anno::app::load_profile_value(driver.saves_dir(), "ui_scale")) {
         const double v = std::atof(saved_scale->c_str());
-        if (v >= 1.0 && v <= 2.0) {
+        if (v >= 1.0 && v <= kMaxUiScale) {
             ui_state.graphics.ui_scale = static_cast<float>(v);
         }
     } else {
 #ifdef __ANDROID__
         // Finger-sized by default, as far as the screen keeps room for the original layout.
         const float wanted = SDL_GetWindowDisplayScale(window);
-        const float room = static_cast<float>(std::min(win_w, win_h)) / 768.0f;
-        ui_state.graphics.ui_scale = std::clamp(std::min(wanted, room), 1.0f, 2.0f);
+        const float room = anno::app::largest_ui_scale(std::max(win_w, win_h),
+                                                       std::min(win_w, win_h), kMaxUiScale);
+        ui_state.graphics.ui_scale = std::clamp(wanted, 1.0f, room);
 #else
         if (!opt.headless && win_h > 1200) {
             const float dscale = SDL_GetWindowDisplayScale(window);
@@ -7410,6 +7420,10 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
         touch.slop = 10.0f * per_dp;
 #ifdef __ANDROID__
         ui_state.max_zoom = per_dp; // menus at finger size
+        // Of the screen, not of a picture with fewer pixels: the setting means the same in both.
+        ui_state.max_ui_scale = anno::app::largest_ui_scale(
+            static_cast<int>(std::lround(static_cast<float>(win_w) / g_render_share)),
+            static_cast<int>(std::lround(static_cast<float>(win_h) / g_render_share)), kMaxUiScale);
 #else
         ui_state.max_zoom = smoke.active ? per_dp : 1.0f;
 #endif
@@ -9762,7 +9776,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                 {
                     char us_buf[16];
                     std::snprintf(us_buf, sizeof(us_buf), "%.2f",
-                                  std::clamp(act_gfx->settings.ui_scale, 1.0f, 2.0f));
+                                  std::clamp(act_gfx->settings.ui_scale, 1.0f, kMaxUiScale));
                     (void)anno::app::save_profile_value(driver.saves_dir(), "ui_scale", us_buf);
                 }
                 (void)anno::app::save_profile_value(

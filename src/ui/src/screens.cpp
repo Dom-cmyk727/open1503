@@ -2093,8 +2093,9 @@ void render_ingame_menu(UiCanvas& c, UiState& st, const GameHudView& game, const
         }
         y += 34;
         char ubuf[24];
-        std::snprintf(ubuf, sizeof(ubuf), "%.2fx", g.ui_scale);
-        if (c.slider(Rect{x, y, bw, 28}, "Interface Scale:", g.ui_scale, 1.0f, 2.0f, in, ubuf)) {
+        std::snprintf(ubuf, sizeof(ubuf), "%.2fx", std::min(g.ui_scale, st.max_ui_scale));
+        if (c.slider(Rect{x, y, bw, 28}, "Interface Scale:", g.ui_scale, 1.0f, st.max_ui_scale, in,
+                     ubuf)) {
             changed = true;
         }
         y += 34;
