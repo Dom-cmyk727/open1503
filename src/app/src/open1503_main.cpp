@@ -4165,6 +4165,8 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
     // Fingers are translated by TouchInput; SDL must not also turn them into mouse events.
     SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
     SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");
+    // Without this, SDL allows a resizable window every orientation, whatever the manifest says.
+    SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO)) {
         std::fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
         return 1;
