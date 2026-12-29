@@ -84,7 +84,8 @@ enum class ScriptQuery : std::uint8_t {
     CityInhabitants,  ///< OBJECT .. INHABITANTCOUNT, index city object, other the level
     UnitTouch,        ///< AREA .. TOUCHED_BY_OBJECT, other unit object
     PaidTribute,      ///< PLAYER .. PAID_TRIBUTE_TO "OTHER"
-    PlayerGoods       ///< PLAYER .. WARECOUNT, in all cities
+    PlayerGoods,      ///< PLAYER .. WARECOUNT, in all cities
+    BuildingOwner     ///< OBJECT .. OWNER == "PLAYER", index building object
 };
 inline constexpr std::uint32_t kScriptAllLevels = 0xffffffffu;
 enum class ScriptCompare : std::uint8_t { Truth, Equal, Less, Greater };

@@ -2989,6 +2989,7 @@ void enhanced_figure_tick(void* /*ctx*/, const TickContext& tc, SerialWorld& sw,
                         const Building* target_b = nullptr;
                         FixedPos target_bpos{};
                         std::int64_t best_bd2 = eff_range_sq + 1LL;
+                        bool best_last = false;
                         for (const auto& city : uisl->cities) {
                             if (!city.has_value() ||
                                 !players_at_war(sw.players(), fig.owner, city->owner)) {
@@ -3002,7 +3003,8 @@ void enhanced_figure_tick(void* /*ctx*/, const TickContext& tc, SerialWorld& sw,
                                     }
                                     const BuildingType* bt = tc.types.find(bs->type);
                                     if (bt == nullptr || (bt->flags_word & kRoadFlag) != 0u ||
-                                        bt->max_hp == 0u) {
+                                        bt->max_hp == 0u ||
+                                        (tc.mission != nullptr && tc.mission->spares(bs->id))) {
                                         continue;
                                     }
                                     if (fig.kind == 712u && !is_wall_or_gate_building(*bt)) {
@@ -3029,7 +3031,15 @@ void enhanced_figure_tick(void* /*ctx*/, const TickContext& tc, SerialWorld& sw,
                                     const std::int64_t bdx = cx - fig.pos.x;
                                     const std::int64_t bdy = cy - fig.pos.y;
                                     const std::int64_t bd2 = bdx * bdx + bdy * bdy;
-                                    if (bd2 > eff_range_sq || bd2 < min_range_sq || bd2 >= best_bd2) {
+                                    // A warehouse or main market weak enough to be taken over comes
+                                    // last: there is time to build over it.
+                                    const bool last =
+                                        bt->prodtype >= 33u && bt->prodtype <= 35u &&
+                                        std::uint64_t{building_current_hp(*bs, tc.types)} * 4u <=
+                                            bt->max_hp;
+                                    if (bd2 > eff_range_sq || bd2 < min_range_sq ||
+                                        (target_b != nullptr && last && !best_last) ||
+                                        (last == best_last && bd2 >= best_bd2)) {
                                         continue;
                                     }
                                     if (my_stats.ranged) {
@@ -3045,6 +3055,7 @@ void enhanced_figure_tick(void* /*ctx*/, const TickContext& tc, SerialWorld& sw,
                                         }
                                     }
                                     best_bd2 = bd2;
+                                    best_last = last;
                                     target_b = &*bs;
                                     target_bpos = bpos;
                                 }
@@ -7423,6 +7434,143 @@ struct EnhancedCommands {
             return res;
         }
 
+        if (raw.type == kWireScoutCargo) {
+            // The scout's load for main markets, from or to the nearest own ship in reach, else an
+            // own warehouse or main market on the island.
+            if (bytes.size() != 9 || bytes[8] > 1u) {
+                res.status = Reject::BadValue;
+                return res;
+            }
+            const FigureId id{static_cast<std::uint64_t>(formats::u32_le(bytes, 0)) |
+                              (static_cast<std::uint64_t>(formats::u32_le(bytes, 4)) << 32)};
+            Figure* scout = find_figure(w.figures_, id);
+            if (scout == nullptr) {
+                res.status = Reject::UnknownFigure;
+                return res;
+            }
+            const BuildingType* market = w.types_->find(TypeId{kTypeMarket});
+            if (scout->owner != cmd.issuer || !Founding::is_landed_scout(*scout) ||
+                market == nullptr) {
+                res.status = Reject::BadValue;
+                return res;
+            }
+            const std::int64_t reach = std::int64_t{kDisembarkAutoRangeTiles} * 256;
+            Figure* ship = nullptr;
+            std::int64_t best = reach * reach + 1;
+            for (auto& slot : w.figures_.list.slots) {
+                if (!slot || slot->owner != cmd.issuer || !slot->nav || slot->expiry_stamp) {
+                    continue;
+                }
+                const std::int64_t dx = std::int64_t{slot->pos.x} - scout->pos.x;
+                const std::int64_t dy = std::int64_t{slot->pos.y} - scout->pos.y;
+                if (dx * dx + dy * dy < best) {
+                    best = dx * dx + dy * dy;
+                    ship = &*slot;
+                }
+            }
+            City* city = nullptr;
+            const std::int32_t sx = tile_of_q8(scout->pos.x), sy = tile_of_q8(scout->pos.y);
+            if (Island* isl = w.island_at(sx, sy); isl != nullptr && ship == nullptr) {
+                for (auto& c : isl->cities) {
+                    if (!c || c->owner != cmd.issuer) {
+                        continue;
+                    }
+                    for (const auto& b : c->index.lists[w.config_.layout.roles.market_list].slots) {
+                        if (b && std::abs(b->x - sx) <= kDisembarkAutoRangeTiles &&
+                            std::abs(b->y - sy) <= kDisembarkAutoRangeTiles) {
+                            city = &*c;
+                        }
+                    }
+                }
+            }
+            if (ship == nullptr && city == nullptr) {
+                res.status = Reject::OutOfRange;
+                return res;
+            }
+            std::uint64_t moved = 0;
+            const auto put = [](std::vector<ShipHold>& holds, GoodsId goods, std::uint64_t amount,
+                                bool grow) {
+                for (const bool same : {true, false}) {
+                    for (ShipHold& h : holds) {
+                        if (same ? (h.goods == goods && h.amount_88 > 0u) : h.amount_88 == 0u) {
+                            h.goods = goods;
+                            const std::uint64_t room =
+                                std::uint64_t{50u} * kTon - std::min<std::uint64_t>(
+                                                                std::uint64_t{50u} * kTon, h.amount_88);
+                            const auto n = std::min(amount, room);
+                            h.amount_88 += n;
+                            amount -= n;
+                            if (h.amount_88 == 0u) {
+                                h.goods = 0;
+                            }
+                            if (amount == 0u) {
+                                return amount;
+                            }
+                        }
+                    }
+                }
+                if (grow) {
+                    holds.push_back({goods, amount});
+                    amount = 0;
+                }
+                return amount;
+            };
+            if (bytes[8] == 1u) {
+                // Enough for five main markets.
+                for (const CostEntry& cost : market->cost_goods) {
+                    std::uint64_t have = 0;
+                    for (const ShipHold& h : scout->holds) {
+                        have += h.goods == cost.goods ? h.amount_88 : 0u;
+                    }
+                    const std::uint64_t full = std::uint64_t{cost.amount_88} * 5u;
+                    std::uint64_t want = full > have ? full - have : 0u;
+                    std::uint64_t got = 0;
+                    if (ship != nullptr) {
+                        for (ShipHold& h : ship->holds) {
+                            if (h.goods == cost.goods && want > got) {
+                                const auto n = std::min(h.amount_88, want - got);
+                                h.amount_88 -= n;
+                                got += n;
+                                if (h.amount_88 == 0u) {
+                                    h.goods = 0;
+                                }
+                            }
+                        }
+                    } else {
+                        got = std::min<std::uint64_t>(want, city->stock.stock[cost.goods]);
+                        city->stock.stock[cost.goods] -= static_cast<std::uint32_t>(got);
+                    }
+                    if (got > 0u) {
+                        static_cast<void>(put(scout->holds, cost.goods, got, true));
+                        moved += got;
+                    }
+                }
+            } else {
+                for (ShipHold& h : scout->holds) {
+                    if (h.amount_88 == 0u) {
+                        continue;
+                    }
+                    std::uint64_t left = 0;
+                    if (ship != nullptr) {
+                        left = put(ship->holds, h.goods, h.amount_88, false);
+                    } else {
+                        const auto n = std::min<std::uint64_t>(h.amount_88, city->stock.free_88(h.goods));
+                        static_cast<void>(city->stock.credit(h.goods, n));
+                        left = h.amount_88 - n;
+                    }
+                    moved += h.amount_88 - left;
+                    h.amount_88 = left;
+                    if (left == 0u) {
+                        h.goods = 0;
+                    }
+                }
+            }
+            if (moved == 0u) {
+                res.status = bytes[8] == 1u ? Reject::StockShort : Reject::HoldsFull;
+            }
+            return res;
+        }
+
         if (raw.type == kWireDismissUnit) {
             if (bytes.size() != 8) {
                 res.status = Reject::BadValue;
@@ -8681,6 +8829,14 @@ Body make_set_golondrina_cmd(bool enabled) {
     LegacyRawCmd raw;
     raw.type = kWireSetGolondrina;
     raw.payload.push_back(enabled ? 1u : 0u);
+    return raw;
+}
+
+Body make_scout_cargo_cmd(FigureId scout, bool load) {
+    LegacyRawCmd raw;
+    raw.type = kWireScoutCargo;
+    push_u64(raw.payload, scout.v);
+    raw.payload.push_back(load ? 1u : 0u);
     return raw;
 }
 

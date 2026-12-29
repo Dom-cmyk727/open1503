@@ -141,7 +141,7 @@ TEST_CASE("play loader: units of a map load, a script that cannot be read refuse
         return;
     }
     CHECK(anno::app::load_play(*dir, *dir / "Scenes/0200Single/Single_01.sze").ok());
-    auto refused = anno::app::load_play(*dir, *dir / "Scenes/0100Kampagne01/S01_08_01.sze");
+    auto refused = anno::app::load_play(*dir, *dir / "Scenes/0201SingleAddOn/single32.sze");
     REQUIRE_FALSE(refused);
     CHECK_MESSAGE(refused.error().find("unsupported query: ") !=
                       std::string::npos,

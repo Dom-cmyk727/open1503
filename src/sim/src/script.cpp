@@ -182,6 +182,15 @@ struct Compiler {
             }
             return std::nullopt; // a city
         }
+        if (object && query == "OWNER" && !l.arg && l.op == "==" && l.value &&
+            l.value->kind == bb::ValueKind::String) {
+            const auto building = named(p.building_objects, l.name);
+            if (!building)
+                return fail(l.offset, "unknown building object: " + l.name);
+            e.query = ScriptQuery::BuildingOwner;
+            e.index = *building;
+            return index(e.mapping, mapping(l.value->contents(), l.offset));
+        }
         if (object && query == "HEALTH" && !l.arg) {
             e.query = ScriptQuery::UnitHealth;
             return index(e.index, unit_object(l.name, l.offset)) && compared();

@@ -70,6 +70,7 @@ void release_vulkan_spare();
 #include <anno/render/iso.hpp>
 #include <anno/render/picking.hpp>
 #include <anno/render/scene.hpp>
+#include <anno/sim/founding.hpp>
 #include <anno/sim/enhanced_gameplay.hpp>
 #include <anno/sim/house_transition.hpp>
 #include <anno/sim/market_storage.hpp>
@@ -1165,7 +1166,10 @@ const char* reject_reason_text(anno::sim::Reject r) {
     case anno::sim::Reject::NotResearched:
         return de ? "Noch nicht freigeschaltet" : "Not yet unlocked";
     case anno::sim::Reject::OutOfRange:
-        return de ? "Schiff ist zu weit vom Ufer entfernt" : "Ship is too far from the shore";
+        return de ? "Zu weit entfernt" : "Too far away";
+    case anno::sim::Reject::NotWeakened:
+        return de ? "Erst fast zerst\xC3\xB6ren, dann \xC3\xBC" "berbauen"
+                  : "Nearly destroy it first, then build over it";
     case anno::sim::Reject::OwnCityOnIsland:
         return de ? "Sie haben bereits eine Siedlung auf dieser Insel"
                   : "You already have a settlement on this island";
@@ -8211,8 +8215,9 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                             }
                         }
                         if (scout_selected) {
-                            // Scout builds Market House (Markthaus 1301) — matching !
-                            armed_build_type = anno::sim::TypeId{1301u};
+                            // The scout founds, or builds over an enemy's main market.
+                            founding_armed_ship = selected_units.front();
+                            armed_build_type.reset();
                             demolish_armed = false;
                             he_hud.placement_open = true;
                             ui_state.push_toast(
@@ -10578,8 +10583,14 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                         audio.play_ui_click();
                         ui_state.push_toast(std::string(anno::ui::tr("Unit dismissed.")), now_ms);
                         break;
+                    case anno::app::HePanelActionKind::UnitLoadCargo:
+                        driver.submit_command(
+                            anno::sim::make_scout_cargo_cmd(act.unit_id, act.int_arg == 1));
+                        audio.play_ui_click();
+                        break;
                     case anno::app::HePanelActionKind::UnitBuildMarkthaus:
-                        armed_build_type = anno::sim::TypeId{1301u};
+                        founding_armed_ship = act.unit_id;
+                        armed_build_type.reset();
                         demolish_armed = false;
                         he_hud.placement_open = true;
                         audio.play_ui_click();
@@ -10931,6 +10942,17 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                     founding_armed_ship.reset();
                                     dismiss_founding_prompt_toasts();
                                     he_hud.mark_dirty();
+                                } else if (fp.reject == anno::sim::Reject::OwnCityOnIsland &&
+                                           fp.placement.type.v == anno::sim::Founding::kScoutMarket) {
+                                    // On an island with an own city the market is an ordinary
+                                    // building, paid from the warehouse.
+                                    founding_armed_ship.reset();
+                                    armed_build_type = anno::sim::TypeId{anno::sim::Founding::kScoutMarket};
+                                    ui_state.push_toast(
+                                        anno::ui::is_german()
+                                            ? "Hier wird aus dem Lager der Stadt gebaut: Platz w\xC3\xA4hlen."
+                                              : "Built from the city's own stock here: pick the site.",
+                                        now_ms);
                                 } else {
                                     ui_state.push_toast(reject_reason_text(fp.reject), now_ms, true);
                                 }

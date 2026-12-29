@@ -17,6 +17,7 @@
 #include <anno/sim/figure_veto.hpp>
 #include <anno/sim/founding.hpp>
 #include <anno/sim/founding_payment.hpp>
+#include <anno/sim/placement.hpp>
 #include <anno/sim/site_checks.hpp>
 #include <anno/sim/terrain_view.hpp>
 #include <anno/sim/territory.hpp>
@@ -169,13 +170,14 @@ ApplyResult Founding::apply(World& w, const Command& command, const FoundCmd& f,
         return refuse(Reject::UnknownFigure);
     }
     const FigureType* ship_type = types.find_figure_type(ship->kind);
-    if (ship_type == nullptr || ship_type->bewohntype != vrules.ship_kind) {
+    const bool scout = is_landed_scout(*ship);
+    if (!scout && (ship_type == nullptr || ship_type->bewohntype != vrules.ship_kind)) {
         return refuse(Reject::NotAShip);
     }
     if (ship->owner != me) {
         return refuse(Reject::NotShipOwner);
     }
-    if (!veto::selected_ship_state_allows(ship->state_word, vrules)) {
+    if (!scout && !veto::selected_ship_state_allows(ship->state_word, vrules)) {
         return refuse(Reject::ShipDisabled);
     }
 
@@ -188,10 +190,15 @@ ApplyResult Founding::apply(World& w, const Command& command, const FoundCmd& f,
     if (pw.rotation > 3) {
         return refuse(Reject::BadRotation);
     }
-    if (!std::binary_search(w.rules_.founding_types.begin(), w.rules_.founding_types.end(),
-                            pw.type.v) ||
-        !is_market_block(type->prodtype)) {
+    const bool allowed = scout ? pw.type.v == kScoutMarket
+                               : std::binary_search(w.rules_.founding_types.begin(),
+                                                    w.rules_.founding_types.end(), pw.type.v);
+    if (!allowed || !is_market_block(type->prodtype)) {
         return refuse(Reject::NotAFoundingType);
+    }
+    if (const Target target = takeover_target(w, me, *ship, pw.type, f.click_x, f.click_y);
+        target.building.valid()) {
+        return take_over(w, me, f, target, in_advance);
     }
     const auto [first_w, first_h] = footprint(*type, pw.rotation);
     const site::Origin origin = site::centred_origin(f.click_x, f.click_y, first_w, first_h);
@@ -241,6 +248,21 @@ ApplyResult Founding::apply(World& w, const Command& command, const FoundCmd& f,
             site::Ownership::AllNeutral) {
             continue;
         }
+        if (scout) {
+            // On land the rule of every other building decides.
+            PlacementRecord land;
+            land.type = pw.type;
+            land.x = pw.x;
+            land.y = pw.y;
+            land.rotation = rot;
+            const PlacementResult placed = placement_rule(*island, types, *type, land);
+            if (placed.reject != Reject::None) {
+                continue;
+            }
+            accepted = rot;
+            terrain_byte = placed.height;
+            break;
+        }
         const site::Compat compat = site::footprint_occupancy(tiles, types, *type, origin, fw, fh);
         if (compat == site::Compat::Unsupported) {
             return refuse(Reject::Unsupported);
@@ -268,7 +290,7 @@ ApplyResult Founding::apply(World& w, const Command& command, const FoundCmd& f,
     const auto [fw, fh] = footprint(*type, rotation);
 
     // ---- 6. the figure veto ----------------------------------------------------------------
-    {
+    if (!scout) { // a rule about ships at the shore
         const veto::Extents ext = veto::scan_extents(type->width, type->height, rotation);
         const std::int64_t m = vrules.query_margin;
         const std::int64_t gx0 = origin.x - m, gy0 = origin.y - m;

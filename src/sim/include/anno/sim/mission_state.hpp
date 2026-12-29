@@ -94,6 +94,8 @@ struct MissionState {
     std::vector<MissionMove> moves;
     std::vector<MissionTribute> tributes;
     std::vector<MissionWatch> watches;
+    /// Buildings the script wants captured (OBJECT .. OWNER): siege weapons spare them.
+    std::vector<BuildingId> spared;
     friend bool operator==(const MissionState& a, const MissionState& b) {
         const auto same = [](const auto& x, const auto& y) {
             return std::equal(x.begin(), x.end(), y.begin(), y.end());
@@ -103,6 +105,7 @@ struct MissionState {
                same(a.frozen, b.frozen) && same(a.units, b.units) &&
                same(a.buildings, b.buildings) && same(a.moves, b.moves) &&
                same(a.tributes, b.tributes) && same(a.watches, b.watches) &&
+               same(a.spared, b.spared) &&
                std::equal(a.hidden.begin(), a.hidden.end(), b.hidden.begin(), b.hidden.end(),
                           [](const Figure& x, const Figure& y) {
                               return x.id == y.id && x.owner == y.owner && x.hp == y.hp;
@@ -112,6 +115,9 @@ struct MissionState {
         const auto it = std::find_if(hidden.begin(), hidden.end(),
                                      [&](const Figure& f) { return f.id == id; });
         return it == hidden.end() ? nullptr : &*it;
+    }
+    [[nodiscard]] bool spares(BuildingId id) const {
+        return std::find(spared.begin(), spared.end(), id) != spared.end();
     }
     /// Whether the script steers this ship.
     [[nodiscard]] bool leads(FigureId ship) const {
@@ -277,7 +283,8 @@ template <class A, class P> void mission_fields(A& a, P& m) {
     });
     // Came later: written only if there is one, so that older saves still load.
     bool objects = !m.units.empty() || !m.buildings.empty() || !m.hidden.empty() ||
-                   !m.moves.empty() || !m.tributes.empty() || !m.watches.empty();
+                   !m.moves.empty() || !m.tributes.empty() || !m.watches.empty() ||
+                   !m.spared.empty();
     bool more = !m.frozen.empty() || objects;
     if constexpr (A::kReading) {
         more = !a.failed() && a.remaining() > 0u;
@@ -319,6 +326,7 @@ template <class A, class P> void mission_fields(A& a, P& m) {
             a.u64(t.ship.v);
             a.u32(t.below);
         });
+        ar::seq(a, m.spared, 8, [&](auto& id) { a.u64(id.v); });
     } else if constexpr (A::kReading) {
         m.units.clear();
         m.buildings.clear();
@@ -326,6 +334,7 @@ template <class A, class P> void mission_fields(A& a, P& m) {
         m.moves.clear();
         m.tributes.clear();
         m.watches.clear();
+        m.spared.clear();
     }
 }
 
@@ -333,7 +342,7 @@ template <class A, class P> void mission_fields(A& a, P& m) {
     if (std::max({m.quests.size(), m.outcomes.size(), m.trades.size(), m.offers.size(),
                   m.attacks.size(), m.frozen.size(), m.units.size(), m.buildings.size(),
                   m.hidden.size(), m.moves.size(), m.tributes.size(),
-                  m.watches.size()}) > kMissionMaxRows) {
+                  m.watches.size(), m.spared.size()}) > kMissionMaxRows) {
         return "mission has too many entries";
     }
     for (const auto& q : m.quests) {

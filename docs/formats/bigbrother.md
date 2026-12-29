@@ -343,7 +343,7 @@ The handlers are untraced, so these are choices, not findings. Where noted (B) t
 
 The visit of the script ends after a branch that hides, shows, moves or hands over a unit or fills a stock; the world carries that out before the next condition is read.
 
-`OWNER` is not supported: castles cannot be taken over yet, so S01_08 does not start.
+`OBJECT .. OWNER == "PLAYER"` is true while the building stands in a city of that player. A building changes hands when its owner's warehouse or main market is taken over: the game's help pages say to destroy it almost completely and to build an own one over it, which hands over its service area. Ours takes a quarter of its strength as "almost"; siege weapons spare the buildings a script asks `OWNER` of.
 
 In lockstep, two arrangements are possible:
 - every client runs the script on identical state, in which case the conditions must read only synchronised state;

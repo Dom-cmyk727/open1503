@@ -337,6 +337,7 @@ class GameSessionDriver {
         sim::PlacementWire placement;
         sim::TileXY click_tile{0, 0};
         bool valid = false;
+        bool takeover = false; ///< replaces the warehouse or main market of an enemy
         sim::Reject reject = sim::Reject::TerrainRefused;
         std::uint8_t resolved_rotation = 0;
         std::uint8_t height_byte = 32u;

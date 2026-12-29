@@ -165,6 +165,10 @@ void MissionOps::find_objects(World& w) {
         }
         state.buildings.push_back(best);
     }
+    for (const auto& e : program.expressions)
+        if (e.kind == ScriptExpr::Kind::Leaf && e.query == ScriptQuery::BuildingOwner &&
+            state.buildings[e.index].valid() && !state.spares(state.buildings[e.index]))
+            state.spared.push_back(state.buildings[e.index]);
 }
 
 /// A hidden unit is taken off the map with everything aboard: nobody sees, hits or orders it.

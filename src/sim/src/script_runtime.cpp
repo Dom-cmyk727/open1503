@@ -356,6 +356,20 @@ struct Host final : ScriptHost {
                     return true;
         return false;
     }
+    /// Whether the named building stands in a city of the player.
+    bool owns(PlayerId player, std::uint32_t index) const {
+        if (index >= mission->state.buildings.size() || !mission->state.buildings[index].valid())
+            return false;
+        const auto id = mission->state.buildings[index];
+        const auto island = island_of(id).v;
+        if (island >= islands.size() || !islands[island])
+            return false;
+        const auto it = islands[island]->cache.by_id.find(id);
+        const auto* city = it == islands[island]->cache.by_id.end()
+                               ? nullptr
+                               : islands[island]->city(it->second.city.city);
+        return city && city->owner == player;
+    }
     /// A named unit that still lives, on the map or hidden.
     const Figure* unit(std::uint32_t index) const {
         if (index >= mission->state.units.size() || !figures)
@@ -445,6 +459,8 @@ struct Host final : ScriptHost {
             value = static_cast<std::int64_t>(raw / 256u);
         } else if (e.query == ScriptQuery::PaidTribute && e.other < bindings.size())
             value = mission->state.paid_tribute(player, bindings[e.other]) ? 1 : 0;
+        else if (e.query == ScriptQuery::BuildingOwner)
+            value = owns(player, e.index) ? 1 : 0;
         else if (e.query == ScriptQuery::Inhabitants)
             value = inhabitants(player, e.index);
         else if (e.query == ScriptQuery::PlayerDead)

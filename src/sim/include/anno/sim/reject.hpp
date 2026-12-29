@@ -118,7 +118,9 @@ enum class Reject : std::uint16_t {
     /// drag_cap cutoff.
     PrefixStopped,
     /// Research command refused because the school/university has not accumulated enough Knowledge.
-    InsufficientKnowledge
+    InsufficientKnowledge,
+    /// FoundCmd on a warehouse or main market of an enemy that is not nearly destroyed yet.
+    NotWeakened
 };
 
 /// What one record of a command did: the status and, for
@@ -252,6 +254,8 @@ struct ApplyResult {
         return "NoDepositInReach";
     case Reject::PrefixStopped:
         return "PrefixStopped";
+    case Reject::NotWeakened:
+        return "NotWeakened";
     case Reject::InsufficientKnowledge:
         return "InsufficientKnowledge";
     }

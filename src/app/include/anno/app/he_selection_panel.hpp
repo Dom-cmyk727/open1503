@@ -134,6 +134,7 @@ enum class HePanelActionKind : std::uint8_t {
     UnitDismiss,
     UnitBuildMarkthaus,
     UnitBoardShip,
+    UnitLoadCargo,   // int_arg 1 load, 0 unload
     SetMarketPriceTier,
     SelectShipById,
     FocusCityByIndex,

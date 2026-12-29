@@ -7,6 +7,8 @@
 #include <doctest/doctest.h>
 
 #include <anno/sim/enhanced_gameplay.hpp>
+#include <anno/sim/founding.hpp>
+#include <anno/sim/site_checks.hpp>
 #include <anno/sim/script_runtime.hpp>
 #include <anno/sim/state_fields.hpp>
 #include <anno/sim/world_gen.hpp>
@@ -95,6 +97,12 @@ bool signal(const World& w, std::string_view name) {
     REQUIRE(at != names.end());
     return w.script().state.signals[static_cast<std::size_t>(at - names.begin())] != 0;
 }
+void place(World& w, FigureId unit, FixedPos pos) {
+    Figure& f = *find_figure(Access::figures(w), unit);
+    const auto before = capture_figure_index_key(f);
+    f.pos = pos;
+    sync_figure_index(Access::figures(w), f, before);
+}
 void tear_down(World& w, BuildingId id) {
     const auto& island = *w.islands()[island_of(id).v];
     REQUIRE(Access::remove(w, island.cache.by_id.at(id)));
@@ -130,8 +138,13 @@ TEST_CASE("mission objects: definitions and arguments are checked when the scrip
     refused("GOTO_SCREEN(\"SHIP\",4)", "zoom");
     refused("CHEAT(\"SHIP\",\"X\",5)", "unknown city object");
     refused("SETTRIBUTE(\"ME\",\"OTHER\",-1,\"CLEAR\",0,\"CLEAR\",0)", "SETTRIBUTE amount");
-    // A building that changes hands is not known to the engine yet.
-    CHECK_FALSE(compiled("SET A=TRUE;\nIF OBJECT \"FORT\" OWNER == \"ME\" THEN { A=FALSE; }\n"));
+    const auto owner = [&](const std::string& what) {
+        return compiled("SET A=TRUE;\nIF OBJECT " + what + " THEN { A=FALSE; }\n").ok();
+    };
+    CHECK(owner("\"FORT\" OWNER == \"ME\""));
+    CHECK_FALSE(owner("\"SHIP\" OWNER == \"ME\""));
+    CHECK_FALSE(owner("\"FORT\" OWNER == \"NOBODY\""));
+    CHECK_FALSE(owner("\"FORT\" OWNER == 1"));
 }
 
 TEST_CASE("mission objects: the new lists are saved, older forms still load") {
@@ -446,4 +459,163 @@ TEST_CASE("mission objects: a ship is hidden with its crew and given to another 
     }
     CHECK(w.check_invariants().empty());
     (void)g->reloaded(w);
+}
+
+TEST_CASE("takeover: mission 8, a scout builds over a main market and wins the castle "
+          "(game files)") {
+    const auto g = game();
+    if (!g)
+        return;
+    auto w = g->start("S01_08_01.sze");
+    run(w, 2);
+    REQUIRE(w.mission().buildings.size() == 1);
+    const auto castle = w.mission().buildings[0];
+    REQUIRE(castle.valid());
+    CHECK(w.mission().spares(castle));
+
+    FigureId scout, ship;
+    for (const auto& f : w.figures().list.slots) {
+        if (f && f->owner == kHuman && Founding::is_landed_scout(*f) && !scout.valid())
+            scout = f->id;
+        if (f && f->owner == kHuman && f->nav && f->kind == 1506u && !f->holds.empty() &&
+            f->holds[0].amount_88 > 0)
+            ship = f->id;
+    }
+    REQUIRE(scout.valid());
+    REQUIRE(ship.valid());
+    const auto order = [&](const Body& body) {
+        Command c;
+        c.issuer = kHuman;
+        c.body = body;
+        const auto before = w.state_hash();
+        const auto r = w.apply(c).status;
+        if (r != Reject::None)
+            CHECK(w.state_hash() == before); // a refusal changes nothing
+        return r;
+    };
+    const auto load_of = [&](FigureId id) {
+        std::uint64_t all = 0;
+        for (const auto& h : find_figure(w.figures(), id)->holds)
+            all += h.amount_88;
+        return all;
+    };
+    // Loading needs a ship or warehouse in reach.
+    CHECK(order(make_scout_cargo_cmd(scout, true)) == Reject::OutOfRange);
+    place(w, scout, find_figure(w.figures(), ship)->pos);
+    const auto together = load_of(ship);
+    CHECK(order(make_scout_cargo_cmd(scout, true)) == Reject::None);
+    CHECK(load_of(scout) > 0);
+    CHECK(load_of(scout) + load_of(ship) == together);
+    CHECK(order(make_scout_cargo_cmd(scout, false)) == Reject::None);
+    CHECK(load_of(scout) == 0);
+    CHECK(load_of(ship) == together);
+    CHECK(order(make_scout_cargo_cmd(scout, true)) == Reject::None);
+
+    // The main market nearest to the castle whose area holds it.
+    auto& island = *Access::islands(w)[island_of(castle).v];
+    const auto city_of = [&](BuildingId id) {
+        return Access::islands(w)[island_of(castle).v]->cache.by_id.at(id).city.city;
+    };
+    const auto enemy = city_of(castle);
+    Building* market = nullptr;
+    std::size_t before = 0, markets = 0;
+    const auto market_list = w.config().layout.roles.market_list;
+    for (std::size_t l = 0; l < island.city(enemy)->index.lists.size(); ++l)
+        for (auto& b : island.city(enemy)->index.lists[l].slots)
+            if (b) {
+                ++before;
+                markets += l == market_list ? 1u : 0u;
+                if (l == market_list && b->x == 205 && b->y == 221)
+                    market = &*b;
+            }
+    REQUIRE(market != nullptr);
+    CHECK(markets == 8);
+    const auto market_id = market->id;
+    FoundCmd found;
+    found.ship = scout;
+    found.placement.type = TypeId{Founding::kScoutMarket};
+    found.placement.x = found.click_x = market->x;
+    found.placement.y = found.click_y = market->y;
+    CHECK(order(found) == Reject::OutOfRange);
+    place(w, scout, {(market->x - 2) * 256, (market->y - 2) * 256});
+    CHECK(order(found) == Reject::NotWeakened);
+    market->byte0e = 20; // of 127
+    const auto loaded = load_of(scout);
+    CHECK_FALSE(outcome(w));
+    REQUIRE(order(found) == Reject::None);
+
+    CHECK(w.check_invariants() == "");
+    CHECK(load_of(scout) < loaded);
+    const auto mine = city_of(castle);
+    CHECK(mine != enemy);
+    CHECK(w.islands()[island_of(castle).v]->city(mine)->owner == kHuman);
+    CHECK(w.islands()[island_of(castle).v]->find_building(market_id) == nullptr);
+    const auto count = [&](CityNo no) {
+        std::size_t n = 0;
+        for (const auto& list : w.islands()[island_of(castle).v]->city(no)->index.lists)
+            n += list.live();
+        return n;
+    };
+    MESSAGE("taken with the castle: " << count(mine) << " of " << before << " buildings");
+    CHECK(count(mine) + count(enemy) == before); // one market for the other
+    CHECK(count(mine) > 2);
+    w = g->reloaded(w);
+    run(w, 3, [&] { return outcome(w).has_value(); });
+    CHECK(outcome(w) == std::optional<bool>{true});
+    // Both cities live on.
+    run(w, 60);
+    CHECK(w.check_invariants() == "");
+}
+
+TEST_CASE("takeover: a scout founds a settlement on free land from its load (game files)") {
+    const auto g = game();
+    if (!g)
+        return;
+    auto w = g->start("S01_08_01.sze");
+    FigureId scout;
+    for (const auto& f : w.figures().list.slots)
+        if (f && f->owner == kHuman && Founding::is_landed_scout(*f))
+            scout = f->id;
+    REQUIRE(scout.valid());
+    const auto& type = *w.types().find(TypeId{Founding::kScoutMarket});
+    const auto at = find_figure(w.figures(), scout)->pos;
+    const auto attempt = [&]() {
+        Reject last = Reject::None;
+        for (int dy = -8; dy <= 8; ++dy)
+            for (int dx = -8; dx <= 8; ++dx) {
+                FoundCmd f;
+                f.ship = scout;
+                f.click_x = at.x / 256 + dx;
+                f.click_y = at.y / 256 + dy;
+                const auto [fw, fh] = footprint(type, 0);
+                const auto o = site::centred_origin(f.click_x, f.click_y, fw, fh);
+                f.placement.type = type.id;
+                f.placement.x = static_cast<std::int32_t>(o.x);
+                f.placement.y = static_cast<std::int32_t>(o.y);
+                Command c;
+                c.issuer = kHuman;
+                c.body = f;
+                last = w.apply(c).status;
+                if (last == Reject::None || last == Reject::CannotAfford)
+                    return last;
+            }
+        return last;
+    };
+    CHECK(attempt() == Reject::CannotAfford); // an empty scout pays nothing
+    for (const auto& cost : type.cost_goods)
+        const_cast<Figure*>(find_figure(w.figures(), scout))
+            ->holds.push_back({cost.goods, cost.amount_88});
+    CHECK(attempt() == Reject::None);
+    CHECK(w.check_invariants() == "");
+    std::size_t cities = 0;
+    for (const auto& i : w.islands())
+        if (i)
+            for (const auto& c : i->cities)
+                cities += c && c->owner == kHuman ? 1u : 0u;
+    CHECK(cities == 1);
+    for (const auto& h : find_figure(w.figures(), scout)->holds)
+        CHECK(h.amount_88 == 0);
+    w = g->reloaded(w);
+    run(w, 30);
+    CHECK(w.check_invariants() == "");
 }

@@ -5002,6 +5002,11 @@ GameSessionDriver::FoundPreviewResult GameSessionDriver::evaluate_found_preview(
         return out;
     }
     const sim::World& w = *world_;
+    const sim::Figure* founder = sim::find_figure(w.figures(), ship);
+    const bool scout = founder != nullptr && sim::Founding::is_landed_scout(*founder);
+    if (scout) {
+        out.placement.type = sim::TypeId{sim::Founding::kScoutMarket};
+    }
     const auto* bt = w.types().find(out.placement.type);
     if (bt == nullptr) {
         return out;
@@ -5036,6 +5041,26 @@ GameSessionDriver::FoundPreviewResult GameSessionDriver::evaluate_found_preview(
         out.reject = sim::Reject::NotCityOwner;
         return out;
     }
+    if (const auto target = sim::Founding::takeover_target(w, f->owner, *f, out.placement.type,
+                                                           hover.x, hover.y);
+        target.building.valid()) {
+        // Built over a warehouse or main market of an enemy: its place and its facing.
+        out.placement.x = target.x;
+        out.placement.y = target.y;
+        out.placement.rotation = target.rotation;
+        out.resolved_rotation = target.rotation;
+        const auto [fw, fh] = sim::footprint(*bt, target.rotation);
+        out.footprint_w = fw;
+        out.footprint_h = fh;
+        out.takeover = true;
+        out.reject = target.reject;
+        if (out.reject == sim::Reject::None &&
+            !sim::payment::prepare(f->holds, player->money, *bt).ok()) {
+            out.reject = sim::Reject::CannotAfford;
+        }
+        out.valid = out.reject == sim::Reject::None;
+        return out;
+    }
     for (const auto& c : isl->cities) {
         if (c.has_value() && c->owner == f->owner) {
             out.reject = sim::Reject::OwnCityOnIsland;
@@ -5059,6 +5084,22 @@ GameSessionDriver::FoundPreviewResult GameSessionDriver::evaluate_found_preview(
             sim::site::Ownership::AllNeutral) {
             last_rej = sim::Reject::SiteOwned;
             continue;
+        }
+        if (scout) {
+            sim::PlacementRecord land;
+            land.type = out.placement.type;
+            land.x = static_cast<std::int32_t>(orig.x);
+            land.y = static_cast<std::int32_t>(orig.y);
+            land.rotation = r;
+            const auto placed = sim::placement_rule(*isl, w.types(), *bt, land);
+            if (placed.reject != sim::Reject::None) {
+                last_rej = placed.reject;
+                continue;
+            }
+            set_at(r);
+            out.valid = true;
+            out.reject = sim::Reject::None;
+            return out;
         }
         if (sim::site::footprint_occupancy(isl->tiles, w.types(), *bt, orig, fw, fh) !=
             sim::site::Compat::Compatible) {
@@ -6238,6 +6279,10 @@ std::vector<GameSessionDriver::SimNoticeItem> GameSessionDriver::drain_sim_notic
                 msg = de ? "Ein Schiff oder eine Figur ist im Weg"
                          : "A ship or unit is blocking this site";
                 break;
+            case sim::Reject::NotWeakened:
+                msg = de ? "Erst fast zerst\xC3\xB6ren, dann \xC3\xBC" "berbauen"
+                         : "Nearly destroy it first, then build over it";
+                break;
             case sim::Reject::OwnCityOnIsland:
                 msg = de ? "Sie haben bereits eine Siedlung auf dieser Insel"
                          : "You already have a settlement on this island";
@@ -6354,6 +6399,14 @@ std::vector<GameSessionDriver::SimNoticeItem> GameSessionDriver::drain_sim_notic
             } else if (ev.code == 0x514Du) {
                 out.push_back({de ? "Eines Ihrer Geb\xC3\xA4ude wurde von feindlichen Truppen zerst\xC3\xB6rt!"
                                   : "One of your buildings was destroyed by enemy troops!",
+                               true, code16});
+            } else if (ev.code == 0x514Eu) {
+                out.push_back({de ? "\xC3\x9C" "bernommen! Die Geb\xC3\xA4ude im Einzugsbereich geh\xC3\xB6ren jetzt Ihnen."
+                                  : "Taken over! The buildings in the service area are yours now.",
+                               false, code16});
+            } else if (ev.code == 0x514Fu) {
+                out.push_back({de ? "Ein Teil Ihrer Stadt wurde vom Feind \xC3\xBC" "bernommen!"
+                                  : "An enemy has taken over part of your city!",
                                true, code16});
             } else if (ev.code == 0xF1AFu) {
                 std::uint64_t ckey = 0;

@@ -28,12 +28,33 @@
 namespace anno::sim {
 
 struct Command;
+struct Figure;
 
 struct Founding {
+    /// The main market a scout builds.
+    enum : std::uint32_t { kScoutMarket = 1301 };
+
     /// Validates and applies one FoundCmd. Total. On success `records[0].building` is the new
     /// warehouse; on a rejection nothing changed.
     static ApplyResult apply(World& w, const Command& command, const FoundCmd& found,
                              const InAdvance* in_advance = nullptr);
+
+    /// A scout standing on land: it founds with a main market where a ship founds with a warehouse,
+    /// and pays from its own load.
+    [[nodiscard]] static bool is_landed_scout(const Figure& f);
+
+    /// The foreign warehouse (for a ship) or main market (for a scout) under the tile (x, y) that
+    /// `type` would replace; `building` is invalid when there is none. `reject` says why it cannot
+    /// be taken over yet: no war with its owner, more than a quarter of its strength left (the
+    /// help pages only say "almost destroyed"; the quarter is ours), or too far away.
+    struct Target {
+        BuildingId building;
+        std::int32_t x = 0, y = 0;
+        std::uint8_t rotation = 0;
+        Reject reject = Reject::None;
+    };
+    [[nodiscard]] static Target takeover_target(const World& w, PlayerId me, const Figure& founder,
+                                                TypeId type, std::int32_t x, std::int32_t y);
 
     /// The reveal's centre: the origin plus (w - 1) / 2 and (h - 1) / 2 of
     /// the ACCEPTED rotation's footprint, truncated; not the parity terms the territory claim uses.
@@ -62,6 +83,13 @@ struct Founding {
     reveal_city(const Island& island, std::uint32_t neutral_owner, PlayerId player, std::int64_t cx,
                 std::int64_t cy, std::uint32_t radius,
                 const std::vector<std::uint32_t>& half_width);
+
+private:
+    /// Replaces the target by the issuer's own building and hands over the service area: its tiles
+    /// and every building standing on them except other warehouses and main markets, to the
+    /// issuer's city on the island, or a new one. A refusal changes nothing.
+    static ApplyResult take_over(World& w, PlayerId me, const FoundCmd& found, const Target& target,
+                                 const InAdvance* in_advance);
 };
 
 } // namespace anno::sim

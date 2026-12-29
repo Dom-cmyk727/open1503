@@ -7,7 +7,7 @@ add_library(anno_sim src/sim.cpp src/production.cpp src/mine_source.cpp src/mine
             src/driver.cpp src/scheduler.cpp src/codec.cpp src/apply.cpp src/replay.cpp src/hunting.cpp src/wildlife.cpp src/production_ext.cpp
             src/placement.cpp src/road_drag.cpp src/road_shape.cpp src/legacy_codec.cpp src/events.cpp src/timers.cpp
             src/island_tick.cpp src/scenario_formats.cpp src/island_links.cpp src/transport.cpp src/harvest.cpp src/fisher.cpp src/mason.cpp src/walk_cells.cpp src/walk_search.cpp
-            src/game_setup.cpp src/house_groups.cpp src/goods_metadata.cpp src/house_kernel.cpp src/terrain_view.cpp src/site_checks.cpp src/territory.cpp src/founding_payment.cpp src/city_creation.cpp src/figure_veto.cpp src/founding.cpp src/resident.cpp src/resident_job.cpp src/inn.cpp src/house_transition.cpp src/house_tick.cpp
+            src/game_setup.cpp src/house_groups.cpp src/goods_metadata.cpp src/house_kernel.cpp src/terrain_view.cpp src/site_checks.cpp src/territory.cpp src/founding_payment.cpp src/city_creation.cpp src/figure_veto.cpp src/founding.cpp src/takeover.cpp src/resident.cpp src/resident_job.cpp src/inn.cpp src/house_transition.cpp src/house_tick.cpp
             src/route_cache.cpp src/ship_orders.cpp src/freight.cpp src/ship_cargo.cpp src/ship_mover.cpp src/route_coast.cpp src/route_plan.cpp src/route_world.cpp src/route_stamps.cpp
             src/world_gen.cpp src/enhanced_gameplay.cpp src/ai_engine.cpp
             src/ai_core.cpp src/ai_census.cpp src/ai_sites.cpp src/ai_city.cpp src/ai_trade.cpp src/ai_fleet.cpp src/ai_diplomacy.cpp src/ai_pirate.cpp src/ai_trader.cpp src/ai_memory.cpp src/ai_finance.cpp src/ai_needs.cpp src/ai_maintenance.cpp src/ai_supply.cpp src/ai_colony.cpp)
