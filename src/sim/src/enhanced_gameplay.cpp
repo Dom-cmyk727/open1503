@@ -3473,6 +3473,15 @@ void enhanced_figure_tick(void* /*ctx*/, const TickContext& tc, SerialWorld& sw,
                     return true;
                 };
                 if (point_is_water(ntx, nty)) {
+                    // The planned way is a list of steps from where the ship was. Pushed to another
+                    // tile it would lead past the target or over land: plan it again from here.
+                    if (fig.nav->order && fig.nav->order->routed &&
+                        (ntx != tile_of_q8(fig.pos.x) || nty != tile_of_q8(fig.pos.y))) {
+                        fig.nav->order->routed = false;
+                        fig.nav->nodes.clear();
+                        fig.nav->seg = NavSegment{NavSegKind::Idle, 0u, 100u, kNavIdleSpeedQ32, 0u};
+                        fig.nav->res24[0] = fig.nav->res24[1] = 0u;
+                    }
                     fig.nav->pos_u[0] += static_cast<std::int64_t>(sx_q8) * kNavPosUnitsPerQ8;
                     fig.nav->pos_u[1] += static_cast<std::int64_t>(sy_q8) * kNavPosUnitsPerQ8;
                     fig.pos.x = nx;
@@ -3508,6 +3517,7 @@ void enhanced_figure_tick(void* /*ctx*/, const TickContext& tc, SerialWorld& sw,
             fig.nav->nodes.clear();
             fig.nav->seg = NavSegment{NavSegKind::Idle, 0u, 100u, kNavIdleSpeedQ32,
                                       kNavIdleSpeedQ32 * kNavScale};
+            fig.nav->res24[0] = fig.nav->res24[1] = 0u;
         }
     }
     // Step-size-independent 1.0s (500-tick) cadence via fig.stamp: works cleanly whether

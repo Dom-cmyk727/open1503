@@ -95,7 +95,7 @@ TEST_CASE("MpSession gameplay revision rejects old builds in lobby, JIP and endp
     MpSession client(net.create_endpoint());
     ContentIdentity current;
     current.rules_digest = kGameplayRevision;
-    CHECK(kGameplayRevision == 0x1503A018u);
+    CHECK(kGameplayRevision == 0x1503A019u);
     ContentIdentity old = current;
     old.rules_digest = 0x1503E00Eu; // islands with small hills, more wildlife on large ones
     host.set_content_identity(current);

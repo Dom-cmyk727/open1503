@@ -1,5 +1,6 @@
 // UnloadCmd and LoadCmd (see ship_cargo.hpp).
 #include <algorithm>
+#include <cstdlib>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -172,7 +173,19 @@ CargoDestination ShipCargo::destination(const World& w, const Figure& ship, Buil
     if (city->owner != ship.owner && !foreign_trade_allowed(w, ship.owner, city->owner))
         return bad(Reject::NotCityOwner);
     if (range) {
-        const std::int64_t tx = ship.pos.x >> 8, ty = ship.pos.y >> 8;
+        std::int64_t tx = ship.pos.x >> 8, ty = ship.pos.y >> 8;
+        // Where many ships dock, one on a trade route ends a few tiles beside its dock: it still
+        // counts as being there.
+        if (ship.freight.has_value() && ship.freight->phase >= FreightPhase::Wait) {
+            const auto& stop = ship.freight->stops[ship.freight->stop_index];
+            const std::int64_t dx = stop.dock_x_q8 >> 8, dy = stop.dock_y_q8 >> 8;
+            const std::int64_t near = 4;
+            if (stop.warehouse == warehouse && std::abs(dx - tx) <= near &&
+                std::abs(dy - ty) <= near) {
+                tx = dx;
+                ty = dy;
+            }
+        }
         const auto [fw, fh] = footprint(*type, building->rotation);
         if (!footprint_in_range(tx, ty, building->x, building->y, fw, fh, cargo) ||
             !city_owns_outline_tile(island, city->number.v, tx, ty, cargo))

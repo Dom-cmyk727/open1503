@@ -1514,6 +1514,11 @@ void Scheduler::run_figures(World& w, const TickContext& ctx, CountingDraw& draw
                         live_ship.id = sid;
                         sync_figure_lists(reg, live_ship, had_stamp, scratch_fx);
                         sync_figure_index(reg, live_ship, idx_before);
+                        // A ship pushed off its way plans again: it queues for that.
+                        if (live_ship.nav && live_ship.nav->order &&
+                            !live_ship.nav->order->routed && !live_ship.nav->ticket) {
+                            live_ship.nav->ticket = w.ids_.next_ticket++;
+                        }
                         // A ship that settles beside an occupied berth drops its order; a ticket
                         // left behind would keep every other ship waiting for its route.
                         note_ticket(reg, ticket,
