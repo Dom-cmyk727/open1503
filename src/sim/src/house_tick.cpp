@@ -436,14 +436,14 @@ void tick_city_research(const TickContext& ctx, City& city, Effects& fx,
         return;
     }
     // Smooth per-step progression (+0x100 per step up to 0x0A00 = 10 steps). Scale step duration
-    // gently with tech knowledge cost (5s for 5K-10K, up to 15s for 50K+ University techs) and
-    // clamp steps per city tick to 2 so fast-speed ticks or u16 wraps never leap 0% -> 70% at once.
-    constexpr std::uint16_t kResearchStepTicks = 250u;
+    // realistically with tech knowledge cost (~12s for early 5K-10K School techs, up to ~35s for
+    // 50K+ University techs) and clamp steps per city tick to 2 so fast-speed ticks stay smooth.
+    constexpr std::uint16_t kResearchStepTicks = 600u;
     const auto* spec = find_research_spec(city.active_research_id);
     const std::uint32_t know_cost = spec != nullptr ? spec->cost_knowledge : 10u;
     const std::uint16_t step_ticks = static_cast<std::uint16_t>(std::clamp<std::uint32_t>(
-        kResearchStepTicks + (know_cost > 10u ? (know_cost - 10u) * 6u : 0u), kResearchStepTicks,
-        750u));
+        kResearchStepTicks + (know_cost > 10u ? (know_cost - 10u) * 20u : 0u), kResearchStepTicks,
+        1750u));
     constexpr std::uint16_t kResearchDoneProgress = 0x0A00u;
     const std::uint16_t diff = static_cast<std::uint16_t>(ctx.t - city.research_stamp);
     if (diff < step_ticks) {

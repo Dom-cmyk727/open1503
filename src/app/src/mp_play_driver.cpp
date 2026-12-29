@@ -32,6 +32,7 @@
 #include <anno/sim_load/island_builder.hpp>
 #include <anno/sim_load/original_registry.hpp>
 #include <anno/ui/i18n.hpp>
+#include <anno/ui/screens.hpp>
 #include <anno/sim_load/world_gen_load.hpp>
 
 namespace anno::app {
@@ -709,6 +710,7 @@ void GameSessionDriver::rebuild_fast_type_masks() {
         } else if ((t.flags_word & sim::kRoadFlag) != 0u || sim::is_land_road(t) ||
                    sim::is_road_pier(t) || sim::is_road_ramp(t) ||
                    (t.prodtype == 226u && t.width == 1u && t.height == 1u) ||
+                   t.prodtype == 385u ||
                    (t.prodtype >= 199u && t.prodtype <= 201u) ||
                    (t.prodtype >= 257u && t.prodtype <= 259u) ||
                    (t.prodtype >= 289u && t.prodtype <= 291u)) {
@@ -3237,6 +3239,61 @@ GameSessionDriver::BuildPreviewResult GameSessionDriver::evaluate_build_preview(
     };
 
     auto [best_rec, best_fw, best_fh] = make_rec(base_rot);
+    const bool is_upgrade_candidate =
+        (eff_type.v == 1303u || eff_type.v == 1305u || eff_type.v == 1304u ||
+         eff_type.v == 1306u || eff_type.v == 1216u || eff_type.v == 1217u ||
+         eff_type.v == 1342u);
+    auto matches_upgrade_target = [&](const sim::Building* existing_b) -> bool {
+        if (existing_b == nullptr) {
+            return false;
+        }
+        const std::uint32_t old_id = existing_b->type.v;
+        if (eff_type.v == 1303u) return old_id == 1301u;
+        if (eff_type.v == 1305u) return old_id == 1301u || old_id == 1303u;
+        if (eff_type.v == 1304u) return old_id == 1302u;
+        if (eff_type.v == 1306u) return old_id == 1302u || old_id == 1304u;
+        if (eff_type.v == 1216u || eff_type.v == 1217u) {
+            return old_id == 1205u || old_id == 1210u;
+        }
+        if (eff_type.v == 1342u) return old_id == 1341u;
+        return false;
+    };
+    // Coastal Warehouse II/III (1304/1306) hovers often land on the unowned water half of the
+    // existing Kontor pier; resolve the owning city from any matching lower-tier building within
+    // 2 tiles BEFORE failing with Reject::TileNotOwned.
+    if (!res.city && w.rules().forestry_claim_hygiene && is_upgrade_candidate) {
+        int best_d2 = 9999;
+        for (const auto& isl_opt : w.islands()) {
+            if (!isl_opt) continue;
+            const auto& isl_u = *isl_opt;
+            if (end.x + 4 < isl_u.tiles.x0() ||
+                end.x - 4 >= isl_u.tiles.x0() + static_cast<int>(isl_u.tiles.width()) ||
+                end.y + 4 < isl_u.tiles.y0() ||
+                end.y - 4 >= isl_u.tiles.y0() + static_cast<int>(isl_u.tiles.height())) {
+                continue;
+            }
+            for (const auto& c_opt : isl_u.cities) {
+                if (!c_opt || c_opt->owner != local_player_) continue;
+                for (const auto& bl : c_opt->index.lists) {
+                    for (const auto& bsl : bl.slots) {
+                        if (!bsl || !matches_upgrade_target(&*bsl)) continue;
+                        const auto* obt = w.types().find(bsl->type);
+                        if (obt == nullptr) continue;
+                        const auto [ofw, ofh] = sim::footprint(*obt, bsl->rotation);
+                        const int nx = std::clamp<int>(end.x, bsl->x,
+                                                       bsl->x + static_cast<int>(ofw) - 1);
+                        const int ny = std::clamp<int>(end.y, bsl->y,
+                                                       bsl->y + static_cast<int>(ofh) - 1);
+                        const int d2 = (end.x - nx) * (end.x - nx) + (end.y - ny) * (end.y - ny);
+                        if (d2 <= 4 && d2 < best_d2) {
+                            best_d2 = d2;
+                            res.city = sim::CityRef{isl_u.index, c_opt->number};
+                        }
+                    }
+                }
+            }
+        }
+    }
     if (!res.city) {
         res.records.push_back(best_rec);
         res.verdict = sim::Reject::TileNotOwned;
@@ -3246,35 +3303,15 @@ GameSessionDriver::BuildPreviewResult GameSessionDriver::evaluate_build_preview(
     // Enhanced Mode in-place upgrade snapping:
     // - Market House (1301 -> 1303 -> 1305) & Kontor (1302 -> 1304 -> 1306)
     // - Ore Mine (1205/1210 -> 1216/1217) & Well (1341 -> 1342)
-    // Hovering any tile of (or for mines, within 2 tiles of) an own lower-tier building snaps the
-    // ghost directly onto its exact footprint & rotation instead of jumping to a distant cliff.
+    // Hovering any tile of (or within 2 tiles of, e.g. tall roof / water pier) an own lower-tier
+    // building snaps the ghost directly onto its exact footprint & rotation.
     bool snapped_in_place_upgrade = false;
-    const bool is_upgrade_candidate =
-        (eff_type.v == 1303u || eff_type.v == 1305u || eff_type.v == 1304u ||
-         eff_type.v == 1306u || eff_type.v == 1216u || eff_type.v == 1217u ||
-         eff_type.v == 1342u);
     if (w.rules().forestry_claim_hygiene && is_upgrade_candidate &&
         res.city->island.v < w.islands().size() && w.islands()[res.city->island.v]) {
         const sim::Island& isl = *w.islands()[res.city->island.v];
-        auto matches_upgrade_target = [&](const sim::Building* existing_b) -> bool {
-            if (existing_b == nullptr) {
-                return false;
-            }
-            const std::uint32_t old_id = existing_b->type.v;
-            if (eff_type.v == 1303u) return old_id == 1301u;
-            if (eff_type.v == 1305u) return old_id == 1301u || old_id == 1303u;
-            if (eff_type.v == 1304u) return old_id == 1302u;
-            if (eff_type.v == 1306u) return old_id == 1302u || old_id == 1304u;
-            if (eff_type.v == 1216u || eff_type.v == 1217u) {
-                return old_id == 1205u || old_id == 1210u;
-            }
-            if (eff_type.v == 1342u) return old_id == 1341u;
-            return false;
-        };
         const sim::Building* existing_b =
             isl.building_at(w.config().layout, res.city->city, end.x, end.y);
-        if (!matches_upgrade_target(existing_b) &&
-            (eff_type.v == 1216u || eff_type.v == 1217u)) {
+        if (!matches_upgrade_target(existing_b)) {
             existing_b = nullptr;
             int best_d2 = 9999;
             if (const sim::City* city_p = isl.city(res.city->city)) {
@@ -4555,7 +4592,21 @@ GameSessionDriver::plan_auto_plant_fields(sim::BuildingId building_id) const {
                      candidates.end());
     const std::int32_t cx2 = 2 * b->x + static_cast<std::int32_t>(fw);
     const std::int32_t cy2 = 2 * b->y + static_cast<std::int32_t>(fh);
+    const bool prefer_open_meadow = (!plan.is_forester && !plan.is_small_farm);
     std::sort(candidates.begin(), candidates.end(), [&](const sim::TileXY& a, const sim::TileXY& c) {
+        if (prefer_open_meadow) {
+            const auto ta = isl->tile_index(a.x, a.y);
+            const auto tc = isl->tile_index(c.x, c.y);
+            const bool a_tree =
+                ta != sim::kNoSlot &&
+                w.types().crop_info(sim::TypeId{isl->tiles.object(ta)}).is_tree;
+            const bool c_tree =
+                tc != sim::kNoSlot &&
+                w.types().crop_info(sim::TypeId{isl->tiles.object(tc)}).is_tree;
+            if (a_tree != c_tree) {
+                return !a_tree;
+            }
+        }
         const std::int64_t dax = 2 * a.x + 1 - cx2;
         const std::int64_t day = 2 * a.y + 1 - cy2;
         const std::int64_t dcx = 2 * c.x + 1 - cx2;
@@ -4627,7 +4678,38 @@ GameSessionDriver::plan_auto_plant_fields(sim::BuildingId building_id) const {
     std::int64_t rem_gold = player->money;
     std::vector<std::uint32_t> rem_stock = city->stock.stock;
 
+    // Cap crop plantations (Hops, Grain, Tobacco, Spices, Wine, Flax, Sugar, Indigo, Silk, etc.)
+    // to the optimal field count for 100% continuous harvest instead of carpeting 48+ tiles and
+    // clear-cutting surrounding forests. Foresters & Small Farms keep full radius coverage.
+    const std::size_t crop_field_cap =
+        (!plan.is_forester && !plan.is_small_farm) ? (r >= 5 ? 20u : 16u) : 0u;
+    std::size_t existing_same_crops = 0u;
+    if (crop_field_cap > 0u) {
+        for (const auto& t : candidates) {
+            const auto ti = isl->tile_index(t.x, t.y);
+            if (ti == sim::kNoSlot || isl->tiles.owner(ti) != city->number.v) {
+                continue;
+            }
+            const std::uint32_t oid = isl->tiles.object(ti);
+            if (oid == 0u) {
+                continue;
+            }
+            const sim::CropInfo ci = w.types().crop_info(sim::TypeId{oid});
+            if (ci.is_crop_family &&
+                (oid == field_type->v || oid == field_type->v + 1u ||
+                 (want_crop_good != 0u && ci.output_good == want_crop_good && !ci.is_dry))) {
+                ++existing_same_crops;
+            }
+        }
+    }
+
     for (const auto& t : candidates) {
+        if (crop_field_cap > 0u && existing_same_crops + plan.placements.size() >= crop_field_cap) {
+            if (plan.preserved_same_or_tree < existing_same_crops) {
+                plan.preserved_same_or_tree = existing_same_crops;
+            }
+            break;
+        }
         const auto ti = isl->tile_index(t.x, t.y);
         if (ti == sim::kNoSlot || isl->tiles.owner(ti) != city->number.v) {
             ++plan.outside_ownership;
@@ -6411,9 +6493,14 @@ std::vector<GameSessionDriver::SimNoticeItem> GameSessionDriver::drain_sim_notic
                 const auto* rs = ev.x > 0 ? sim::find_research_spec(static_cast<std::uint32_t>(ev.x))
                                           : nullptr;
                 if (rs != nullptr) {
-                    out.push_back({(de ? "Forschung abgeschlossen: " : "Research completed: ") +
-                                       std::string(rs->name) + "!",
-                                   false, code16});
+                    std::string msg = (de ? "Forschung abgeschlossen: " : "Research completed: ") +
+                                      std::string(rs->name) + "!";
+                    const char* eff = ui::research_effect_description(rs->id, de);
+                    if (eff != nullptr && *eff != '\0') {
+                        msg += " — ";
+                        msg += eff;
+                    }
+                    out.push_back({std::move(msg), false, code16});
                 } else {
                     out.push_back({de ? "Forschung abgeschlossen! Neue Fortschritte verf\xC3\xBCgbar."
                                       : "Technology research completed! New upgrades unlocked.",
@@ -6465,7 +6552,14 @@ std::vector<GameSessionDriver::SimNoticeItem> GameSessionDriver::drain_sim_notic
                                   : "Fire! A fire is destroying your houses!")
                             : (de ? ("Feuer in " + cname + "! Ein Brand breitet sich aus!")
                                   : ("Fire in " + cname + "! A fire is destroying your houses!"));
-                    out.push_back({std::move(msg), true, code16});
+                    SimNoticeItem fitem;
+                    fitem.text = std::move(msg);
+                    fitem.is_error = true;
+                    fitem.code = code16;
+                    if (ev.x != 0 || ev.y != 0) {
+                        fitem.focus_tile = sim::TileXY{ev.x, ev.y};
+                    }
+                    out.push_back(std::move(fitem));
                 }
             } else if (ev.code == 0xDEADu) {
                 out.push_back({de ? "Eine gegnerische Partei wurde besiegt!"
@@ -8160,8 +8254,14 @@ ui::GameHudView GameSessionDriver::build_game_hud_view(
                 if (bt != nullptr && !bt->output_goods.empty()) {
                     bi.toggle_goods = bt->output_goods[0];
                     const std::string g0 = good_display_name(w.types(), bt->output_goods[0]);
-                    bi.output_summary = g0 + " (" + std::to_string(mn->out / sim::kTon) + " t)";
-                    bi.output_goods_tons.emplace_back(bt->output_goods[0], mn->out / sim::kTon);
+                    const std::uint32_t out_t = mn->out / sim::kTon;
+                    const std::uint32_t res_t = mn->reserved / sim::kTon;
+                    bi.output_summary = g0 + " (" + std::to_string(out_t) + " t" +
+                                        (res_t > 0u
+                                             ? (", " + std::to_string(res_t) +
+                                                (ui::is_german() ? " t reserviert)" : " t reserved)"))
+                                             : ")");
+                    bi.output_goods_tons.emplace_back(bt->output_goods[0], out_t);
                     bi.output_goods_names.push_back(g0);
                 }
                 bi.input_summary = mn->deposit.has_value() ? "Connected to mountain deposit"
@@ -8712,8 +8812,8 @@ ui::GameHudView GameSessionDriver::build_game_hud_view(
                     (de_ui ? "Wissens-Limit zu niedrig (" : "Exceeds city Knowledge cap (") +
                     std::to_string(spec.cost_knowledge) + (de_ui ? " n\xC3\xB6tig, Max. " : " needed, cap ") +
                     std::to_string(fac_cap) +
-                    (de_ui ? " — Bev\xC3\xB6lkerung aufsteigen lassen oder Bibliotheken bauen)"
-                           : " — advance population tier or build Libraries)");
+                    (de_ui ? " — Bev\xC3\xB6lkerung aufsteigen lassen (sp\xC3\xA4ter Hochschule/Bibliothek bauen))"
+                           : " — advance population tier (or build a University/Library later))");
             } else if (avail_k < static_cast<std::int64_t>(spec.cost_knowledge)) {
                 ri.blocker_reason =
                     (de_ui ? "Zu wenig Wissen (" : "Not enough Knowledge yet (") +

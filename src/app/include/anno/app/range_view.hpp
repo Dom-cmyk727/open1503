@@ -71,12 +71,13 @@ struct RangeCity {
 /// Copies a view-space `sim::SearchArea` into `spec`'s disc fields (radius clamped to 64).
 void fill_range_disc(render::RangeOverlaySpec& spec, const sim::SearchArea& view_area);
 
-/// Builds a `out_w x out_h` view-space R8 tile ownership map (`1` = owned tile or sea in the range
-/// of an own Kontor/Market, `0` = dark).
+/// Builds a `out_w x out_h` view-space R8 tile ownership map (`1` = owned tile or optional coastal
+/// harbor sea in the range of an own Kontor/Market, `0` = dark).
 [[nodiscard]] std::vector<std::uint8_t>
 build_territory_tile_map(const TerritoryView& tv, const sim::World* world,
                          std::uint32_t local_player, int world_w, int world_h,
-                         std::uint8_t cam_rot, std::uint32_t& out_w, std::uint32_t& out_h);
+                         std::uint8_t cam_rot, std::uint32_t& out_w, std::uint32_t& out_h,
+                         bool include_open_sea = false);
 
 /// Returns true when `candidate` is actually served/affected by `selected`'s influence range
 /// (e.g. Tavern/Chapel/School/Doctor/MarketStand -> Houses only; Workshop -> Markets & input

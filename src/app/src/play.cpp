@@ -481,7 +481,8 @@ bool anlage_is_tracked_tile_object(const sim::World& world, std::uint32_t anlage
     }
     // ROADS-2b: the reshaper's corner, T, cross and end pieces are land roads of the slope class
     // (0x1186, no kRoadFlag), and a road drag now places them, so the picture tracks them too.
-    return (type->flags_word & sim::kRoadFlag) != 0 || sim::is_land_road(*type);
+    return (type->flags_word & sim::kRoadFlag) != 0 || sim::is_land_road(*type) ||
+           type->prodtype == 385u;
 }
 
 std::vector<SceneTileObject> play_tile_objects(const sim::World& world) {

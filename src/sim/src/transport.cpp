@@ -14,6 +14,7 @@
 #include <anno/sim/driver.hpp>
 #include <anno/sim/inn.hpp>
 #include <anno/sim/placement.hpp>
+#include <anno/sim/site_checks.hpp>
 #include <anno/sim/transport.hpp>
 #include <anno/sim/walk_search.hpp>
 
@@ -852,6 +853,68 @@ std::optional<std::vector<TileXY>> path_home(const Island& island, const TypeReg
 
 namespace {
 
+/// Enhanced-mode off-road diagonal smoothing: collapses alternating cardinal L-steps
+/// (`E, N` -> `NE`) across open grass/trees so carriers (e.g. Salt Works -> Salt Mine) walk
+/// direct diagonals instead of zig-zagging, while road tiles and building doors stay exact.
+std::vector<TileXY> smooth_offroad_zigzags(const Island& island, const TypeRegistry& types,
+                                           const std::vector<TileXY>& path) {
+    if (path.size() < 5u) {
+        return path;
+    }
+    const auto vg = VertexGrid::of(island);
+    auto is_open_offroad = [&](TileXY p) -> bool {
+        const auto ti = island.tile_index(p.x, p.y);
+        if (ti == kNoSlot) {
+            return false;
+        }
+        if (vg.ok()) {
+            const auto v00 = vg.at(p.x, p.y);
+            const auto v10 = vg.at(p.x + 1, p.y);
+            const auto v01 = vg.at(p.x, p.y + 1);
+            const auto v11 = vg.at(p.x + 1, p.y + 1);
+            if (!v00 || !v10 || !v01 || !v11 || std::min({*v00, *v10, *v01, *v11}) < 32u) {
+                return false;
+            }
+        }
+        const std::uint32_t oid = island.tiles.object(ti);
+        if (oid == 0u) {
+            return true;
+        }
+        return types.crop_info(TypeId{oid}).is_crop_family;
+    };
+
+    std::vector<TileXY> out;
+    out.reserve(path.size());
+    out.push_back(path[0]);
+    out.push_back(path[1]);
+    std::size_t i = 2u;
+    while (i + 2u < path.size()) {
+        const TileXY prev = out.back();
+        const TileXY mid = path[i];
+        const TileXY next = path[i + 1u];
+        const std::int32_t dx1 = mid.x - prev.x;
+        const std::int32_t dy1 = mid.y - prev.y;
+        const std::int32_t dx2 = next.x - mid.x;
+        const std::int32_t dy2 = next.y - mid.y;
+        const bool ortho_l = (std::abs(dx1) + std::abs(dy1) == 1) &&
+                             (std::abs(dx2) + std::abs(dy2) == 1) &&
+                             (std::abs(dx1 + dx2) == 1) && (std::abs(dy1 + dy2) == 1);
+        if (ortho_l && is_open_offroad(prev) && is_open_offroad(mid) && is_open_offroad(next) &&
+            is_open_offroad(TileXY{prev.x + dx2, prev.y + dy2})) {
+            // Skip the cardinal elbow `mid`, stepping straight diagonally to `next`.
+            out.push_back(next);
+            i += 2u;
+        } else {
+            out.push_back(mid);
+            ++i;
+        }
+    }
+    while (i < path.size()) {
+        out.push_back(path[i++]);
+    }
+    return out;
+}
+
 /// The route of a walk: the figure's spot, then the centres of the path's tiles after
 /// the first (the path starts on the figure's own or its home's tile).
 void set_route(Figure& fig, const std::vector<TileXY>& path, const WalkPoint& end) {
@@ -1075,7 +1138,11 @@ void start_home(Job& j) {
         tr.step = TransportStep::Done; // figure slot +0xcc found no path
         return;
     }
-    set_route(j.fig, *path, end);
+    if (j.ctx.rules.forestry_claim_hygiene && island != nullptr) {
+        set_route(j.fig, smooth_offroad_zigzags(*island, j.ctx.types, *path), end);
+    } else {
+        set_route(j.fig, *path, end);
+    }
 }
 
 /// The source's city (for a market source: its stock; for a producer: unused).
@@ -1120,8 +1187,14 @@ void start_source(Job& j) {
     j.fig.cargo_goods = choice->goods;
     tr.reserved_88 = reserved;
     tr.target = target->id;
-    set_route(j.fig, choice->path,
-              WalkPoint{choice->path.back(), choice->end_col, choice->end_row});
+    const Island* src_isl = j.world.island(island_of(j.home->id));
+    if (j.ctx.rules.forestry_claim_hygiene && src_isl != nullptr) {
+        set_route(j.fig, smooth_offroad_zigzags(*src_isl, j.ctx.types, choice->path),
+                  WalkPoint{choice->path.back(), choice->end_col, choice->end_row});
+    } else {
+        set_route(j.fig, choice->path,
+                  WalkPoint{choice->path.back(), choice->end_col, choice->end_row});
+    }
     tr.step = TransportStep::ToSource;
 }
 

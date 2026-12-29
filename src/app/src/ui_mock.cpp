@@ -52,6 +52,9 @@ std::string format_building_display_name(std::uint32_t id, std::string name, boo
             first_word = false;
         }
     }
+    if (id == 1380u) {
+        return is_german ? "Aristokratenschloss" : "Aristocrat Palace";
+    }
     switch (id) {
     case 1301u:
     case 1302u:
@@ -821,7 +824,8 @@ std::string fixed_text_of(TexCache& cache, const HudLayout& hud, const char* ele
 /// missing or incomplete, its font does not load, or `text` is empty.
 template <typename Blit>
 void draw_centred_text(TexCache& cache, const HudLayout& hud, const UiPlacement& placement,
-                       const char* element, const std::string& text, Blit&& blit) {
+                       const char* element, const std::string& text, Blit&& blit,
+                       std::array<std::uint8_t, 3> level1 = kInfoTextLevels[0]) {
     const UiElement* el = hud.element(element);
     if (el == nullptr || !el->has_pos || !el->has_size || el->align != "centre" ||
         el->file.empty() || text.empty())
@@ -829,7 +833,7 @@ void draw_centred_text(TexCache& cache, const HudLayout& hud, const UiPlacement&
     const formats::zei::CharSet* font = cache.font(el->file);
     if (font == nullptr)
         return;
-    const assets::Rgba image = render_info_text(*font, text);
+    const assets::Rgba image = render_info_text(*font, text, level1);
     const auto [bx, by] = placement.place(el->anchor, el->pos_x, el->pos_y);
     blit(image, centred_text_x(bx, el->size_w, image.width), by);
 }
@@ -840,17 +844,30 @@ void draw_centred_text(TexCache& cache, const HudLayout& hud, const UiPlacement&
 template <typename Blit>
 void draw_info_content(TexCache& cache, const HudLayout& hud, const UiPlacement& placement,
                        const InfoPanelContent& info, const formats::anlagen::AnlagenFile* anlagen,
-                       Blit&& blit) {
-    const auto text_box = [&](const char* element, const std::string& text) {
-        draw_centred_text(cache, hud, placement, element, text, blit);
+                       Blit&& blit, const HudCounters* counters = nullptr) {
+    static constexpr std::array<std::uint8_t, 3> kShortCostRgb = {255, 76, 68};
+    const auto text_box = [&](const char* element, const std::string& text,
+                              bool unaffordable = false) {
+        draw_centred_text(cache, hud, placement, element, text, blit,
+                          unaffordable ? kShortCostRgb : kInfoTextLevels[0]);
     };
     if (const std::string* name = cache.anlagen_name(info.type.v))
         text_box("info_name", *name);
-    text_box("info_tools", std::to_string(info.tools));
-    text_box("info_wood", std::to_string(info.wood));
-    text_box("info_bricks", std::to_string(info.bricks));
-    text_box("info_marble", std::to_string(info.marble));
-    text_box("info_gold", std::to_string(info.gold));
+    text_box("info_tools", std::to_string(info.tools),
+             counters != nullptr && counters->tools && info.tools > 0 &&
+                 *counters->tools < static_cast<std::int64_t>(info.tools));
+    text_box("info_wood", std::to_string(info.wood),
+             counters != nullptr && counters->wood && info.wood > 0 &&
+                 *counters->wood < static_cast<std::int64_t>(info.wood));
+    text_box("info_bricks", std::to_string(info.bricks),
+             counters != nullptr && counters->bricks && info.bricks > 0 &&
+                 *counters->bricks < static_cast<std::int64_t>(info.bricks));
+    text_box("info_marble", std::to_string(info.marble),
+             counters != nullptr && counters->marble && info.marble > 0 &&
+                 *counters->marble < static_cast<std::int64_t>(info.marble));
+    text_box("info_gold", std::to_string(info.gold),
+             counters != nullptr && counters->gold && info.gold > 0 &&
+                 *counters->gold < static_cast<std::int64_t>(info.gold));
     if (info.upkeep)
         text_box("info_upkeep", std::to_string(*info.upkeep));
 
@@ -1809,10 +1826,10 @@ std::string draw_live_screen_rgba_into(
         const bool short_res = show_cost && *have < cost;
         const assets::Rgba have_img_raw =
             render_info_text(*digit_font, have_txt, short_res ? kCostShort : kCostOkMat);
-        // Keep gold and material stocks cleanly padded inside their columns so 3-4 digit stocks
-        // (100..9999 t) render at 100% full crisp font size with zero overlap onto adjacent icons.
-        const int pad_l = is_gold ? 2 : (width_override > 0 ? 1 : 2);
-        const int pad_r = is_gold ? 6 : (width_override > 0 ? 2 : 2);
+        // Keep gold and material stocks cleanly padded inside their columns so 3-5 digit stocks
+        // render at full crisp font size with breathing room beside the coin/material icons.
+        const int pad_l = is_gold ? 6 : (width_override > 0 ? 1 : 2);
+        const int pad_r = is_gold ? 4 : (width_override > 0 ? 2 : 2);
         const int max_have_w = std::max(1, mw - pad_l - pad_r);
         const assets::Rgba have_img =
             (static_cast<int>(have_img_raw.width) > max_have_w)
@@ -1999,10 +2016,12 @@ std::string draw_live_screen_rgba_into(
             // B_Betriebskosten.tex on top changes 1477 pixels the original does not change
             // (UI-INFO-1).
             if (info != nullptr) {
-                draw_info_content(cache, hud, placement, *info, anlagen,
-                                  [&](const assets::Rgba& image, int x, int y) {
-                                      blit_rgba_over(canvas, image, x, y);
-                                  });
+                draw_info_content(
+                    cache, hud, placement, *info, anlagen,
+                    [&](const assets::Rgba& image, int x, int y) {
+                        blit_rgba_over(canvas, image, x, y);
+                    },
+                    &counters);
             }
         } else {
             // ADR 0004 row 5: 660 while demolishing, 659 otherwise.

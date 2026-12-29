@@ -609,8 +609,8 @@ std::string warehouse_good_name(const ui::CityHudInfo* city, sim::GoodsId gid) {
         {42, "Wood", "Holz"},              {43, "Bricks", "Ziegel"},
         {44, "Marble", "Marmor"},          {46, "Swords", "Schwerter"},
         {47, "Bows", "B\xC3\xB6gen"},      {48, "Crossbows", "Armbr\xC3\xBCste"},
-        {49, "Axes", "\xC3\x84xte"},       {50, "Lances", "Lanzen"},
-        {51, "Muskets", "Musketen"},       {52, "Armor", "R\xC3\xBCstungen"},
+        {49, "Muskets", "Musketen"},       {50, "Armor", "R\xC3\xBCstungen"},
+        {51, "Lances", "Lanzen"},          {52, "Axes", "\xC3\x84xte"},
         {53, "Cannons", "Kanonen"},
     };
     for (const auto& p : kNames) {
@@ -1259,11 +1259,12 @@ void draw_city_panel(assets::Rgba& canvas, int dx, UiTexCache& cache, const ui::
                 city->military_cost;
             const std::array<std::int64_t, 8> vals = {
                 city->population,      city->sales,          city->civil_cost,
-                city->trade_purchases, city->trade_sales,    city->military_cost,
+                city->trade_purchases > 0 ? -city->trade_purchases : city->trade_purchases,
+                city->trade_sales,     city->military_cost,
                 bal,                   city->knowledge};
             static constexpr std::array<int, 8> kRowY = {319, 349, 379, 409, 439, 469, 530, 629};
             for (std::size_t r = 0; r < 8; ++r) {
-                const auto col = (r == 6 && vals[r] < 0) ? kRed : kWhite;
+                const auto col = ((r == 3 || r == 6) && vals[r] < 0) ? kRed : kWhite;
                 draw_ui_text_rgba(canvas, cache, std::to_string(vals[r]), 812 + dx, kRowY[r] - 2,
                                   false, 194, col, true);
             }
@@ -3805,18 +3806,18 @@ hover_he_selection_panel(const ui::GameHudView& game_hud, const HeSelectionState
                 "Total settlement population",
                 "Market stall sales income (gold/min)",
                 "Civil building upkeep expense (gold/min)",
-                "Trade purchases outflow (gold/min)",
-                "Trade sales revenue (gold/min)",
-                "Military upkeep expense (gold/min) - NOT troop count",
+                "Trade purchases outflow (7-min rolling avg, gold/min)",
+                "Trade sales revenue (7-min rolling avg, gold/min)",
+                "Settlement military building upkeep (gold/min) - NOT troop count",
                 "Net settlement balance (gold/min)",
                 "Research Knowledge points - NOT unit count"};
             static constexpr const char* kRowDe[8] = {
                 "Gesamtbev\xC3\xB6lkerung dieser Siedlung",
                 "Einnahmen durch Marktverk\xC3\xA4ufe (Gold/Min)",
                 "Unterhalt ziviler Geb\xC3\xA4ude (Gold/Min)",
-                "Ausgaben f\xC3\xBCr Wareneinkauf (Gold/Min)",
-                "Einnahmen aus Warenverkauf (Gold/Min)",
-                "Milit\xC3\xA4rkosten (Gold/Min) - NICHT Truppenanzahl",
+                "Ausgaben f\xC3\xBCr Wareneinkauf (7-Min-Schnitt, Gold/Min)",
+                "Einnahmen aus Warenverkauf (7-Min-Schnitt, Gold/Min)",
+                "Milit\xC3\xA4rgeb\xC3\xA4ude-Unterhalt (Gold/Min) - NICHT Truppenanzahl",
                 "Netto-Bilanz dieser Siedlung (Gold/Min)",
                 "Forschungspunkte (Wissen) - NICHT Truppenanzahl"};
             for (std::size_t r = 0; r < 8; ++r) {
@@ -4207,7 +4208,13 @@ void draw_he_sidebar_view(assets::Rgba& canvas, int ui_w, int ui_h, const HudLay
     }
 
     auto draw_banner_title = [&](const std::string& title) {
-        draw_ui_text_rgba(canvas, cache, title, 783 + dx, 261, true, 241, kWhite);
+        blit_tex(canvas, cache, kFenster, kTexPlankeGross, 783 + dx, 252);
+        if (view_name == "player") {
+            blit_tex(canvas, cache, kFenster, 1407, 982 + dx, 249);
+            draw_ui_text_rgba(canvas, cache, title, 788 + dx, 261, true, 192, kWhite);
+        } else {
+            draw_ui_text_rgba(canvas, cache, title, 783 + dx, 261, true, 241, kWhite);
+        }
     };
 
     if (view_name == "player") {
@@ -4677,6 +4684,30 @@ std::optional<std::string> hover_he_sidebar_view(const std::string& view_name, i
         return std::nullopt;
     }
     const bool de = ui::is_german();
+    if (view_name == "player" && subtab == 0) {
+        static constexpr std::array<int, 7> kPRowY = {319, 349, 379, 409, 439, 469, 530};
+        static constexpr const char* kPRowEn[7] = {
+            "Total empire population across all own settlements",
+            "Total market stall sales income (gold/min)",
+            "Total civil building upkeep expense (gold/min)",
+            "Empire trade purchases outflow (7-min rolling avg, gold/min)",
+            "Empire trade sales revenue (7-min rolling avg, gold/min)",
+            "Total military, ship & unit upkeep expense (gold/min)",
+            "Net empire balance (gold/min)"};
+        static constexpr const char* kPRowDe[7] = {
+            "Gesamtbev\xC3\xB6lkerung aller eigenen Siedlungen",
+            "Gesamteinnahmen durch Marktverk\xC3\xA4ufe (Gold/Min)",
+            "Unterhalt aller zivilen Geb\xC3\xA4ude (Gold/Min)",
+            "Ausgaben f\xC3\xBCr Wareneinkauf (7-Min-Schnitt, Gold/Min)",
+            "Einnahmen aus Warenverkauf (7-Min-Schnitt, Gold/Min)",
+            "Unterhalt f\xC3\xBCr Milit\xC3\xA4r, Schiffe & Truppen (Gold/Min)",
+            "Netto-Bilanz deines Reichs (Gold/Min)"};
+        for (std::size_t r = 0; r < 7; ++r) {
+            if (in_rect(rx, ry, 782, kPRowY[r] - 6, 234, 26)) {
+                return std::string(de ? kPRowDe[r] : kPRowEn[r]);
+            }
+        }
+    }
     if (view_name == "options") {
         if (subtab == 0) {
             if (in_rect(rx, ry, 793, 348, 94, 82)) {

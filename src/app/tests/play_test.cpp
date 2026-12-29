@@ -18,6 +18,7 @@
 
 #include <doctest/doctest.h>
 
+#include <anno/app/audio.hpp>
 #include <anno/app/cli.hpp>
 #include <anno/app/commands_file.hpp>
 #include <anno/app/construction_menu.hpp>
@@ -25,8 +26,10 @@
 #include <anno/app/he_selection_panel.hpp>
 #include <anno/app/mp_play_driver.hpp>
 #include <anno/app/play.hpp>
+#include <anno/app/range_view.hpp>
 #include <anno/app/statistics_telemetry.hpp>
 #include <anno/app/ui_layout.hpp>
+#include <anno/app/ui_mock.hpp>
 #include <anno/formats/anlagen.hpp>
 #include <anno/formats/figuren.hpp>
 #include <anno/formats/fixed_map.hpp>
@@ -38,6 +41,7 @@
 #include <anno/sim/reject.hpp>
 #include <anno/sim/replay.hpp>
 #include <anno/sim/scenario.hpp>
+#include <anno/sim/site_checks.hpp>
 #include <anno/sim/synthetic.hpp>
 #include <anno/sim/types.hpp>
 #include <anno/sim_load/fixed_map.hpp>
@@ -2871,4 +2875,212 @@ TEST_CASE("he sidebar: 5-tab School/University research panel & inline Datenplan
         CHECK(gears->height == 51);
     }
     anno::ui::set_active_language(anno::ui::UiLanguage::English);
+}
+
+TEST_CASE("playtest 1954 fixes: weapon names, Data Planner finance tooltips, 1380 name, audio zoom, ocean spotlight, and RUINE tracking") {
+    anno::ui::set_active_language(anno::ui::UiLanguage::English);
+
+    // 1. 1380 Palace clear display name (EN & DE)
+    CHECK(anno::app::format_building_display_name(1380u, "Aristocrats", false) == "Aristocrat Palace");
+    CHECK(anno::app::format_building_display_name(1380u, "Aristokraten", true) == "Aristokratenschloss");
+
+    // 2. Data Planner (player tab 0) exposes all 7 Finance hover tooltips
+    anno::ui::GameHudView hud;
+    anno::ui::UiState uis;
+    for (int r = 0; r < 7; ++r) {
+        const double ry = (r < 6) ? (319.0 + r * 30.0) : 530.0;
+        const auto tip = anno::app::hover_he_sidebar_view("player", 0, false, hud, uis, 900.0, ry);
+        REQUIRE(tip.has_value());
+        CHECK(!tip->empty());
+        if (r == 3) CHECK(tip->find("7-min") != std::string::npos);
+        if (r == 5) CHECK(tip->find("ship") != std::string::npos);
+    }
+
+    // 3. Weapon warehouse names 49..52 match goods_table.cpp (49=Muskets, 50=Armor, 51=Lances, 52=Axes)
+    anno::ui::CityHudInfo city;
+    city.ref = anno::sim::CityRef{anno::sim::IslandId{0}, anno::sim::CityNo{0}};
+    city.name = "Krokau";
+    hud.own_cities.push_back(city);
+    anno::app::HeSelectionState st;
+    st.city_subtab = 7; // Weapons tab: {46,47,48,49,50,51,52,53} -> row 0 cols 0..3, row 1 cols 0..3
+    const auto tip49 = anno::app::hover_he_selection_panel(hud, st, false, true, 805.0 + 3 * 52 + 10, 318.0);
+    const auto tip50 = anno::app::hover_he_selection_panel(hud, st, false, true, 805.0 + 0 * 52 + 10, 370.0);
+    const auto tip51 = anno::app::hover_he_selection_panel(hud, st, false, true, 805.0 + 1 * 52 + 10, 370.0);
+    const auto tip52 = anno::app::hover_he_selection_panel(hud, st, false, true, 805.0 + 2 * 52 + 10, 370.0);
+    REQUIRE(tip49.has_value());
+    REQUIRE(tip50.has_value());
+    REQUIRE(tip51.has_value());
+    REQUIRE(tip52.has_value());
+    CHECK(tip49->find("Muskets") != std::string::npos);
+    CHECK(tip50->find("Armor") != std::string::npos);
+    CHECK(tip51->find("Lances") != std::string::npos);
+    CHECK(tip52->find("Axes") != std::string::npos);
+
+    // 4. Audio zoom attenuation mutes village barks cleanly at zoom group 2 (<= 30px)
+    anno::app::SettlementListener far_l{0.0, 0.0, 20.0f, 20.0f, 0u, 28.0f};
+    anno::app::SettlementListener near_l{0.0, 0.0, 20.0f, 20.0f, 0u, 72.0f};
+    CHECK(far_l.zoom_attenuation() == doctest::Approx(0.0f));
+    CHECK(near_l.zoom_attenuation() == doctest::Approx(1.0f));
+
+    // 5. RUINE (prodtype 385) is tracked by play tile-object deltas so fire ruins render
+    auto types_res = anno::sim::TypeRegistry::Builder()
+                         .add(anno::sim::BuildingType{.id = anno::sim::TypeId{901u},
+                                                      .prodtype = 385u,
+                                                      .width = 1u,
+                                                      .height = 1u})
+                         .build();
+    REQUIRE(types_res.ok());
+    anno::sim::ScenarioSpec spec;
+    spec.settings.world_width = 16;
+    spec.settings.world_height = 16;
+    spec.players.push_back(anno::sim::ScenarioSpec::PlayerSpec{.id = anno::sim::PlayerId{1}, .kind = 8u});
+    const anno::sim::SimConfig cfg{};
+    auto wres = anno::sim::World::create(spec, types_res.value(), cfg, anno::sim::Rules{},
+                                         anno::sim::Seams{}, anno::sim::serial_executor());
+    REQUIRE(wres.ok());
+    CHECK(anno::app::anlage_is_tracked_tile_object(wres.value(), 901u));
+}
+
+TEST_CASE("playtest 1954 real-HE: crop auto-plant cap, upgrade hover snap, ocean spotlight clip, and mine hides ore badge") {
+    const auto dir = anno::test::game_dir();
+    if (!dir) {
+        return;
+    }
+    anno::app::GameSessionDriver driver(*dir);
+    anno::sim::EndlessGenParams ep;
+    ep.seed = 1503;
+    ep.player_count = 2;
+    ep.human_count = 1;
+    ep.map_size = anno::sim::GenMapSize::Small;
+    ep.island_size = anno::sim::GenIslandSize::Medium;
+    ep.island_density = anno::sim::GenIslandDensity::Normal;
+    ep.enhanced_rules = true;
+    ep.starting_gold = 80000;
+    REQUIRE(driver.start_endless(ep, /*with_scene=*/false).ok());
+    REQUIRE(driver.world() != nullptr);
+
+    // Sail flagship to an island coast & found a settlement (1302 Kontor).
+    auto* w = driver.world_mut();
+    REQUIRE(w != nullptr);
+    anno::sim::sandbox_grant_resources(*w, driver.local_player(), 100000, 100u, true);
+    anno::sim::FigureId ship_id{};
+    for (const auto& sl : w->figures().list.slots) {
+        if (sl && sl->nav && sl->owner == driver.local_player()) {
+            ship_id = sl->id;
+            break;
+        }
+    }
+    REQUIRE(ship_id.valid());
+    auto cref = driver.first_own_city();
+    for (const auto& isl_opt : w->islands()) {
+        if (!isl_opt || !isl_opt->terrain || cref) continue;
+        const auto ir = isl_opt->rect();
+        std::optional<anno::sim::TileXY> site;
+        for (int y = ir.y0 + 3; y < ir.y0 + static_cast<int>(ir.h) - 6 && !site; y += 3) {
+            for (int x = ir.x0 + 3; x < ir.x0 + static_cast<int>(ir.w) - 6 && !site; x += 3) {
+                const auto ti = isl_opt->tile_index(x, y);
+                if (ti != anno::sim::kNoSlot && isl_opt->terrain->height[ti] >= 20u &&
+                    isl_opt->terrain->height[ti] <= 48u) {
+                    const auto snapped = driver.snap_ship_move_target({x, y});
+                    if (std::abs(snapped.x - x) <= 7 && std::abs(snapped.y - y) <= 7) {
+                        site = snapped;
+                    }
+                }
+            }
+        }
+        if (!site) continue;
+        driver.submit_command(
+            anno::sim::MoveCmd{ship_id, site->x * 256 + 128, site->y * 256 + 128});
+        for (int s = 0; s < 240; ++s) {
+            w->advance(1000);
+            const auto* sf = anno::sim::find_figure(w->figures(), ship_id);
+            if (sf != nullptr && sf->nav && !sf->nav->order.has_value()) break;
+        }
+        for (int y = ir.y0 + 1; y < ir.y0 + static_cast<int>(ir.h) - 5 && !cref; ++y) {
+            for (int x = ir.x0 + 1; x < ir.x0 + static_cast<int>(ir.w) - 5 && !cref; ++x) {
+                const auto fp = driver.evaluate_found_preview(ship_id, {x, y}, 0);
+                if (!fp.valid) continue;
+                anno::sim::FoundCmd fc;
+                fc.ship = ship_id;
+                fc.click_x = fp.click_tile.x;
+                fc.click_y = fp.click_tile.y;
+                fc.placement = fp.placement;
+                driver.submit_command(fc);
+                cref = driver.first_own_city();
+            }
+        }
+    }
+    REQUIRE(cref.has_value());
+    std::string notice;
+    (void)driver.pump(1000u, notice);
+    const auto& isl0 = *w->islands()[cref->island.v];
+    const auto* city0 = isl0.city(cref->city);
+    REQUIRE(city0 != nullptr);
+    const anno::sim::Building* kontor = nullptr;
+    for (const auto& bl : city0->index.lists) {
+        for (const auto& bsl : bl.slots) {
+            if (bsl && bsl->type.v == 1302u) {
+                kontor = &*bsl;
+                break;
+            }
+        }
+        if (kontor) break;
+    }
+    REQUIRE(kontor != nullptr);
+
+    // 1. Ocean territory spotlight: include_open_sea=false lights strictly fewer sea tiles than true
+    std::uint32_t tw1 = 0, th1 = 0, tw2 = 0, th2 = 0;
+    const auto land_only = anno::app::build_territory_tile_map(
+        driver.territory_view(), w, driver.local_player().v,
+        static_cast<int>(w->settings().world_width), static_cast<int>(w->settings().world_height),
+        0u, tw1, th1, false);
+    const auto with_sea = anno::app::build_territory_tile_map(
+        driver.territory_view(), w, driver.local_player().v,
+        static_cast<int>(w->settings().world_width), static_cast<int>(w->settings().world_height),
+        0u, tw2, th2, true);
+    const auto lit_land = std::count(land_only.begin(), land_only.end(), std::uint8_t{1u});
+    const auto lit_sea = std::count(with_sea.begin(), with_sea.end(), std::uint8_t{1u});
+    CHECK(lit_land > 0);
+    CHECK(lit_sea > lit_land);
+
+    // 2. Coastal Warehouse II (1304) upgrade hover snap works even 1 tile off the Kontor footprint
+    const anno::sim::TileXY off_hover{kontor->x - 1, kontor->y};
+    const auto up_prev = driver.evaluate_build_preview(
+        anno::sim::TypeId{1304u}, off_hover, off_hover, 0u);
+    CHECK(up_prev.snapped_in_place_upgrade);
+    REQUIRE(!up_prev.records.empty());
+    CHECK(up_prev.records[0].x == kontor->x);
+    CHECK(up_prev.records[0].y == kontor->y);
+
+    // 3. Crop plantation auto-plant cap (Grain Farm 811): caps at <= 20 fields instead of 48+
+    std::optional<anno::sim::BuildingId> grain_id;
+    const auto ir0 = isl0.rect();
+    for (int y = ir0.y0 + 1; y < ir0.y0 + static_cast<int>(ir0.h) - 5 && !grain_id; ++y) {
+        for (int x = ir0.x0 + 1; x < ir0.x0 + static_cast<int>(ir0.w) - 5 && !grain_id; ++x) {
+            const auto gp =
+                driver.evaluate_build_preview(anno::sim::TypeId{811u}, {x, y}, {x, y}, 0u);
+            if (gp.verdict == anno::sim::Reject::None && !gp.records.empty()) {
+                driver.submit_command(anno::sim::BuildCmd{*cref, gp.records});
+                for (const auto& bl : city0->index.lists) {
+                    for (const auto& bsl : bl.slots) {
+                        if (bsl && bsl->type.v == 811u) {
+                            grain_id = bsl->id;
+                            break;
+                        }
+                    }
+                    if (grain_id) break;
+                }
+            }
+        }
+    }
+    if (grain_id) {
+        const auto plan = driver.plan_auto_plant_fields(*grain_id);
+        CHECK(plan.placements.size() <= 20u);
+        const auto [planted, pmsg] = driver.auto_plant_fields_for(*grain_id);
+        INFO(pmsg);
+        CHECK(planted <= 20u);
+        const auto [planted2, pmsg2] = driver.auto_plant_fields_for(*grain_id);
+        INFO(pmsg2);
+        CHECK(planted2 == 0u);
+    }
 }

@@ -941,16 +941,17 @@ void draw_farm_productivity_bar_under(anno::assets::Rgba& dst, const anno::app::
             }
         }
     }
-    if (!detail.empty()) {
+    const std::string caption = !detail.empty() ? detail : (std::to_string(clamped) + "%");
+    if (!caption.empty()) {
         anno::ui::UiCanvas tc(dst);
-        const int dw = anno::ui::UiCanvas::measure_text(detail, 1) + 12;
+        const int dw = anno::ui::UiCanvas::measure_text(caption, 1) + 12;
         const int dh = 18;
         const int dx0 = std::clamp(center_x - dw / 2, 4, std::max(4, static_cast<int>(dst.width) - dw - 4));
         const int dy0 = std::clamp(by - dh - 3, 4, std::max(4, static_cast<int>(dst.height) - dh - 4));
         const anno::ui::Rect r{dx0, dy0, dw, dh};
         tc.fill_rect(r, anno::ui::Color{24, 18, 12, 224});
         tc.stroke_rect(r, anno::ui::theme::kGoldBorder, 1);
-        tc.draw_text(dx0 + 6, dy0 + 3, detail, anno::ui::theme::kGoldBright, 1, true);
+        tc.draw_text(dx0 + 6, dy0 + 3, caption, anno::ui::theme::kGoldBright, 1, true);
     }
 }
 
@@ -1218,6 +1219,7 @@ struct TerritoryMapCache {
     std::uint32_t local_player = 0;
     std::uint8_t cam_rot = 0;
     int world_w = 0, world_h = 0;
+    bool include_open_sea = false;
     bool valid = false;
 
     void invalidate_world() {
@@ -1227,18 +1229,21 @@ struct TerritoryMapCache {
     }
 
     void ensure(const anno::app::TerritoryView& tv, const anno::sim::World* world,
-                std::uint32_t player, int ww, int wh, std::uint8_t rot, std::uint64_t wgen) {
+                std::uint32_t player, int ww, int wh, std::uint8_t rot, std::uint64_t wgen,
+                bool open_sea = false) {
         if (valid && world_gen == wgen && territory_ver == tv.version && local_player == player &&
-            world_w == ww && world_h == wh && cam_rot == rot) {
+            world_w == ww && world_h == wh && cam_rot == rot &&
+            include_open_sea == open_sea) {
             return;
         }
-        tiles = anno::app::build_territory_tile_map(tv, world, player, ww, wh, rot, w, h);
+        tiles = anno::app::build_territory_tile_map(tv, world, player, ww, wh, rot, w, h, open_sea);
         world_gen = wgen;
         territory_ver = tv.version;
         local_player = player;
         world_w = ww;
         world_h = wh;
         cam_rot = rot;
+        include_open_sea = open_sea;
         valid = true;
         ++rev;
     }
@@ -1484,6 +1489,27 @@ struct HeHudShell {
             alert_icons.erase(alert_icons.begin());
         }
         alert_icons.push_back({kind, tx, ty, ore_alert_tooltip(kind), now_ms + 28000u});
+        dirty = true;
+    }
+
+    void push_fire_alert(int tx, int ty, const std::string& tip_text, std::uint64_t now_ms) {
+        for (auto& existing : alert_icons) {
+            if (existing.ore_kind == 5u && std::abs(existing.tile_x - tx) <= 6 &&
+                std::abs(existing.tile_y - ty) <= 6) {
+                existing.tile_x = tx;
+                existing.tile_y = ty;
+                existing.expires_ms = now_ms + 30000u;
+                return;
+            }
+        }
+        if (alert_icons.size() >= 8u) {
+            alert_icons.erase(alert_icons.begin());
+        }
+        const bool de = anno::ui::is_german();
+        std::string tip = tip_text.empty()
+                              ? (de ? "Feuer! (Klicken zum Springen)" : "Fire! (Click to jump)")
+                              : (tip_text + (de ? " (Klicken)" : " (Click to jump)"));
+        alert_icons.push_back({5u, tx, ty, std::move(tip), now_ms + 30000u});
         dirty = true;
     }
 
@@ -2066,91 +2092,7 @@ struct HeHudShell {
                                                sel_state, construction_open, is_info_view());
         } else if (construction_open && !placement_open) {
             const int dx = t.ui_w - hud.resolution_w;
-            // Authentic HE 3-state build menu cells: locked buildings in the player's current
-            // civilization tier (or research-gated) render as sepia-dimmed preview icons instead
-            // of generic '?' tiles; far-future tiers keep the '?' lock icon.
-            if (const auto* cat = construction.category(open_category);
-                cat != nullptr && cat->thumb_tex != 0 && driver.world() != nullptr) {
-                const auto& w = *driver.world();
-                std::uint32_t cur_tier = 0u;
-                if (const auto* pl = w.players().find(driver.local_player())) {
-                    for (std::uint32_t lv = 0u; lv < 5u; ++lv) {
-                        if (((pl->flags >> lv) & 1u) != 0u) {
-                            cur_tier = lv;
-                        }
-                    }
-                }
-                const auto placement_now = anno::app::place_hud(hud, t.ui_w, t.ui_h);
-                const auto [ox, oy] = placement_now.place(construction.grid.anchor,
-                                                          construction.grid.origin_x,
-                                                          construction.grid.origin_y);
-                const int stride = construction.grid.cell_px;
-                for (const auto& cell : construction.cells) {
-                    if (cell.category != open_category) {
-                        continue;
-                    }
-                    const anno::sim::TypeId ctid{cell.id};
-                    const auto it = std::lower_bound(
-                        elig.begin(), elig.end(), ctid,
-                        [](const auto& a, const anno::sim::TypeId& b) { return a.first < b; });
-                    if (it != elig.end() && it->first == ctid && it->second) {
-                        continue;
-                    }
-                    const auto* bt = w.types().find(ctid);
-                    if (bt == nullptr) {
-                        continue;
-                    }
-                    bool show_sepia_preview = (bt->construction.stage == 31u);
-                    if (!show_sepia_preview) {
-                        for (const auto& sr : w.types().stage_table()) {
-                            if (sr.stage == bt->construction.stage && sr.group <= cur_tier) {
-                                show_sepia_preview = true;
-                                break;
-                            }
-                        }
-                    }
-                    if (!show_sepia_preview) {
-                        continue;
-                    }
-                    const int icon_id = cat->thumb_tex + 3 * (cell.row * 4 + cell.col);
-                    const auto* sp = tex_cache->decode("toolgfx/fenster.tex", icon_id);
-                    if (sp == nullptr || sp->width == 0 || sp->height == 0) {
-                        continue;
-                    }
-                    const int cx0 = ox + cell.col * stride;
-                    const int cy0 = oy + cell.row * stride;
-                    for (int py = 0; py < sp->height; ++py) {
-                        const int dy = cy0 + py;
-                        if (dy < 0 || dy >= base_canvas.height) continue;
-                        for (int px = 0; px < sp->width; ++px) {
-                            const int dxp = cx0 + px;
-                            if (dxp < 0 || dxp >= base_canvas.width) continue;
-                            const std::size_t si =
-                                (static_cast<std::size_t>(py) * sp->width + px) * 4u;
-                            const std::uint8_t sa = sp->pixels[si + 3u];
-                            if (sa < 24u) continue;
-                            const int luma =
-                                (sp->pixels[si] * 77 + sp->pixels[si + 1u] * 150 +
-                                 sp->pixels[si + 2u] * 29) >>
-                                8;
-                            // Warm sepia-dimmed preview matching HE's next-milestone build tiles
-                            const int sr_c = std::min(255, (luma * 196) / 255 + 18);
-                            const int sg_c = std::min(255, (luma * 158) / 255 + 10);
-                            const int sb_c = std::min(255, (luma * 112) / 255 + 4);
-                            const std::size_t di =
-                                (static_cast<std::size_t>(dy) * base_canvas.width + dxp) * 4u;
-                            const int inv = 255 - sa;
-                            base_canvas.pixels[di] = static_cast<std::uint8_t>(
-                                (sr_c * sa + base_canvas.pixels[di] * inv) / 255);
-                            base_canvas.pixels[di + 1u] = static_cast<std::uint8_t>(
-                                (sg_c * sa + base_canvas.pixels[di + 1u] * inv) / 255);
-                            base_canvas.pixels[di + 2u] = static_cast<std::uint8_t>(
-                                (sb_c * sa + base_canvas.pixels[di + 2u] * inv) / 255);
-                            base_canvas.pixels[di + 3u] = 255u;
-                        }
-                    }
-                }
-            }
+            // Authentic HE build grid keeps uniform NO_KLICK ('?') tiles on all locked cells.
             anno::ui::UiCanvas cc(base_canvas);
             // Keep the keyboard hint on the pickaxe itself, including on 768px-high screens.
             if (const auto* pickaxe = hud.element("abrissicon")) {
@@ -2161,7 +2103,7 @@ struct HeHudShell {
         }
         if (!sel_active && construction_open && !placement_open && t.ui_h >= 820) {
             // Keep the stone strip compact inside y 768..823 (above the iron chain ornament, U7);
-            // detailed build costs & lock reasons appear in a clean tooltip beside the sidebar.
+            // locked '?' cells stay masked without spoiler previews (authentic HE).
             const int dx = t.ui_w - hud.resolution_w;
             anno::ui::UiCanvas cc(base_canvas);
             cc.fill_rect({779 + dx, 766, 245, 1}, anno::ui::Color{38, 30, 20, 215});
@@ -2170,7 +2112,7 @@ struct HeHudShell {
             const int bw = 230;
             const int by = 770;
             const int bh = std::max(36, std::min(50, t.ui_h - by - 4));
-            if (hovered_build_type && driver.registry() != nullptr) {
+            if (hovered_build_type && !hovered_build_locked && driver.registry() != nullptr) {
                 cc.draw_timber_bar({bx, by, bw, bh});
                 cc.stroke_rect({bx + 2, by + 2, bw - 4, bh - 4}, anno::ui::theme::kTimberLight, 1);
                 const std::string* bname = tex_cache->anlagen_name(hovered_build_type->v);
@@ -2178,17 +2120,10 @@ struct HeHudShell {
                     (bname != nullptr && !bname->empty())
                         ? *bname
                         : ("Building #" + std::to_string(hovered_build_type->v));
-                const std::array<std::uint8_t, 3> tcol =
-                    hovered_build_locked ? std::array<std::uint8_t, 3>{238, 92, 82}
-                                         : std::array<std::uint8_t, 3>{246, 212, 118};
                 anno::app::draw_ui_text_in_rect_rgba(base_canvas, *tex_cache, title, bx + 6,
-                                                     by + 4, bw - 12, 20, tcol);
-                if (hovered_build_locked && !hovered_build_lock_reason.empty()) {
-                    anno::app::draw_ui_text_in_rect_rgba(
-                        base_canvas, *tex_cache, hovered_build_lock_reason, bx + 6, by + 24,
-                        bw - 12, 20, {255, 132, 112});
-                } else if (const auto ci = anno::app::ConstructionMenu::info_panel_content(
-                               *hovered_build_type, *driver.registry())) {
+                                                     by + 4, bw - 12, 20, {246, 212, 118});
+                if (const auto ci = anno::app::ConstructionMenu::info_panel_content(
+                        *hovered_build_type, *driver.registry())) {
                     const bool de = anno::ui::is_german();
                     std::string sum;
                     auto add_part = [&](const std::string& p) {
@@ -2201,6 +2136,9 @@ struct HeHudShell {
                     if (ci->bricks > 0) add_part((de ? "Z:" : "B:") + std::to_string(ci->bricks));
                     if (ci->marble > 0) add_part("M:" + std::to_string(ci->marble));
                     if (sum.empty()) sum = de ? "Kostenlos" : "Free";
+                    if (ci->upkeep && *ci->upkeep > 0) {
+                        sum += " (-" + std::to_string(*ci->upkeep) + "g)";
+                    }
                     const bool short_any =
                         (counters.gold && ci->gold > 0 && *counters.gold < ci->gold) ||
                         (counters.wood && ci->wood > 0 && *counters.wood < ci->wood) ||
@@ -2212,7 +2150,13 @@ struct HeHudShell {
                         short_any ? std::array<std::uint8_t, 3>{255, 86, 76}
                                   : std::array<std::uint8_t, 3>{242, 236, 224});
                 }
-            } else {
+            } else if (demolish_armed) {
+                const bool de = anno::ui::is_german();
+                anno::app::draw_ui_text_in_rect_rgba(
+                    base_canvas, *tex_cache,
+                    de ? "Abriss aktiv (Rechtsklick/Esc)" : "Demolish active (RMB/Esc)",
+                    bx, by + 2, bw, bh - 4, {255, 196, 128});
+            } else if (!armed_type.has_value()) {
                 anno::app::draw_ui_text_in_rect_rgba(
                     base_canvas, *tex_cache, std::string(anno::ui::tr("Hover to see build costs")),
                     bx, by + 2, bw, bh - 4, {248, 238, 212});
@@ -2245,10 +2189,21 @@ struct HeHudShell {
         last_alert_armed_offset = counters.armed_cost.has_value();
         if (!alert_icons.empty()) {
             anno::ui::UiCanvas ac(base_canvas);
-            static constexpr std::array<anno::sim::GoodsId, 5> kOreGoods = {15u, 16u, 21u, 25u,
-                                                                            44u};
+            static constexpr std::array<anno::sim::GoodsId, 5> kOreGoods = {1u, 3u, 2u, 4u, 6u};
             for (std::size_t ai = 0; ai < alert_icons.size(); ++ai) {
                 const auto r = alert_icon_rect(ai, t.ui_h, last_alert_armed_offset);
+                if (alert_icons[ai].ore_kind == 5u) {
+                    // Clickable fire-emergency alert badge (crimson border + flame silhouette)
+                    ac.fill_rect(r, anno::ui::Color{76, 18, 14, 245});
+                    ac.stroke_rect(r, anno::ui::Color{255, 118, 48, 255}, 2);
+                    const int cx = r.x + r.w / 2;
+                    const int cy = r.y + r.h / 2 + 2;
+                    ac.fill_rect({cx - 5, cy - 3, 10, 9}, anno::ui::Color{240, 74, 24, 255});
+                    ac.fill_rect({cx - 4, cy - 7, 8, 6}, anno::ui::Color{255, 142, 34, 255});
+                    ac.fill_rect({cx - 2, cy - 10, 4, 5}, anno::ui::Color{255, 224, 88, 255});
+                    ac.fill_rect({cx - 2, cy - 2, 4, 6}, anno::ui::Color{255, 244, 168, 255});
+                    continue;
+                }
                 ac.fill_rect(r, anno::ui::Color{38, 30, 22, 240});
                 ac.stroke_rect(r, anno::ui::Color{228, 194, 108, 255}, 2);
                 const anno::sim::GoodsId gid =
@@ -5581,11 +5536,16 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
             rebuild_chunk_renderer(/*sync_visible=*/center_cam);
             loaded_scene_gen = driver.scene_generation();
             rot_world_gen = loaded_scene_gen;
-            he_hud.reset_for_new_world();
-            waypoint_queues.clear();
-            waypoint_dispatch_ms.clear();
-            audio.clear_speech_queue();
-            figures.clear_ambient_cache();
+            if (center_cam) {
+                he_hud.reset_for_new_world();
+                waypoint_queues.clear();
+                waypoint_dispatch_ms.clear();
+                audio.clear_speech_queue();
+                figures.clear_ambient_cache();
+            } else {
+                he_hud.world_gen = 0;
+                he_hud.mark_dirty();
+            }
             world_fig_discovered =
                 (driver.world() != nullptr) &&
                 figures.discover_world(*driver.world(), 0u, /*full_scan=*/true);
@@ -7895,6 +7855,13 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
         }
         bool played_notice_sfx = false;
         for (const auto& sn : driver.drain_sim_notices()) {
+            if (sn.code == 0xAE50u) {
+                // Auto-dismiss stale "Research started" toast once research finishes.
+                std::erase_if(ui_state.toasts, [](const anno::ui::ToastNotice& tn) {
+                    return tn.text.find("Research started") != std::string::npos ||
+                           tn.text.find("Forschung in Schule") != std::string::npos;
+                });
+            }
             ui_state.push_toast(sn.text, now_ms, sn.is_error, 5000, gsec);
             if (sn.code == 0x5111u && sn.focus_figure) {
                 last_recruited_unit = sn.focus_figure;
@@ -7910,6 +7877,11 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                 // Enqueue every deposit discovery so back-to-back announcements finish in order (U-13).
                 audio.play_deposit_discovered_sound(okind);
                 continue;
+            }
+            if (sn.code == 0xF1AEu || sn.code == 0xF1FEu) {
+                if (sn.focus_tile && he_hud.ok) {
+                    he_hud.push_fire_alert(sn.focus_tile->x, sn.focus_tile->y, sn.text, now_ms);
+                }
             }
             if (played_notice_sfx) {
                 continue;
@@ -8289,10 +8261,13 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
             static_cast<float>(win_w) / std::max(8.0f, static_cast<float>(tw_px * zoom_scale));
         const float view_th =
             static_cast<float>(win_h) / std::max(8.0f, static_cast<float>(th_px * zoom_scale));
+        const float norm_tile_px_frame = static_cast<float>(
+            zoom_now / std::max(1.0, static_cast<double>(win_h) / 1080.0));
+        const std::uint32_t sfx_speed_pct = driver.speed_percent();
         if (!combat_vfx.empty() && audio.is_ready() &&
             ui_state.screen == anno::ui::AppScreen::InGame && !audio.settings().muted) {
             const anno::app::SettlementListener listener{
-                cam_tx_d, cam_ty_d, view_tw, view_th, cam_rot};
+                cam_tx_d, cam_ty_d, view_tw, view_th, cam_rot, norm_tile_px_frame};
             float best_cannon_gain = 0.0F;
             bool best_tower = false;
             float best_bow_gain = 0.0F;
@@ -8310,13 +8285,14 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                     }
                 }
             }
+            const std::uint64_t bow_cd_ms = (sfx_speed_pct >= 400u) ? 550u : 220u;
             static std::uint64_t last_volley_sfx_ms = 0;
             if (best_cannon_gain > 0.02F && now_ms >= last_volley_sfx_ms + 450u) {
                 last_volley_sfx_ms = now_ms;
                 audio.play_cannon_sound(best_cannon_gain, best_tower);
             }
             static std::uint64_t last_bow_sfx_ms = 0;
-            if (best_bow_gain > 0.02F && now_ms >= last_bow_sfx_ms + 220u) {
+            if (best_bow_gain > 0.02F && now_ms >= last_bow_sfx_ms + bow_cd_ms) {
                 last_bow_sfx_ms = now_ms;
                 audio.play_bow_sound(best_bow_gain);
             }
@@ -8329,19 +8305,20 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
             ui_state.in_game_chat_open = false;
         }
         if (audio.is_ready() && now_ms >= ambience_check_ms) {
-            ambience_check_ms = now_ms + 150;
+            ambience_check_ms = now_ms + (sfx_speed_pct >= 400u ? 450u : 150u);
             anno::audio::Ambience nearby{};
             if (ui_state.screen == anno::ui::AppScreen::InGame && driver.world() &&
                 ui_state.overlay != anno::ui::InGameOverlay::InGameMenu &&
                 ui_state.overlay != anno::ui::InGameOverlay::StatisticsPanel &&
                 !driver.is_paused() && !audio.settings().muted) {
-                const float norm_tile_px = static_cast<float>(
-                    zoom_now / std::max(1.0, static_cast<double>(win_h) / 1080.0));
                 const anno::app::SettlementListener listener{
-                    cam_tx_d, cam_ty_d, view_tw, view_th, cam_rot, norm_tile_px};
+                    cam_tx_d, cam_ty_d, view_tw, view_th, cam_rot, norm_tile_px_frame};
                 nearby = listener.nearby(*driver.world(), driver.local_player());
+                const float speed_damp =
+                    sfx_speed_pct >= 800u ? 0.35F : (sfx_speed_pct >= 400u ? 0.55F : 1.0F);
                 const float chop_g =
-                    listener.max_chopping_forester_gain(*driver.world(), driver.local_player());
+                    listener.max_chopping_forester_gain(*driver.world(), driver.local_player()) *
+                    speed_damp;
                 if (chop_g > 0.04F) {
                     audio.play_wood_chop_sound(chop_g);
                 }
@@ -8412,6 +8389,30 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
         game_hud.fps_low = fps_low;
         if (std::exchange(own_commands_seen, cur_own_cmds) != cur_own_cmds) {
             he_hud.mark_dirty(); // show what the player just did at once
+        }
+        // Keep School/University Knowledge & live research progress in immediate lockstep
+        // with the 100ms game_hud so tooltip and sidebar never show stale values (e.g. 9/25 vs 8/25).
+        {
+            static std::int64_t prev_hud_know = -1;
+            static std::uint32_t prev_hud_res_id = ~0u;
+            static std::uint32_t prev_hud_res_pct = ~0u;
+            const std::int64_t cur_know =
+                game_hud.selected_building
+                    ? static_cast<std::int64_t>(game_hud.selected_building->city_knowledge)
+                    : (!game_hud.own_cities.empty()
+                           ? game_hud.own_cities[std::min(game_hud.selected_city_idx,
+                                                          game_hud.own_cities.size() - 1)]
+                                 .knowledge
+                           : std::int64_t{0});
+            const std::uint32_t cur_rid = game_hud.active_research_id;
+            const std::uint32_t cur_rpct = game_hud.active_research_pct;
+            if (cur_know != prev_hud_know || cur_rid != prev_hud_res_id ||
+                cur_rpct != prev_hud_res_pct) {
+                prev_hud_know = cur_know;
+                prev_hud_res_id = cur_rid;
+                prev_hud_res_pct = cur_rpct;
+                he_hud.mark_dirty();
+            }
         }
         if (game_hud.selected_ship) {
             game_hud.selected_ship->group_size = fleet().size();
@@ -8587,8 +8588,29 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                 }
             } else if (build_dragging && left_down && armed_build_type && hover_tile &&
                        driver.registry() != nullptr) {
-                const auto bp_rd = driver.evaluate_build_preview(
-                    *armed_build_type, build_drag_start, *hover_tile, build_rot, &road_deck);
+                const std::uint64_t sg_rd = driver.scene_generation();
+                const std::uint64_t tg_rd = driver.tile_mutation_generation();
+                const std::uint64_t bg_rd = driver.building_generation();
+                if (!build_preview_cache.valid ||
+                    build_preview_cache.type != *armed_build_type ||
+                    build_preview_cache.start != build_drag_start ||
+                    build_preview_cache.end != *hover_tile ||
+                    build_preview_cache.rot != build_rot ||
+                    build_preview_cache.scene_gen != sg_rd ||
+                    build_preview_cache.tile_gen != tg_rd ||
+                    build_preview_cache.bldg_gen != bg_rd) {
+                    build_preview_cache.type = *armed_build_type;
+                    build_preview_cache.start = build_drag_start;
+                    build_preview_cache.end = *hover_tile;
+                    build_preview_cache.rot = build_rot;
+                    build_preview_cache.scene_gen = sg_rd;
+                    build_preview_cache.tile_gen = tg_rd;
+                    build_preview_cache.bldg_gen = bg_rd;
+                    build_preview_cache.result = driver.evaluate_build_preview(
+                        *armed_build_type, build_drag_start, *hover_tile, build_rot, &road_deck);
+                    build_preview_cache.valid = true;
+                }
+                const auto& bp_rd = build_preview_cache.result;
                 if (bp_rd.is_road && bp_rd.affordable_count > 0u) {
                     if (const auto ci = anno::app::ConstructionMenu::info_panel_content(
                             *armed_build_type, *driver.registry())) {
@@ -11139,7 +11161,48 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                     minimap_curl_bottom_px = static_cast<int>(std::lround(108.0 * ht_ore.k));
                 }
                 if (show_ore_badges) {
+                    const auto* w_ore = driver.world();
                     for (auto& ore : driver.discovered_ore_markers()) {
+                        // Hide the floating world-space badge once a mine/quarry is built on it
+                        // (keeping driver.discovered_ore_markers() intact for data/API callers).
+                        if (w_ore != nullptr) {
+                            bool covered = false;
+                            if (const auto* isl_o = w_ore->island_at(ore.x, ore.y)) {
+                                for (const auto& c_opt : isl_o->cities) {
+                                    if (!c_opt) continue;
+                                    for (const auto& bl : c_opt->index.lists) {
+                                        for (const auto& bsl : bl.slots) {
+                                            if (!bsl) continue;
+                                            const auto* mbt = w_ore->types().find(bsl->type);
+                                            if (mbt == nullptr ||
+                                                (mbt->cls != anno::sim::RuntimeClass::Mine &&
+                                                 mbt->cls != anno::sim::RuntimeClass::Quarry)) {
+                                                continue;
+                                            }
+                                            const auto [mfw, mfh] =
+                                                anno::sim::footprint(*mbt, bsl->rotation);
+                                            const int nx = std::clamp<int>(
+                                                ore.x, bsl->x,
+                                                bsl->x + static_cast<int>(mfw) - 1);
+                                            const int ny = std::clamp<int>(
+                                                ore.y, bsl->y,
+                                                bsl->y + static_cast<int>(mfh) - 1);
+                                            const int d2 = (ore.x - nx) * (ore.x - nx) +
+                                                           (ore.y - ny) * (ore.y - ny);
+                                            if (d2 <= 9) {
+                                                covered = true;
+                                                break;
+                                            }
+                                        }
+                                        if (covered) break;
+                                    }
+                                    if (covered) break;
+                                }
+                            }
+                            if (covered) {
+                                continue;
+                            }
+                        }
                         if ((cam_rot & 3u) != 0u) {
                             const auto vt = to_view_tile_xy({ore.x, ore.y});
                             ore.x = vt.x;
@@ -11264,12 +11327,19 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                             pf.scene.get(), vr.x, vr.y, vr.w, vr.h);
                     }
                     // Analytic yellow footprint outline drawn in Pass 2c (zero ui_overlay upload,
-                    // stays rock-solid during WASD/RMB pan and across uneven terrain).
-                    range_overlay.has_selected_fp = true;
-                    range_overlay.fp_x0 = vr.x;
-                    range_overlay.fp_y0 = vr.y;
-                    range_overlay.fp_x1 = vr.x + vr.w;
-                    range_overlay.fp_y1 = vr.y + vr.h;
+                    // stays rock-solid during WASD/RMB pan); skip steep mountain mines (0x3000)
+                    // where flat-quad projection stretches jagged lines down the cliff face.
+                    const auto* sel_bt_fp =
+                        driver.registry() ? driver.registry()->find(sb.type) : nullptr;
+                    const bool is_steep_mine =
+                        sel_bt_fp != nullptr && ((sel_bt_fp->flags_word & 0x7000u) == 0x3000u);
+                    if (!is_steep_mine) {
+                        range_overlay.has_selected_fp = true;
+                        range_overlay.fp_x0 = vr.x;
+                        range_overlay.fp_y0 = vr.y;
+                        range_overlay.fp_x1 = vr.x + vr.w;
+                        range_overlay.fp_y1 = vr.y + vr.h;
+                    }
 
                     const std::uint32_t rad = sb.influence_radius > 0
                                                   ? sb.influence_radius
@@ -11703,7 +11773,9 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                         if (const auto* w_rd = driver.world();
                                             w_rd != nullptr &&
                                             w_rd->rules().forestry_claim_hygiene &&
-                                            draw_n > 0u) {
+                                            draw_n > 0u &&
+                                            ui_state.graphics.show_road_markers &&
+                                            !w_rd->any_side_road_access()) {
                                             if (const auto* isl_rd = w_rd->island_at(ht.x, ht.y)) {
                                                 std::vector<anno::sim::TileXY> preview_roads;
                                                 preview_roads.reserve(draw_n);
@@ -11859,6 +11931,48 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                     emit_view_ghost(rec.type, rec.rotation, rec.x, rec.y, h_ov,
                                                     clip_coastal, 0, false, /*ghost_mode=*/2u,
                                                     /*suppress_cover=*/false);
+                                    const bool de_rej = anno::ui::is_german();
+                                    const char* rej_txt = nullptr;
+                                    switch (bp.verdict) {
+                                    case anno::sim::Reject::TileNotOwned:
+                                        rej_txt = de_rej ? "Au\xC3\x9F""erhalb des Einflussbereichs"
+                                                         : "Outside market area";
+                                        break;
+                                    case anno::sim::Reject::Occupied:
+                                        rej_txt = de_rej ? "Bauplatz blockiert" : "Blocked";
+                                        break;
+                                    case anno::sim::Reject::TerrainRefused:
+                                    case anno::sim::Reject::NoRotationFits:
+                                        rej_txt = de_rej ? "Ung\xC3\xBCnstiges Gel\xC3\xA4nde"
+                                                         : "Unsuitable terrain";
+                                        break;
+                                    case anno::sim::Reject::OutOfIsland:
+                                        rej_txt = de_rej ? "Au\xC3\x9F""erhalb der Insel"
+                                                         : "Outside island";
+                                        break;
+                                    case anno::sim::Reject::FigureInTheWay:
+                                        rej_txt = de_rej ? "Einheit im Weg" : "Unit in the way";
+                                        break;
+                                    case anno::sim::Reject::NotResearched:
+                                        rej_txt = de_rej ? "Forschung erforderlich"
+                                                         : "Requires research";
+                                        break;
+                                    default:
+                                        break;
+                                    }
+                                    if (rej_txt != nullptr) {
+                                        ensure_overlay_copied();
+                                        anno::ui::UiCanvas rc(ui_overlay);
+                                        const int rw = rc.measure_text(rej_txt, 1) + 16;
+                                        const anno::ui::Rect rbox{
+                                            std::clamp(mouse_x + 16, 8, std::max(8, win_w - rw - 8)),
+                                            std::clamp(mouse_y - 34, 8, std::max(8, win_h - 32)),
+                                            rw, 22};
+                                        rc.fill_rect(rbox, anno::ui::Color{76, 22, 18, 236});
+                                        rc.stroke_rect(rbox, anno::ui::Color{235, 96, 84, 255}, 1);
+                                        rc.draw_text_centered(rbox, rej_txt, {255, 224, 214, 255},
+                                                              1, true);
+                                    }
                                 } else if (gs == anno::app::GhostState::Valid ||
                                            gs == anno::app::GhostState::Unaffordable) {
                                     if (rbt && !bp.snapped_in_place_upgrade) {
@@ -11870,9 +11984,64 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                         range_overlay.fp_y0 = vr.y;
                                         range_overlay.fp_x1 = vr.x + vr.w;
                                         range_overlay.fp_y1 = vr.y + vr.h;
-                                    }
-                                    if (gs == anno::app::GhostState::Valid ||
-                                        !ghost_blink.hidden()) {
+                                        // Red-tinted ghost (no vanishing blink) + exact missing-resource cue
+                                        emit_view_ghost(rec.type, rec.rotation, rec.x, rec.y, h_ov,
+                                                        clip_coastal, hide_trees_r,
+                                                        bp.snapped_in_place_upgrade,
+                                                        /*ghost_mode=*/2u,
+                                                        /*suppress_cover=*/true);
+                                        if (driver.registry() != nullptr) {
+                                            if (const auto ci =
+                                                    anno::app::ConstructionMenu::info_panel_content(
+                                                        rec.type, *driver.registry())) {
+                                                const bool de_u = anno::ui::is_german();
+                                                std::string miss;
+                                                auto add_m = [&](const std::string& s) {
+                                                    if (!miss.empty()) miss += ", ";
+                                                    miss += s;
+                                                };
+                                                if (ci->gold > 0 && bp_gold < ci->gold) {
+                                                    add_m(std::to_string(ci->gold - bp_gold) + "g");
+                                                }
+                                                if (ci->wood > 0 && bp_wood < ci->wood) {
+                                                    add_m(std::to_string(ci->wood - bp_wood) +
+                                                          (de_u ? " Holz" : " Wood"));
+                                                }
+                                                if (ci->tools > 0 && bp_tools < ci->tools) {
+                                                    add_m(std::to_string(ci->tools - bp_tools) +
+                                                          (de_u ? " Werkzeug" : " Tools"));
+                                                }
+                                                if (ci->bricks > 0 && bp_bricks < ci->bricks) {
+                                                    add_m(std::to_string(ci->bricks - bp_bricks) +
+                                                          (de_u ? " Ziegel" : " Bricks"));
+                                                }
+                                                if (ci->marble > 0 && bp_marble < ci->marble) {
+                                                    add_m(std::to_string(ci->marble - bp_marble) +
+                                                          (de_u ? " Marmor" : " Marble"));
+                                                }
+                                                const std::string umsg =
+                                                    miss.empty()
+                                                        ? (de_u ? "Nicht genug Baumaterial"
+                                                                : "Insufficient materials")
+                                                        : ((de_u ? "Fehlt: " : "Need: ") + miss);
+                                                ensure_overlay_copied();
+                                                anno::ui::UiCanvas rc(ui_overlay);
+                                                const int rw = rc.measure_text(umsg, 1) + 16;
+                                                const anno::ui::Rect rbox{
+                                                    std::clamp(mouse_x + 16, 8,
+                                                               std::max(8, win_w - rw - 8)),
+                                                    std::clamp(mouse_y - 34, 8,
+                                                               std::max(8, win_h - 32)),
+                                                    rw, 22};
+                                                rc.fill_rect(rbox, anno::ui::Color{76, 22, 18, 236});
+                                                rc.stroke_rect(rbox,
+                                                               anno::ui::Color{235, 96, 84, 255}, 1);
+                                                rc.draw_text_centered(rbox, umsg,
+                                                                      {255, 224, 214, 255}, 1,
+                                                                      true);
+                                            }
+                                        }
+                                    } else {
                                         emit_view_ghost(rec.type, rec.rotation, rec.x, rec.y, h_ov,
                                                         clip_coastal, hide_trees_r,
                                                         bp.snapped_in_place_upgrade,
@@ -12094,9 +12263,23 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                 // (rebuilt only on territory/rotation/world change -> zero cost during pan).
                 if (range_overlay.dim_mode ==
                     anno::render::RangeOverlaySpec::DimMode::Territory) {
+                    bool need_open_sea = founding_armed_ship.has_value();
+                    if (!need_open_sea && armed_build_type && driver.registry() != nullptr) {
+                        if (const auto* abt = driver.registry()->find(*armed_build_type)) {
+                            need_open_sea = ((abt->flags_word & 0x7000u) == 0x2000u) ||
+                                            armed_build_type->v == 2529u ||
+                                            armed_build_type->v == 2509u;
+                        }
+                    } else if (!need_open_sea && game_hud.selected_building &&
+                               driver.registry() != nullptr) {
+                        if (const auto* sbt =
+                                driver.registry()->find(game_hud.selected_building->type)) {
+                            need_open_sea = ((sbt->flags_word & 0x7000u) == 0x2000u);
+                        }
+                    }
                     territory_map_cache.ensure(driver.territory_view(), driver.world(),
                                                driver.local_player().v, world_w, world_h, cam_rot,
-                                               driver.scene_generation());
+                                               driver.scene_generation(), need_open_sea);
                     range_overlay.territory_tiles = territory_map_cache.tiles.data();
                     range_overlay.territory_w = territory_map_cache.w;
                     range_overlay.territory_h = territory_map_cache.h;
@@ -12367,48 +12550,60 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                             tip = nice;
                         }
                     }
-                    if (!tip && he_hud.hovered_build_type && he_hud.tex_cache &&
-                        driver.registry() != nullptr) {
-                        const bool de = anno::ui::is_german();
-                        const std::string* bn =
-                            he_hud.tex_cache->anlagen_name(he_hud.hovered_build_type->v);
-                        std::string s =
-                            (bn != nullptr && !bn->empty())
-                                ? *bn
-                                : ("Building #" + std::to_string(he_hud.hovered_build_type->v));
-                        if (he_hud.hovered_build_locked) {
-                            s += de ? " [Gesperrt]" : " [Locked]";
-                        }
-                        if (const auto ci = anno::app::ConstructionMenu::info_panel_content(
-                                *he_hud.hovered_build_type, *driver.registry())) {
-                            std::string cost_s;
-                            auto add_c = [&](const std::string& part) {
-                                if (!cost_s.empty()) cost_s += " ";
-                                cost_s += part;
-                            };
-                            if (ci->gold > 0) add_c(std::to_string(ci->gold) + "g");
-                            if (ci->wood > 0) add_c((de ? "Holz:" : "Wood:") + std::to_string(ci->wood) + "t");
-                            if (ci->tools > 0) add_c((de ? "Werkzeug:" : "Tools:") + std::to_string(ci->tools) + "t");
-                            if (ci->bricks > 0) add_c((de ? "Ziegel:" : "Bricks:") + std::to_string(ci->bricks) + "t");
-                            if (ci->marble > 0) add_c((de ? "Marmor:" : "Marble:") + std::to_string(ci->marble) + "t");
-                            if (cost_s.empty()) cost_s = de ? "Kostenlos" : "Free";
-                            s += " | " + cost_s;
-                            if (ci->upkeep && *ci->upkeep > 0) {
-                                s += (de ? " Unterhalt: " : " Upkeep: ") + std::to_string(*ci->upkeep);
+                    if (!tip && he_hud.hovered_build_type && !he_hud.hovered_build_locked &&
+                        he_hud.tex_cache && driver.registry() != nullptr) {
+                        const auto ht_tf_chk =
+                            he_hud.transform(win_w, win_h, ui_state.graphics.ui_scale);
+                        const bool need_floating =
+                            (ht_tf_chk.ui_h < 820) ||
+                            (he_hud.hovered_build_type->v == 1012u ||
+                             he_hud.hovered_build_type->v == 1038u);
+                        if (need_floating) {
+                            const bool de = anno::ui::is_german();
+                            const std::string* bn =
+                                he_hud.tex_cache->anlagen_name(he_hud.hovered_build_type->v);
+                            std::string s =
+                                (bn != nullptr && !bn->empty())
+                                    ? *bn
+                                    : ("Building #" + std::to_string(he_hud.hovered_build_type->v));
+                            if (ht_tf_chk.ui_h < 820) {
+                                if (const auto ci = anno::app::ConstructionMenu::info_panel_content(
+                                        *he_hud.hovered_build_type, *driver.registry())) {
+                                    std::string cost_s;
+                                    auto add_c = [&](const std::string& part) {
+                                        if (!cost_s.empty()) cost_s += " ";
+                                        cost_s += part;
+                                    };
+                                    if (ci->gold > 0) add_c(std::to_string(ci->gold) + "g");
+                                    if (ci->wood > 0)
+                                        add_c((de ? "Holz: " : "Wood: ") +
+                                              std::to_string(ci->wood) + "t");
+                                    if (ci->tools > 0)
+                                        add_c((de ? "Werkzeug: " : "Tools: ") +
+                                              std::to_string(ci->tools) + "t");
+                                    if (ci->bricks > 0)
+                                        add_c((de ? "Ziegel: " : "Bricks: ") +
+                                              std::to_string(ci->bricks) + "t");
+                                    if (ci->marble > 0)
+                                        add_c((de ? "Marmor: " : "Marble: ") +
+                                              std::to_string(ci->marble) + "t");
+                                    if (cost_s.empty()) cost_s = de ? "Kostenlos" : "Free";
+                                    s += " | " + cost_s;
+                                    if (ci->upkeep && *ci->upkeep > 0) {
+                                        s += (de ? " | Unterhalt: " : " | Upkeep: ") +
+                                             std::to_string(*ci->upkeep) + "g";
+                                    }
+                                }
                             }
+                            if (he_hud.hovered_build_type->v == 1012u) {
+                                s += de ? " | Baut Musketen & Schiffskanonen"
+                                        : " | Produces Muskets & Ship Cannons";
+                            } else if (he_hud.hovered_build_type->v == 1038u) {
+                                s += de ? " | Land-Artillerie (Feldkanonen & M\xC3\xB6rser)"
+                                        : " | Land Siege Artillery (Field Cannons & Mortars)";
+                            }
+                            tip = std::move(s);
                         }
-                        if (he_hud.hovered_build_type->v == 1012u) {
-                            s += de ? " | Baut Musketen & Schiffskanonen"
-                                    : " | Produces Muskets & Ship Cannons";
-                        } else if (he_hud.hovered_build_type->v == 1038u) {
-                            s += de ? " | Land-Artillerie (Feldkanonen & M\xC3\xB6rser)"
-                                    : " | Land Siege Artillery (Field Cannons & Mortars)";
-                        }
-                        if (he_hud.hovered_build_locked &&
-                            !he_hud.hovered_build_lock_reason.empty()) {
-                            s += " | " + he_hud.hovered_build_lock_reason;
-                        }
-                        tip = std::move(s);
                     }
                     if (tip && !tip->empty()) {
                         ensure_overlay_copied();
@@ -12707,6 +12902,8 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
             perf.add(FramePerf::FigFilter,
                      std::chrono::duration<double, std::milli>(t_live0 - t_flt0).count());
             const auto sel_ids = selected_ship ? fleet() : selected_units;
+            figures.enhanced_water_wakes =
+                (ui_state.graphics.water_style == anno::render::WaterStyle::Enhanced);
             auto sprites = figures.build_sprites(near_figs_scratch,
                                                  std::span<const anno::sim::FigureId>(sel_ids),
                                                  driver.local_player(),
@@ -15308,6 +15505,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                         selected_ship.reset();
                         selected_units.clear();
                         selected_building = smoke.fortress_id;
+                        he_hud.construction_open = false;
                         he_hud.sel_state.fortress_page = 0;
                         he_hud.mark_dirty();
                         smoke.check(smoke.fortress_id.has_value(),
@@ -15702,6 +15900,9 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                 if (sev.kind == anno::sim::SimEventKind::Notice &&
                                     sev.code == 0xF1AEu) {
                                     smoke.saw_fire_notice = true;
+                                    if (he_hud.ok) {
+                                        he_hud.push_fire_alert(sev.x, sev.y, "Fire!", now_ms);
+                                    }
                                 }
                             }
                             if (wptr->extension_rules().fires.fires.size() >= 2u &&
@@ -15716,6 +15917,10 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                         ")");
                         smoke.check(smoke.saw_fire_notice,
                                     "Fire spread emitted 0xF1AE fire alarm notice");
+                        smoke.check(
+                            std::any_of(he_hud.alert_icons.begin(), he_hud.alert_icons.end(),
+                                        [](const auto& a) { return a.ore_kind == 5u; }),
+                            "Fire spread pushed clickable bottom-left fire alert badge");
                         he_hud.mark_dirty();
                     }
                     smoke.pending_shot = "live_17_fire_spread_z0.png";
@@ -15724,6 +15929,8 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                     break;
                 }
                 case 40976: { // Live firebreak demolish on house #1 + road-connected Fire Brigade (1350) -> extinguish!
+                    std::erase_if(he_hud.alert_icons,
+                                  [](const auto& a) { return a.ore_kind == 5u; });
                     if (auto* wptr = driver.world_mut();
                         wptr != nullptr && driver.first_own_city() && smoke.fire_h1) {
                         const auto lp = driver.local_player();

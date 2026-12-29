@@ -124,6 +124,8 @@ class FigureLayer {
     std::optional<std::array<double, 4>> view_box;
     /// The zoom group whose pictures are shown; those of a sea battle are made for it alone.
     std::size_t view_group = 0;
+    /// When true, GPU shallow-water Kelvin wakes handle trailing wakes so sprite blobs are muted.
+    bool enhanced_water_wakes = false;
 
     /// Invalidates cached per-island ambient wildlife habitat for `island_idx` after terrain,
     /// road, forest, or building edits so encroached herds immediately clear out.
@@ -298,6 +300,8 @@ class FigureLayer {
     render::UnitSprite make_hp_bar_sprite(float x, float y, float frac,
                                           std::optional<float> ground_z = std::nullopt,
                                           bool land_unit = false);
+    const render::UnitSprite& ship_flag_sprite(std::uint8_t colour, bool is_pirate,
+                                               bool is_free_trader, std::uint32_t phase);
     void append_ambient_land_wildlife(std::vector<render::UnitSprite>& out,
                                       const render::Scene* scene, const sim::World* world,
                                       std::uint64_t now_ms, std::uint8_t cam_rot = 0);
@@ -368,6 +372,7 @@ class FigureLayer {
     std::vector<render::UnitSprite> hp_bars_;
     std::vector<render::UnitSprite> land_hp_bars_;
     std::vector<render::UnitSprite> wake_foams_;
+    std::map<std::uint32_t, render::UnitSprite> ship_flags_;
     std::vector<render::UnitSprite> vfx_balls_;
     std::vector<render::UnitSprite> vfx_flashes_;
     std::vector<render::UnitSprite> vfx_smokes_;

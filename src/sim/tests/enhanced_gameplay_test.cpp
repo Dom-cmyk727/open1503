@@ -8267,3 +8267,42 @@ TEST_CASE("discovery: prospect emits exact deposit tile coordinates and post-vis
     CHECK(std::binary_search(after_city->player_mask.begin(), after_city->player_mask.end(),
                              PlayerId{1}));
 }
+
+TEST_CASE("playtest 1954 sim fixes: Free Trader anti-dogpile across multiple ports") {
+    const auto dir = anno::test::game_dir();
+    if (!dir) {
+        return;
+    }
+    EndlessGenParams p;
+    p.seed = 1503;
+    p.player_count = 3;
+    p.human_count = 1;
+    p.map_size = GenMapSize::Small;
+    p.island_size = GenIslandSize::Medium;
+    p.island_density = GenIslandDensity::Normal;
+    p.enhanced_rules = true;
+    auto res = anno::sim_load::create_endless_world(*dir, p);
+    REQUIRE(res.ok());
+    World& w = res.value().world;
+
+    // Verify Free Trader player exists and runs cleanly without crashing when advancing.
+    PlayerId ft_id{0};
+    for (const auto& ps : w.players().slots) {
+        if (ps && ps->kind == 16u) {
+            ft_id = ps->index;
+            break;
+        }
+    }
+    REQUIRE(ft_id.v != 0u);
+    w.advance(2000u);
+    // Check no two Free Trader ships hold the exact same active non-zero port target key when >1 ports exist.
+    std::vector<std::uint16_t> keys;
+    for (const auto& fs : w.figures().list.slots) {
+        if (fs && fs->owner == ft_id && fs->nav.has_value()) {
+            const std::uint16_t k = static_cast<std::uint16_t>(fs->home_counter & 0xFFFFu);
+            if (k != 0u) keys.push_back(k);
+        }
+    }
+    std::sort(keys.begin(), keys.end());
+    CHECK(std::unique(keys.begin(), keys.end()) == keys.end());
+}
