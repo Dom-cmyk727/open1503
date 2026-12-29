@@ -2095,8 +2095,25 @@ TEST_CASE("The list of scenarios scrolls by dragging, by its bar and by wheel; a
     at(500, row_y(2), true, true);
     CHECK(st.scenario_scroll == 0);
     CHECK(st.scenario_selected == 2);
+
+    const auto play = [&] {
+        UiInput in;
+        in.mouse_x = 850;
+        in.mouse_y = 596;
+        in.mouse_clicked = true;
+        return render_and_handle_ui(target, st, {}, {}, in, ms += 16).actions.size();
+    };
+    CHECK(play() == 1u); // not known yet
+    st.scenario_errors = {"", "", "unsupported action", "", ""};
+    CHECK(play() == 0u);
+    at(500, row_y(3), true, true);
+    CHECK(play() == 1u);
     if (const char* dir = std::getenv("OPEN1503_UI_DUMP_DIR")) {
         st.scenarios.resize(50);
+        st.scenario_errors.assign(50, "");
+        for (std::size_t i : {1u, 3u, 4u, 8u}) {
+            st.scenario_errors[i] = "unsupported action";
+        }
         for (std::size_t i = 0; i < st.scenarios.size(); ++i) {
             st.scenarios[i].category = "0100Example";
             st.scenarios[i].name = "Mission " + std::to_string(i + 1);

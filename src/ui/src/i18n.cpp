@@ -100,6 +100,7 @@ const std::unordered_map<std::string_view, std::string_view>& german_table() {
          "Keine .sze-Szenarien im Spielverzeichnis gefunden."},
         {"Enable Enhanced Rules", "Erweiterte Regeln aktivieren"},
         {"Play Scenario", "Szenario starten"},
+        {"not playable yet", "noch nicht spielbar"},
         {"LOAD SAVED GAME", "SPIELSTAND LADEN"},
         {"No saved games in saves/ folder yet.",
          "Noch keine Spielstände im Ordner saves/ vorhanden."},

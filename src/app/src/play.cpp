@@ -30,6 +30,7 @@
 #include <anno/sim/replay.hpp>
 #include <anno/sim/terrain_view.hpp>
 #include <anno/sim/types.hpp>
+#include <anno/sim/world_gen.hpp>
 #include <anno/sim_load/fixed_map.hpp>
 #include <anno/sim_load/original_registry.hpp>
 #include <anno/sim_load/scenario_load.hpp>
@@ -168,6 +169,119 @@ load_fixed_play(const fs::path& game_dir, const formats::fixed_map::FixedMap& ma
 
 } // namespace
 
+/// The world of the scenario file `resolved_file`, whose bytes are `buf`.
+static formats::Result<PlayLoad, std::string>
+load_scenario_play(const fs::path& game_dir, const fs::path& resolved_file,
+                   const std::vector<std::uint8_t>& buf,
+                   const std::shared_ptr<const sim::TypeRegistry>& types,
+                   const anno::sim_load::IslandTemplates& templates,
+                   const FixedPlayOptions& fixed) {
+    sim::SimConfig cfg;
+    cfg.multiplayer = fixed.multiplayer;
+    if (fixed.host_player) {
+        cfg.host_player = *fixed.host_player;
+    }
+    auto resolved = anno::sim_load::load_scenario_with_context(
+        buf, resolved_file, game_dir, templates, *types, cfg, fixed.rules);
+    if (!resolved) {
+        return resolved.error();
+    }
+    if (cfg.multiplayer) {
+        std::size_t playable_idx = 0;
+        for (auto& ps : resolved.value().loaded.spec.players) {
+            if (ps.kind == 8u || ps.kind == 11u || ps.kind == 12u || ps.kind == 13u) {
+                if (playable_idx == 0 && !fixed.host_player) {
+                    cfg.host_player = ps.id;
+                }
+                if (playable_idx < 32u && ((fixed.mp_human_seat_mask & (1u << playable_idx)) != 0u)) {
+                    ps.kind = 8u;
+                }
+                ++playable_idx;
+            }
+        }
+        if (fixed.mp_human_seat_mask != 0u && playable_idx < 32u &&
+            (fixed.mp_human_seat_mask >> playable_idx) != 0u) {
+            return "scenario supports only " + std::to_string(playable_idx) +
+                   " playable seats (lobby requested more human seats)";
+        }
+    }
+    // The computer players' profiles come from the scenario, as in the original.
+    sim::ExtensionContext extensions = fixed.extensions;
+    extensions.ai_profiles = resolved.value().loaded.ai_profiles;
+    const sim::Seams seams = fixed.enhanced_seams ? sim::enhanced_seams(cfg) : sim::Seams{};
+    auto created = sim::World::create(resolved.value().loaded.spec, types, cfg,
+                                      fixed.rules, seams, sim::serial_executor(), extensions);
+    if (!created) {
+        return created.error();
+    }
+
+    std::map<std::uint32_t, std::string> keys;
+    std::vector<LinkTemplate> links;
+    const auto& loaded = resolved.value().loaded;
+    const auto& resolution = resolved.value().resolution;
+    for (std::size_t i = 0; i < loaded.links.size() && i < resolution.links.size(); ++i) {
+        const sim::ResolvedLink& link = resolution.links[i];
+        if (!link.candidate || *link.candidate >= templates.files.size()) {
+            continue;
+        }
+        const std::uint32_t slot = loaded.links[i].number & 0xFFFFu;
+        keys[slot] = templates.summaries[*link.candidate].name;
+        LinkTemplate chosen;
+        chosen.number = loaded.links[i].number;
+        chosen.file = templates.files[*link.candidate];
+        links.push_back(std::move(chosen));
+    }
+
+    std::vector<PlayIsland> islands;
+    for (const sim::ScenarioSpec::IslandSpec& spec : loaded.spec.islands) {
+        if (!spec.terrain) {
+            continue;
+        }
+        PlayIsland island;
+        island.slot = spec.slot.v;
+        island.x = spec.x0;
+        island.y = spec.y0;
+        island.w = spec.w;
+        island.h = spec.h;
+        const auto key = keys.find(spec.slot.v);
+        island.template_key = key == keys.end() ? "embedded" : key->second;
+        islands.push_back(std::move(island));
+    }
+
+    PlayLoad out;
+    out.world = std::move(created).value();
+    out.islands = std::move(islands);
+    out.links = std::move(links);
+    out.registry = types;
+    return out;
+}
+
+std::vector<std::string> scenario_start_errors(const fs::path& game_dir,
+                                               const std::vector<fs::path>& files,
+                                               const std::atomic<bool>& stop) {
+    std::vector<std::string> out;
+    const auto registry =
+        anno::sim_load::load_original_registry(game_dir, anno::sim_load::FigureEntries::Required);
+    if (!registry.types) {
+        return out;
+    }
+    const auto templates = anno::sim_load::scan_island_templates(game_dir);
+    FixedPlayOptions opt; // as GameSessionDriver::start_scenario sets them for the enhanced rules
+    opt.rules = sim::enhanced_mode_rules();
+    opt.extensions = sim::enhanced_mode_extensions();
+    opt.enhanced_seams = true;
+    for (const fs::path& file : files) {
+        if (stop) {
+            return {};
+        }
+        std::ifstream in(file, std::ios::binary);
+        const std::vector<std::uint8_t> buf{std::istreambuf_iterator<char>(in), {}};
+        const auto play = load_scenario_play(game_dir, file, buf, registry.types, templates, opt);
+        out.push_back(play ? std::string() : play.error());
+    }
+    return out;
+}
+
 formats::Result<PlayLoad, std::string> load_play(const fs::path& game_dir, const fs::path& file,
                                                  const FixedPlayOptions& fixed) {
     fs::path resolved_file = file;
@@ -213,84 +327,7 @@ formats::Result<PlayLoad, std::string> load_play(const fs::path& game_dir, const
         out.registry = registry.types;
         return out;
     }
-    sim::SimConfig cfg;
-    cfg.multiplayer = fixed.multiplayer;
-    if (fixed.host_player) {
-        cfg.host_player = *fixed.host_player;
-    }
-    auto resolved = anno::sim_load::load_scenario_with_context(
-        buf, resolved_file, game_dir, templates, *registry.types, cfg, fixed.rules);
-    if (!resolved) {
-        return resolved.error();
-    }
-    if (cfg.multiplayer) {
-        std::size_t playable_idx = 0;
-        for (auto& ps : resolved.value().loaded.spec.players) {
-            if (ps.kind == 8u || ps.kind == 11u || ps.kind == 12u || ps.kind == 13u) {
-                if (playable_idx == 0 && !fixed.host_player) {
-                    cfg.host_player = ps.id;
-                }
-                if (playable_idx < 32u && ((fixed.mp_human_seat_mask & (1u << playable_idx)) != 0u)) {
-                    ps.kind = 8u;
-                }
-                ++playable_idx;
-            }
-        }
-        if (fixed.mp_human_seat_mask != 0u && playable_idx < 32u &&
-            (fixed.mp_human_seat_mask >> playable_idx) != 0u) {
-            return "scenario supports only " + std::to_string(playable_idx) +
-                   " playable seats (lobby requested more human seats)";
-        }
-    }
-    // The computer players' profiles come from the scenario, as in the original.
-    sim::ExtensionContext extensions = fixed.extensions;
-    extensions.ai_profiles = resolved.value().loaded.ai_profiles;
-    const sim::Seams seams = fixed.enhanced_seams ? sim::enhanced_seams(cfg) : sim::Seams{};
-    auto created = sim::World::create(resolved.value().loaded.spec, registry.types, cfg,
-                                      fixed.rules, seams, sim::serial_executor(), extensions);
-    if (!created) {
-        return created.error();
-    }
-
-    std::map<std::uint32_t, std::string> keys;
-    std::vector<LinkTemplate> links;
-    const auto& loaded = resolved.value().loaded;
-    const auto& resolution = resolved.value().resolution;
-    for (std::size_t i = 0; i < loaded.links.size() && i < resolution.links.size(); ++i) {
-        const sim::ResolvedLink& link = resolution.links[i];
-        if (!link.candidate || *link.candidate >= templates.files.size()) {
-            continue;
-        }
-        const std::uint32_t slot = loaded.links[i].number & 0xFFFFu;
-        keys[slot] = templates.summaries[*link.candidate].name;
-        LinkTemplate chosen;
-        chosen.number = loaded.links[i].number;
-        chosen.file = templates.files[*link.candidate];
-        links.push_back(std::move(chosen));
-    }
-
-    std::vector<PlayIsland> islands;
-    for (const sim::ScenarioSpec::IslandSpec& spec : loaded.spec.islands) {
-        if (!spec.terrain) {
-            continue;
-        }
-        PlayIsland island;
-        island.slot = spec.slot.v;
-        island.x = spec.x0;
-        island.y = spec.y0;
-        island.w = spec.w;
-        island.h = spec.h;
-        const auto key = keys.find(spec.slot.v);
-        island.template_key = key == keys.end() ? "embedded" : key->second;
-        islands.push_back(std::move(island));
-    }
-
-    PlayLoad out;
-    out.world = std::move(created).value();
-    out.islands = std::move(islands);
-    out.links = std::move(links);
-    out.registry = registry.types;
-    return out;
+    return load_scenario_play(game_dir, resolved_file, buf, registry.types, templates, fixed);
 }
 
 std::vector<sim::TypeId> buildable_types(const sim::TypeRegistry& registry,

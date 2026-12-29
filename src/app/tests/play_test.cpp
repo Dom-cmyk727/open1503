@@ -714,6 +714,39 @@ std::size_t diffs_outside(const anno::render::Canvas& play, const anno::render::
 
 } // namespace
 
+TEST_CASE("play: the check of the scenarios agrees with starting them") {
+    const auto dir = anno::test::game_dir();
+    if (!dir) {
+        MESSAGE("skipping: ANNO1503_GAME_DIR not set");
+        return;
+    }
+    const auto source = anno::formats::GameSource::open(*dir);
+    REQUIRE(source.ok());
+    std::vector<fs::path> files;
+    for (const auto& s : source.value().list_scenarios()) {
+        files.push_back(s.path);
+    }
+    std::atomic<bool> stop{false};
+    const auto errors = anno::app::scenario_start_errors(*dir, files, stop);
+    REQUIRE(errors.size() == files.size());
+    anno::app::FixedPlayOptions enhanced;
+    enhanced.rules = anno::sim::enhanced_mode_rules();
+    enhanced.extensions = anno::sim::enhanced_mode_extensions();
+    enhanced.enhanced_seams = true;
+    anno::app::FixedPlayOptions strict;
+    strict.rules.house_updates = true;
+    strict.rules.city_booking = true;
+    strict.extensions.storage_rules.enabled = true;
+    for (std::size_t i = 0; i < files.size(); ++i) {
+        CAPTURE(files[i].string());
+        const auto play = anno::app::load_play(*dir, files[i], enhanced);
+        CHECK((play ? std::string() : play.error()) == errors[i]);
+        CHECK(bool(anno::app::load_play(*dir, files[i], strict)) == errors[i].empty());
+    }
+    stop = true;
+    CHECK(anno::app::scenario_start_errors(*dir, files, stop).empty());
+}
+
 TEST_CASE("play component: tick 0 matches the viewer except objects the sim did not place" *
           doctest::test_suite("heavy")) {
     const auto dir = anno::test::game_dir();

@@ -879,6 +879,10 @@ void render_scenario_browser(UiCanvas& c, UiState& st, const GameHudView& game, 
         tapped_y = held->y;
     }
 
+    const auto starts = [&](int idx) {
+        const auto i = static_cast<std::size_t>(idx);
+        return i >= st.scenario_errors.size() || st.scenario_errors[i].empty();
+    };
     if (st.scenarios.empty()) {
         c.draw_text_centered(list_box, "No .sze scenarios found in game directory.", theme::kInkMuted);
     } else {
@@ -903,8 +907,13 @@ void render_scenario_browser(UiCanvas& c, UiState& st, const GameHudView& game, 
             if (sc.multiplayer) {
                 label += "  (MP)";
             }
-            c.draw_text(row.x + 10, row.y + 6, label, sel ? theme::kGoldBright : theme::kInk, 1,
-                        sel);
+            const Color ink = !starts(idx) ? (sel ? theme::kParchmentDark : theme::kInkMuted)
+                                           : (sel ? theme::kGoldBright : theme::kInk);
+            c.draw_text(row.x + 10, row.y + 6, label, ink, 1, sel);
+            if (!starts(idx)) {
+                const auto mark = tr("not playable yet");
+                c.draw_text(row.right() - 10 - c.measure_text(mark), row.y + 6, mark, ink);
+            }
         }
     }
 
@@ -929,7 +938,8 @@ void render_scenario_browser(UiCanvas& c, UiState& st, const GameHudView& game, 
                st.scenario_allow_golondrina, in);
     const bool has_sel =
         st.scenario_selected >= 0 &&
-        st.scenario_selected < static_cast<int>(st.scenarios.size());
+        st.scenario_selected < static_cast<int>(st.scenarios.size()) &&
+        starts(st.scenario_selected);
     if (c.button(Rect{p.right() - 224, fy, 200, 36}, "Play Scenario", in, has_sel,
                  theme::kAccentGreen)) {
         const auto& sc = st.scenarios[static_cast<std::size_t>(st.scenario_selected)];

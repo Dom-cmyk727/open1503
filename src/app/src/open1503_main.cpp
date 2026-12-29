@@ -4271,6 +4271,13 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
         audio_profile_dirty = false;
     };
     std::uint64_t ambience_check_ms = 0;
+    // Which scenarios start, found out in the background when their list is first shown.
+    struct ScenarioCheck {
+        bool started = false;
+        std::atomic<bool> stop{false};
+        std::future<std::vector<std::string>> job;
+        ~ScenarioCheck() { stop = true; } // the job's end is then waited for
+    } scenario_check;
     const auto saved_name = anno::app::load_saved_player_name(driver.saves_dir());
     if (const auto saved_kp = anno::app::load_profile_value(driver.saves_dir(), "kontor_pos")) {
         ui_state.kontor_norm_pos = anno::app::parse_normalized_panel_pos(*saved_kp);
@@ -7511,6 +7518,22 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
             }
         }
         ui_state.touch_controls = finger_row;
+        if (ui_state.screen == anno::ui::AppScreen::ScenarioBrowser && !scenario_check.started) {
+            scenario_check.started = true;
+            std::vector<std::filesystem::path> files;
+            for (const auto& s : ui_state.scenarios) {
+                files.push_back(s.path);
+            }
+            scenario_check.job =
+                std::async(std::launch::async, [&stop = scenario_check.stop, game_dir,
+                                                files = std::move(files)] {
+                    return anno::app::scenario_start_errors(game_dir, files, stop);
+                });
+        }
+        if (scenario_check.job.valid() &&
+            scenario_check.job.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+            ui_state.scenario_errors = scenario_check.job.get();
+        }
         if (const int focus = g_audio_focus; focus != audio_focus) {
             audio_focus = focus;
             std::fprintf(stderr, "open1503: audio focus %d\n", focus); // anno::app::AudioFocus

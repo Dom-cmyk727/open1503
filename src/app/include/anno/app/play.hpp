@@ -101,6 +101,14 @@ struct FixedPlayOptions {
 load_play(const std::filesystem::path& game_dir, const std::filesystem::path& file,
           const FixedPlayOptions& fixed = {});
 
+/// Why each scenario file does not start, "" for one that does: each is loaded as for a game with
+/// the enhanced rules. Takes seconds. Empty when `stop` was set meanwhile or the game's own files
+/// cannot be read.
+[[nodiscard]] std::vector<std::string>
+scenario_start_errors(const std::filesystem::path& game_dir,
+                      const std::vector<std::filesystem::path>& files,
+                      const std::atomic<bool>& stop);
+
 /// The world's buildings, in island-slot order then city, list, slot.
 [[nodiscard]] std::vector<SceneBuilding> play_buildings(const sim::World& world,
                                                         bool with_player_colours = false);

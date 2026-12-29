@@ -820,6 +820,8 @@ struct UiState {
 
     // Scenario Browser fields
     std::vector<formats::ScenarioEntry> scenarios;
+    /// Beside each scenario why it does not start, "" if it does; empty until that is known.
+    std::vector<std::string> scenario_errors;
     int scenario_scroll = 0;
     std::optional<ListGrab> scenario_grab; // the list of scenarios is being dragged
     int scenario_selected = 0;
