@@ -12,6 +12,7 @@
 #include <anno/sim/city_taxes.hpp>
 #include <anno/sim/figure_names.hpp>
 #include <anno/sim/freight_receipts.hpp>
+#include <anno/sim/gameplay_rules.hpp>
 #include <anno/sim/hunting.hpp>
 #include <anno/sim/production_ext.hpp>
 #include <anno/sim/wildlife.hpp>
@@ -211,6 +212,22 @@ struct WildlifeRulesExtension {
     template <class A, class P> static void fields(A& a, P& payload) { a.u8(payload.density); }
     static std::string validate(const Payload& payload) {
         return payload.density <= kWildlifeDensityMax ? "" : "density must be 0..3";
+    }
+};
+// Header tag 8: accidents and the demolition refund (gameplay_rules.hpp). The default emits 0 bytes.
+struct GameplayRulesExtension {
+    using Payload = GameplayRules;
+    static constexpr std::uint16_t tag = 8;
+    static constexpr const char* name = "gameplay_rules";
+    static constexpr Payload default_value() { return {}; }
+    template <class Context> static auto& state(Context& context) { return context.gameplay_rules; }
+    template <class A, class P> static void fields(A& a, P& payload) {
+        a.u8(payload.fires);
+        a.u8(payload.droughts);
+        a.u8(payload.demolish_refund);
+    }
+    static std::string validate(const Payload& payload) {
+        return payload.valid() ? "" : "fires must be 0..3, droughts 0..1, demolish_refund 0..100";
     }
 };
 // Players tag 1 (AI-STATE-1): the computer players' memory (ai_state.hpp). Empty by default and in
@@ -469,6 +486,7 @@ struct ExtensionContext {
     RoadAccessRules road_access_rules;
     GolondrinaRules golondrina;
     WildlifeRules wildlife_rules;
+    GameplayRules gameplay_rules;
     FreightReceipts freight_receipts;
     HuntingState hunting;
     WhalingState whaling;
@@ -480,7 +498,8 @@ struct ExtensionContext {
     using Lists =
         std::tuple<ExtensionList<FisherRulesExtension, RoadRulesExtension, AiRulesExtension,
                                  StorageRulesExtension, RoadAccessRulesExtension,
-                                 GolondrinaRulesExtension, WildlifeRulesExtension>,
+                                 GolondrinaRulesExtension, WildlifeRulesExtension,
+                                 GameplayRulesExtension>,
                    ExtensionList<>, ExtensionList<>, ExtensionList<>,
                    ExtensionList<AiStateExtension, AiProfilesExtension, FreightReceiptsExtension>,
                    ExtensionList<CityTaxesExtension, HuntingExtension, HuntOrdersExtension,

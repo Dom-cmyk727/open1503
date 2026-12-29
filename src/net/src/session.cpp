@@ -3825,6 +3825,10 @@ std::vector<std::uint8_t> MpSession::encode_lobby_state() const {
     w.u8(config_.allow_golondrina ? 1u : 0u);
     // Trailing v7 field: 4-stage wildlife density multiplier (0..3, default 1=Faithful)
     w.u8(config_.wildlife_density <= 3u ? config_.wildlife_density : 1u);
+    // Trailing v8 fields: accidents and the demolition refund
+    w.u8(config_.gameplay.fires);
+    w.u8(config_.gameplay.droughts);
+    w.u8(config_.gameplay.demolish_refund);
     return w.take();
 }
 
@@ -3910,7 +3914,18 @@ bool MpSession::decode_lobby_state(std::span<const std::uint8_t> payload) {
         } else {
             config_.wildlife_density = 1u;
         }
+        config_.gameplay = {};
+        if (r.remaining() >= 3u) {
+            sim::GameplayRules g;
+            g.fires = r.u8();
+            g.droughts = r.u8();
+            g.demolish_refund = r.u8();
+            if (g.valid()) {
+                config_.gameplay = g;
+            }
+        }
     } else {
+        config_.gameplay = {};
         config_.any_side_road_access = false;
         config_.allow_golondrina = false;
         config_.wildlife_density = 1u;

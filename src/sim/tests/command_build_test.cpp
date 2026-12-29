@@ -732,6 +732,69 @@ TEST_CASE("demolish frees the slot and keeps the hint") {
     CHECK(w.check_invariants() == "");
 }
 
+TEST_CASE("demolish gives back the chosen share of the building costs") {
+    const syn::SyntheticTypes t = ct::build_types();
+    const sim::BuildingType& type = *t.registry->find(t.weaver);
+    REQUIRE(type.cost_gold == 300);
+    REQUIRE_FALSE(type.cost_goods.empty());
+    const auto world = [&](std::uint8_t percent, sim::Rules rules = {}) {
+        sim::ExtensionContext ext;
+        ext.gameplay_rules.demolish_refund = percent;
+        auto w = sim::World::create(syn::g2_scenario(t), t.registry, {}, rules, {},
+                                    sim::serial_executor(), ext);
+        REQUIRE(w.ok());
+        return std::move(w).value();
+    };
+    const auto build_and_demolish = [&](sim::World& w, auto&& between) {
+        REQUIRE(w.apply(build(0, kCity0, {at(t.weaver, 112, 115)})).ok());
+        between(w);
+        const auto r = w.apply(demolish(0, kCity0, {{112, 115}, {112, 115}}));
+        CHECK(record_status(r, 0) == sim::Reject::None);
+        CHECK(w.check_invariants() == "");
+    };
+    const auto nothing = [](sim::World&) {};
+    const auto building = [](sim::World& w) {
+        const auto id = w.building_at(kCity0, 112, 115)->id;
+        const auto key = ct::key_of(w, id);
+        return &*ct::city_mut(w, kCity0).index.lists[key.list].slots[key.slot];
+    };
+    for (const std::uint8_t percent : {0, 25, 50, 100}) {
+        CAPTURE(int{percent});
+        sim::World w = world(percent);
+        const auto stock = ct::city_mut(w, kCity0).stock.stock;
+        build_and_demolish(w, nothing);
+        CHECK(money(w) == 10000 - 300 + 3 * percent);
+        for (const sim::CostEntry& c : type.cost_goods) {
+            CHECK(ct::city_mut(w, kCity0).stock.stock[c.goods] ==
+                  stock[c.goods] - c.amount_88 + c.amount_88 * percent / 100u);
+        }
+    }
+    // A damaged building gives less in proportion, a burning one nothing.
+    sim::World damaged = world(100);
+    build_and_demolish(damaged, [&](sim::World& w) { building(w)->byte0e = 63; });
+    CHECK(money(damaged) == 10000 - 300 + 300 * 63 / 127);
+    sim::World burning = world(100);
+    build_and_demolish(burning, [&](sim::World& w) {
+        REQUIRE(sim::sandbox_ignite_building(w, building(w)->id));
+    });
+    CHECK(money(burning) == 10000 - 300);
+    // Goods the warehouse has no room for are lost; a stock above the capacity stays.
+    sim::World full = world(100);
+    const auto goods = type.cost_goods.front().goods;
+    build_and_demolish(full, [&](sim::World& w) {
+        auto& stock = ct::city_mut(w, kCity0).stock;
+        stock.stock[goods] = stock.capacity + 5u;
+    });
+    CHECK(ct::city_mut(full, kCity0).stock.stock[goods] ==
+          ct::city_mut(full, kCity0).stock.capacity + 5u);
+    // What cost nothing gives nothing back.
+    sim::Rules cheat;
+    cheat.free_build_cheat = true;
+    sim::World free = world(100, cheat);
+    build_and_demolish(free, nothing);
+    CHECK(money(free) == 10000);
+}
+
 TEST_CASE("demolish skips unowned tiles") {
     syn::SyntheticTypes t = ct::build_types();
     sim::World w = ct::make_world(t, ct::two_city_spec(t));

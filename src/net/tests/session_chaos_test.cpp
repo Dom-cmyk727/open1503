@@ -95,7 +95,7 @@ TEST_CASE("MpSession gameplay revision rejects old builds in lobby, JIP and endp
     MpSession client(net.create_endpoint());
     ContentIdentity current;
     current.rules_digest = kGameplayRevision;
-    CHECK(kGameplayRevision == 0x1503A011u);
+    CHECK(kGameplayRevision == 0x1503A012u);
     ContentIdentity old = current;
     old.rules_digest = 0x1503E00Eu; // islands with small hills, more wildlife on large ones
     host.set_content_identity(current);
@@ -426,6 +426,8 @@ TEST_CASE("lobby 10-colour picker prevents occupied collisions and allows Open s
     cfg.allow_golondrina = true;
     CHECK(cfg.wildlife_density == 1u);
     cfg.wildlife_density = 3u;
+    CHECK(cfg.gameplay == anno::sim::GameplayRules{});
+    cfg.gameplay = {anno::sim::kFiresOff, 0u, 75u};
 
     REQUIRE(host->session->host(15040, cfg, "Host", /*advertise_lan=*/false).ok());
     REQUIRE(client->session->join(host->session->local_endpoint(), "Client").ok());
@@ -476,6 +478,7 @@ TEST_CASE("lobby 10-colour picker prevents occupied collisions and allows Open s
     CHECK(client->session->config().allow_golondrina);
     CHECK_FALSE(client->session->config().any_side_road_access);
     CHECK(client->session->config().wildlife_density == 3u);
+    CHECK(client->session->config().gameplay == cfg.gameplay);
     cfg.allow_golondrina = false;
     cfg.any_side_road_access = true;
     cfg.wildlife_density = 0u;

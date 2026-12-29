@@ -1871,7 +1871,7 @@ TEST_CASE("ui: reworked Multiplayer Home/Lobby tabs and road settings render cle
         st.screen = AppScreen::MultiplayerLobby;
         for (bool is_host : {true, false}) {
             mp.is_host = is_host;
-            for (const std::uint8_t tab : {std::uint8_t{0u}, std::uint8_t{1u}}) {
+            for (const std::uint8_t tab : {std::uint8_t{0u}, std::uint8_t{1u}, std::uint8_t{2u}}) {
                 st.mp_lobby_settings_tab = tab;
                 CHECK(render_and_handle_ui(target, st, game, mp, UiInput{}, 200).any_drawn);
             }
@@ -2200,6 +2200,31 @@ TEST_CASE("ui: 4-stage wildlife density bar defaults to Faithful, editable outsi
     (void)click(710, 136);
     CHECK(st.endless_params.player_count == 1u);
 
+    // 5c. The setup's second page: fires, droughts and the demolition refund.
+    CHECK(st.endless_params.gameplay == anno::sim::GameplayRules{});
+    (void)click(410, 648);
+    REQUIRE(st.sp_setup_rules);
+    (void)click(710, 107);
+    (void)click(710, 177);
+    (void)click(710, 247);
+    const anno::sim::GameplayRules chosen{anno::sim::kFiresFrequent, 0u, 25u};
+    CHECK(st.endless_params.gameplay == chosen);
+    st.endless_params.enhanced_rules = false; // no fires there, so nothing to choose
+    (void)click(710, 107);
+    CHECK(st.endless_params.gameplay == chosen);
+    st.endless_params.enhanced_rules = true;
+    (void)click(430, 247); // "<" goes back: none, then around to everything
+    (void)click(430, 247);
+    CHECK(st.endless_params.gameplay.demolish_refund == 100u);
+    (void)click(710, 247);
+    (void)click(710, 247);
+    CHECK(st.endless_params.gameplay == chosen);
+    const auto start_rules = click(580, 648);
+    REQUIRE(start_rules.actions.size() == 1u);
+    CHECK(std::get<ActStartEndless>(start_rules.actions.front()).params.gameplay == chosen);
+    (void)click(410, 648);
+    CHECK_FALSE(st.sp_setup_rules);
+
     // 6. MP Lobby Tab 0 Row 7 bar: clients cannot edit; host edits and emits ActLobbyConfig.
     st.screen = AppScreen::MultiplayerLobby;
     st.mp_lobby_settings_tab = 0u;
@@ -2286,11 +2311,19 @@ TEST_CASE("ui: 4-stage wildlife density bar defaults to Faithful, editable outsi
             s.overlay = InGameOverlay::None;
             CHECK(render_and_handle_ui(fb, s, g, m, UiInput{}, 300).any_drawn);
             dump_ppm("04_endless_setup_" + rtag, fb);
+            s.sp_setup_rules = true;
+            CHECK(render_and_handle_ui(fb, s, g, m, UiInput{}, 300).any_drawn);
+            dump_ppm("04b_endless_setup_rules_" + rtag, fb);
 
             s.screen = AppScreen::MultiplayerLobby;
             s.mp_lobby_settings_tab = 0u;
             CHECK(render_and_handle_ui(fb, s, g, m, UiInput{}, 300).any_drawn);
             dump_ppm("05_mp_lobby_" + rtag, fb);
+
+            s.mp_lobby_settings_tab = 2u;
+            CHECK(render_and_handle_ui(fb, s, g, m, UiInput{}, 300).any_drawn);
+            dump_ppm("05b_mp_lobby_accidents_" + rtag, fb);
+            s.mp_lobby_settings_tab = 0u;
 
             m.is_host = false;
             CHECK(render_and_handle_ui(fb, s, g, m, UiInput{}, 300).any_drawn);

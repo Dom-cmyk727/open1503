@@ -17,6 +17,7 @@
 #include <anno/net/lan_discovery.hpp>
 #include <anno/net/protocol.hpp>
 #include <anno/net/transport.hpp>
+#include <anno/sim/gameplay_rules.hpp>
 #include <anno/sim/command.hpp>
 #include <anno/sim/hash_tree.hpp>
 
@@ -30,7 +31,7 @@ inline constexpr std::size_t kMaxTurnBundleBytes = 480u * 1024u;
 
 // Bump when deterministic gameplay changes, even if packet and save formats stay compatible.
 // The game driver checks this on join (including JIP) and in the Turn-0 rules digest.
-inline constexpr std::uint64_t kGameplayRevision = 0x1503A011u; // upstream's 0x1503E010 at 6e70839 and the doorsteps of hunters
+inline constexpr std::uint64_t kGameplayRevision = 0x1503A012u; // upstream's 0x1503E010 at 6e70839, the doorsteps of hunters, GameplayRules
 
 /// Edition-neutral simulation identity checked during handshake (ADR 0005 / ADR 0006).
 struct ContentIdentity {
@@ -86,6 +87,7 @@ struct LobbyConfig {
     bool any_side_road_access = false; // Connect roads to any side of production buildings
     bool allow_golondrina = false; // Allow construction of the optional fast trader
     std::uint8_t wildlife_density = 1; // 0=Less, 1=Faithful (default), 2=More, 3=Very High
+    sim::GameplayRules gameplay; // accidents and the demolition refund
 };
 
 struct ChatMessage {

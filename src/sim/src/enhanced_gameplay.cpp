@@ -1027,12 +1027,13 @@ void enhanced_city_pass(void* /*ctx*/, const TickContext& tc, Island& island, Ci
         // strictly originating on residential Houses (never spontaneously on workshops/farms/booths).
         const std::uint32_t pkind = tc.players.kind(city.owner);
         const bool is_major = (pkind == 8u || pkind == 11u || pkind == 12u);
-        if (gather_tick && burning_blds.empty() && has_settler_plus && total_pop >= 40u &&
+        const std::uint32_t outbreak_odds = fire_outbreak_odds(tc.gameplay.fires);
+        if (outbreak_odds != 0u && gather_tick && burning_blds.empty() && has_settler_plus && total_pop >= 40u &&
             is_major && !house_burn_candidates.empty() && tc.tick >= 300000u &&
             !tc.settings.city_events_off() && !tc.rules.free_build_cheat) {
             const std::uint64_t roll =
                 det_mix(island.index.v, city.number.v, (tc.tick / 7500u) ^ 0xF1AE1503ULL);
-            if ((roll % 120u) == 0u) {
+            if ((roll % outbreak_odds) == 0u) {
                 const Building* pick = house_burn_candidates
                     [static_cast<std::size_t>((roll >> 8) % house_burn_candidates.size())];
                 const TileXY pc = bldg_center(*pick, tc.types.find(pick->type));

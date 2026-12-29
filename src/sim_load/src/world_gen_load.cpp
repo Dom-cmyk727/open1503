@@ -69,6 +69,7 @@ create_world(const fs::path& game_dir, const sim::EndlessGenParams& params,
     ext.golondrina.enabled = params.allow_golondrina ? 1u : 0u;
     ext.wildlife_rules.density =
         std::min<std::uint8_t>(params.wildlife_density, sim::kWildlifeDensityMax);
+    ext.gameplay_rules = params.gameplay;
     const sim::Seams seams =
         params.enhanced_rules ? sim::enhanced_seams(cfg) : sim::Seams::sized_for(cfg);
 

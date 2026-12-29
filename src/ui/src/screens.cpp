@@ -116,6 +116,28 @@ const char* pirates_name(sim::GenPirates p) {
     return "Active";
 }
 
+const char* fire_level_name(std::uint8_t level) {
+    switch (level) {
+    case sim::kFiresOff:
+        return "Off";
+    case sim::kFiresRare:
+        return "Rare";
+    case sim::kFiresFrequent:
+        return "Frequent";
+    default:
+        return "Normal";
+    }
+}
+
+std::string refund_name(std::uint8_t percent) {
+    return percent == 0u ? std::string(tr("None")) : std::to_string(percent) + "%";
+}
+
+/// The next choice in steps of 25 %, around from 100 % to none (and back with `up` false).
+std::uint8_t step_refund(std::uint8_t percent, bool up) {
+    return static_cast<std::uint8_t>((percent / 25u + (up ? 1u : 4u)) % 5u * 25u);
+}
+
 // 4-stage interactive bar for Wildlife Density:
 //   0 = Less (0.5x), 1 = Faithful (1.0x default, gold baseline tick), 2 = More (1.5x), 3 = Lush (2.0x).
 // When `editable == false` (active game), draws muted/locked with `locked_hint` and ignores input.
@@ -494,6 +516,7 @@ void render_main_menu(UiCanvas& c, UiState& st, const GameHudView& game, const U
                  theme::kAccentGreen)) {
         st.endless_params.allow_golondrina = false;
         st.endless_params.wildlife_density = st.graphics.wildlife_density;
+        st.sp_setup_rules = false;
         st.screen = AppScreen::SingleplayerSetup;
     }
     by += bh + gap;
@@ -563,6 +586,36 @@ void render_main_menu(UiCanvas& c, UiState& st, const GameHudView& game, const U
     }
 }
 
+/// The endless setup's second page: accidents, and what a demolished building gives back.
+void draw_sp_rules(UiCanvas& c, sim::EndlessGenParams& ep, Rect area, int rh, const UiInput& in) {
+    int y = area.y;
+    const auto row = [&](const char* label, const std::string& value, const char* hint,
+                         bool enabled) {
+        c.draw_text(area.x, y + (rh - 14) / 2, tr(label), enabled ? theme::kInk : theme::kInkMuted);
+        const int step = c.stepper(Rect{area.x + 236, y, area.w - 236, rh}, value, in, enabled);
+        c.draw_text(area.x, y + rh + 6, tr(hint), theme::kInkMuted);
+        y += rh + 44;
+        return step;
+    };
+    auto& g = ep.gameplay;
+    if (const int d = row("Fires:", ep.enhanced_rules ? fire_level_name(g.fires) : "Off",
+            ep.enhanced_rules ? "How often a fire breaks out in towns with settlers or higher."
+                              : "Fires need the Enhanced Gameplay Mode.",
+            ep.enhanced_rules);
+        d != 0) {
+        g.fires = static_cast<std::uint8_t>((g.fires + (d > 0 ? 1u : 3u)) % 4u);
+    }
+    if (row("Droughts:", g.droughts != 0u ? "On" : "Off",
+            "Now and then a drought dries out the fields of an island.", true) != 0) {
+        g.droughts = g.droughts != 0u ? 0u : 1u;
+    }
+    if (const int d = row("Demolition Refund:", refund_name(g.demolish_refund),
+            "Share of gold and materials. Less if damaged, nothing while on fire.", true);
+        d != 0) {
+        g.demolish_refund = step_refund(g.demolish_refund, d > 0);
+    }
+}
+
 void render_sp_setup(UiCanvas& c, UiState& st, const GameHudView& game, const UiInput& in,
                      std::uint64_t now_ms, UiRenderResult& out) {
     draw_maritime_backdrop(c, now_ms, game.edition_label);
@@ -590,129 +643,137 @@ void render_sp_setup(UiCanvas& c, UiState& st, const GameHudView& game, const Ui
     const int step = compact ? 28 : 33;
     const int extra_gap = compact ? 2 : 4;
 
-    // Mandatory Player Banner Colour Picker (12 distinct banner colours)
-    static constexpr const char* kBannerNamesEn[12] = {"Blue",   "Red",    "Yellow", "Teal",
-                                                       "Orange", "Green",  "Purple", "White",
-                                                       "Crimson","Indigo", "Gold",   "Coral"};
-    static constexpr const char* kBannerNamesDe[12] = {"Blau",   "Rot",    "Gelb",   "T\xC3\xBCrkis",
-                                                       "Orange", "Gr\xC3\xBCn", "Violett", "Wei\xC3\x9F",
-                                                       "Karmin", "Indigo", "Gold",   "Koralle"};
-    const auto& kBannerNames = is_german() ? kBannerNamesDe : kBannerNamesEn;
-    constexpr std::uint8_t kNumCols = static_cast<std::uint8_t>(theme::kPlayerColors.size());
-    const std::string col_hdr =
-        st.sp_player_colour
-            ? (std::string(is_german() ? "Wappenfarbe: " : "Banner Colour: ") +
-               kBannerNames[*st.sp_player_colour % kNumCols])
-            : std::string(tr("Banner Colour (Required):"));
-    c.draw_text(x, y + 6, col_hdr, st.sp_player_colour ? theme::kInk : theme::kAccentRed);
-    const int sw_x0 = x + 236;
-    for (std::uint8_t ci = 0; ci < kNumCols; ++ci) {
-        const Rect sr{sw_x0 + static_cast<int>(ci) * 26, y + 2, 22, 24};
-        const bool sel = (st.sp_player_colour.has_value() && *st.sp_player_colour == ci);
-        const bool hov = sr.contains(in.mouse_x, in.mouse_y);
-        c.fill_rect(sr, theme::kPlayerColors[ci]);
-        c.stroke_rect(sr, sel ? theme::kGoldBright : (hov ? theme::kCreamText : theme::kTimberDark),
-                      sel ? 3 : 1);
-        if (sel) {
-            c.draw_text_centered(sr, "*", ci == 2 || ci == 7 ? theme::kInk : theme::kCreamText);
+    if (st.sp_setup_rules) {
+        draw_sp_rules(c, ep, Rect{x, y + 8, rw, p.bottom() - y}, rh, in);
+    } else {
+        // Mandatory Player Banner Colour Picker (12 distinct banner colours)
+        static constexpr const char* kBannerNamesEn[12] = {"Blue",   "Red",    "Yellow", "Teal",
+                                                           "Orange", "Green",  "Purple", "White",
+                                                           "Crimson","Indigo", "Gold",   "Coral"};
+        static constexpr const char* kBannerNamesDe[12] = {"Blau",   "Rot",    "Gelb",   "T\xC3\xBCrkis",
+                                                           "Orange", "Gr\xC3\xBCn", "Violett", "Wei\xC3\x9F",
+                                                           "Karmin", "Indigo", "Gold",   "Koralle"};
+        const auto& kBannerNames = is_german() ? kBannerNamesDe : kBannerNamesEn;
+        constexpr std::uint8_t kNumCols = static_cast<std::uint8_t>(theme::kPlayerColors.size());
+        const std::string col_hdr =
+            st.sp_player_colour
+                ? (std::string(is_german() ? "Wappenfarbe: " : "Banner Colour: ") +
+                   kBannerNames[*st.sp_player_colour % kNumCols])
+                : std::string(tr("Banner Colour (Required):"));
+        c.draw_text(x, y + 6, col_hdr, st.sp_player_colour ? theme::kInk : theme::kAccentRed);
+        const int sw_x0 = x + 236;
+        for (std::uint8_t ci = 0; ci < kNumCols; ++ci) {
+            const Rect sr{sw_x0 + static_cast<int>(ci) * 26, y + 2, 22, 24};
+            const bool sel = (st.sp_player_colour.has_value() && *st.sp_player_colour == ci);
+            const bool hov = sr.contains(in.mouse_x, in.mouse_y);
+            c.fill_rect(sr, theme::kPlayerColors[ci]);
+            c.stroke_rect(sr, sel ? theme::kGoldBright : (hov ? theme::kCreamText : theme::kTimberDark),
+                          sel ? 3 : 1);
+            if (sel) {
+                c.draw_text_centered(sr, "*", ci == 2 || ci == 7 ? theme::kInk : theme::kCreamText);
+            }
+            if (hov && in.mouse_clicked) {
+                st.sp_player_colour = ci;
+            }
         }
-        if (hov && in.mouse_clicked) {
-            st.sp_player_colour = ci;
-        }
-    }
-    y += step + extra_gap;
+        y += step + extra_gap;
 
-    const std::string parties =
-        std::to_string(ep.player_count) +
-        (is_german() ? " Spieler (1 Mensch + " : " Players (1 Human + ") +
-        std::to_string(ep.player_count > 0 ? ep.player_count - 1 : 0) +
-        (is_german() ? " KI)" : " AI)");
-    if (const int d = c.stepper_row(Rect{x, y, rw, rh}, "Total Parties (1-12):", parties, in);
-        d != 0) {
-        const std::uint32_t most = sim::kMaxEndlessPlayers;
-        ep.player_count = d > 0 ? ep.player_count % most + 1u
-                                : (ep.player_count > 1u ? ep.player_count - 1u : most);
-        ep.human_count = 1;
-    }
-    y += step;
-    if (c.cycle_button(Rect{x, y, rw, rh}, "World Size:", map_size_name(ep.map_size), in)) {
-        ep.map_size = static_cast<sim::GenMapSize>((static_cast<int>(ep.map_size) + 1) % 4);
-    }
-    y += step;
-    if (c.cycle_button(Rect{x, y, rw, rh}, "Island Size:", island_size_name(ep.island_size), in)) {
-        ep.island_size =
-            static_cast<sim::GenIslandSize>((static_cast<int>(ep.island_size) + 1) % 4);
-    }
-    y += step;
-    if (c.cycle_button(Rect{x, y, rw, rh}, "Island Density:", island_density_name(ep.island_density),
+        const std::string parties =
+            std::to_string(ep.player_count) +
+            (is_german() ? " Spieler (1 Mensch + " : " Players (1 Human + ") +
+            std::to_string(ep.player_count > 0 ? ep.player_count - 1 : 0) +
+            (is_german() ? " KI)" : " AI)");
+        if (const int d = c.stepper_row(Rect{x, y, rw, rh}, "Total Parties (1-12):", parties, in);
+            d != 0) {
+            const std::uint32_t most = sim::kMaxEndlessPlayers;
+            ep.player_count = d > 0 ? ep.player_count % most + 1u
+                                    : (ep.player_count > 1u ? ep.player_count - 1u : most);
+            ep.human_count = 1;
+        }
+        y += step;
+        if (c.cycle_button(Rect{x, y, rw, rh}, "World Size:", map_size_name(ep.map_size), in)) {
+            ep.map_size = static_cast<sim::GenMapSize>((static_cast<int>(ep.map_size) + 1) % 4);
+        }
+        y += step;
+        if (c.cycle_button(Rect{x, y, rw, rh}, "Island Size:", island_size_name(ep.island_size), in)) {
+            ep.island_size =
+                static_cast<sim::GenIslandSize>((static_cast<int>(ep.island_size) + 1) % 4);
+        }
+        y += step;
+        if (c.cycle_button(Rect{x, y, rw, rh}, "Island Density:", island_density_name(ep.island_density),
+                           in)) {
+            ep.island_density =
+                static_cast<sim::GenIslandDensity>((static_cast<int>(ep.island_density) + 1) % 3);
+        }
+        y += step;
+        if (c.cycle_button(Rect{x, y, rw, rh}, "Resources:", resources_name(ep.resources), in)) {
+            ep.resources = static_cast<sim::GenResources>((static_cast<int>(ep.resources) + 1) % 3);
+        }
+        y += step;
+        if (c.cycle_button(Rect{x, y, rw, rh}, "Fleet Start Mode:", start_mode_name(ep.start_mode),
+                           in)) {
+            ep.start_mode = ep.start_mode == sim::GenStartMode::Spread ? sim::GenStartMode::Together
+                                                                       : sim::GenStartMode::Spread;
+        }
+        y += step;
+        if (c.cycle_button(Rect{x, y, rw, rh}, "Pirates:", pirates_name(ep.pirates), in)) {
+            ep.pirates = static_cast<sim::GenPirates>((static_cast<int>(ep.pirates) + 1) % 3);
+        }
+        y += step;
+        if (c.cycle_button(Rect{x, y, rw, rh}, "Starting Treasury:",
+                           format_gold(ep.starting_gold) + " Gold", in)) {
+            ep.starting_gold = ep.starting_gold < 40000 ? 40000 : (ep.starting_gold < 80000 ? 80000 : 20000);
+        }
+        y += step;
+        if (c.cycle_button(Rect{x, y, rw, rh}, "World Seed:",
+                           std::to_string(ep.seed) +
+                               (is_german() ? "  (Klick f. Zufall)" : "  (Click to Randomize)"),
+                           in)) {
+            ep.seed = static_cast<std::uint32_t>((ep.seed * 1664525u + 1013904223u) ^
+                                                 static_cast<std::uint32_t>(now_ms));
+        }
+        y += step + extra_gap;
+        const int right_col_x = x + rw / 2 + 4;
+        const int right_col_w = rw - (rw / 2 + 4);
+        c.checkbox(Rect{x, y, rw / 2 - 4, rh}, "Enhanced Gameplay Mode", ep.enhanced_rules, in);
+        bool enh_water = (st.graphics.water_style == render::WaterStyle::Enhanced);
+        if (c.checkbox(Rect{right_col_x, y, right_col_w, rh}, "Enhanced Water Graphics", enh_water,
                        in)) {
-        ep.island_density =
-            static_cast<sim::GenIslandDensity>((static_cast<int>(ep.island_density) + 1) % 3);
+            st.graphics.water_style =
+                enh_water ? render::WaterStyle::Enhanced : render::WaterStyle::Original;
+            out.actions.push_back(ActApplyGraphics{st.graphics});
+        }
+        y += step + extra_gap;
+        c.draw_text(x, y + (rh - 14) / 2, tr("AI:"), theme::kInk);
+        if (c.button(Rect{x + 36, y + 2, 148, rh - 4},
+                     ep.ai_mode != 0u ? "Improved" : "Classic", in)) {
+            ep.ai_mode = ep.ai_mode != 0u ? 0u : 1u;
+        }
+        if (ep.ai_mode != 0u) {
+            c.checkbox(Rect{right_col_x, y, right_col_w, rh}, "AI Gold Bonus (Subsidy)",
+                       ep.ai_subsidy, in);
+        }
+        y += step + extra_gap;
+        c.checkbox(Rect{x, y, rw / 2 - 4, rh}, "Any-Side Road Access", ep.any_side_road_access, in);
+        c.checkbox(Rect{right_col_x, y, right_col_w, rh},
+                   is_german() ? "Sandbox-Modus (10M Gold + 5k)" : "Sandbox Mode (10M Gold + 5k)",
+                   ep.sandbox_mode, in);
+        y += step + extra_gap;
+        c.checkbox(Rect{x, y, rw, rh}, "Allow La Golondrina construction", ep.allow_golondrina, in);
+        c.draw_text(x + 28, y + rh, tr("Fast, lightly armed trader for long routes."), theme::kInkMuted);
+        y += rh + (compact ? 16 : 20);
+        (void)draw_wildlife_density_bar(c, Rect{x, y, rw, compact ? 28 : 32}, "Wildlife Density:",
+                                        ep.wildlife_density, in, true);
     }
-    y += step;
-    if (c.cycle_button(Rect{x, y, rw, rh}, "Resources:", resources_name(ep.resources), in)) {
-        ep.resources = static_cast<sim::GenResources>((static_cast<int>(ep.resources) + 1) % 3);
-    }
-    y += step;
-    if (c.cycle_button(Rect{x, y, rw, rh}, "Fleet Start Mode:", start_mode_name(ep.start_mode),
-                       in)) {
-        ep.start_mode = ep.start_mode == sim::GenStartMode::Spread ? sim::GenStartMode::Together
-                                                                   : sim::GenStartMode::Spread;
-    }
-    y += step;
-    if (c.cycle_button(Rect{x, y, rw, rh}, "Pirates:", pirates_name(ep.pirates), in)) {
-        ep.pirates = static_cast<sim::GenPirates>((static_cast<int>(ep.pirates) + 1) % 3);
-    }
-    y += step;
-    if (c.cycle_button(Rect{x, y, rw, rh}, "Starting Treasury:",
-                       format_gold(ep.starting_gold) + " Gold", in)) {
-        ep.starting_gold = ep.starting_gold < 40000 ? 40000 : (ep.starting_gold < 80000 ? 80000 : 20000);
-    }
-    y += step;
-    if (c.cycle_button(Rect{x, y, rw, rh}, "World Seed:",
-                       std::to_string(ep.seed) +
-                           (is_german() ? "  (Klick f. Zufall)" : "  (Click to Randomize)"),
-                       in)) {
-        ep.seed = static_cast<std::uint32_t>((ep.seed * 1664525u + 1013904223u) ^
-                                             static_cast<std::uint32_t>(now_ms));
-    }
-    y += step + extra_gap;
-    const int right_col_x = x + rw / 2 + 4;
-    const int right_col_w = rw - (rw / 2 + 4);
-    c.checkbox(Rect{x, y, rw / 2 - 4, rh}, "Enhanced Gameplay Mode", ep.enhanced_rules, in);
-    bool enh_water = (st.graphics.water_style == render::WaterStyle::Enhanced);
-    if (c.checkbox(Rect{right_col_x, y, right_col_w, rh}, "Enhanced Water Graphics", enh_water,
-                   in)) {
-        st.graphics.water_style =
-            enh_water ? render::WaterStyle::Enhanced : render::WaterStyle::Original;
-        out.actions.push_back(ActApplyGraphics{st.graphics});
-    }
-    y += step + extra_gap;
-    c.draw_text(x, y + (rh - 14) / 2, tr("AI:"), theme::kInk);
-    if (c.button(Rect{x + 36, y + 2, 148, rh - 4},
-                 ep.ai_mode != 0u ? "Improved" : "Classic", in)) {
-        ep.ai_mode = ep.ai_mode != 0u ? 0u : 1u;
-    }
-    if (ep.ai_mode != 0u) {
-        c.checkbox(Rect{right_col_x, y, right_col_w, rh}, "AI Gold Bonus (Subsidy)",
-                   ep.ai_subsidy, in);
-    }
-    y += step + extra_gap;
-    c.checkbox(Rect{x, y, rw / 2 - 4, rh}, "Any-Side Road Access", ep.any_side_road_access, in);
-    c.checkbox(Rect{right_col_x, y, right_col_w, rh},
-               is_german() ? "Sandbox-Modus (10M Gold + 5k)" : "Sandbox Mode (10M Gold + 5k)",
-               ep.sandbox_mode, in);
-    y += step + extra_gap;
-    c.checkbox(Rect{x, y, rw, rh}, "Allow La Golondrina construction", ep.allow_golondrina, in);
-    c.draw_text(x + 28, y + rh, tr("Fast, lightly armed trader for long routes."), theme::kInkMuted);
-    y += rh + (compact ? 16 : 20);
-    (void)draw_wildlife_density_bar(c, Rect{x, y, rw, compact ? 28 : 32}, "Wildlife Density:",
-                                    ep.wildlife_density, in, true);
 
     const int fy = p.bottom() - (compact ? 42 : 50);
     const int fbh = compact ? 30 : 36;
     if (c.button(Rect{x, fy, 150, fbh}, "< Back", in)) {
         st.screen = AppScreen::MainMenu;
+    }
+    if (c.button(Rect{x + 158, fy, 166, fbh}, st.sp_setup_rules ? "World & Map" : "More Rules...",
+                 in, true, theme::kAccentBlue)) {
+        st.sp_setup_rules = !st.sp_setup_rules;
     }
     const bool colour_ready = st.sp_player_colour.has_value();
     if (c.button(Rect{p.right() - 260, fy, 232, fbh},
@@ -1019,6 +1080,7 @@ void render_mp_home(UiCanvas& c, UiState& st, const GameHudView& game, const MpH
         cfg.allow_jip = true;
         cfg.any_side_road_access = st.endless_params.any_side_road_access;
         cfg.wildlife_density = st.graphics.wildlife_density;
+        cfg.gameplay = st.endless_params.gameplay;
         out.actions.push_back(ActHostMp{parse_port_or(st.mp_port_str, 15030), cfg.host_name, cfg});
     }
 
@@ -1378,16 +1440,18 @@ void render_mp_lobby(UiCanvas& c, UiState& st, const GameHudView& game, const Mp
     c.draw_text(right.right() - 12 - UiCanvas::measure_text(perm_badge), right.y + 6, perm_badge,
                 perm_col);
 
-    // Two clean tabs: World & Map (0) | Rules & Gameplay (1)
+    // Tabs: World & Map (0) | Rules & Gameplay (1) | Accidents and the demolition refund (2)
     const int tab_y = right.y + 32;
-    const int tab_w = (right.w - 20) / 2;
-    if (c.tab_button(Rect{right.x + 8, tab_y, tab_w - 2, 28}, "World & Map",
-                     st.mp_lobby_settings_tab == 0u, base_in)) {
-        st.mp_lobby_settings_tab = 0u;
-    }
-    if (c.tab_button(Rect{right.x + 10 + tab_w, tab_y, right.w - 18 - tab_w, 28},
-                     "Rules & Gameplay", st.mp_lobby_settings_tab == 1u, base_in)) {
-        st.mp_lobby_settings_tab = 1u;
+    static constexpr std::array<const char*, 3> kTabs = {"World & Map", "Rules & Gameplay",
+                                                         "Accidents"};
+    const int tab_w = (right.w - 16) / 3;
+    for (int i = 0; i < 3; ++i) {
+        const auto tab = static_cast<std::uint8_t>(i);
+        if (c.tab_button(Rect{right.x + 8 + i * tab_w, tab_y, tab_w - 2, 28},
+                         kTabs[static_cast<std::size_t>(i)], st.mp_lobby_settings_tab == tab,
+                         base_in)) {
+            st.mp_lobby_settings_tab = tab;
+        }
     }
 
     bool cfg_changed = false;
@@ -1547,6 +1611,26 @@ void render_mp_lobby(UiCanvas& c, UiState& st, const GameHudView& game, const Mp
         c.stroke_rect(bg7, theme::kParchmentDeep, 1);
         if (draw_wildlife_density_bar(c, Rect{bg7.x + 8, bg7.y + 1, bg7.w - 14, bg7.h - 2},
                                       "Wildlife", cfg.wildlife_density, base_in, mp.is_host)) {
+            cfg_changed = true;
+        }
+    } else if (st.mp_lobby_settings_tab == 2u) {
+        auto& g = cfg.gameplay;
+        bool dec = false, inc = false;
+        draw_setting_stepper(
+            0, "Fires", std::string(tr(cfg.enhanced_rules ? fire_level_name(g.fires) : "Off")),
+            cfg.enhanced_rules, dec, inc);
+        if (dec || inc) {
+            g.fires = static_cast<std::uint8_t>((g.fires + (inc ? 1u : 3u)) % 4u);
+            cfg_changed = true;
+        }
+        bool droughts = g.droughts != 0u;
+        if (draw_setting_toggle(1, "Droughts", droughts, true)) {
+            g.droughts = droughts ? 1u : 0u;
+            cfg_changed = true;
+        }
+        draw_setting_stepper(2, "Demolition Refund", refund_name(g.demolish_refund), true, dec, inc);
+        if (dec || inc) {
+            g.demolish_refund = step_refund(g.demolish_refund, inc);
             cfg_changed = true;
         }
     } else {

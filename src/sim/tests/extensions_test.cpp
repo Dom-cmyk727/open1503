@@ -44,6 +44,7 @@ struct TestContext {
     sim::RoadAccessRules road_access_rules{};
     sim::GolondrinaRules golondrina{};
     sim::WildlifeRules wildlife_rules{};
+    sim::GameplayRules gameplay_rules{};
     sim::AiStateTable ai_state{};
     sim::AiProfileTable ai_profiles{};
     sim::FreightReceipts freight_receipts{};
@@ -308,7 +309,7 @@ TEST_CASE("extensions schema: production lists are sorted unique and exclude the
     static_assert(!sim::valid_extension_list<false, SyntheticExtension>());
     static_assert(!sim::valid_extension_list<true, SyntheticExtension, SyntheticExtension>());
     using Section = sim::StateSection;
-    constexpr std::array<sim::ExtensionSchemaEntry, 18> expected{{
+    constexpr std::array<sim::ExtensionSchemaEntry, 19> expected{{
         {Section::Header, 1, "fisher_rules"},
         {Section::Header, 2, "road_rules"},
         {Section::Header, 3, "ai_rules"},
@@ -316,6 +317,7 @@ TEST_CASE("extensions schema: production lists are sorted unique and exclude the
         {Section::Header, 5, "road_access_rules"},
         {Section::Header, 6, "golondrina"},
         {Section::Header, 7, "wildlife_rules"},
+        {Section::Header, 8, "gameplay_rules"},
         {Section::Players, 1, "ai_state"},
         {Section::Players, 2, "ai_profiles"},
         {Section::Players, 3, "freight_receipts"},
@@ -709,4 +711,33 @@ TEST_CASE("wildlife_rules extension: Faithful default emits 0 bytes, stages 0..3
     sim::ExtensionContext bad_ext;
     bad_ext.wildlife_rules.density = 4u;
     CHECK_FALSE(sim::World::create(spec, types, {}, {}, {}, sim::serial_executor(), bad_ext).ok());
+}
+
+TEST_CASE("gameplay_rules extension: the defaults emit 0 bytes, choices roundtrip, bad values rejected") {
+    const auto spec = sim::synthetic::empty_scenario();
+    const auto types = sim::TypeRegistry::empty();
+    const auto base = sim::World::create(spec, types);
+    REQUIRE(base.ok());
+    CHECK(base.value().gameplay_rules() == sim::GameplayRules{sim::kFiresNormal, 1u, 0u});
+
+    sim::ExtensionContext ext;
+    ext.gameplay_rules = {sim::kFiresOff, 0u, 75u};
+    const auto w = sim::World::create(spec, types, {}, {}, {}, sim::serial_executor(), ext);
+    REQUIRE(w.ok());
+    const auto bytes = w.value().save();
+    CHECK(bytes.size() == base.value().save().size() + 9u);
+    CHECK(w.value().state_hash() != base.value().state_hash());
+    const auto loaded = sim::World::load(bytes, types);
+    REQUIRE(loaded.ok());
+    CHECK(loaded.value().gameplay_rules() == ext.gameplay_rules);
+    CHECK(loaded.value().state_hash() == w.value().state_hash());
+
+    for (const sim::GameplayRules bad :
+         {sim::GameplayRules{4u, 1u, 0u}, sim::GameplayRules{2u, 2u, 0u},
+          sim::GameplayRules{2u, 1u, 101u}}) {
+        sim::ExtensionContext bad_ext;
+        bad_ext.gameplay_rules = bad;
+        CHECK_FALSE(
+            sim::World::create(spec, types, {}, {}, {}, sim::serial_executor(), bad_ext).ok());
+    }
 }

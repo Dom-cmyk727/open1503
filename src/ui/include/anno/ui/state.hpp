@@ -847,7 +847,8 @@ struct UiState {
     std::string mp_lobby_name_draft;
     bool mp_lobby_name_focused = false;
     bool mp_colour_picker_open = false;
-    std::uint8_t mp_lobby_settings_tab = 0; // 0 = World & Map, 1 = Rules & Gameplay
+    bool sp_setup_rules = false; ///< endless setup: the page with accidents and demolition
+    std::uint8_t mp_lobby_settings_tab = 0; // 0 = World & Map, 1 = Rules & Gameplay, 2 = Accidents
     std::uint8_t mp_host_max_players = 5; // 5-player LAN ready by default
     std::string mp_join_ip = "127.0.0.1";
     bool mp_ip_focused = false;

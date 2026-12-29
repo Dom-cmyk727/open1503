@@ -851,6 +851,19 @@ TEST_CASE("300 s event with property 6 bit 0x04 makes no draw and writes the sta
     CHECK(event_draws(t2) == 1);
 }
 
+TEST_CASE("300 s event with droughts switched off in the setup makes no draw") {
+    const Kit k = make_kit();
+    sim::World w = make_world_with(k, event_scenario(k, 1, 2, {5, 0, 0, 0}), named_seams());
+    sim::Island& is = island(w);
+    sim::Effects fx;
+    Tick t(w, 150000);
+    t.ctx.gameplay.droughts = 0;
+    sim::event_300s(t.ctx, is, fx);
+    CHECK(event_draws(t) == 0);
+    CHECK(is.event300_stamp == 300);
+    CHECK_FALSE(is.drought.has_value());
+}
+
 TEST_CASE("300 s event draws once even when the climate or the cities rule out a drought") {
     const Kit k = make_kit();
     // The draw is 0 (a hit by the modulus): only the climate and the cities can stop it.

@@ -94,7 +94,8 @@ class GameSessionDriver {
                    std::uint32_t mp_human_seat_mask = 0, std::uint8_t ai_mode = 0,
                    bool ai_subsidy = false, bool any_side_road_access = false,
                    bool allow_golondrina = false,
-                   std::uint8_t wildlife_density = sim::kWildlifeDensityFaithful);
+                   std::uint8_t wildlife_density = sim::kWildlifeDensityFaithful,
+                   const sim::GameplayRules& gameplay = {});
 
     [[nodiscard]] formats::Result<bool, std::string>
     load_save_file(const std::filesystem::path& save_path, bool with_scene = true);

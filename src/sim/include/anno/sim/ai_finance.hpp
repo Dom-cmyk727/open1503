@@ -64,8 +64,8 @@ enum class AiDebtStep : std::uint8_t {
 [[nodiscard]] AiDebtStep ai_debt_step(std::int64_t money);
 
 /// AI-FIN-3, step Weigh: whether demolishing a switched-off building beats keeping it. The
-/// simulation refunds nothing on demolition, so the building goes when its idle running cost over
-/// the budget's horizon exceeds what building it again would cost.
+/// refund a game may be set up with (gameplay_rules.hpp) is not counted, so the building goes when
+/// its idle running cost over the budget's horizon exceeds what building it again would cost.
 [[nodiscard]] bool ai_demolish_beats_idle(std::int64_t idle_cost_per_minute,
                                           std::int64_t rebuild_gold);
 

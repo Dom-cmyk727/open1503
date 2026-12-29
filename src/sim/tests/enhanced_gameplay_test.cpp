@@ -7524,26 +7524,34 @@ TEST_CASE("feedback_bundle_fixes: houses-only fires, brigade radius 40, pasture 
         Rules r = enhanced_mode_rules();
         r.house_updates = false;
         r.free_build_cheat = false;
-        auto wr = World::create(spec, loaded.types, cfg, r, enhanced_seams(cfg),
-                                serial_executor(), enhanced_mode_extensions());
-        REQUIRE_MESSAGE(wr.ok(), wr.error());
-        World w = std::move(wr).value();
-        // Give the Settler House 50 residents so total_pop >= 40 triggers spontaneous fire rolls.
-        if (auto& opt_isl = WorldTestAccess::islands(w)[0]; opt_isl && opt_isl->cities[0]) {
-            for (auto& list : opt_isl->cities[0]->index.lists) {
-                for (auto& slot : list.slots) {
-                    if (slot && slot->type == settler_type) {
-                        if (auto* hp = std::get_if<House>(&slot->payload)) {
-                            hp->e = 50u * 128u;
+        const auto make_town = [&](std::uint8_t fires) {
+            ExtensionContext ext = enhanced_mode_extensions();
+            ext.gameplay_rules.fires = fires;
+            auto wr = World::create(spec, loaded.types, cfg, r, enhanced_seams(cfg),
+                                    serial_executor(), ext);
+            REQUIRE_MESSAGE(wr.ok(), wr.error());
+            World w = std::move(wr).value();
+            // Give the Settler House 50 residents so total_pop >= 40 triggers spontaneous fire rolls.
+            if (auto& opt_isl = WorldTestAccess::islands(w)[0]; opt_isl && opt_isl->cities[0]) {
+                for (auto& list : opt_isl->cities[0]->index.lists) {
+                    for (auto& slot : list.slots) {
+                        if (slot && slot->type == settler_type) {
+                            if (auto* hp = std::get_if<House>(&slot->payload)) {
+                                hp->e = 50u * 128u;
+                            }
                         }
                     }
                 }
             }
-        }
+            return w;
+        };
+        World w = make_town(kFiresNormal);
         // Advance past 300k grace period in 7500-tick steps until first spontaneous fire erupts.
         BuildingId first_fire_id{};
+        int steps = 0;
         for (int step = 0; step < 800 && !first_fire_id.valid(); ++step) {
             w.advance(7500u);
+            ++steps;
             for (const auto& fe : w.extension_rules().fires.fires) {
                 if (fe.intensity > 0u) {
                     first_fire_id = fe.building;
@@ -7552,6 +7560,14 @@ TEST_CASE("feedback_bundle_fixes: houses-only fires, brigade radius 40, pasture 
             }
         }
         REQUIRE(first_fire_id.valid());
+        // With fires off in the setup the same town never burns.
+        {
+            World safe = make_town(kFiresOff);
+            for (int step = 0; step < steps + 200; ++step) {
+                safe.advance(7500u);
+                REQUIRE(safe.extension_rules().fires.fires.empty());
+            }
+        }
         const Building* burnt = w.find_building(first_fire_id);
         REQUIRE(burnt != nullptr);
         const BuildingType* bbt = types.find(burnt->type);

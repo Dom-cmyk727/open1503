@@ -18,6 +18,7 @@
 #include <string>
 #include <vector>
 
+#include <anno/sim/gameplay_rules.hpp>
 #include <anno/sim/ai_state.hpp>
 #include <anno/sim/city.hpp>
 #include <anno/sim/city_booking.hpp>
@@ -255,6 +256,8 @@ struct TickContext {
     bool any_side_road_access = false;
     /// Header tag 7: 4-stage wildlife density multiplier (0=Less, 1=Faithful, 2=More, 3=Very High).
     std::uint8_t wildlife_density = kWildlifeDensityFaithful;
+    /// Header tag 8: accidents and the demolition refund.
+    GameplayRules gameplay;
     /// The figure phase only (it is filled while it is read); null elsewhere and in contexts that
     /// have no world behind them. Changes no answer (wildlife_index.hpp).
     WildlifeIndex* wildlife_index = nullptr;
