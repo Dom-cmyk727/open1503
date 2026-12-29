@@ -1150,10 +1150,10 @@ bool run_ai_fleet_and_colonies(const TickContext& tc, const SerialWorld& sw,
     std::vector<const Figure*> free_traders;
     const Figure* free_colony_ship = nullptr;
     std::uint32_t warship_ord = 0u;
-    // A scenario's ATTACK_AREA names the target; until KAMPFTYP is set above 0 the fleet with such
-    // an order only defends its own cities.
+    // A scenario's ATTACK_AREA names the target; until the script allows sea fights (the low two bits
+    // of KAMPFTYP) the fleet with such an order only defends its own cities.
     const MissionAttack* attack = tc.mission != nullptr ? tc.mission->attack_of(pl.index) : nullptr;
-    const bool hold_fire = attack != nullptr && prof.kampftyp == 0u;
+    const bool hold_fire = attack != nullptr && (prof.kampftyp & 3u) == 0u;
     const auto near_own_city = [&](const Figure& f) {
         return std::any_of(cities.begin(), cities.end(), [&](const CityCensus& cc) {
             const std::int64_t dx = (f.pos.x >> kAiFixedPosTileShift) - cc.hub.x;

@@ -6156,7 +6156,7 @@ std::vector<GameSessionDriver::SimNoticeItem> GameSessionDriver::drain_sim_notic
         }
         if (ev.kind == sim::SimEventKind::ScriptText && ev.wave.has_value()) {
             if (auto text = load_story_text(scenario_path_, ev.wave->asset); !text.empty()) {
-                pending_mission_events_.push_back({std::move(text), {}});
+                pending_mission_events_.push_back({std::move(text), {}, 0u});
             }
             continue;
         }
@@ -6167,10 +6167,16 @@ std::vector<GameSessionDriver::SimNoticeItem> GameSessionDriver::drain_sim_notic
         if (ev.kind == sim::SimEventKind::ScriptCamera) {
             // At the start the view is on the player's ship; do not leave it for a spot close by.
             constexpr std::int32_t kSamePlaceTiles = 48;
-            if (ev.tick != 0 ||
-                std::max(std::abs(ev.x - initial_camera_tile_.x),
-                         std::abs(ev.y - initial_camera_tile_.y)) > kSamePlaceTiles) {
-                pending_mission_events_.push_back({{}, sim::TileXY{ev.x, ev.y}});
+            const bool there = ev.tick == 0 &&
+                               std::max(std::abs(ev.x - initial_camera_tile_.x),
+                                        std::abs(ev.y - initial_camera_tile_.y)) <= kSamePlaceTiles;
+            if (!there || ev.code != 0u) {
+                MissionEvent event;
+                event.zoom = ev.code;
+                if (!there) {
+                    event.camera = sim::TileXY{ev.x, ev.y};
+                }
+                pending_mission_events_.push_back(std::move(event));
             }
             continue;
         }

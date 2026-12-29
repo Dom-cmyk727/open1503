@@ -386,7 +386,8 @@ class GameSessionDriver {
     /// What the scenario's script wants shown; filled by drain_sim_notices.
     struct MissionEvent {
         std::string story;                 ///< a story text, else empty
-        std::optional<sim::TileXY> camera; ///< the camera goes there; neither: the quest log opens
+        std::optional<sim::TileXY> camera; ///< the camera goes there
+        std::uint32_t zoom = 0; ///< 1 far, 2 middle, 3 near, 0 as it is. None: the quest log opens
     };
     [[nodiscard]] std::vector<MissionEvent> drain_mission_events();
 

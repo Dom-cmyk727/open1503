@@ -194,17 +194,19 @@ struct Host final : ScriptHost {
         default: return false;
         }
     }
+    /// Of the player's largest city: the goals ask for "a city with" so many inhabitants.
     std::int64_t inhabitants(PlayerId player, std::uint32_t level) const {
-        std::int64_t total = 0;
+        std::int64_t most = 0;
         for (const auto& island : islands) {
             if (!island)
                 continue;
             for (const auto& city : island->cities)
                 if (city && city->owner == player)
-                    total += residents_at_or_above(mission->config, types, *city,
-                                                   level == kScriptAllLevels ? 0 : level);
+                    most = std::max(most,
+                                    residents_at_or_above(mission->config, types, *city,
+                                                          level == kScriptAllLevels ? 0 : level));
         }
-        return total;
+        return most;
     }
     bool dead(PlayerId id) const {
         const auto* player = players.find(id);

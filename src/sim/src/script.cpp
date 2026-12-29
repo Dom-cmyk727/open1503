@@ -184,10 +184,10 @@ struct Compiler {
             if (!args("ssn") || !set(i.index, mapping(text(0), at)) ||
                 !set(i.other, mapping(text(1), at)) || !signed_number(2, i.value))
                 return false;
-            // -127 is war and a positive value good relations; what 0 and -128 do is not known.
+            // Negative values are war, 0 and above peace.
             const auto value = std::bit_cast<std::int32_t>(i.value);
-            return value == -127 || (value > 0 && value <= 127) ||
-                   fail(at, "unsupported SET_DIPLOMACY value");
+            return (value >= -128 && value <= 127) ||
+                   fail(at, "SET_DIPLOMACY value must be -128..127");
         }
         if (name == "SET_PROFILE") {
             i.action = ScriptAction::CombatProfile;

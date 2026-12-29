@@ -72,8 +72,9 @@ TEST_CASE("mission text: campaign mission 2 through the game driver, saved and l
     (void)drv.drain_sim_notices();
     const auto events = drv.drain_mission_events();
     CHECK(std::count_if(events.begin(), events.end(), [](const auto& e) {
-              return e.story.empty() && !e.camera;
+              return e.story.empty() && !e.camera && e.zoom == 0;
           }) == 1);
+    CHECK(std::count_if(events.begin(), events.end(), [](const auto& e) { return e.zoom == 2; }) == 1);
     const auto game = view();
     CHECK_FALSE(game.mission_over);
     CHECK_FALSE(game.local_player_victorious);

@@ -8582,8 +8582,14 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
         bool played_notice_sfx = false;
         const auto sim_notices = driver.drain_sim_notices();
         for (auto& event : driver.drain_mission_events()) {
-            if (event.camera) {
-                center_camera_on_tile(event.camera->x, event.camera->y);
+            if (event.camera || event.zoom != 0u) {
+                if (event.camera) {
+                    center_camera_on_tile(event.camera->x, event.camera->y);
+                }
+                if (event.zoom >= 1u && event.zoom <= 3u) { // the original's three levels
+                    zoom_anchor_x = zoom_anchor_y = 0.0;
+                    zoom_target = zoom_levels.tile_w(3u - event.zoom);
+                }
             } else if (!event.story.empty()) {
                 ui_state.mission_texts.push_back(std::move(event.story));
                 ui_state.overlay = anno::ui::InGameOverlay::None; // the text shows at once

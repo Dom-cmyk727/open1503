@@ -78,7 +78,7 @@ TEST_CASE("mission: a script without these commands adds nothing to the save") {
 TEST_CASE("mission: war and peace hold for both sides, orders replace each other") {
     auto f = script_test::make(false, std::string(
         "INITBLOCK(){ SET_DIPLOMACY(\"ME\",\"OTHER\",-127); SET_PROFILE(\"OTHER\",\"COMPCAPS_KAMPFTYP\",5); }\n"
-        "SET P = TRUE;\nIF P && PLAYTIME > 1 THEN { P = FALSE; SET_DIPLOMACY(\"OTHER\",\"ME\",30);"
+        "SET P = TRUE;\nIF P && PLAYTIME > 1 THEN { P = FALSE; SET_DIPLOMACY(\"OTHER\",\"ME\",0);"
         " SET_PROFILE(\"OTHER\",\"COMPCAPS_KAMPFTYP\",1); }\n"));
     REQUIRE(f.world.initialize_scripts().empty());
     CHECK(diplomacy_at_war(f.world.players(), PlayerId{0}, PlayerId{1}));
@@ -100,7 +100,7 @@ TEST_CASE("mission: unknown values and arguments are refused when the script is 
     refused("WON(\"NOBODY\")", "unknown player mapping");
     refused("WON(1)", "argument types/count");
     refused("GOTO_SCREEN(1,2,4)", "zoom");
-    refused("SET_DIPLOMACY(\"ME\",\"OTHER\",-128)", "unsupported SET_DIPLOMACY");
+    refused("SET_DIPLOMACY(\"ME\",\"OTHER\",-129)", "SET_DIPLOMACY value");
     refused("SET_PROFILE(\"ME\",\"COMPCAPS_SUSPEND\",TRUE)", "unsupported SET_PROFILE");
     refused("SET_FOR_BUY(\"NOTHING\",\"ME\",5)", "unknown good");
     refused("SHOWTEXT(\"../X.HTM\")", "invalid relative");
