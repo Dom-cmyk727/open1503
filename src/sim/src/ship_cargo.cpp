@@ -283,6 +283,7 @@ ApplyResult ShipCargo::unload(World& w, const Command& command, const UnloadCmd&
     // Commit: nothing below can fail. The credit is the exact planned amount (refused otherwise,
     // before the hold is touched), then the hold is debited by exactly that amount.
     if (city->owner != ship->owner) {
+        w.extensions_.mission.record_trade(city->owner, ship->owner, cmd.goods, x);
         const std::int64_t total_gold = static_cast<std::int64_t>(x / 256) * foreign_unit_price;
         if (Player* seller = w.players_.find(ship->owner); seller != nullptr) {
             seller->money = add_money_saturating(seller->money, total_gold);
@@ -447,6 +448,9 @@ ApplyResult ShipCargo::load_impl(World& w, const Command& command, const LoadCmd
 
     // Commit: nothing below can fail. The debit is the exact planned amount (refused before the
     // hold is touched), then the hold is credited by exactly that amount; held + x <= capacity.
+    if (city->owner != ship->owner) {
+        w.extensions_.mission.record_trade(ship->owner, city->owner, cmd.goods, x);
+    }
     if (city->owner != ship->owner && foreign_cost > 0) {
         if (Player* buyer = w.players_.find(ship->owner);
             buyer != nullptr && !buyer->free_build && !w.rules_.free_build_cheat) {

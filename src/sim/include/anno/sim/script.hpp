@@ -54,8 +54,13 @@ enum class ScriptQuery : std::uint8_t {
     Timer,
     ShipTouch,
     SoldierTouch,
-    CityKilled
+    CityKilled,
+    Inhabitants, ///< PLAYER .. INHABITANTCOUNT
+    PlayerDead,  ///< PLAYER .. DEAD
+    Bought,      ///< PLAYER .. BOUGHT "SELLER@GOOD"
+    WareCount    ///< OBJECT .. WARECOUNT
 };
+inline constexpr std::uint32_t kScriptAllLevels = 0xffffffffu;
 enum class ScriptCompare : std::uint8_t { Truth, Equal, Less, Greater };
 struct ScriptExpr {
     enum class Kind : std::uint8_t { Leaf, And, Or } kind = Kind::Leaf;
@@ -64,6 +69,7 @@ struct ScriptExpr {
     std::uint32_t index = 0, left = 0, right = 0, offset = 0;
     std::int32_t value = 0;
     std::uint32_t mapping = 0;
+    std::uint32_t other = 0, goods = 0; ///< Bought: the seller's mapping; the good
 };
 enum class ScriptAction : std::uint8_t {
     Assign,
@@ -73,12 +79,24 @@ enum class ScriptAction : std::uint8_t {
     TimerStart,
     TimerStop,
     MoneyAdd,
-    PlayWave
+    PlayWave,
+    QuestShow,     ///< index player, other key, value shown
+    QuestDraw,
+    ShowText,      ///< index asset
+    Outcome,       ///< index player, value 1 won, 0 lost
+    GotoScreen,    ///< index x, other y, value zoom
+    Diplomacy,     ///< index and other player, value the signed relation
+    CombatProfile, ///< index player, value KAMPFTYP
+    TradeLogClear, ///< index buyer, other seller, goods
+    BuyOffer,      ///< index player, goods, value tons
+    AttackArea,    ///< index player, other area
+    BeamDown       ///< index area
 };
 struct ScriptInstruction {
     ScriptAction action = ScriptAction::Assign;
     std::uint32_t index = 0, value = 0, offset = 0;
     TypeId type;
+    std::uint32_t other = 0, goods = 0;
 };
 struct ScriptIf {
     std::uint32_t condition = 0, offset = 0;
@@ -95,6 +113,7 @@ struct ScriptProgram {
     std::vector<ScriptCityObject> city_objects; // derived from source, never persisted
     std::string asset_namespace;                // one normalized derived prefix per program
     std::vector<std::string> assets; // relative names; total bytes bounded by source bytes
+    std::vector<std::string> quest_keys; // upper case
     std::vector<ScriptExpr> expressions;
     std::vector<ScriptInstruction> init;
     std::vector<ScriptIf> branches;
@@ -129,6 +148,12 @@ struct ScriptHost {
     virtual bool money(std::uint32_t, std::int32_t) { return false; }
     virtual bool touch(const ScriptArea&, std::uint32_t, bool, ScriptWork&, bool&) { return false; }
     virtual bool city_killed(IslandId, CityNo, bool&) { return false; }
+    /// The mission commands (QuestShow and later) and queries (Inhabitants and later).
+    virtual bool mission_action(const ScriptProgram&, const ScriptInstruction&) { return false; }
+    virtual bool mission_query(const ScriptProgram&, const ScriptExpr&, ScriptWork&,
+                               std::int64_t&) {
+        return false;
+    }
     virtual std::uint32_t timer_seconds(std::uint32_t index) const = 0;
 };
 [[nodiscard]] formats::Result<ScriptProgram, ScriptError>

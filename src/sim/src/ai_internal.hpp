@@ -37,6 +37,8 @@
 #include "ai_engine.hpp"
 #include "ai_tuning.hpp"
 
+#include <anno/sim/mission_state.hpp>
+
 namespace anno::sim::ai_detail {
 
 enum : std::uint32_t {

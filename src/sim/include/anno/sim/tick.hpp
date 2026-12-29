@@ -258,6 +258,8 @@ struct TickContext {
     std::uint8_t wildlife_density = kWildlifeDensityFaithful;
     /// Header tag 8: accidents and the demolition refund.
     GameplayRules gameplay;
+    /// Header tag 9: the script's orders to the computer players; null in contexts without a world.
+    const struct MissionState* mission = nullptr;
     /// The figure phase only (it is filled while it is read); null elsewhere and in contexts that
     /// have no world behind them. Changes no answer (wildlife_index.hpp).
     WildlifeIndex* wildlife_index = nullptr;
@@ -414,7 +416,10 @@ enum class SimEventKind : std::uint8_t {
     ScriptWave,
     CityBooking,
     Freight,
-    CombatVfx
+    CombatVfx,
+    ScriptText,     ///< SHOWTEXT: wave.asset = the text file beside the scenario
+    ScriptQuestLog, ///< QUESTLOG_DRAW: open the quest log
+    ScriptCamera    ///< GOTO_SCREEN: the camera goes to tile x, y at zoom code (0..3)
 };
 
 /// UI-facing output of the simulation; not state, never hashed. Which fields a

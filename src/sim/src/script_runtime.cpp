@@ -5,8 +5,16 @@
 #include <utility>
 
 #include <anno/sim/hash.hpp>
+#include <anno/sim/house_transition.hpp>
 #include <anno/sim/script_runtime.hpp>
 namespace anno::sim {
+bool city_stands(const City& city, const SimConfig& cfg) {
+    const auto list = cfg.layout.roles.market_list;
+    if (list >= city.index.lists.size())
+        return false;
+    const auto& slots = city.index.lists[list].slots;
+    return std::any_of(slots.begin(), slots.end(), [](const auto& b) { return b.has_value(); });
+}
 namespace {
 auto compile_runtime(const ScriptRuntime& r, const TypeRegistry& types, const SimConfig& cfg) {
     std::vector<TypeId> ids;
@@ -54,7 +62,196 @@ struct Host final : ScriptHost {
         if (island.v >= islands.size() || !islands[island.v] ||
             city.v >= islands[island.v]->cities.size())
             return false;
-        result = !islands[island.v]->cities[city.v].has_value();
+        const auto& slot = islands[island.v]->cities[city.v];
+        result = !slot.has_value() ||
+                 (mission && mission->ruins_are_destroyed && !city_stands(*slot, mission->config));
+        return true;
+    }
+    ScriptMission* mission = nullptr;
+    std::optional<MissionState> staged_mission;
+    std::optional<AiProfileTable> staged_profiles;
+    std::vector<ScriptArea> staged_beams;
+    void clear() {
+        staged_events.clear();
+        staged.clear();
+        staged_money.clear();
+        staged_timers.reset();
+        staged_mission.reset();
+        staged_profiles.reset();
+        staged_beams.clear();
+    }
+    /// The working copy of a player, with the money booked so far in this visit.
+    Player* stage(PlayerId owner) {
+        auto* player = players.find(owner);
+        if (!player)
+            return nullptr;
+        auto it = staged.find(owner);
+        if (it == staged.end()) {
+            it = staged.emplace(owner, PlayerChange{*player, *player}).first;
+            const auto money = staged_money.find(owner);
+            if (money != staged_money.end()) {
+                it->second.value.money = money->second.value;
+                staged_money.erase(money);
+            }
+        }
+        return &it->second.value;
+    }
+    bool emit(SimEventKind kind, std::int32_t x = 0, std::int32_t y = 0, std::uint32_t code = 0,
+              PlayerId player = {}) {
+        SimEvent e;
+        e.kind = kind;
+        e.tick = event_tick;
+        e.x = x;
+        e.y = y;
+        e.code = code;
+        e.player = player;
+        staged_events.push_back(std::move(e));
+        return true;
+    }
+    static Relation& relation(Player& player, PlayerId other) {
+        auto it = std::lower_bound(player.relations.begin(), player.relations.end(), other,
+                                   [](const Relation& r, PlayerId id) { return r.other < id; });
+        if (it == player.relations.end() || it->other != other) {
+            Relation fresh;
+            fresh.other = other;
+            it = player.relations.insert(it, fresh);
+        }
+        return *it;
+    }
+    /// War and the end of a war hold for both sides, as with the players' own diplomacy.
+    bool diplomacy(PlayerId a, PlayerId b, std::int32_t value) {
+        if (a == b || !players.find(a) || !players.find(b))
+            return false;
+        for (const auto& [one, other] : {std::pair{a, b}, std::pair{b, a}}) {
+            auto& r = relation(*stage(one), other);
+            if (value < 0) {
+                r.war = 3; // the level the original's maps store
+                r.trade = 0;
+                r.milit = 0;
+            } else
+                r.war = 0;
+        }
+        return true;
+    }
+    bool mission_action(const ScriptProgram& p, const ScriptInstruction& i) override {
+        if (!mission || !output)
+            return false;
+        if (i.action == ScriptAction::QuestDraw)
+            return emit(SimEventKind::ScriptQuestLog);
+        if (i.action == ScriptAction::GotoScreen)
+            return emit(SimEventKind::ScriptCamera, std::bit_cast<std::int32_t>(i.index),
+                        std::bit_cast<std::int32_t>(i.other), i.value);
+        if (i.action == ScriptAction::ShowText) {
+            emit(SimEventKind::ScriptText);
+            staged_events.back().wave =
+                ScriptWave{p.assets[i.index], i.offset, WaveAudience::AllLocal};
+            return true;
+        }
+        if (i.action == ScriptAction::BeamDown) {
+            staged_beams.push_back(p.areas[i.index]);
+            return true;
+        }
+        if (i.index >= bindings.size())
+            return false;
+        const auto player = bindings[i.index];
+        if (i.action == ScriptAction::Diplomacy)
+            return i.other < bindings.size() &&
+                   diplomacy(player, bindings[i.other], std::bit_cast<std::int32_t>(i.value));
+        if (i.action == ScriptAction::CombatProfile) {
+            if (!staged_profiles)
+                staged_profiles = mission->profiles;
+            auto& rows = staged_profiles->players;
+            auto it = std::lower_bound(
+                rows.begin(), rows.end(), player.v,
+                [](const AiProfileRecord& row, std::uint32_t id) { return row.player < id; });
+            if (it == rows.end() || it->player != player.v) {
+                AiProfileRecord fresh;
+                fresh.player = player.v;
+                it = rows.insert(it, fresh);
+            }
+            it->kampftyp = static_cast<std::uint8_t>(i.value);
+            return true;
+        }
+        if (!staged_mission)
+            staged_mission = mission->state;
+        auto& state = *staged_mission;
+        switch (i.action) {
+        case ScriptAction::QuestShow:
+            state.show_quest(player.v, p.quest_keys[i.other], i.value != 0);
+            return true;
+        case ScriptAction::Outcome: state.finish(player.v, i.value != 0); return true;
+        case ScriptAction::TradeLogClear:
+            if (i.other >= bindings.size())
+                return false;
+            state.clear_trade(player.v, bindings[i.other].v, i.goods);
+            return true;
+        case ScriptAction::BuyOffer: state.offer(player.v, i.goods, i.value); return true;
+        case ScriptAction::AttackArea: {
+            const auto& a = p.areas[i.other];
+            state.attack({player.v, a.x0, a.y0, a.x1, a.y1});
+            return true;
+        }
+        default: return false;
+        }
+    }
+    std::int64_t inhabitants(PlayerId player, std::uint32_t level) const {
+        std::int64_t total = 0;
+        for (const auto& island : islands) {
+            if (!island)
+                continue;
+            for (const auto& city : island->cities)
+                if (city && city->owner == player)
+                    total += residents_at_or_above(mission->config, types, *city,
+                                                   level == kScriptAllLevels ? 0 : level);
+        }
+        return total;
+    }
+    bool dead(PlayerId id) const {
+        const auto* player = players.find(id);
+        if (!player || player->state != PlayerState::Alive)
+            return true;
+        if (!mission->ruins_are_destroyed || !figures)
+            return false;
+        for (const auto& island : islands) {
+            if (!island)
+                continue;
+            for (const auto& city : island->cities)
+                if (city && city->owner == id && city_stands(*city, mission->config))
+                    return false;
+        }
+        for (const auto& slot : figures->list.slots)
+            if (slot && slot->owner == id && slot->nav && !slot->expiry_stamp)
+                return false;
+        return true;
+    }
+    bool mission_query(const ScriptProgram& p, const ScriptExpr& e, ScriptWork& work,
+                       std::int64_t& value) override {
+        if (!mission || !work.consume())
+            return false;
+        if (e.query == ScriptQuery::WareCount) {
+            const auto& object = p.city_objects[e.index];
+            bool gone = false;
+            if (!city_killed(object.island, object.city, gone))
+                return false;
+            const auto* city = islands[object.island.v]->city(object.city);
+            value = !gone && city && e.goods < city->stock.stock.size()
+                        ? static_cast<std::int64_t>(city->stock.stock[e.goods] / 256u)
+                        : 0;
+            return true;
+        }
+        if (e.mapping >= bindings.size())
+            return false;
+        const auto player = bindings[e.mapping];
+        if (e.query == ScriptQuery::Inhabitants)
+            value = inhabitants(player, e.index);
+        else if (e.query == ScriptQuery::PlayerDead)
+            value = dead(player) ? 1 : 0;
+        else if (e.query == ScriptQuery::Bought && e.other < bindings.size()) {
+            const auto& state = staged_mission ? *staged_mission : mission->state;
+            value = static_cast<std::int64_t>(std::min<std::uint64_t>(
+                state.traded_tons(player.v, bindings[e.other].v, e.goods), 0x7fffffffu));
+        } else
+            return false;
         return true;
     }
     const FigureRegistry* figures;
@@ -151,10 +348,7 @@ struct Host final : ScriptHost {
         : output(events), event_tick(tick), islands(city_islands), figures(f), settings(s),
           stats(q), players(p), timers(t), types(registry), bindings(b) {}
     bool begin() override {
-        staged_events.clear();
-        staged.clear();
-        staged_money.clear();
-        staged_timers.reset();
+        clear();
         return true;
     }
     void commit() override {
@@ -167,38 +361,25 @@ struct Host final : ScriptHost {
             change.target.money = change.value;
         if (staged_timers)
             timers = std::move(*staged_timers);
-        staged_events.clear();
-        staged.clear();
-        staged_money.clear();
-        staged_timers.reset();
+        if (staged_mission)
+            mission->state = std::move(*staged_mission);
+        if (staged_profiles)
+            mission->profiles = std::move(*staged_profiles);
+        for (auto& area : staged_beams)
+            mission->beamed_down.push_back(std::move(area));
+        clear();
     }
-    void rollback() override {
-        staged_events.clear();
-        staged.clear();
-        staged_money.clear();
-        staged_timers.reset();
-    }
+    void rollback() override { clear(); }
     bool permission(std::uint32_t mapping, TypeId id, std::uint32_t raw, bool all,
                     ScriptWork& work) override {
         if (mapping >= bindings.size())
             return false;
-        const auto owner = bindings[mapping];
-        auto* player = players.find(owner);
+        auto* player = stage(bindings[mapping]);
         if (!player)
             return false;
-        auto it = staged.find(owner);
-        if (it == staged.end()) {
-            it = staged.emplace(owner, PlayerChange{*player, *player}).first;
-            const auto money = staged_money.find(owner);
-            if (money != staged_money.end()) {
-                it->second.value.money = money->second.value;
-                staged_money.erase(money);
-            }
-        }
-        return all ? set_all_construction_permissions(
-                         it->second.value, it->second.value.permissions, types, raw, work)
-                   : set_construction_permission(it->second.value, it->second.value.permissions,
-                                                 types, id, raw);
+        return all ? set_all_construction_permissions(*player, player->permissions, types, raw,
+                                                      work)
+                   : set_construction_permission(*player, player->permissions, types, id, raw);
     }
     bool money(std::uint32_t mapping, std::int32_t delta) override {
         if (mapping >= bindings.size())
@@ -345,13 +526,15 @@ std::string restore_script(ScriptRuntime& r, const TypeRegistry& types, const Pl
 bool advance_script(ScriptRuntime& r, PlayerTable& players, ScriptTimers& timers,
                     const TypeRegistry& types, std::uint32_t arg, const FigureRegistry* figures,
                     const WorldSettings* settings, std::vector<SimEvent>* output,
-                    std::uint64_t event_tick, std::span<const std::optional<Island>> islands) {
+                    std::uint64_t event_tick, std::span<const std::optional<Island>> islands,
+                    ScriptMission* mission) {
     r.query_stats = {};
     if (!r.program)
         return r.state.context == ScriptContext::Missing ||
                r.state.context == ScriptContext::ExplicitNone;
     Host host(players, timers, types, r.state.bindings, figures, settings, r.query_stats, output,
               event_tick, islands);
+    host.mission = mission;
     return visit_script(*r.program, r.state, arg, host);
 }
 } // namespace anno::sim

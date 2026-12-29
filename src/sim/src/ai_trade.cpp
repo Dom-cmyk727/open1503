@@ -95,8 +95,8 @@ bool run_ai_trade_lists(const TickContext& tc, const Player& pl, const AiProfile
         const std::vector<TradeEntry>& buy = city.trade_lists[0];
         for (std::uint32_t i = 0u; i < buy.size(); ++i) {
             const GoodsId g = buy[i].goods;
-            if (g == 0u) {
-                continue;
+            if (g == 0u || (tc.mission != nullptr && tc.mission->offers_to_buy(pl.index, g))) {
+                continue; // the scenario's script keeps this offer open
             }
             const bool is_lux = g == kGoodsSpices || g == kGoodsTobacco || g == kGoodsLampOil ||
                                 g == kGoodsSilkCloth || g == kGoodsWine || g == kGoodsMarble;
@@ -182,6 +182,9 @@ bool run_ai_trade_lists(const TickContext& tc, const Player& pl, const AiProfile
             // Well stocked = 3/4 of the slot's own target: stock levels off just under the target
             // (13 t of 14 for a LAGER-2 player), so a fixed tonnage never frees its slots.
             for (std::uint32_t i = 0; i < list.size(); ++i) {
+                if (tc.mission != nullptr && tc.mission->offers_to_buy(pl.index, list[i].goods)) {
+                    continue;
+                }
                 if (list[i].goods == 0u ||
                     cc.stock_tons(list[i].goods) * 4u >= (list[i].amount_88 / kTon) * 3u) {
                     return i;

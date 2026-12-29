@@ -326,6 +326,8 @@ class World {
     [[nodiscard]] const GameplayRules& gameplay_rules() const {
         return extensions_.gameplay_rules;
     }
+    /// Quest log, outcome and orders of the scenario's script (header tag 9).
+    [[nodiscard]] const MissionState& mission() const { return extensions_.mission; }
     /// The computer players play "improved" (header extension ai_rules, mode 1).
     [[nodiscard]] bool ai_improved() const { return extensions_.ai_rules.mode == 1; }
     /// Whether the gold subsidy is active for computer players (header extension ai_rules).
@@ -559,6 +561,7 @@ class World {
     friend struct Founding;
     friend struct ShipOrders;
     friend struct ShipCargo;
+    friend struct MissionOps;
     friend struct FreightRoutes;
     friend struct ShipMover;
     friend struct EnhancedCommands;

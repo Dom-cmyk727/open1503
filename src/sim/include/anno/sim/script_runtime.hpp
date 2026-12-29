@@ -2,7 +2,9 @@
 #include <memory>
 
 #include <anno/sim/figure.hpp>
+#include <anno/sim/ai_state.hpp>
 #include <anno/sim/island.hpp>
+#include <anno/sim/mission_state.hpp>
 #include <anno/sim/permissions.hpp>
 #include <anno/sim/settings.hpp>
 #include <anno/sim/tick.hpp>
@@ -33,8 +35,22 @@ prepare_script(std::string source, const TypeRegistry&, const PlayerTable&, cons
                                          const SimConfig&);
 [[nodiscard]] std::string validate_script(const ScriptRuntime&, const TypeRegistry&,
                                           const PlayerTable&, const SimConfig&);
+/// The state behind the mission commands. Without it a script that uses one stops with a host fault.
+struct ScriptMission {
+    MissionState& state;
+    AiProfileTable& profiles;
+    const SimConfig& config;
+    /// A city whose last warehouse or market is gone counts as destroyed. The enhanced rules shoot
+    /// buildings down but keep the city's record, so an empty city slot alone never comes about.
+    bool ruins_are_destroyed = false;
+    /// Areas of the BEAMDOWN commands of this visit; the world places the ships.
+    std::vector<ScriptArea> beamed_down{};
+};
+/// Whether a warehouse or market of the city still stands.
+[[nodiscard]] bool city_stands(const City& city, const SimConfig& cfg);
 bool advance_script(ScriptRuntime&, PlayerTable&, ScriptTimers&, const TypeRegistry&, std::uint32_t,
                     const FigureRegistry* = nullptr, const WorldSettings* = nullptr,
                     std::vector<SimEvent>* output = nullptr, std::uint64_t event_tick = 0,
-                    std::span<const std::optional<Island>> islands = {});
+                    std::span<const std::optional<Island>> islands = {},
+                    ScriptMission* mission = nullptr);
 } // namespace anno::sim

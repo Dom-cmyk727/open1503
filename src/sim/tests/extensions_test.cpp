@@ -45,6 +45,7 @@ struct TestContext {
     sim::GolondrinaRules golondrina{};
     sim::WildlifeRules wildlife_rules{};
     sim::GameplayRules gameplay_rules{};
+    sim::MissionState mission{};
     sim::AiStateTable ai_state{};
     sim::AiProfileTable ai_profiles{};
     sim::FreightReceipts freight_receipts{};
@@ -309,7 +310,7 @@ TEST_CASE("extensions schema: production lists are sorted unique and exclude the
     static_assert(!sim::valid_extension_list<false, SyntheticExtension>());
     static_assert(!sim::valid_extension_list<true, SyntheticExtension, SyntheticExtension>());
     using Section = sim::StateSection;
-    constexpr std::array<sim::ExtensionSchemaEntry, 19> expected{{
+    constexpr std::array<sim::ExtensionSchemaEntry, 20> expected{{
         {Section::Header, 1, "fisher_rules"},
         {Section::Header, 2, "road_rules"},
         {Section::Header, 3, "ai_rules"},
@@ -318,6 +319,7 @@ TEST_CASE("extensions schema: production lists are sorted unique and exclude the
         {Section::Header, 6, "golondrina"},
         {Section::Header, 7, "wildlife_rules"},
         {Section::Header, 8, "gameplay_rules"},
+        {Section::Header, 9, "mission"},
         {Section::Players, 1, "ai_state"},
         {Section::Players, 2, "ai_profiles"},
         {Section::Players, 3, "freight_receipts"},

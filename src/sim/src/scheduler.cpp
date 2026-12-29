@@ -35,6 +35,7 @@
 #include <anno/sim/wildlife_index.hpp>
 #include <anno/sim/world.hpp>
 
+#include "mission.hpp"
 #include "scheduler_internal.hpp"
 
 namespace anno::sim {
@@ -1754,9 +1755,7 @@ std::uint64_t Scheduler::advance(World& w, std::uint32_t game_ms) {
         return w.clock_.tick();
     }
     std::vector<SimEvent> script_events;
-    if (!advance_script(w.script_, w.players_, w.timers_, *w.types_,
-                        static_cast<std::uint32_t>(w.clock_.tick()), &w.figures_, &w.settings_,
-                        &script_events, w.clock_.tick(), w.islands_)) {
+    if (!MissionOps::run_script(w, static_cast<std::uint32_t>(w.clock_.tick()), script_events)) {
         w.faulted_ = true;
         w.fault_message_ = "script runtime fault";
         w.out_ = SimOutput{};
@@ -1875,7 +1874,8 @@ std::uint64_t Scheduler::advance(World& w, std::uint32_t game_ms) {
                           &w.extensions_.fires,
                           w.any_side_road_access(),
                           w.wildlife_density(),
-                          w.gameplay_rules()};
+                          w.gameplay_rules(),
+                          &w.extensions_.mission};
     // 1. The islands, in table order (nulls skipped): aura sync + growth sweep
     // + pure enhanced fauna sweep run in parallel across islands on ctx.executor, then the
     // serial post-pass and Effects merge run strictly in ascending island order (bit-identical
@@ -2029,8 +2029,7 @@ std::string World::initialize_scripts() {
     if (clock_.ms != 0 || clock_.last_tick != 0)
         return "script startup requires a fresh zero clock";
     std::vector<SimEvent> script_events;
-    if (!advance_script(script_, players_, timers_, *types_, 0, &figures_, &settings_,
-                        &script_events, clock_.tick(), islands_)) {
+    if (!MissionOps::run_script(*this, 0, script_events)) {
         faulted_ = true;
         fault_message_ = "script runtime fault";
         return fault_message_;

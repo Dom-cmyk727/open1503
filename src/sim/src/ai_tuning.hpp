@@ -51,6 +51,8 @@ constexpr std::uint32_t kRepairHpPercent = 45u;
 constexpr std::int64_t kDockArrivalTiles = 10;
 /// Tiles within which a warship looks for a hostile ship to intercept (tuning).
 constexpr std::int64_t kInterceptRadiusTiles = 220;
+/// A fleet told to hold its fire still defends this far around its own cities.
+constexpr std::int64_t kAiHoldFireRadiusTiles = 40;
 /// A pirate ship below this share of its hit points (percent) retreats (tuning).
 constexpr std::uint32_t kPirateRetreatHpPercent = 30u;
 /// Tuning: Mild pirates patrol their home corner for 20 game minutes before raiding.

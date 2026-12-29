@@ -297,6 +297,24 @@ The actions split by what they change. The split is likely, read from the names 
 
 **Session:** `LOAD`, `SAVE`.
 
+### 5.2 What the engine does with the mission commands
+The handlers are untraced, so these are choices, not findings. The state is saved with the world (header extension tag 9, `mission_state.hpp`).
+
+| Command | In the engine |
+|---|---|
+| `QUESTLOG_SHOW` | saved per player and key. An entry the script never named is shown unless its text file marks it `***HIDE***` |
+| `SHOWTEXT`, `QUESTLOG_DRAW`, `GOTO_SCREEN` | events for the display; the zoom of `GOTO_SCREEN` is not used |
+| `WON`, `LOST` (player only) | the first one a player gets stays; the game can go on. The form with a number is refused |
+| `INHABITANTCOUNT` | residents of all the player's cities at this level **or above**, so that a growing city does not lose a goal; `ADEL` is the fifth level |
+| `DEAD` | defeated, or without a ship and without a standing city |
+| `KILLED`, `WARECOUNT` | with the enhanced rules a city counts as destroyed when its last warehouse and market are gone |
+| `SETWARELOG(…, "CLEAR")`, `BOUGHT` | whole tons sold by ship from one player to the other since `CLEAR` |
+| `SET_DIPLOMACY` | −127 is war for both sides, a positive value ends it; 0 and −128 are refused |
+| `SET_PROFILE` | only `COMPCAPS_KAMPFTYP` |
+| `SET_FOR_BUY` | n is read as the tons to buy up to, at the good's normal price |
+| `ATTACK_AREA` | the target of the player's warships; they stay near their own cities while `KAMPFTYP` is 0 |
+| `BEAMDOWN` | nothing is carried over from mission 1 yet, so the human player gets what mission 1 asks for at its end, on a large warship |
+
 In lockstep, two arrangements are possible:
 - every client runs the script on identical state, in which case the conditions must read only synchronised state;
 - or one machine runs it and turns the state-changing actions into commands.

@@ -211,7 +211,7 @@ TEST_CASE("SO1b other object kinds queries and actions remain unsupported") {
         CHECK_FALSE(compile_script(source, {}));
     }
 }
-TEST_CASE("SO1b S01_02_01 refuses at the next unsupported action (game files)") {
+TEST_CASE("SO1b S01_02_01 compiles as a whole (game files)") {
     auto game = anno::test::game_dir();
     if (!game) {
         MESSAGE("skipped: ANNO1503_GAME_DIR not set");
@@ -238,11 +238,9 @@ TEST_CASE("SO1b S01_02_01 refuses at the next unsupported action (game files)") 
     const auto data = payload.value();
     auto program = compile_script(std::string(data.begin(), data.end()),
                                   {ids, 32, 5, goods, "scenes/synthetic"});
-    REQUIRE_FALSE(program);
-    const auto line =
-        "script offset " + std::to_string(program.error().offset) + ": " + program.error().message;
-    MESSAGE(line);
-    CHECK(line == "script offset 1339: unsupported action: QUESTLOG_SHOW");
+    REQUIRE_MESSAGE(program, (program ? "" : program.error().message));
+    CHECK(program.value().city_objects.size() == 2);
+    CHECK(program.value().quest_keys.size() == 8);
 }
 
 TEST_CASE("SO1b identical duplicate city names retain the first declaration") {

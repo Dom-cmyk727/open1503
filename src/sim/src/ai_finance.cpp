@@ -779,7 +779,9 @@ void run_ai_trade_buffers(const TickContext& tc, const Player& pl, const CityCen
         for (std::uint32_t i = 0; i < entries.size() && sent < kAiDebtActionsPerTurn; ++i) {
             const TradeEntry& e = entries[i];
             if (e.goods < tc.cfg.billed_goods_first || e.goods > tc.cfg.billed_goods_last ||
-                e.goods >= city.billed.size()) {
+                e.goods >= city.billed.size() ||
+                (list != kSellList && tc.mission != nullptr &&
+                 tc.mission->offers_to_buy(pl.index, e.goods))) {
                 continue;
             }
             // Steady-state tons a minute in 8.8 (Phase A.1 demand model): avoids 4-second

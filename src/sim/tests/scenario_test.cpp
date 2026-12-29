@@ -1239,8 +1239,8 @@ TEST_CASE("SCRIPT2 original-data corpus creation identities and imported masks")
         }
     }
     CHECK(masks == 373);
-    CHECK(isolated == 37);
-    CHECK(supported == 13);
+    CHECK(isolated == 29);
+    CHECK(supported == 21);
     if (generating) {
         record_corpus(generated);
         MESSAGE("current creation identities re-recorded; physical/movement columns preserved");
