@@ -630,8 +630,18 @@ TEST_CASE("UNIT2 soldiers, gun crews, mules on land and ship cannons") {
     Buf ship_rest = tagged("HEAD", armed);
     append(ship_rest, tagged("WAREN", holds()));
     Buf aboard = entry(21, gun, 1, gun_records(22));
-    append(aboard, tagged("ROUTE", tagged("ENTRY", Buf{9, 0, 1, 0, 2, 0})));
+    const auto goods = [](std::uint8_t slot) { // 50 t of the file's good 41 at (1, 2)
+        Buf e{10, 1};
+        append(e, tagged("TRADE", Buf{0, 0, 50, 0, 41, 0, slot, 0, 1, 0, 2, 0}));
+        return tagged("ENTRY", e);
+    };
+    Buf way = tagged("ENTRY", Buf{9, 0, 1, 0, 2, 0});
+    append(way, goods(0));
+    append(way, goods(8));
+    append(way, tagged("ENTRY", Buf{8, 2, 0, 0, 0, 0, 0, 0, 0, 0}));
+    append(aboard, tagged("ROUTE", way));
     append(ship_rest, tagged("PRIVAT", aboard));
+    append(ship_rest, tagged("TASK", Buf{3, 0, 0, 0, 0, 0, 0, 0}));
     Buf over = armed;
     over[8] = 9; // above the type's 6
     Buf over_rest = tagged("HEAD", over);
@@ -643,14 +653,26 @@ TEST_CASE("UNIT2 soldiers, gun crews, mules on land and ship cannons") {
     append(actors, tagged("SCHIFF", unit(30, ship_kind, over_rest)));
     auto loaded = sim::load_scenario(source(actors), *types, {});
     REQUIRE_MESSAGE(loaded, (loaded ? "" : loaded.error()));
-    // What is not carried over is said: three orders, one route.
+    // What is not carried over is said.
     std::size_t orders = 0, routes = 0;
     for (const auto& w : loaded.value().warnings) {
         orders += w.message.find("unit order 20") != std::string::npos ? 1u : 0u;
         routes += w.message.find("trade route") != std::string::npos ? 1u : 0u;
     }
     CHECK(orders == 2);
-    CHECK(routes == 1);
+    CHECK(routes == 0);
+    const auto& figures = loaded.value().spec.figures;
+    const auto sails = std::find_if(figures.begin(), figures.end(),
+                                    [](const auto& f) { return !f.route.empty(); });
+    REQUIRE(sails != figures.end());
+    CHECK(sails->route_running);
+    REQUIRE(sails->route.size() == 1);
+    CHECK(sails->route[0].x == 1);
+    CHECK(sails->route[0].y == 2);
+    REQUIRE(sails->route[0].actions.size() == 2); // unload comes first
+    CHECK(sails->route[0].actions[0].direction == sim::FreightDirection::UnloadAmount);
+    CHECK(sails->route[0].actions[1].direction == sim::FreightDirection::LoadTarget);
+    CHECK(sails->route[0].actions[1].tons == 50);
 
     auto w = made(loaded.value().spec, types);
     const auto at = [&](sim::Slot slot) -> const sim::Figure& {
@@ -673,6 +695,7 @@ TEST_CASE("UNIT2 soldiers, gun crews, mules on land and ship cannons") {
     CHECK(at(21).parent == at(20).id);
     CHECK(at(22).parent == at(21).id);
     CHECK(at(30).cargo_88 == 6);
+    CHECK_FALSE(at(20).freight.has_value()); // no warehouse stands there
     CHECK(w.check_invariants().empty());
     const auto saved = w.save();
     auto restored = sim::World::load(saved, types);

@@ -276,7 +276,9 @@ class Decoder {
                     return error;
                 }
             } else if (record.name == "TASK" && known_task(record.payload)) {
-                if (!record.payload.empty()) {
+                if (role == Role::Ship && !record.payload.empty() && record.payload[0] == 3) {
+                    out_.figures[index].route_running = true;
+                } else if (!record.payload.empty()) {
                     warning(path + ".TASK", record,
                             "unit order " + std::to_string(record.payload[0]) +
                                 " is not carried over; the unit stays where it is");
@@ -291,8 +293,54 @@ class Decoder {
         return {};
     }
 
-    // The orders of the original files: byte 0 is the order, 1 to a place (two f32 follow), 3 only
-    // for ships, 20 and 21 only for land units. What 3, 20 and 21 mean is not known.
+    // A ship's trade route: ENTRY records, the first byte tells their kind. 9 = a stop (number, x,
+    // y of the warehouse), 10 = goods of the last stop (a TRADE record: 0, tons, goods, slot, ?, x,
+    // y; the first slots load, those from 6 on unload), 8 = a point of the way between the stops,
+    // which the ship finds itself.
+    bool route(std::uint32_t index, const std::vector<tagged::Record>& entries) {
+        std::vector<ScenarioSpec::RouteStopSpec> stops;
+        for (const auto& entry : entries) {
+            const auto p = entry.payload;
+            if (entry.name == "POS") { // how far the ship is; ours begin at the first stop
+                continue;
+            }
+            if (entry.name != "ENTRY" || p.size() < 6) {
+                return false;
+            }
+            if (p[0] == 9 && p.size() == 6) {
+                stops.push_back({formats::u16_le(p, 2), formats::u16_le(p, 4), {}});
+            } else if (p[0] == 10 && !stops.empty()) {
+                const auto trade = tagged::parse_records(p.subspan(2));
+                if (!trade || trade.value().size() != 1 || trade.value()[0].name != "TRADE" ||
+                    trade.value()[0].payload.size() < 12) {
+                    return false;
+                }
+                const auto t = trade.value()[0].payload;
+                const auto good = goods_.find(formats::u16_le(t, 4));
+                if (good == goods_.end() || !good->second || *good->second == 0 ||
+                    formats::u16_le(t, 8) != stops.back().x ||
+                    formats::u16_le(t, 10) != stops.back().y) {
+                    return false;
+                }
+                const unsigned kUnloadSlot = 6;
+                stops.back().actions.push_back({t[6] < kUnloadSlot ? FreightDirection::LoadTarget
+                                                                   : FreightDirection::UnloadAmount,
+                                                *good->second, formats::u16_le(t, 2)});
+            } else if (p[0] != 8) {
+                return false;
+            }
+        }
+        for (auto& stop : stops) { // unload first, that makes room
+            std::stable_partition(stop.actions.begin(), stop.actions.end(), [](const auto& a) {
+                return a.direction == FreightDirection::UnloadAmount;
+            });
+        }
+        out_.figures[index].route = std::move(stops);
+        return true;
+    }
+
+    // The orders of the original files: byte 0 is the order, 1 to a place (two f32 follow), 3 to
+    // sail the trade route, 20 and 21 only for land units. What 20 and 21 mean is not known.
     static bool known_task(formats::Bytes task) {
         return task.empty() || (task.size() == 14 && task[0] == 1) ||
                (task.size() == 8 && (task[0] == 3 || task[0] == 20 || task[0] == 21));
@@ -404,8 +452,8 @@ class Decoder {
                 warning(where, child, "inactive private route state is not projected");
             } else if (role == Role::Ship && child.name == "ROUTE" &&
                        tagged::parse_records(child.payload, payload_offset(child))) {
-                if (!child.payload.empty()) {
-                    warning(where, child, "the trade route is not carried over; the ship waits");
+                if (!route(index, tagged::parse_records(child.payload).value())) {
+                    warning(where, child, "the trade route is not known; the ship waits");
                 }
             } else if (role == Role::Land && child.name == "SBT" && child.payload.size() == 16) {
                 warning(where, child, "siege tower state is not known");

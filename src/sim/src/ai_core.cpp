@@ -366,16 +366,16 @@ bool ship_in_warehouse_dock_range(const Island& island, const City& city, const 
 /// `city_owns_outline_tile` (fixing the dock-range vs unload deadlock permanently!).
 std::optional<TileXY> find_kontor_water_dock(const Island& island, const City& city,
                                              const Building& wh, const BuildingType& wht,
-                                             const WorldTileSource& wts, const TickContext& tc,
-                                             FixedPos prefer_near, bool use_prefer,
-                                             const FigureRegistry* figures,
+                                             const WorldTileSource& wts, const CargoRules& cargo,
+                                             const WorldSettings& settings, FixedPos prefer_near,
+                                             bool use_prefer, const FigureRegistry* figures,
                                              FigureId ignore_ship,
                                              const std::vector<TileXY>* extra_occupied) {
     const auto [fw, fh] = footprint(wht, wh.rotation);
     const std::int32_t rad =
-        static_cast<std::int32_t>(tc.rules.cargo.dock_half_widths.size()) + 1;
-    const std::int32_t ww = static_cast<std::int32_t>(tc.settings.world_width);
-    const std::int32_t wh_lim = static_cast<std::int32_t>(tc.settings.world_height);
+        static_cast<std::int32_t>(cargo.dock_half_widths.size()) + 1;
+    const std::int32_t ww = static_cast<std::int32_t>(settings.world_width);
+    const std::int32_t wh_lim = static_cast<std::int32_t>(settings.world_height);
     std::optional<TileXY> best;
     std::int64_t best_score = std::numeric_limits<std::int64_t>::min();
 
@@ -422,10 +422,10 @@ std::optional<TileXY> find_kontor_water_dock(const Island& island, const City& c
             if (!wts.tile_is_water(wx, wy)) {
                 continue;
             }
-            if (!ShipCargo::footprint_in_range(wx, wy, wh.x, wh.y, fw, fh, tc.rules.cargo)) {
+            if (!ShipCargo::footprint_in_range(wx, wy, wh.x, wh.y, fw, fh, cargo)) {
                 continue;
             }
-            if (!city_owns_outline_tile(island, city.number.v, wx, wy, tc.rules.cargo)) {
+            if (!city_owns_outline_tile(island, city.number.v, wx, wy, cargo)) {
                 continue;
             }
             // Score by open water neighbors (3x3 clear water preferred so ships never clip shore!)
@@ -458,6 +458,17 @@ std::optional<TileXY> find_kontor_water_dock(const Island& island, const City& c
         }
     }
     return best;
+}
+
+std::optional<TileXY> find_kontor_water_dock(const Island& island, const City& city,
+                                             const Building& wh, const BuildingType& wht,
+                                             const WorldTileSource& wts, const TickContext& tc,
+                                             FixedPos prefer_near, bool use_prefer,
+                                             const FigureRegistry* figures,
+                                             FigureId ignore_ship,
+                                             const std::vector<TileXY>* extra_occupied) {
+    return find_kontor_water_dock(island, city, wh, wht, wts, tc.rules.cargo, tc.settings,
+                                  prefer_near, use_prefer, figures, ignore_ship, extra_occupied);
 }
 
 /// Finds a navigable open-ocean water tile within `<= 5` tiles of a proposed (unfounded) Kontor

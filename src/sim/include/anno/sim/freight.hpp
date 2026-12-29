@@ -1,6 +1,7 @@
 // Automatic freight authority, control and continuation. No external controller.
 #pragma once
 #include <string>
+#include <vector>
 
 #include <anno/sim/apply.hpp>
 #include <anno/sim/command.hpp>
@@ -8,6 +9,7 @@
 
 namespace anno::sim {
 class World;
+struct ScenarioSpec;
 struct TickContext;
 struct Effects;
 struct SimEvent;
@@ -17,6 +19,8 @@ struct FreightRoutes {
                               const InAdvance*);
     static ApplyResult control(World&, const Command&, const ControlFreightRouteCmd&,
                                const InAdvance*);
+    /// The routes the ships of a scenario start with; `ids` are the figures of `spec.figures`.
+    static void start(World&, const ScenarioSpec&, const std::vector<FigureId>& ids);
     static Reject target(const World&, const Figure&, const FreightStop&, bool range, GoodsId = 0);
     static std::string validate(const World&);
     static void visit(World&, const TickContext&, Figure&, Effects&, std::uint32_t& plans_started);

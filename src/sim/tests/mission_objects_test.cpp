@@ -707,3 +707,56 @@ TEST_CASE("campaign: the ships gathered at the end of mission 1 sail on in missi
     CHECK(std::any_of(usual.figures().list.slots.begin(), usual.figures().list.slots.end(),
                       [](const auto& f) { return f && f->owner == kHuman && f->nav; }));
 }
+
+TEST_CASE("trade routes: the ships of the missions sail them from the start (game files)") {
+    const auto g = game();
+    if (!g)
+        return;
+    struct Expected {
+        const char* file;
+        std::size_t running, paused;
+    };
+    // In mission 7 a paused ship; in mission 9 one of the 14 has a stop where nothing stands.
+    for (const auto& [file, running, paused] :
+         {Expected{"S01_03_01.sze", 3, 0}, Expected{"S01_07_01.sze", 3, 1},
+          Expected{"S01_09_01.sze", 11, 1}, Expected{"S01_10_01.sze", 1, 0},
+          Expected{"S01_12_01.sze", 1, 0}}) {
+        INFO(std::string(file));
+        auto w = g->start(file);
+        std::vector<FigureId> ships;
+        std::size_t waiting = 0;
+        for (const auto& f : w.figures().list.slots) {
+            if (!f || !f->freight.has_value())
+                continue;
+            if (f->freight->status == FreightStatus::Running)
+                ships.push_back(f->id);
+            else
+                ++waiting;
+        }
+        CHECK(ships.size() == running);
+        CHECK(waiting == paused);
+        CHECK(w.check_invariants().empty());
+        (void)g->reloaded(w);
+        const auto under_way = [&](FigureId id) {
+            const Figure* f = find_figure(w.figures(), id);
+            return f != nullptr && f->freight.has_value() &&
+                   (f->freight->stop_index > 0 || f->freight->completed_cycles > 0);
+        };
+        run(w, 300, [&] {
+            // Ships are pushed apart in the harbours: that must leave a world that can be saved.
+            const auto problem = w.check_invariants();
+            INFO(problem);
+            REQUIRE(problem.empty());
+            return std::all_of(ships.begin(), ships.end(), under_way);
+        });
+        for (const auto id : ships) {
+            const Figure* f = find_figure(w.figures(), id);
+            REQUIRE(f != nullptr); // nobody sank it
+            INFO("ship at ", f->pos.x >> 8, ",", f->pos.y >> 8);
+            REQUIRE(f->freight.has_value());
+            CHECK(f->freight->status == FreightStatus::Running);
+            CHECK(static_cast<int>(f->freight->last_reject) == 0);
+            CHECK(under_way(id));
+        }
+    }
+}

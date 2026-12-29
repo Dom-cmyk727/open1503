@@ -400,6 +400,13 @@ bool ship_in_warehouse_dock_range(const Island& island, const City& city, const 
                                   FixedPos ship_pos);
 std::optional<TileXY> find_kontor_water_dock(const Island& island, const City& city,
                                              const Building& wh, const BuildingType& wht,
+                                             const WorldTileSource& wts, const CargoRules& cargo,
+                                             const WorldSettings& settings, FixedPos prefer_near,
+                                             bool use_prefer, const FigureRegistry* figures,
+                                             FigureId ignore_ship,
+                                             const std::vector<TileXY>* extra_occupied);
+std::optional<TileXY> find_kontor_water_dock(const Island& island, const City& city,
+                                             const Building& wh, const BuildingType& wht,
                                              const WorldTileSource& wts, const TickContext& tc,
                                              FixedPos prefer_near, bool use_prefer,
                                              const FigureRegistry* figures = nullptr,

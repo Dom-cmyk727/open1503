@@ -162,6 +162,11 @@ struct ScenarioSpec {
     /// A figure placed at load (MAP-2: a ship, the scout it carries and the scout's donkey).
     /// The figures get the ids next_figure, next_figure + 1, ... in this order, with no draw
     /// from the PRNG, so a spec fixes every id. A figure has no home building.
+    /// A stop of a ship's trade route: the warehouse is the one standing on the tile.
+    struct RouteStopSpec {
+        std::int32_t x = 0, y = 0;
+        std::vector<FreightAction> actions;
+    };
     struct FigureSpec {
         /// The FigurenHeader id; the type registry must have a figure type of it.
         std::uint32_t kind = 0;
@@ -202,6 +207,11 @@ struct ScenarioSpec {
         std::optional<std::uint32_t> follows = std::nullopt;
         /// Initial mounted ship cannons (projected into Figure::cargo_88 for navigating ships).
         std::uint32_t cannons = 0;
+        /// A ship's trade route. One that cannot be sailed (a warehouse or a dock is missing, no
+        /// treaty) is left out.
+        std::vector<RouteStopSpec> route = {};
+        /// The ship sails its route from the start; otherwise the route is paused.
+        bool route_running = false;
     };
     std::vector<PlayerSpec> players;
     /// Figures at tick 0, in id order. Default: none.

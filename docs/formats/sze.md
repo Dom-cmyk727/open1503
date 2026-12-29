@@ -216,8 +216,12 @@ All 2,317 land units, the crews and the ships of the 50 scenarios are loaded.
 - **Ship `HEAD` byte 8:** the number of cannons (P: never above the type's maximum, `LOGIC[0x26]`, on all 327 ships, and 0 on every ship of a type that carries none).
 - **War machines** (class 108 to 112) have their gunners in `PRIVAT/CREW`, on land and on board.
 - **`ESEL` on land** has its own place; the two words are tenths of a tile (P: all 29 stand exactly where their scout does).
-- **`TASK`, not taken over:** byte 0 is the order: 1 with two f32 (a place), 3 only on ships, 20 and 21 only on land units. What 3, 20 and 21 mean is not known. Land units hold their place until they get an order or an enemy comes near.
-- **`ROUTE`, not taken over:** the trade routes of 38 ships; those ships wait.
+- **`TASK`, not taken over:** byte 0 is the order: 1 with two f32 (a place), 20 and 21 only on land units. What 20 and 21 mean is not known. **3 is taken over:** the ship sails its trade route (P: 36 of the 38 ships with a route have it, 1 of the 289 others). The other 2 start with a paused route. Land units hold their place until they get an order or an enemy comes near.
+- **`ROUTE`:** the trade routes of 38 ships, a list of `ENTRY` records. The first byte is the kind (P):
+  - 9, 6 bytes: a stop. u8 number, u16 `x`, u16 `y` of the warehouse.
+  - 10: goods of the last stop. u8 number, then a `TRADE` record: u16 0, u16 tons (always 50), u16 goods (through the scenario's goods table), u8 slot, u8 ?, u16 `x`, u16 `y`, in newer files u16 ?. Slots 0 to 3 load, 6 and up unload (P: the ships under way carry the goods of the low slots of the stop behind them).
+  - 8, 10 bytes: u8 number, two f32: a point of the way. Not used, our ships find their own way.
+  - That a ship loads up to the 50 tons is our choice; some ships of the files carry more.
 - Natives, pirates and the persons of the missions fight like the recruitable unit of the same class, with their own health. This is a choice, not a finding.
 
 ### Unit cargo (`WAREN`)

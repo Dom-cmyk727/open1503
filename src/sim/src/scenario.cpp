@@ -8,6 +8,7 @@
 #include <anno/sim/create.hpp>
 #include <anno/sim/enhanced_gameplay.hpp>
 #include <anno/sim/extensions.hpp>
+#include <anno/sim/freight.hpp>
 #include <anno/sim/house_tick.hpp>
 #include <anno/sim/island.hpp>
 #include <anno/sim/scenario.hpp>
@@ -655,6 +656,12 @@ formats::Result<World, std::string> World::create(const ScenarioSpec& spec,
         w.islands_[spec.islands[i].slot.v] = std::move(built[i]);
     }
     w.island_grid_.rebuild(w.islands_, w.settings_.world_width, w.settings_.world_height);
+
+    // 4. The trade routes, now that the warehouses stand.
+    if (std::any_of(spec.figures.begin(), spec.figures.end(),
+                    [](const Spec::FigureSpec& f) { return !f.route.empty(); })) {
+        FreightRoutes::start(w, spec, figure_ids);
+    }
 
     // 5. The structural facts (§9.6) hold for what was built: the whole of
     // check_invariants (players, islands, cities and buildings, footprints, the
