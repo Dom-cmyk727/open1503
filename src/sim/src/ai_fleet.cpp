@@ -1014,6 +1014,9 @@ bool run_ai_fleet_and_colonies(const TickContext& tc, const SerialWorld& sw,
             !sl->nav.has_value() || sl->owner != pl.index) {
             continue;
         }
+        if (tc.mission != nullptr && tc.mission->leads(sl->id)) {
+            continue; // the scenario's script steers it
+        }
         if ((sl->state_word & tc.rules.nav.move_blocked_mask) != 0u) {
             // A ship on the stocks counts for the fleet, but cannot sail yet.
             if ((sl->state_word & kShipOnStocksState) != 0u) {

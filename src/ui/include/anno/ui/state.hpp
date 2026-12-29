@@ -407,6 +407,8 @@ struct DiplomacyPlayerRow {
     std::uint8_t attitude = 50;        // 0..100 target standing toward local player
     std::uint8_t outgoing_offers = 0;  // bitmask: 1=Peace, 2=Trade, 4=Alliance
     std::uint8_t incoming_offers = 0;  // bitmask: 1=Peace, 2=Trade, 4=Alliance
+    std::string tribute;               // what a mission asks the local player to pay them, or empty
+    bool can_pay_tribute = false;
 };
 
 struct MpHudView {

@@ -2,6 +2,7 @@
 #include <bit>
 #include <limits>
 #include <set>
+#include <tuple>
 #include <utility>
 
 #include <anno/formats/bigbrother.hpp>
@@ -131,6 +132,80 @@ struct Compiler {
             if (upper(p.city_objects[i].name) == upper(name))
                 return static_cast<std::uint32_t>(i);
         fail(at, "unknown city object: " + std::string(name));
+        return std::nullopt;
+    }
+    template <class T>
+    static std::optional<std::uint32_t> named(const std::vector<T>& objects,
+                                              std::string_view name) {
+        for (std::size_t i = 0; i < objects.size(); ++i)
+            if (upper(objects[i].name) == upper(name))
+                return static_cast<std::uint32_t>(i);
+        return std::nullopt;
+    }
+    std::optional<std::uint32_t> unit_object(std::string_view name, std::size_t at) {
+        const auto found = named(p.unit_objects, name);
+        if (!found)
+            fail(at, "unknown unit object: " + std::string(name));
+        return found;
+    }
+    /// What a script asks of a named unit, building or city. nullopt: not one of these queries.
+    std::optional<bool> object_query(const bb::Primary& l, ScriptExpr& e) {
+        const auto subject = upper(l.subject), query = upper(l.query);
+        const bool object = subject == "OBJECT", bare = !l.arg && !l.value;
+        const auto index = [](std::uint32_t& out, std::optional<std::uint32_t> v) {
+            if (v)
+                out = *v;
+            return v.has_value();
+        };
+        const auto compared = [&] {
+            if (!l.value || l.value->kind != bb::ValueKind::Number)
+                return fail(l.offset, "expected a number to compare with");
+            const auto n = number(l.value->text, l.offset);
+            if (!n)
+                return false;
+            e.value = *n;
+            e.compare = l.op == "=="  ? ScriptCompare::Equal
+                        : l.op == "<" ? ScriptCompare::Less
+                                      : ScriptCompare::Greater;
+            return true;
+        };
+        if (object && query == "KILLED" && bare) {
+            if (const auto unit = named(p.unit_objects, l.name)) {
+                e.query = ScriptQuery::UnitKilled;
+                e.index = *unit;
+                return true;
+            }
+            if (const auto building = named(p.building_objects, l.name)) {
+                e.query = ScriptQuery::BuildingKilled;
+                e.index = *building;
+                return true;
+            }
+            return std::nullopt; // a city
+        }
+        if (object && query == "HEALTH" && !l.arg) {
+            e.query = ScriptQuery::UnitHealth;
+            return index(e.index, unit_object(l.name, l.offset)) && compared();
+        }
+        if (object && query == "INHABITANTCOUNT" && l.arg) {
+            e.query = ScriptQuery::CityInhabitants;
+            return index(e.index, city_object(l.name, l.offset)) &&
+                   index(e.other, level(*l.arg, l.offset)) && compared();
+        }
+        if (subject == "AREA" && query == "TOUCHED_BY_OBJECT" && l.arg && !l.value) {
+            e.query = ScriptQuery::UnitTouch;
+            return index(e.index, area(l.name, l.offset)) &&
+                   index(e.other, unit_object(*l.arg, l.offset));
+        }
+        if (subject == "PLAYER" && query == "WARECOUNT" && l.arg) {
+            e.query = ScriptQuery::PlayerGoods;
+            return index(e.mapping, mapping(l.name, l.offset)) &&
+                   index(e.goods, good(*l.arg, l.offset)) && compared();
+        }
+        if (subject == "PLAYER" && query == "PAID_TRIBUTE_TO" && l.arg && !l.value) {
+            e.query = ScriptQuery::PaidTribute;
+            return index(e.mapping, mapping(l.name, l.offset)) &&
+                   index(e.other, mapping(*l.arg, l.offset));
+        }
         return std::nullopt;
     }
     /// The queries that count something of a player or an area, and WAR_STATUS and MAKES_PROFIT.
@@ -272,6 +347,13 @@ struct Compiler {
         }
         if (name == "GOTO_SCREEN") {
             i.action = ScriptAction::GotoScreen;
+            if (c.args.size() == 2 && c.args[0].kind == bb::ValueKind::String) {
+                i.action = ScriptAction::GotoUnit;
+                if (!args("sn") || !set(i.index, unit_object(text(0), at)) ||
+                    !signed_number(1, i.value))
+                    return false;
+                return i.value <= 3u || fail(at, "GOTO_SCREEN zoom must be 0..3");
+            }
             if (!args("nnn") || !signed_number(0, i.index) || !signed_number(1, i.other) ||
                 !signed_number(2, i.value))
                 return false;
@@ -318,6 +400,52 @@ struct Compiler {
         if (name == "BEAMDOWN") {
             i.action = ScriptAction::BeamDown;
             return args("s") && set(i.index, area(text(0), at));
+        }
+        if (name == "BEAMUP") {
+            i.action = ScriptAction::BeamUp;
+            return args("s") && set(i.index, area(text(0), at));
+        }
+        if (name == "SET_UNIT_VISIBLE") {
+            i.action = ScriptAction::ShowUnit;
+            return args("sb") && set(i.index, unit_object(text(0), at)) &&
+                   set(i.value, boolean(c.args[1], at));
+        }
+        if (name == "MOVE_UNIT") {
+            i.action = ScriptAction::MoveUnit;
+            return args("ss") && set(i.index, unit_object(text(0), at)) &&
+                   set(i.other, area(text(1), at));
+        }
+        if (name == "ASSIGN_OBJECT") {
+            i.action = ScriptAction::AssignUnit;
+            return args("ss") && set(i.index, unit_object(text(0), at)) &&
+                   set(i.other, mapping(text(1), at));
+        }
+        if (name == "CHEAT") {
+            i.action = ScriptAction::GiveGoods;
+            if (!args("ssn") || !set(i.index, city_object(text(0), at)) ||
+                !set(i.goods, good(text(1), at)) || !signed_number(2, i.value))
+                return false;
+            const auto tons = std::bit_cast<std::int32_t>(i.value);
+            return (tons >= -100000 && tons <= 100000) || fail(at, "CHEAT amount");
+        }
+        if (name == "SETTRIBUTE") {
+            i.action = ScriptAction::Tribute;
+            ScriptTribute t;
+            if (!args("ssnsnsn") || !set(t.receiver, mapping(text(0), at)) ||
+                !set(t.payer, mapping(text(1), at)) || !signed_number(2, t.gold))
+                return false;
+            for (const auto& [k, goods, tons] :
+                 {std::tuple{std::size_t{3}, &t.goods_a, &t.tons_a}, {5, &t.goods_b, &t.tons_b}}) {
+                if (upper(text(k)) == "CLEAR")
+                    continue;
+                if (!set(*goods, good(text(k), at)) || !signed_number(k + 1, *tons))
+                    return false;
+            }
+            if (t.gold > 0x7fffffffu || t.tons_a > 100000u || t.tons_b > 100000u)
+                return fail(at, "SETTRIBUTE amount");
+            i.index = static_cast<std::uint32_t>(p.tributes.size());
+            p.tributes.push_back(t);
+            return true;
         }
         return std::nullopt;
     }
@@ -449,6 +577,12 @@ struct Compiler {
                 const auto query = upper(l.query);
                 if (const auto counted = count_query(l, e)) {
                     if (!*counted)
+                        return std::nullopt;
+                    p.expressions.push_back(e);
+                    return static_cast<std::uint32_t>(p.expressions.size() - 1);
+                }
+                if (const auto asked = object_query(l, e)) {
+                    if (!*asked)
                         return std::nullopt;
                     p.expressions.push_back(e);
                     return static_cast<std::uint32_t>(p.expressions.size() - 1);
@@ -736,6 +870,25 @@ compile_script(std::string source, const ScriptEnvironment& env, ScriptLimits li
     for (const auto& object : a.objects) {
         if (!c.node(object.offset))
             break;
+        const auto kind = upper(object.kind);
+        if ((kind == "OBJECT_FIGUR" && object.numbers.size() == 1) ||
+            (kind == "OBJECT_ANLAGE" && object.numbers.size() == 3)) {
+            std::int32_t n[3]{};
+            bool ok = true;
+            for (std::size_t i = 0; ok && i < object.numbers.size(); ++i) {
+                const auto value = c.number(object.numbers[i], object.offset);
+                ok = value && (*value >= 0 || c.fail(object.offset, "negative object number"));
+                n[i] = value.value_or(0);
+            }
+            if (!ok)
+                break;
+            if (kind == "OBJECT_FIGUR")
+                c.p.unit_objects.push_back({object.name, static_cast<std::uint32_t>(n[0])});
+            else
+                c.p.building_objects.push_back(
+                    {object.name, n[0], n[1], TypeId{static_cast<std::uint32_t>(n[2])}});
+            continue;
+        }
         if (upper(object.kind) != "OBJECT_STADT" || object.numbers.size() != 1) {
             c.fail(object.offset, "unsupported object definition: " + object.kind);
             break;
@@ -923,7 +1076,7 @@ bool visit_script(const ScriptProgram& p, ScriptState& state, std::uint32_t arg,
         staged.signals[0] = 0;
         staged.context = ScriptContext::Ready;
     }
-    for (std::uint32_t k = 0; ok && k < count; ++k) {
+    for (std::uint32_t k = 0; ok && k < count && !host.ends_visit(); ++k) {
         const auto& i = p.branches[staged.cursor];
         offset = i.offset;
         if (!work.consume()) {

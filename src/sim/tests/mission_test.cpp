@@ -10,6 +10,7 @@
 #include <anno/sim/enhanced_gameplay.hpp>
 #include <anno/sim/house_transition.hpp>
 #include <anno/sim/script_runtime.hpp>
+#include <anno/sim/state_fields.hpp>
 #include <anno/sim/world_gen.hpp>
 #include <anno/sim_load/original_registry.hpp>
 #include <anno/sim_load/scenario_load.hpp>

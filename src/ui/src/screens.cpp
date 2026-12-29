@@ -4151,14 +4151,23 @@ void render_diplomacy_panel(UiCanvas& c, UiState& st, const GameHudView& game, c
                 bx += 98;
                 const bool ally_pending =
                     (d.outgoing_offers & sim::kDiplomacyOfferAlliance) != 0u;
-                if (c.button(Rect{bx, row.y + 6, 86, 24}, ally_pending ? "Sent.." : "Ally", in,
+                if (d.tribute.empty() && c.button(Rect{bx, row.y + 6, 86, 24}, ally_pending ? "Sent.." : "Ally", in,
                              can_ally && !d.alliance && !ally_pending, theme::kAccentGreen)) {
                     out.actions.push_back(ActSimCommand{
                         sim::make_diplomacy_cmd({d.id, sim::DiplomacyKind::Alliance, 0})});
                 }
                 bx += 92;
             }
-            if (c.button(Rect{row.right() - 82, row.y + 6, 76, 24}, "+500g", in,
+            if (!d.tribute.empty()) {
+                // A mission's demand takes the place of the alliance and the gift.
+                const int left = row.x + 344 + 92 + 98;
+                if (c.button(Rect{left, row.y + 6, row.right() - 6 - left, 24},
+                             (de ? "Zahlen: " : "Pay: ") + d.tribute, in,
+                             d.alive && d.can_pay_tribute, theme::kAccentAmber)) {
+                    out.actions.push_back(ActSimCommand{
+                        sim::make_diplomacy_cmd({d.id, sim::DiplomacyKind::PayTribute, 0})});
+                }
+            } else if (c.button(Rect{row.right() - 82, row.y + 6, 76, 24}, "+500g", in,
                          d.alive && game.gold >= 500, theme::kAccentAmber)) {
                 out.actions.push_back(ActSimCommand{
                     sim::make_diplomacy_cmd({d.id, sim::DiplomacyKind::SendTribute, 500})});

@@ -207,7 +207,8 @@ TEST_CASE("SO1b other object kinds queries and actions remain unsupported") {
          {object_source("OBJECT_STADT \"A\" 0\n", "IF OBJECT \"A\" ALIVE THEN {}\n"),
           object_source("OBJECT_STADT \"A\" 0\n",
                         "IF OBJECT \"A\" KILLED THEN { QUESTLOG_SHOW(1); }\n"),
-          object_source("OBJECT_FIGUR \"A\" 0\n", query_kernel("A"))}) {
+          object_source("OBJECT_FIGUR \"A\" 0\n",
+                        "IF OBJECT \"A\" OWNER == \"B\" THEN {}\n")}) {
         CHECK_FALSE(compile_script(source, {}));
     }
 }

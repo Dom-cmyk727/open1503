@@ -121,6 +121,7 @@ enum class DiplomacyKind : std::uint8_t {
     SendTribute = 5,
     CancelTreaty = 6,
     DeclineOffer = 7,
+    PayTribute = 8, ///< all of what a scenario's script asks (MissionTribute)
 };
 
 inline constexpr std::uint8_t kDiplomacyOfferPeace = 0x01u;

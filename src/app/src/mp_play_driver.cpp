@@ -6544,6 +6544,10 @@ std::vector<GameSessionDriver::SimNoticeItem> GameSessionDriver::drain_sim_notic
                     out.push_back({with_who("Diplomatic treaty cancelled", "Diplomatischer Vertrag aufgek\xC3\xBCndigt",
                                             " with ", " mit "),
                                    false, code16});
+                } else if (ev.code == 0xD108u) {
+                    out.push_back({with_who("The tribute is settled", "Der Tribut ist beglichen",
+                                            " with ", " \xE2\x80\x94 "),
+                                   false, code16});
                 } else if (ev.code == 0xD107u) {
                     out.push_back({who.empty()
                                        ? (de ? "Ihr diplomatischer Vorschlag wurde abgelehnt."
@@ -8729,6 +8733,31 @@ ui::GameHudView GameSessionDriver::build_game_hud_view(
             dr.attitude = sim::diplomacy_attitude(*pslot, *local_pl);
             dr.outgoing_offers = sim::diplomacy_pending_offers(*local_pl, pslot->index);
             dr.incoming_offers = sim::diplomacy_pending_offers(*pslot, local_player_);
+            if (const auto* owed = w.mission().owed(local_player_, pslot->index)) {
+                dr.can_pay_tribute = local_pl->money >= static_cast<std::int64_t>(owed->gold);
+                if (owed->gold != 0u) {
+                    dr.tribute = std::to_string(owed->gold) + (ui::is_german() ? " Gold" : " gold");
+                }
+                for (const auto& [good, tons] : {std::pair{owed->goods_a, owed->tons_a},
+                                                 std::pair{owed->goods_b, owed->tons_b}}) {
+                    if (tons == 0u) {
+                        continue;
+                    }
+                    std::uint64_t have = 0;
+                    for (const auto& isl : w.islands()) {
+                        if (!isl) continue;
+                        for (const auto& city : isl->cities) {
+                            if (city && city->owner == local_player_ &&
+                                good < city->stock.stock.size()) {
+                                have += city->stock.stock[good];
+                            }
+                        }
+                    }
+                    dr.can_pay_tribute = dr.can_pay_tribute && have >= std::uint64_t{tons} * 256u;
+                    dr.tribute += (dr.tribute.empty() ? "" : ", ") + std::to_string(tons) + "t " +
+                                  good_name(good);
+                }
+            }
             if (dr.alive && dr.at_war && pslot->kind != 15u) {
                 v.at_war_any = true;
             }

@@ -1786,6 +1786,14 @@ struct StateIO {
                     }
                 }
             }
+            if constexpr (A::kReading) {
+                for (const auto& f : extensions.mission.hidden) {
+                    if (!a.failed() && (!f.id.valid() || f.id.v >= ids.next_figure ||
+                                        find_figure(figures, f.id) != nullptr)) {
+                        a.fail("mission hides a unit that is on the map");
+                    }
+                }
+            }
             section_extensions<StateSection::Figures>(a, extensions);
         });
     }

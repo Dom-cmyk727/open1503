@@ -72,6 +72,8 @@ struct Host final : ScriptHost {
     std::optional<MissionState> staged_mission;
     std::optional<AiProfileTable> staged_profiles;
     std::vector<ScriptArea> staged_beams;
+    std::vector<ScriptInstruction> staged_orders;
+    bool ends_visit() const override { return !staged_orders.empty(); }
     void clear() {
         staged_events.clear();
         staged.clear();
@@ -80,6 +82,7 @@ struct Host final : ScriptHost {
         staged_mission.reset();
         staged_profiles.reset();
         staged_beams.clear();
+        staged_orders.clear();
     }
     /// The working copy of a player, with the money booked so far in this visit.
     Player* stage(PlayerId owner) {
@@ -151,7 +154,7 @@ struct Host final : ScriptHost {
         if (i.action == ScriptAction::MapAlert)
             return emit(SimEventKind::ScriptAlert, std::bit_cast<std::int32_t>(i.index),
                         std::bit_cast<std::int32_t>(i.other));
-        if (i.action == ScriptAction::PlayVideo)
+        if (i.action == ScriptAction::PlayVideo || i.action == ScriptAction::BeamUp)
             return true;
         if (i.action == ScriptAction::FreezeCity) {
             if (!staged_mission)
@@ -162,6 +165,24 @@ struct Host final : ScriptHost {
         }
         if (i.action == ScriptAction::BeamDown) {
             staged_beams.push_back(p.areas[i.index]);
+            return true;
+        }
+        if (i.action == ScriptAction::GotoUnit) {
+            const auto* f = unit(i.index);
+            return !f || emit(SimEventKind::ScriptCamera, f->pos.x / 256, f->pos.y / 256, i.value);
+        }
+        if (i.action == ScriptAction::Tribute) {
+            const auto& t = p.tributes[i.index];
+            if (t.receiver >= bindings.size() || t.payer >= bindings.size())
+                return false;
+            if (!staged_mission)
+                staged_mission = mission->state;
+            staged_mission->demand({bindings[t.receiver].v, bindings[t.payer].v, t.gold, t.goods_a,
+                                    t.tons_a, t.goods_b, t.tons_b, 0});
+            return true;
+        }
+        if (i.action >= ScriptAction::ShowUnit && i.action <= ScriptAction::GiveGoods) {
+            staged_orders.push_back(i);
             return true;
         }
         if (i.index >= bindings.size())
@@ -335,6 +356,55 @@ struct Host final : ScriptHost {
                     return true;
         return false;
     }
+    /// A named unit that still lives, on the map or hidden.
+    const Figure* unit(std::uint32_t index) const {
+        if (index >= mission->state.units.size() || !figures)
+            return nullptr;
+        const auto id = mission->state.units[index];
+        const auto* f = find_figure(*figures, id);
+        if (f && f->expiry_stamp)
+            return nullptr;
+        return f ? f : mission->state.hidden_unit(id);
+    }
+    bool object_query(const ScriptProgram& p, const ScriptExpr& e, std::int64_t& value) {
+        const auto& state = mission->state;
+        value = 0;
+        if (e.query == ScriptQuery::UnitKilled) {
+            // What the map never had cannot be lost.
+            value = e.index < state.units.size() && state.units[e.index].valid() && !unit(e.index);
+        } else if (e.query == ScriptQuery::BuildingKilled) {
+            if (e.index < state.buildings.size() && state.buildings[e.index].valid()) {
+                const auto id = state.buildings[e.index];
+                const auto island = island_of(id).v;
+                value = island >= islands.size() || !islands[island] ||
+                        !islands[island]->find_building(id);
+            }
+        } else if (e.query == ScriptQuery::UnitHealth) {
+            // A lost unit has no health to compare: neither "less" nor "more" holds.
+            const auto* f = unit(e.index);
+            const auto* type = f ? types.find_figure_type(f->kind) : nullptr;
+            if (!f)
+                value = e.compare == ScriptCompare::Less ? std::int64_t{0x7fffffff} : -1;
+            else if (f->nav)
+                value = f->nav->health.value_or(type && type->nav ? type->nav->max_hp : 0u);
+            else
+                value = f->hp;
+        } else if (e.query == ScriptQuery::CityInhabitants) {
+            const auto& object = p.city_objects[e.index];
+            bool gone = false;
+            if (!city_killed(object.island, object.city, gone))
+                return false;
+            const auto* city = islands[object.island.v]->city(object.city);
+            if (city && !gone)
+                value = residents_at_or_above(mission->config, types, *city,
+                                              e.other == kScriptAllLevels ? 0 : e.other);
+        } else {
+            const auto* f = unit(e.other);
+            value = f && !f->parent.valid() && !state.hidden_unit(f->id) &&
+                    inside(p.areas[e.index], *f);
+        }
+        return true;
+    }
     bool mission_query(const ScriptProgram& p, const ScriptExpr& e, ScriptWork& work,
                        std::int64_t& value) override {
         if (!mission || !work.consume())
@@ -350,7 +420,9 @@ struct Host final : ScriptHost {
                         : 0;
             return true;
         }
-        if (e.query >= ScriptQuery::ShipCount)
+        if (e.query >= ScriptQuery::UnitKilled && e.query <= ScriptQuery::UnitTouch)
+            return object_query(p, e, value);
+        if (e.query >= ScriptQuery::ShipCount && e.query <= ScriptQuery::AreaGoods)
             return count_figures(p, e, work, value);
         if (e.mapping >= bindings.size())
             return false;
@@ -361,6 +433,18 @@ struct Host final : ScriptHost {
             value = makes_profit(player) ? 1 : 0;
         else if (e.query == ScriptQuery::AtWar && e.other < bindings.size())
             value = diplomacy_at_war(players, player, bindings[e.other]) ? 1 : 0;
+        else if (e.query == ScriptQuery::PlayerGoods) {
+            std::uint64_t raw = 0;
+            for (const auto& island : islands) {
+                if (!island)
+                    continue;
+                for (const auto& city : island->cities)
+                    if (city && city->owner == player && e.goods < city->stock.stock.size())
+                        raw += city->stock.stock[e.goods];
+            }
+            value = static_cast<std::int64_t>(raw / 256u);
+        } else if (e.query == ScriptQuery::PaidTribute && e.other < bindings.size())
+            value = mission->state.paid_tribute(player, bindings[e.other]) ? 1 : 0;
         else if (e.query == ScriptQuery::Inhabitants)
             value = inhabitants(player, e.index);
         else if (e.query == ScriptQuery::PlayerDead)
@@ -486,6 +570,9 @@ struct Host final : ScriptHost {
             mission->profiles = std::move(*staged_profiles);
         for (auto& area : staged_beams)
             mission->beamed_down.push_back(std::move(area));
+        if (mission)
+            for (const auto& order : staged_orders)
+                mission->orders.push_back(order);
         clear();
     }
     void rollback() override { clear(); }

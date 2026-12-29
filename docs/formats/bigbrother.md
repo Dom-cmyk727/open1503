@@ -325,6 +325,25 @@ The handlers are untraced, so these are choices, not findings. Where noted (B) t
 | `SHOWMESSAGE` | the same as `SHOWTEXT` (B) |
 | `PLAYVIDEO` | accepted, but nothing is played yet |
 | `BEAMDOWN` | nothing is carried over from mission 1 yet, so the human player gets what mission 1 asks for at its end, on a large warship |
+| `BEAMUP` | accepted; nothing is kept yet |
+| `OBJECT_FIGUR` | the number is the unit's place in the map's unit list, resolved once when the mission starts |
+| `OBJECT_ANLAGE` | x and y are a tile of the building, often not its corner; without a building of the type there, the nearest one up to 3 tiles away is meant |
+| `KILLED` of a unit or building | it is gone. What the map does not have at the start never counts as lost |
+| `HEALTH` | the hit points themselves (B: `> 250` was tried on a scout, which has 350). For a lost unit neither `<` nor `>` holds. A volley that would sink a ship from above a mark the script asks about with `<` leaves it just below first: damage comes once a second, and S01_11 wants the flagship to give up, not to sink |
+| `INHABITANTCOUNT` of an `OBJECT` | the residents at this level or above in that city; 0 once it counts as destroyed |
+| `WARECOUNT` of a `PLAYER` | the good in all the player's cities together |
+| `TOUCHED_BY_OBJECT` | the unit itself stands or sails in the area; aboard a ship it does not count |
+| `SET_UNIT_VISIBLE` | a hidden unit leaves the world with everyone aboard and comes back where it was |
+| `MOVE_UNIT` | an ordinary move to the middle of the area. A computer player leaves such a ship alone from then on |
+| `ASSIGN_OBJECT` | units only, with their crew |
+| `GOTO_SCREEN("UNIT", zoom)` | the place where the unit is |
+| `CHEAT` | n tons more in the city's stock, up to its capacity; negative takes away (B) |
+| `SETTRIBUTE(who, payer, gold, good, n, good, n)` | a demand the payer settles as a whole in the diplomacy window (B for the order of the arguments); the goods come from all the payer's cities |
+| `PAID_TRIBUTE_TO` | the demand was settled |
+
+The visit of the script ends after a branch that hides, shows, moves or hands over a unit or fills a stock; the world carries that out before the next condition is read.
+
+`OWNER` is not supported: castles cannot be taken over yet, so S01_08 does not start.
 
 In lockstep, two arrangements are possible:
 - every client runs the script on identical state, in which case the conditions must read only synchronised state;

@@ -3670,6 +3670,10 @@ void enhanced_figure_tick(void* /*ctx*/, const TickContext& tc, SerialWorld& sw,
     }
 
     if (total_dmg > 0u) {
+        if (tc.mission != nullptr) {
+            total_dmg = *fig.nav->health -
+                        tc.mission->health_after(fig.id, *fig.nav->health, total_dmg);
+        }
         if (*fig.nav->health <= total_dmg) {
             *fig.nav->health = 0;
             // A7: attribute the ship loss directly to the highest-damage killer in improved mode
@@ -5066,6 +5070,61 @@ struct EnhancedCommands {
                 write_rel_attitude(rb, static_cast<std::int32_t>(att_b) + gain);
                 push_notice(cmd.issuer, 0xD105u);
                 push_notice(target, 0xD105u);
+                break;
+            }
+
+            case DiplomacyKind::PayTribute: {
+                const auto* owed = w.extensions_.mission.owed(cmd.issuer, target);
+                if (owed == nullptr) {
+                    res.status = Reject::BadValue;
+                    return res;
+                }
+                auto due = *owed;
+                // The goods may lie in several of the player's cities.
+                const auto each_city = [&](auto&& visit) {
+                    for (auto& island : w.islands_) {
+                        if (!island) continue;
+                        for (auto& city : island->cities) {
+                            if (city && city->owner == cmd.issuer) visit(*city);
+                        }
+                    }
+                };
+                if (due.goods_a != 0u && due.goods_a == due.goods_b) {
+                    due.tons_a += due.tons_b;
+                    due.tons_b = 0;
+                }
+                const std::pair<GoodsId, std::uint32_t> goods[]{{due.goods_a, due.tons_a},
+                                                                {due.goods_b, due.tons_b}};
+                bool enough = a->money >= static_cast<std::int64_t>(due.gold);
+                for (const auto& [good, tons] : goods) {
+                    std::uint64_t have = 0;
+                    each_city([&](const City& city) {
+                        if (good < city.stock.stock.size()) have += city.stock.stock[good];
+                    });
+                    enough = enough && have >= std::uint64_t{tons} * 256u;
+                }
+                if (!enough) {
+                    res.status = Reject::CannotAfford;
+                    return res;
+                }
+                a->money = add_money_saturating(a->money, -static_cast<std::int64_t>(due.gold));
+                b->money = add_money_saturating(b->money, static_cast<std::int64_t>(due.gold));
+                for (const auto& [good, tons] : goods) {
+                    std::uint32_t left = tons * 256u;
+                    each_city([&](City& city) {
+                        if (left == 0u || good >= city.stock.stock.size()) return;
+                        const auto part =
+                            static_cast<std::uint32_t>(std::min<std::uint64_t>(left, city.stock.stock[good]));
+                        city.stock.stock[good] -= part;
+                        left -= part;
+                    });
+                }
+                due = *owed;
+                due.paid = 1u;
+                w.extensions_.mission.demand(due);
+                write_rel_attitude(rb, static_cast<std::int32_t>(att_b) + 25);
+                push_notice(cmd.issuer, 0xD108u);
+                push_notice(target, 0xD108u);
                 break;
             }
 
