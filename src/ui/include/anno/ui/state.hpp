@@ -83,6 +83,7 @@ struct AudioSettings {
     float sfx = 0.85f;
     float speech = 0.95f;
     bool muted = false;
+    std::uint32_t speech_category_mask = 0x7FFu;
 };
 
 struct SaveSlotInfo {
@@ -120,6 +121,7 @@ struct ResearchItemInfo {
     int progress_pct = 0;
     bool researched = false;
     std::uint8_t pre2 = 0;
+    std::string blocker_reason;
 };
 
 // --- Read-only snapshots fed into the In-Game HUD panels ---
@@ -354,6 +356,7 @@ struct BuildingHudInfo {
     int docked_ship_hp_pct = 100;
     bool is_castle = false;
     bool is_school_or_university = false;
+    bool is_university = false;
     std::int64_t city_knowledge = 0;
     std::int64_t city_knowledge_cap = 0;
     std::string active_research_name;
@@ -435,6 +438,8 @@ struct MpHudView {
 struct OwnShipSummary {
     sim::FigureId id;
     std::string label;
+    int hp_pct = 100;
+    std::uint8_t owner_colour = 0;
 };
 
 struct StatsGoodRow {
@@ -822,6 +827,9 @@ struct UiState {
     GraphicsSettings graphics;
     AudioSettings audio;
     UiLanguage language = UiLanguage::English;
+    bool active_help = true;
+    std::vector<std::string> music_tracks;
+    std::vector<bool> music_track_enabled;
 
     // Singleplayer Endless Setup fields (improved AI, no subsidy by default after Phase C gate)
     sim::EndlessGenParams endless_params = [] {

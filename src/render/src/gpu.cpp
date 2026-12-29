@@ -4390,8 +4390,21 @@ struct GpuFrame::Impl {
         }
         const auto begin = Clock::now();
         const auto deadline = std::exchange(chunk_deadline, std::nullopt);
+        bool has_ready_jump_hole = false;
+        for (const auto& key : ordered_keys) {
+            const auto it = chunks.find(key);
+            if (it != chunks.end() && !it->second.real && it->second.jump_hole &&
+                frames.chunk(key) != nullptr) {
+                has_ready_jump_hole = true;
+                break;
+            }
+        }
         double budget_ms = limits.upload_budget_ms;
-        if (deadline && !burst_upload && budget_ms > 0) {
+        if (has_ready_jump_hole && budget_ms > 0.0) {
+            // Avoid dribbling ready jumped-to island chunks across many frames as open-sea squares.
+            budget_ms = std::max(budget_ms, 8.0);
+        }
+        if (deadline && !burst_upload && !has_ready_jump_hole && budget_ms > 0) {
             const double left = std::chrono::duration<double, std::milli>(*deadline - begin).count();
             // Avoid starving a cold view on systems where present/acquire uses
             // much of a refresh interval. Zero has the special meaning unlimited.
@@ -4465,7 +4478,8 @@ struct GpuFrame::Impl {
                         stats.sync_real_ms += ms_since(u0);
                         continue;
                     }
-                } else if (!burst_upload && limits.upload_budget_ms > 0.0) {
+                } else if (!burst_upload && limits.upload_budget_ms > 0.0 &&
+                           !(it != chunks.end() && !it->second.real && it->second.jump_hole)) {
                     got = advance_upload(key, frames.chunk_shared(key), begin, budget_ms);
                 } else {
                     got = upload_chunk(key, c);

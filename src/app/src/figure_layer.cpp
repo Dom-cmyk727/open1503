@@ -4297,8 +4297,20 @@ FigureLayer::build_sprites(const std::vector<LiveFigureSnapshot>& figs,
             out.push_back(std::move(ring));
         }
         // Direct ship-water interaction: frothy whitewater bow-cheek spray & trailing Kelvin
-        // V-wake foam puffs drawn on the sea surface around every sailing ship (plus GPU wave forcing).
-        if (f.is_ship && draw_action == FigureAction::Walk && !wake_foams_.empty()) {
+        // V-wake foam puffs drawn on the sea surface ONLY while the ship is actually moving
+        // (never leave a frozen stern wake wedge behind a docked/stalled/broadside-parked ship!).
+        const bool ship_moving_now = [&]() {
+            if (!f.is_ship || draw_action != FigureAction::Walk) {
+                return false;
+            }
+            if (const auto wit = ship_wakes_.find(f.id.v); wit != ship_wakes_.end()) {
+                const auto& tr = wit->second;
+                const float spd2 = tr.vx * tr.vx + tr.vy * tr.vy;
+                return (spd2 > 0.0025f || tr.stalled_s < 0.25) && tr.stalled_s < 0.30;
+            }
+            return true;
+        }();
+        if (ship_moving_now && !wake_foams_.empty()) {
             constexpr double kPi = 3.14159265358979323846;
             // dir16 heading unit vector: 0=(-x,0), 4=(0,+y), 8=(+x,0), 12=(0,-y)
             const double ang = static_cast<double>(draw_dir16 & 15u) * (kPi / 8.0);
@@ -4536,6 +4548,7 @@ FigureLayer::compute_wakes(const std::vector<LiveFigureSnapshot>& figs, double d
                 tr.draw_x = raw_x;
                 tr.draw_y = raw_y;
                 tr.stale_s = 0.0;
+                tr.stalled_s = 0.0;
             } else if (d2 >= 9.0f) {
                 tr.last_raw_x = raw_x;
                 tr.last_raw_y = raw_y;
@@ -4544,8 +4557,10 @@ FigureLayer::compute_wakes(const std::vector<LiveFigureSnapshot>& figs, double d
                 tr.vx = 0.0f;
                 tr.vy = 0.0f;
                 tr.stale_s = 1.0;
+                tr.stalled_s = 1.0;
             } else {
                 tr.stale_s += dt;
+                tr.stalled_s += dt;
                 if (tr.stale_s < 0.35) {
                     tr.draw_x += tr.vx * static_cast<float>(dt);
                     tr.draw_y += tr.vy * static_cast<float>(dt);
@@ -4560,6 +4575,7 @@ FigureLayer::compute_wakes(const std::vector<LiveFigureSnapshot>& figs, double d
             tr.draw_x = raw_x;
             tr.draw_y = raw_y;
             tr.stale_s = 1.0;
+            tr.stalled_s = 0.0;
         }
         // Keep interpolating between sailing samples, but once the sails
         // furl the wake source must stay at the hull. Ease off its forcing
@@ -4578,8 +4594,10 @@ FigureLayer::compute_wakes(const std::vector<LiveFigureSnapshot>& figs, double d
                 tr.vy = 0.0f;
             }
         }
-        // Fallback heading velocity when a ship is actively sailing (Walk) before first delta arrives
-        if (emit_vx * emit_vx + emit_vy * emit_vy <= 0.0025f && f.action == FigureAction::Walk) {
+        // Fallback heading velocity ONLY right after a sailing ship departs (stalled_s < 0.25s);
+        // stalled or combat-parked ships with stalled_s >= 0.25s must NOT emit a frozen wake wedge!
+        if (emit_vx * emit_vx + emit_vy * emit_vy <= 0.0025f && f.action == FigureAction::Walk &&
+            tr.stalled_s < 0.25) {
             constexpr double kPi = 3.14159265358979323846;
             const double ang = static_cast<double>(f.dir16 & 15u) * (kPi / 8.0);
             emit_vx = static_cast<float>(-1.2 * std::cos(ang));

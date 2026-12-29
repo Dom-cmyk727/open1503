@@ -559,6 +559,203 @@ std::vector<RoadReach> market_reaches(const CityCensus& cc, const TickContext& t
     return out;
 }
 
+} // namespace
+
+/// Improved mode: flood-fills dry walkable land & built bridges reachable from the city's Kontor
+/// without crossing unbridged rivers (2701..2707) or sheer cliff walls (tile slope > 16 or step
+/// jump > 16). Prevents placing Markets, Chapels, Taverns, Stalls, Mines or Huts across unbridged
+/// rivers or atop inaccessible cliff plateaus.
+void build_kontor_land(CityCensus& cc, const TickContext& tc) {
+    cc.kontor_land.clear();
+    if (cc.island == nullptr) {
+        return;
+    }
+    const Island& isl = *cc.island;
+    const TileRect r = isl.rect();
+    const std::size_t n = static_cast<std::size_t>(isl.tiles.tile_count());
+    if (n == 0u) {
+        return;
+    }
+    // Bound BFS to the city's market bounding box (+52 tiles) so 448x448 continents stay <0.05ms.
+    std::int32_t bx0 = r.x0;
+    std::int32_t by0 = r.y0;
+    std::int32_t bx1 = r.x0 + static_cast<std::int32_t>(r.w);
+    std::int32_t by1 = r.y0 + static_cast<std::int32_t>(r.h);
+    if (!cc.markets.empty()) {
+        std::int32_t mx0 = std::numeric_limits<std::int32_t>::max();
+        std::int32_t my0 = std::numeric_limits<std::int32_t>::max();
+        std::int32_t mx1 = std::numeric_limits<std::int32_t>::min();
+        std::int32_t my1 = std::numeric_limits<std::int32_t>::min();
+        for (const Building* m : cc.markets) {
+            mx0 = std::min(mx0, m->x - 52);
+            my0 = std::min(my0, m->y - 52);
+            mx1 = std::max(mx1, m->x + 56);
+            my1 = std::max(my1, m->y + 56);
+        }
+        bx0 = std::max(bx0, mx0);
+        by0 = std::max(by0, my0);
+        bx1 = std::min(bx1, mx1);
+        by1 = std::min(by1, my1);
+    }
+    const auto vgrid = VertexGrid::of(isl);
+    auto is_bridge_or_road_tile = [&](std::int32_t wx, std::int32_t wy, Slot idx) -> bool {
+        if (tile_is_road(isl, tc.types, wx, wy)) {
+            return true;
+        }
+        const std::uint32_t oid = isl.tiles.object(idx);
+        return (oid >= 2509u && oid <= 2519u) || (oid >= 2529u && oid <= 2537u) ||
+               (oid >= 3955u && oid <= 3998u);
+    };
+    auto tile_avg_h = [&](std::int32_t wx, std::int32_t wy, Slot idx) -> std::int32_t {
+        if (vgrid.ok()) {
+            const auto h00 = vgrid.at(wx, wy);
+            const auto h10 = vgrid.at(wx + 1, wy);
+            const auto h01 = vgrid.at(wx, wy + 1);
+            const auto h11 = vgrid.at(wx + 1, wy + 1);
+            if (h00 && h10 && h01 && h11) {
+                return static_cast<std::int32_t>(
+                    (static_cast<unsigned>(*h00) + static_cast<unsigned>(*h10) +
+                     static_cast<unsigned>(*h01) + static_cast<unsigned>(*h11)) /
+                    4u);
+            }
+        }
+        if (isl.terrain && idx < isl.terrain->height.size()) {
+            return static_cast<std::int32_t>(isl.terrain->height[static_cast<std::size_t>(idx)]);
+        }
+        return 48;
+    };
+    auto land_passable = [&](std::int32_t wx, std::int32_t wy) -> bool {
+        const Slot idx = isl.tile_index(wx, wy);
+        if (idx == kNoSlot) {
+            return false;
+        }
+        if (is_bridge_or_road_tile(wx, wy, idx)) {
+            return true;
+        }
+        const std::uint32_t obj = isl.tiles.object(idx);
+        if (obj >= 2701u && obj <= 2707u) {
+            return false; // unbridged river / waterfall / river mouth
+        }
+        if (vgrid.ok()) {
+            const auto h00 = vgrid.at(wx, wy);
+            const auto h10 = vgrid.at(wx + 1, wy);
+            const auto h01 = vgrid.at(wx, wy + 1);
+            const auto h11 = vgrid.at(wx + 1, wy + 1);
+            if (!h00 || !h10 || !h01 || !h11) {
+                return false;
+            }
+            const unsigned lo = std::min({*h00, *h10, *h01, *h11});
+            const unsigned hi = std::max({*h00, *h10, *h01, *h11});
+            const unsigned mean =
+                (static_cast<unsigned>(*h00) + static_cast<unsigned>(*h10) +
+                 static_cast<unsigned>(*h01) + static_cast<unsigned>(*h11)) /
+                4u;
+            if (lo == 0u || mean < 32u) {
+                return false; // sea / deep shore
+            }
+            if (hi - lo > 16u) {
+                return false; // sheer cliff wall: carts & walkers cannot climb
+            }
+        } else if (isl.terrain && idx < isl.terrain->height.size() &&
+                   isl.terrain->height[static_cast<std::size_t>(idx)] < 32u) {
+            return false;
+        }
+        return true;
+    };
+
+    cc.kontor_land.assign(n, 0u);
+    std::vector<TileXY> q;
+    q.reserve(2048u);
+    auto seed_tile = [&](std::int32_t wx, std::int32_t wy) {
+        if (wx < bx0 || wy < by0 || wx >= bx1 || wy >= by1) {
+            return;
+        }
+        const Slot idx = isl.tile_index(wx, wy);
+        if (idx == kNoSlot || cc.kontor_land[static_cast<std::size_t>(idx)] != 0u) {
+            return;
+        }
+        if (land_passable(wx, wy)) {
+            cc.kontor_land[static_cast<std::size_t>(idx)] = 1u;
+            q.push_back(TileXY{wx, wy});
+        }
+    };
+    const Building* anchor = cc.kontor != nullptr
+                                 ? cc.kontor
+                                 : (!cc.markets.empty() ? cc.markets.front() : nullptr);
+    if (anchor != nullptr) {
+        if (const BuildingType* abt = tc.types.find(anchor->type); abt != nullptr) {
+            const auto [afw, afh] = footprint(*abt, anchor->rotation);
+            for (std::int32_t oy = -2; oy <= static_cast<std::int32_t>(afh) + 1; ++oy) {
+                for (std::int32_t ox = -2; ox <= static_cast<std::int32_t>(afw) + 1; ++ox) {
+                    seed_tile(anchor->x + ox, anchor->y + oy);
+                }
+            }
+        }
+    }
+    if (q.empty()) {
+        for (std::int32_t oy = -3; oy <= 3; ++oy) {
+            for (std::int32_t ox = -3; ox <= 3; ++ox) {
+                seed_tile(cc.hub.x + ox, cc.hub.y + oy);
+            }
+        }
+    }
+    if (q.empty()) {
+        cc.kontor_land.clear(); // synthetic island without walkable seed: don't block placement
+        return;
+    }
+    static constexpr int kDx[4] = {1, -1, 0, 0};
+    static constexpr int kDy[4] = {0, 0, 1, -1};
+    for (std::size_t head = 0; head < q.size(); ++head) {
+        const TileXY cur = q[head];
+        const Slot cidx = isl.tile_index(cur.x, cur.y);
+        const std::int32_t ch = tile_avg_h(cur.x, cur.y, cidx);
+        for (int d = 0; d < 4; ++d) {
+            const std::int32_t nx = cur.x + kDx[d];
+            const std::int32_t ny = cur.y + kDy[d];
+            if (nx < bx0 || ny < by0 || nx >= bx1 || ny >= by1) {
+                continue;
+            }
+            const Slot nidx = isl.tile_index(nx, ny);
+            if (nidx == kNoSlot || cc.kontor_land[static_cast<std::size_t>(nidx)] != 0u) {
+                continue;
+            }
+            if (!land_passable(nx, ny)) {
+                continue;
+            }
+            const std::int32_t nh = tile_avg_h(nx, ny, nidx);
+            if (std::abs(nh - ch) > 16 && !is_bridge_or_road_tile(nx, ny, nidx)) {
+                continue;
+            }
+            cc.kontor_land[static_cast<std::size_t>(nidx)] = 1u;
+            q.push_back(TileXY{nx, ny});
+        }
+    }
+}
+
+namespace {
+
+bool footprint_reaches_kontor(const CityCensus& cc, const TickContext& tc, std::int32_t x,
+                              std::int32_t y, std::uint32_t fw, std::uint32_t fh) {
+    if (!tc.ai_improved || cc.island == nullptr || cc.kontor_land.empty()) {
+        return true;
+    }
+    const auto& reach = cc.kontor_land;
+    const Island& isl = *cc.island;
+    for (std::int32_t oy = -1; oy <= static_cast<std::int32_t>(fh); ++oy) {
+        for (std::int32_t ox = -1; ox <= static_cast<std::int32_t>(fw); ++ox) {
+            if ((ox == -1 || ox == static_cast<std::int32_t>(fw)) &&
+                (oy == -1 || oy == static_cast<std::int32_t>(fh))) {
+                continue; // orthogonal perimeter & footprint only (no diagonal river/cliff jump)
+            }
+            const Slot idx = isl.tile_index(x + ox, y + oy);
+            if (idx != kNoSlot && idx < reach.size() && reach[static_cast<std::size_t>(idx)] != 0u) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 const std::vector<RoadReach>& cached_dirt_reaches(const CityCensus& cc, const TickContext& tc) {
     if (!cc.dirt_reach_read) {
         cc.dirt_reach_read = true;
@@ -658,7 +855,9 @@ std::optional<PlacementWire> find_best_placement(const CityCensus& cc, const Tic
                     const std::int32_t wx = ore.x + dx;
                     const std::int32_t wy = ore.y + dy;
                     for (std::uint8_t rot = 0; rot < 4u; ++rot) {
+                        const auto [mfw, mfh] = footprint(bt, rot);
                         if (site_valid_for_build(isl, city, tc, bt, wx, wy, rot) &&
+                            footprint_reaches_kontor(cc, tc, wx, wy, mfw, mfh) &&
                             cart_can_reach(wx, wy, rot)) {
                             return PlacementWire{bt.id, wx, wy, rot};
                         }
@@ -816,7 +1015,9 @@ std::optional<PlacementWire> find_best_placement(const CityCensus& cc, const Tic
         std::optional<PlacementWire> fallback_quarry;
         for (const Cand& c : cands) {
             for (std::uint8_t rot = 0; rot < 4u; ++rot) {
+                const auto [qfw, qfh] = footprint(bt, rot);
                 if (site_valid_for_build(isl, city, tc, bt, c.x, c.y, rot) &&
+                    footprint_reaches_kontor(cc, tc, c.x, c.y, qfw, qfh) &&
                     cart_can_reach(c.x, c.y, rot)) {
                     if (zone != PlaceZone::Quarry || quarry_has_mason_site(c.x, c.y, rot)) {
                         return PlacementWire{bt.id, c.x, c.y, rot};
@@ -865,6 +1066,9 @@ std::optional<PlacementWire> find_best_placement(const CityCensus& cc, const Tic
                     }
                 }
                 if (too_close || !site_valid_for_build(isl, city, tc, bt, wx, wy, 0)) {
+                    continue;
+                }
+                if (tc.ai_improved && !footprint_reaches_kontor(cc, tc, wx, wy, bt.width, bt.height)) {
                     continue;
                 }
                 // Sample neutral land & mountain slopes within radius 22 (stride 4 for speed)
@@ -1006,7 +1210,8 @@ std::optional<PlacementWire> find_best_placement(const CityCensus& cc, const Tic
                                             row == 0 ? -1 : kAiHouseFootprint};
                         const auto available = street_mask(wx, wy, corner);
                         const auto rot = frontage.rotation(available);
-                        if (!rot || !site_valid_for_build(isl, city, tc, bt, wx, wy, *rot)) {
+                        if (!rot || !site_valid_for_build(isl, city, tc, bt, wx, wy, *rot) ||
+                            !footprint_reaches_kontor(cc, tc, wx, wy, bt.width, bt.height)) {
                             continue;
                         }
                         const std::int64_t dx = wx + kAiHouseHalfOffset - target.x;
@@ -1345,6 +1550,9 @@ std::optional<PlacementWire> find_best_placement(const CityCensus& cc, const Tic
                     rot = *safe_rot;
                 }
                 if (!site_valid_for_build(isl, city, tc, bt, wx, wy, rot)) {
+                    continue;
+                }
+                if (tc.ai_improved && !footprint_reaches_kontor(cc, tc, wx, wy, fw, fh)) {
                     continue;
                 }
                 const bool on_block_street = use_plan && blocks.blocks_street({wx, wy, fw, fh});

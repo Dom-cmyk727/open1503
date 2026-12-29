@@ -52,6 +52,10 @@ struct AudioSettings {
     float sfx = 0.85f;
     float speech = 0.95f;
     bool muted = false;
+    /// 11-bit mask matching HE's Sprachausgabe voice notification categories:
+    /// 0=Disasters, 1=Reward Buildings, 2=Population, 3=Needs, 4=Happiness, 5=Trade Partners,
+    /// 6=Trade Routes, 7=Ship Attacks, 8=Ship Reports, 9=Soldier Attacks, 10=Soldier Reports.
+    std::uint32_t speech_category_mask = 0x7FFu;
 };
 
 enum class StallKind : std::uint8_t {
@@ -132,6 +136,10 @@ class AudioEngine {
     [[nodiscard]] bool speech_active() const;
     [[nodiscard]] std::size_t queued_speech_count() const;
     [[nodiscard]] std::size_t music_track_count(MusicMood mood) const;
+    [[nodiscard]] std::vector<std::string> normal_music_track_names() const;
+    [[nodiscard]] bool is_music_track_enabled(std::size_t idx) const;
+    void set_music_track_enabled(std::size_t idx, bool enabled);
+    void next_music_track();
     void tick(); // pumps looping mood tracks and queued speech cleanly
 
   private:

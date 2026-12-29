@@ -56,4 +56,7 @@ struct UiRenderResult {
 /// Scans `saves_dir` for `*.o153save` files and returns sorted metadata (newest first).
 [[nodiscard]] std::vector<SaveSlotInfo> scan_save_slots(const std::filesystem::path& saves_dir);
 
+/// Localized (EN/DE) gameplay effect description for research technology `id` (1..58).
+[[nodiscard]] const char* research_effect_description(std::uint32_t id, bool german);
+
 } // namespace anno::ui

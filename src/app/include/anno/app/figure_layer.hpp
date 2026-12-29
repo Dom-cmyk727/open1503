@@ -479,6 +479,7 @@ class FigureLayer {
         float vx = 0.0f;
         float vy = 0.0f;
         double stale_s = 1.0;
+        double stalled_s = 0.0;
     };
     std::uint64_t last_sim_gen_ = 0;
     std::uint8_t last_cam_rot_ = 0;

@@ -47,6 +47,7 @@
 #include <anno/sim/hunting.hpp>
 #include <anno/sim/production.hpp>
 #include <anno/sim/reject.hpp>
+#include <anno/sim/route_cache.hpp>
 #include <anno/sim/wildlife.hpp>
 #include <anno/sim/world.hpp>
 #include <anno/sim/world_gen.hpp>
@@ -485,6 +486,11 @@ class GameSessionDriver {
 
     std::shared_ptr<const sim::TypeRegistry> registry_;
     std::optional<sim::World> world_;
+    // Cached CoastIndex for resolve_warehouse_dock() so clicking [Apply & Start Route] never
+    // rebuilds a 2008x2008 CoastIndex synchronously on the UI thread (eliminates ~330ms hitch).
+    mutable sim::RouteCache dock_route_cache_;
+    mutable const sim::World* dock_cache_world_ = nullptr;
+    mutable std::uint64_t dock_cache_scene_gen_ = UINT64_MAX;
     // Lent to world_ before each advance: the AI pass's placement scans run on the pool in 8 row
     // bands, 7 helpers and the caller (results do not depend on it), and the phase hook times
     // the advance's parts for PumpTimes.

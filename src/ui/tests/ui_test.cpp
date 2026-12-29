@@ -608,11 +608,11 @@ TEST_CASE("ui: 4h-6h gaps - multi-stop trade route editor, research tree, shipya
     // 2. H2: Research Tree Panel renders branching decision tree & emits kWireResearch on node click
     st.overlay = InGameOverlay::ResearchPanel;
     st.research_category = 3u; // Civilian branch (49 Well -> 51 Fire Brigade)
-    // Panel centered: 960x580 at (160, 70); Civilian col=0 row=0 card at (190, 204, 205, 92);
-    // Research action button at bottom strip (196..389, 272..291).
+    // Panel centered: 960x608 at (160, 56); Civilian col=0 row=0 card at (190, 194, 205, 92);
+    // Research action button at bottom strip (196..389, 262..281).
     UiInput res_click;
     res_click.mouse_x = 292;
-    res_click.mouse_y = 281;
+    res_click.mouse_y = 270;
     res_click.mouse_clicked = true;
     r = render_and_handle_ui(target, st, game, mp, res_click, 4100);
     CHECK(r.captures_mouse);
@@ -627,6 +627,62 @@ TEST_CASE("ui: 4h-6h gaps - multi-stop trade route editor, research tree, shipya
         }
     }
     CHECK(got_research);
+
+    // 2b. Clicking a locked research card emits an explicit error toast explaining why.
+    {
+        ResearchItemInfo locked;
+        locked.id = 58u; // Courthouse (col 2, row 2)
+        locked.category = 3u;
+        locked.name = "Courthouse";
+        locked.cost_knowledge = 30u;
+        locked.cost_gold = 200u;
+        locked.requires_university = true;
+        locked.can_research = false;
+        locked.blocker_reason = "Exceeds city Knowledge cap (30 needed, cap 25)";
+        game.research_items.push_back(locked);
+        st.toasts.clear();
+        UiInput locked_click;
+        locked_click.mouse_x = 190 + 2 * (205 + 26) + 80;
+        locked_click.mouse_y = 194 + 2 * (92 + 24) + 50;
+        locked_click.mouse_clicked = true;
+        (void)render_and_handle_ui(target, st, game, mp, locked_click, 4120);
+        REQUIRE(!st.toasts.empty());
+        CHECK(st.toasts.back().is_error);
+        CHECK(st.toasts.back().text.find("Knowledge cap") != std::string::npos);
+    }
+
+    // 2c. Trade Route Editor rotates cycle to start at docked loading stop instead of sailing empty.
+    {
+        st.overlay = InGameOverlay::TradeRoutePanel;
+        st.route_draft_ship.reset();
+        sh.holds.clear(); // ship is empty
+        sh.nearby_kontor = anno::sim::BuildingId{20}; // docked at Stop 2 (c1)
+        sh.nearby_kontor_is_own = true;
+        anno::sim::FreightStop st0;
+        st0.warehouse = anno::sim::BuildingId{10};
+        st0.actions.push_back({anno::sim::FreightDirection::UnloadAmount, 31u, 50u});
+        anno::sim::FreightStop st1;
+        st1.warehouse = anno::sim::BuildingId{20};
+        st1.actions.push_back({anno::sim::FreightDirection::LoadTarget, 31u, 50u});
+        sh.route_stops = {st0, st1};
+        game.selected_ship = sh;
+        UiInput rot_apply_click;
+        rot_apply_click.mouse_x = 384 + 105;
+        rot_apply_click.mouse_y = 631;
+        rot_apply_click.mouse_clicked = true;
+        const auto ar = render_and_handle_ui(target, st, game, mp, rot_apply_click, 4140);
+        bool rotated_ok = false;
+        for (const auto& act : ar.actions) {
+            if (const auto* sc = std::get_if<ActSimCommand>(&act)) {
+                if (const auto* fc = std::get_if<anno::sim::AssignFreightRouteCmd>(&sc->body)) {
+                    REQUIRE(fc->stops.size() == 2u);
+                    rotated_ok = (fc->stops[0].warehouse == anno::sim::BuildingId{20} &&
+                                  fc->stops[1].warehouse == anno::sim::BuildingId{10});
+                }
+            }
+        }
+        CHECK(rotated_ok);
+    }
 
     // 3. H3: Dedicated Shipyard Inspector emits kWireBuildShip directly
     st.overlay = InGameOverlay::None;
@@ -2211,36 +2267,23 @@ TEST_CASE("ui: 4-stage wildlife density bar defaults to Faithful, editable outsi
     CHECK(st.graphics.wildlife_density == 1u);
     CHECK(st.endless_params.wildlife_density == 1u);
 
-    // 2. Main Menu bar is editable (outside active game) and syncs endless_params + ActApplyGraphics.
-    // Main Menu 1280x720: panel=(402,201,476,456), bx=430, bw=420, bar y=585..617, track x~516..850.
+    // 2. Main Menu no longer exposes a Wildlife control below Exit to Desktop.
     st.screen = AppScreen::MainMenu;
     st.overlay = InGameOverlay::None;
     {
-        // Click stage 0 (Less, left quarter of Main Menu bar)
-        const auto r0 = click(580, 601);
-        CHECK(st.graphics.wildlife_density == 0u);
-        CHECK(st.endless_params.wildlife_density == 0u);
-        CHECK(std::ranges::any_of(r0.actions, [](const auto& a) {
-            const auto* g = std::get_if<ActApplyGraphics>(&a);
-            return g != nullptr && g->settings.wildlife_density == 0u;
-        }));
-        // Click stage 3 (Lush, right quarter of Main Menu bar)
-        const auto r3 = click(810, 601);
-        CHECK(st.graphics.wildlife_density == 3u);
-        CHECK(st.endless_params.wildlife_density == 3u);
-        CHECK(std::ranges::any_of(r3.actions, [](const auto& a) {
-            const auto* g = std::get_if<ActApplyGraphics>(&a);
-            return g != nullptr && g->settings.wildlife_density == 3u;
-        }));
+        const auto r_below = click(640, 601);
+        CHECK(st.graphics.wildlife_density == 1u);
+        CHECK(r_below.actions.empty());
     }
 
-    // 3. Settings modal from Main Menu (!in_game) allows changing Wildlife Density.
-    // Settings 1280x720: body y=160, GraphicsWater wildlife bar at y=528..558, track x~430..1018.
+    // 3. Settings modal from Main Menu (!in_game) cycles Wildlife Density (matching Language:).
+    // Settings 1280x720: p=(220,80,840,560), body=(240,160,800,344), x=262, bw=756.
+    // Wildlife cycle_button at (262, 528, 366, 28) -> button right half around x=480, y=542.
     st.screen = AppScreen::MainMenu;
     st.overlay = InGameOverlay::InGameMenu;
     st.menu_tab = InGameMenuTab::GraphicsWater;
     {
-        const auto r2 = click(800, 543);
+        const auto r2 = click(605, 542);
         CHECK(st.graphics.wildlife_density == 2u);
         CHECK(st.endless_params.wildlife_density == 2u);
         CHECK(std::ranges::any_of(r2.actions, [](const auto& a) {
@@ -2249,24 +2292,25 @@ TEST_CASE("ui: 4-stage wildlife density bar defaults to Faithful, editable outsi
         }));
     }
 
-    // 4. Inside an active game (AppScreen::InGame), the Settings Wildlife bar is STRICTLY locked.
+    // 4. Inside an active game (AppScreen::InGame), Settings Wildlife Density is strictly read-only.
     st.screen = AppScreen::InGame;
     st.overlay = InGameOverlay::InGameMenu;
     st.menu_tab = InGameMenuTab::GraphicsWater;
     game.wildlife_density = 1u;
-    for (int sx : {480, 620, 760, 900}) {
-        const auto locked_r = click(sx, 543);
+    for (int sx : {380, 480, 560}) {
+        const auto locked_r = click(sx, 542);
         CHECK(st.graphics.wildlife_density == 2u);
         CHECK(locked_r.actions.empty());
     }
 
-    // 5. Endless Setup screen bar lets the player choose any of the 4 stages and propagates to ActStartEndless.
-    // 1280x720 SP Setup: p=(142,40,620,640), x=170, rw=564, wildlife bar y=581..613, track x~338..734.
+    // 5. Endless Setup uses matching dark-brown cycle_button and propagates to ActStartEndless.
+    // 1280x720 SP Setup: p=(142,40,620,640), x=170, rw=564, wildlife cycle_button y=581..611.
     st.screen = AppScreen::SingleplayerSetup;
     st.overlay = InGameOverlay::None;
     st.sp_player_colour = 0u;
     st.endless_params.wildlife_density = 1u;
-    (void)click(680, 597); // stage 3 (Lush)
+    (void)click(710, 597); // Faithful (1) -> More (2)
+    (void)click(710, 597); // More (2) -> Lush (3)
     CHECK(st.endless_params.wildlife_density == 3u);
     const auto start = click(580, 648);
     REQUIRE(start.actions.size() == 1u);
@@ -2358,18 +2402,19 @@ TEST_CASE("ui: 4-stage wildlife density bar defaults to Faithful, editable outsi
     (void)click(410, 648);
     CHECK_FALSE(st.sp_setup_rules);
 
-    // 6. MP Lobby Tab 0 Row 7 bar: clients cannot edit; host edits and emits ActLobbyConfig.
+    // 6. MP Lobby Tab 0 Row 7 uses matching [ < ] Value [ > ] stepper: clients cannot edit;
+    //    host clicks '>' button (right edge of row 7) to increment and emit ActLobbyConfig.
     st.screen = AppScreen::MultiplayerLobby;
     st.mp_lobby_settings_tab = 0u;
     mp.active = true;
     mp.config.wildlife_density = 1u;
     mp.is_host = false;
-    CHECK(click(1030, 478).actions.empty());
+    CHECK(click(1070, 478).actions.empty());
     mp.is_host = true;
-    const auto mp_chg = click(1030, 478);
+    const auto mp_chg = click(1070, 478);
     REQUIRE(mp_chg.actions.size() == 1u);
     REQUIRE(std::holds_alternative<ActLobbyConfig>(mp_chg.actions.front()));
-    CHECK(std::get<ActLobbyConfig>(mp_chg.actions.front()).config.wildlife_density == 3u);
+    CHECK(std::get<ActLobbyConfig>(mp_chg.actions.front()).config.wildlife_density == 2u);
 
     // 7. Render all 5 wildlife-bar screens in EN & DE at 1280x720 (1.0x / 1080p@1.5x) and
     //    1092x614 (768p@1.25x) to verify zero crashes/clipping; optionally dump PPMs for visual QA.
@@ -2613,7 +2658,7 @@ TEST_CASE("The trade route window: ports both ways, goods to choose from, every 
     CHECK(st.route_draft_stops[0].warehouse.v == 101);
     (void)click(x + 28 + 10, list_y + 16);
     CHECK(st.route_draft_stops[0].warehouse.v == 103); // back from the first to the last
-    (void)click(x + 28 + 206, list_y + 16);
+    (void)click(x + 28 + 190, list_y + 16);
     CHECK(st.route_draft_stops[0].warehouse.v == 101);
 
     (void)click(x + 100, goods_y);
@@ -2624,18 +2669,23 @@ TEST_CASE("The trade route window: ports both ways, goods to choose from, every 
     (void)click(x + 480, goods_y);
     (void)click(x + 340, goods_y);
     CHECK(st.route_tons == 19);
-    (void)click(x + 270, list_y + 16);
+    (void)click(x + 300, list_y + 16);
     REQUIRE(st.route_draft_stops[0].actions.size() == 2);
     CHECK(st.route_draft_stops[0].actions[1].goods == 30);
     CHECK(st.route_draft_stops[0].actions[1].tons == 19);
     (void)click(x + 20, list_y + 45); // a click on an order removes it
     CHECK(st.route_draft_stops[0].actions.size() == 1);
 
+    (void)click(x + 270, list_y + 16); // "v": the first stop becomes the second
+    CHECK(st.route_draft_stops[1].warehouse.v == 101);
+    (void)click(x + 246, list_y + 98 + 16); // "^": and back
+    CHECK(st.route_draft_stops[0].warehouse.v == 101);
+
     for (int i = 0; i < 6; ++i)
         (void)click(x + 450, 66 + 42 + 20 + 12);
     REQUIRE(st.route_draft_stops.size() == 8);
     CHECK(st.route_scroll == 4); // the new stop is shown
-    (void)click(x + 270, list_y + 3 * 98 + 16);
+    (void)click(x + 300, list_y + 3 * 98 + 16);
     CHECK(st.route_draft_stops[7].actions.size() == 1);
     (void)click(x + 200, list_y + 100, 9);
     CHECK(st.route_scroll == 0);

@@ -1170,7 +1170,38 @@ bool run_ai_fleet_and_colonies(const TickContext& tc, const SerialWorld& sw,
         const std::uint32_t max_hp =
             (ft != nullptr && ft->nav.has_value() && ft->nav->max_hp > 0u) ? ft->nav->max_hp : 100u;
         const std::uint32_t cur_hp = ship->nav->health.value_or(max_hp);
-        if (cur_hp * 100u < max_hp * kRepairHpPercent && cap_dock.has_value()) {
+        std::uint32_t retreat_pct = kRepairHpPercent;
+        bool hold_for_kill = false;
+        if (tc.ai_improved && is_warship_kind(ship->kind) && ship->cargo_88 > 0u) {
+            const std::int64_t engage_sq =
+                (static_cast<std::int64_t>(kAiNavalCannonRangeTiles + 2) * 256LL) *
+                (static_cast<std::int64_t>(kAiNavalCannonRangeTiles + 2) * 256LL);
+            const std::uint32_t my_pct = (cur_hp * 100u) / std::max<std::uint32_t>(1u, max_hp);
+            for (const Slot osi : sw.figures().non_wildlife_slots) {
+                const auto& osl = sw.figures().list.slots[osi];
+                if (!osl.has_value() || osl->expiry_stamp.has_value() || osl->parent.valid() ||
+                    !osl->nav.has_value() || !players_at_war(sw.players(), pl.index, osl->owner)) {
+                    continue;
+                }
+                const std::int64_t edx = static_cast<std::int64_t>(osl->pos.x) - ship->pos.x;
+                const std::int64_t edy = static_cast<std::int64_t>(osl->pos.y) - ship->pos.y;
+                if (edx * edx + edy * edy <= engage_sq) {
+                    retreat_pct = kEngagedWarshipRetreatHpPercent;
+                    const FigureType* eft = tc.types.find_figure_type(osl->kind);
+                    const std::uint32_t emax =
+                        (eft != nullptr && eft->nav.has_value() && eft->nav->max_hp > 0u)
+                            ? eft->nav->max_hp
+                            : 100u;
+                    const std::uint32_t ecur = osl->nav->health.value_or(emax);
+                    const std::uint32_t epct = (ecur * 100u) / std::max<std::uint32_t>(1u, emax);
+                    if (epct < my_pct && my_pct >= 15u) {
+                        hold_for_kill = true; // finish off a nearly sunk enemy rather than fleeing
+                    }
+                    break;
+                }
+            }
+        }
+        if (!hold_for_kill && cur_hp * 100u < max_hp * retreat_pct && cap_dock.has_value()) {
             const std::int64_t rx =
                 (tc.ai_improved && capital.kontor != nullptr) ? capital.kontor->x : cap_dock->x;
             const std::int64_t ry =

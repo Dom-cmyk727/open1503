@@ -480,3 +480,16 @@ TEST_CASE("audio: MS-ADPCM clamps inflated samples_per_block and handles max del
     CHECK(dec.value().samples.size() <= 20u);
     CHECK(dec.value().samples.size() >= 2u);
 }
+
+TEST_CASE("audio: speech category mask default and normal music track toggles are bounds-safe") {
+    AudioEngine eng;
+    CHECK(eng.settings().speech_category_mask == 0x7FFu);
+    CHECK(eng.normal_music_track_names().empty());
+    CHECK(eng.is_music_track_enabled(0u));
+    eng.set_music_track_enabled(0u, false); // safe no-op when uninitialized
+    AudioSettings s = eng.settings();
+    s.speech_category_mask &= ~(1u << 7); // disable Ship Attacks voice
+    eng.set_settings(s);
+    CHECK((eng.settings().speech_category_mask & (1u << 7)) == 0u);
+    CHECK((eng.settings().speech_category_mask & (1u << 8)) != 0u);
+}

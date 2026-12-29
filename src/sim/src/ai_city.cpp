@@ -413,6 +413,12 @@ bool run_city_build_waterfall(const TickContext& tc, const SerialWorld& sw, cons
                           "colony_market_expand", out, trace)) {
             return true;
         }
+        // Always pair an existing colony Quarry with a Stonemason even if Bricks were shipped in.
+        if (cc.quarries > 0u && cc.stonemasons < cc.quarries &&
+            try_build_one(cc, tc, sw, pl, kTypeStonemason, mason_target(cc, tc),
+                          PlaceZone::Workshop, 250, 0, 0, "colony_stonemason", out, trace)) {
+            return true;
+        }
         // If colony needs Bricks for Spices/Tobacco/Silk/Wine plantations, quarry locally if possible!
         if (bricks_t < 8u &&
             (island_has_crop(*cc.island, tc.types, kCropSpices) || island_has_crop(*cc.island, tc.types, kCropTobacco) ||
@@ -422,11 +428,6 @@ bool run_city_build_waterfall(const TickContext& tc, const SerialWorld& sw, cons
                                "colony_quarry", out, trace) ||
                  try_build_one(cc, tc, sw, pl, kTypeQuarryB, cc.hub, PlaceZone::Quarry, 250, 0, 0,
                                "colony_quarry_b", out, trace))) {
-                return true;
-            }
-            if (cc.quarries > 0u && cc.stonemasons < 1u &&
-                try_build_one(cc, tc, sw, pl, kTypeStonemason, mason_target(cc, tc),
-                              PlaceZone::Workshop, 250, 0, 0, "colony_stonemason", out, trace)) {
                 return true;
             }
         }
@@ -996,6 +997,13 @@ bool run_city_build_waterfall(const TickContext& tc, const SerialWorld& sw, cons
             if (house_cnt < 6u) {
                 break;
             }
+            // Pair any existing idle Quarry with a Stonemason before building a second Quarry.
+            if (cc.quarries > 0u && cc.stonemasons < cc.quarries &&
+                try_build_one(cc, tc, sw, pl, kTypeStonemason, mason_target(cc, tc),
+                              PlaceZone::Workshop, gold_res, up_wood_res, up_tools_res,
+                              "p6_stonemason", out, trace)) {
+                return true;
+            }
             const std::uint32_t want_q = (cc.tier >= 2u && bricks_t < 15u) ? 2u : 1u;
             if (cc.quarries < want_q) {
                 if (try_build_one(cc, tc, sw, pl, kTypeQuarryA, cc.hub, PlaceZone::Quarry, gold_res,
@@ -1004,12 +1012,6 @@ bool run_city_build_waterfall(const TickContext& tc, const SerialWorld& sw, cons
                                   up_wood_res, up_tools_res, "p6_quarry_b", out, trace)) {
                     return true;
                 }
-            }
-            if (cc.quarries > 0u && cc.stonemasons < cc.quarries &&
-                try_build_one(cc, tc, sw, pl, kTypeStonemason, mason_target(cc, tc),
-                              PlaceZone::Workshop, gold_res, up_wood_res, up_tools_res,
-                              "p6_stonemason", out, trace)) {
-                return true;
             }
             break;
         }

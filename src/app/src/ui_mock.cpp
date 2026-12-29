@@ -177,6 +177,48 @@ class TexCache {
         return emplaced->second ? &*emplaced->second : nullptr;
     }
 
+    const assets::Rgba* decode_he_option_settings() {
+        if (!gs_ || !gs_->is_history_edition()) {
+            return nullptr;
+        }
+        const auto key = std::make_pair(std::string("toolgfx/fenster.tex#he_root"), 1492);
+        if (const auto it = decoded_.find(key); it != decoded_.end()) {
+            return it->second ? &*it->second : nullptr;
+        }
+        // Root HE ToolGfx/fenster.tex carries the 6 extra HE textures (including
+        // OPTION_GAMESETTINGS at raw id 1492, 62x51), whereas Languages/<lang>/ToolGfx/fenster.tex
+        // has the unshifted 1606-texture GOG layout where raw id 1492 is OPTION_EXIT.
+        const formats::tex::TexFile* file = nullptr;
+        if (!gs_->he_fenster_localized) {
+            file = file_of("toolgfx/fenster.tex");
+        } else {
+            static const std::string kRootKey = "__he_root_fenster__";
+            auto it = files_.find(kRootKey);
+            if (it == files_.end()) {
+                std::filesystem::path root_p = gs_->root / "ToolGfx" / "fenster.tex";
+                std::error_code ec;
+                if (!std::filesystem::is_regular_file(root_p, ec)) {
+                    root_p = gs_->root / "toolgfx" / "fenster.tex";
+                }
+                it = files_.emplace(kRootKey, load_tex(root_p)).first;
+            }
+            file = it->second ? &it->second->file : nullptr;
+        }
+        std::optional<assets::Rgba> out;
+        if (file != nullptr && file->textures.size() > 1606u) {
+            for (const auto& t : file->textures) {
+                if (t.id == 1492u) {
+                    if (auto rgba = assets::to_rgba(*file, t); rgba.ok()) {
+                        out = std::move(rgba).value();
+                    }
+                    break;
+                }
+            }
+        }
+        const auto emplaced = decoded_.emplace(key, std::move(out)).first;
+        return emplaced->second ? &*emplaced->second : nullptr;
+    }
+
     /// The parsed font at `rel_path` (game-dir-relative), or nullptr when the file is missing or
     /// does not parse as a `.zei` CHARSET.
     const formats::zei::CharSet* font(const std::string& rel_path) {
@@ -1157,6 +1199,9 @@ UiTexCache::UiTexCache(std::filesystem::path game_dir)
 UiTexCache::~UiTexCache() = default;
 const assets::Rgba* UiTexCache::decode(const std::string& rel_path, int tex_id) {
     return impl_->decode(rel_path, tex_id);
+}
+const assets::Rgba* UiTexCache::decode_he_option_settings() {
+    return impl_->decode_he_option_settings();
 }
 void UiTexCache::prefetch_file(const std::string& rel_path) {
     impl_->prefetch_file(rel_path);

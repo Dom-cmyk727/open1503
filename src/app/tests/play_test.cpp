@@ -22,6 +22,7 @@
 #include <anno/app/commands_file.hpp>
 #include <anno/app/construction_menu.hpp>
 #include <anno/app/figure_layer.hpp>
+#include <anno/app/he_selection_panel.hpp>
 #include <anno/app/mp_play_driver.hpp>
 #include <anno/app/play.hpp>
 #include <anno/app/statistics_telemetry.hpp>
@@ -2431,4 +2432,476 @@ TEST_CASE("play: own_commands_done ignores rejects, unlock_hint empty when allow
     for (const auto& br : stats.buildings) {
         CHECK(br.active + br.blocked_input <= br.count);
     }
+}
+
+TEST_CASE("playtest_video_fixes: research blockers, shipyard cannon feedback, stationary wake cutoff, and cached dock resolve") {
+    // 1. Stationary ship with FigureAction::Walk stops emitting frozen wake after >= 0.30s idle.
+    {
+        anno::app::FigureLayer layer(std::filesystem::path{});
+        anno::app::LiveFigureSnapshot ship;
+        ship.id = anno::sim::FigureId{77u};
+        ship.kind = 1504u;
+        ship.is_ship = true;
+        ship.on_water = true;
+        ship.action = anno::app::FigureAction::Walk;
+        ship.pos = anno::sim::FixedPos{80 * 256, 80 * 256};
+        CHECK(layer.compute_wakes({ship}, 0.016).size() == 1u);
+        for (int i = 0; i < 6; ++i) {
+            (void)layer.compute_wakes({ship}, 0.06);
+        }
+        CHECK(layer.compute_wakes({ship}, 0.06).empty());
+    }
+
+    // 2. Shipyard [+] cannon spinner with 0 ship cannons keeps HePanelActionKind::None and
+    //    produces explicit Gunsmith vs Cannon Foundry guidance in feedback_toast.
+    {
+        anno::ui::GameHudView hud;
+        hud.gold = 50000;
+        anno::ui::BuildingHudInfo yard;
+        yard.id = anno::sim::BuildingId{500u};
+        yard.type = anno::sim::TypeId{1020u};
+        yard.is_own = true;
+        yard.is_shipyard = true;
+        yard.shipyard_wood_t = 50u;
+        yard.shipyard_cloth_t = 50u;
+        yard.shipyard_ropes_t = 50u;
+        yard.shipyard_cannons_t = 0u;
+        yard.shipyard_ship_researched = {true, true, true, true, true, true};
+        hud.selected_building = yard;
+        anno::app::HeSelectionState st;
+        const auto act = anno::app::click_he_selection_panel(hud, st, false, false, 960.0, 615.0);
+        CHECK(act.kind == anno::app::HePanelActionKind::None);
+        CHECK(act.feedback_is_error);
+        CHECK(act.feedback_toast.find("Gunsmith") != std::string::npos);
+        const auto tip = anno::app::hover_he_selection_panel(hud, st, false, false, 960.0, 615.0);
+        REQUIRE(tip.has_value());
+        CHECK(tip->find("Gunsmith") != std::string::npos);
+    }
+
+    // 3. Research blocker reasons & cached dock resolution on real HE data.
+    const auto dir = anno::test::game_dir();
+    if (!dir) {
+        return;
+    }
+    anno::app::GameSessionDriver drv(*dir, {});
+    anno::sim::EndlessGenParams ep;
+    ep.seed = 9001u;
+    ep.player_count = 2;
+    ep.human_count = 1;
+    ep.map_size = anno::sim::GenMapSize::Small;
+    ep.island_size = anno::sim::GenIslandSize::Medium;
+    ep.enhanced_rules = true;
+    auto started = drv.start_endless(ep, false);
+    REQUIRE_MESSAGE(started.ok(), started.error());
+    const auto hud = drv.build_game_hud_view(std::nullopt, 0, 60.0, true, true);
+    REQUIRE(hud.research_items.size() == 38u);
+    bool checked_no_school = false;
+    bool checked_no_univ = false;
+    bool checked_prereq = false;
+    for (const auto& ri : hud.research_items) {
+        if (ri.id == 49u) { // Well (School, no prereq)
+            CHECK_FALSE(ri.can_research);
+            CHECK(ri.blocker_reason.find("School") != std::string::npos);
+            checked_no_school = true;
+        } else if (ri.id == 21u) { // Field Cannon (University, no prereq)
+            CHECK_FALSE(ri.can_research);
+            CHECK(ri.blocker_reason.find("University") != std::string::npos);
+            checked_no_univ = true;
+        } else if (ri.id == 51u) { // Fire Brigade (requires Well)
+            CHECK_FALSE(ri.can_research);
+            CHECK(ri.blocker_reason.find("Well") != std::string::npos);
+            checked_prereq = true;
+        }
+    }
+    CHECK(checked_no_school);
+    CHECK(checked_no_univ);
+    CHECK(checked_prereq);
+}
+
+TEST_CASE("he sidebar: 5-tab School/University research panel & inline Datenplaner/Optionen menus") {
+    anno::ui::set_active_language(anno::ui::UiLanguage::English);
+    // 1. 5-tab School/University right-sidebar research menu: tab switching, start research,
+    //    University-only blocker on School, and rich boxed tooltips.
+    {
+        anno::ui::GameHudView hud;
+        anno::ui::BuildingHudInfo school;
+        school.id = anno::sim::BuildingId{700u};
+        school.city = anno::sim::CityRef{anno::sim::IslandId{0}, anno::sim::CityNo{0}};
+        school.type = anno::sim::TypeId{1346u}; // School (not University 1335)
+        school.name = "School";
+        school.is_own = true;
+        school.is_school_or_university = true;
+        school.city_knowledge = 30;
+        school.city_knowledge_cap = 50;
+        hud.selected_building = school;
+
+        anno::ui::ResearchItemInfo well;
+        well.id = 49u;
+        well.category = 3u;
+        well.name = "Well";
+        well.cost_gold = 50u;
+        well.cost_knowledge = 5u;
+        well.prereqs_met = true;
+        well.can_research = true;
+        hud.research_items.push_back(well);
+
+        anno::ui::ResearchItemInfo deep_well;
+        deep_well.id = 52u;
+        deep_well.category = 3u;
+        deep_well.name = "Deep Well";
+        deep_well.cost_gold = 200u;
+        deep_well.cost_knowledge = 20u;
+        deep_well.pre1 = 49u;
+        deep_well.requires_university = true;
+        deep_well.prereqs_met = true;
+        deep_well.can_research = false;
+        deep_well.blocker_reason = "Requires University";
+        hud.research_items.push_back(deep_well);
+
+        anno::app::HeSelectionState st;
+        // Subtab strip hit covers all 5 left-edge vertical tabs (y = 303..533).
+        CHECK(anno::app::he_selection_subtab_hit(hud, false, false, 780.0, 320.0));
+        CHECK(anno::app::he_selection_subtab_hit(hud, false, false, 780.0, 500.0));
+        CHECK_FALSE(anno::app::he_selection_subtab_hit(hud, false, false, 780.0, 560.0));
+
+        // Switch to Tab 4 (Civilian Research)
+        const auto sw = anno::app::click_he_selection_panel(hud, st, false, false, 780.0, 505.0);
+        CHECK(sw.kind == anno::app::HePanelActionKind::SwitchResearchTab);
+        CHECK(st.research_subtab == 4);
+
+        // Hover Tab 4 shows localized label
+        const auto tab_tip = anno::app::hover_he_selection_panel(hud, st, false, false, 780.0, 505.0);
+        REQUIRE(tab_tip.has_value());
+        CHECK(tab_tip->find("Civilian Research") != std::string::npos);
+
+        // Well (ID 49, col 1 row 0 -> x=884..934, y=308..358): hover shows boxed tooltip with effect; click starts research
+        const auto well_tip = anno::app::hover_he_selection_panel(hud, st, false, false, 905.0, 330.0);
+        REQUIRE(well_tip.has_value());
+        CHECK(well_tip->find("Well") != std::string::npos);
+        CHECK(well_tip->find("Click to research") != std::string::npos);
+        const auto start_act = anno::app::click_he_selection_panel(hud, st, false, false, 905.0, 330.0);
+        CHECK(start_act.kind == anno::app::HePanelActionKind::StartResearch);
+        CHECK(start_act.u32_arg == 49u);
+
+        // Deep Well (ID 52, col 2 row 1 -> x=952..1002, y=376..426): School rejects with University blocker toast
+        const auto blocked = anno::app::click_he_selection_panel(hud, st, false, false, 975.0, 400.0);
+        CHECK(blocked.kind == anno::app::HePanelActionKind::None);
+        CHECK(blocked.feedback_is_error);
+        CHECK(blocked.feedback_toast.find("University") != std::string::npos);
+    }
+
+    // 2. Inline Datenplaner (player tabs 1..4) & Optionen (options tabs 0..4) interactions.
+    {
+        anno::ui::GameHudView hud;
+        hud.own_ships.push_back({anno::sim::FigureId{42u}, "Arcannina", 85, 0u});
+        anno::ui::CityHudInfo c0;
+        c0.ref = anno::sim::CityRef{anno::sim::IslandId{0}, anno::sim::CityNo{0}};
+        c0.name = "Neuheim";
+        c0.population = 120;
+        hud.own_cities.push_back(c0);
+
+        anno::ui::UiState uis;
+        uis.saves.push_back({std::filesystem::path{"Colony_1.o153save"}, "Colony_1", 1024u, ""});
+        uis.music_tracks = {"Ancient Flutes", "Bonfire"};
+        uis.music_track_enabled = {true, true};
+
+        anno::app::HeSidebarMenuState mst;
+        // Datenplaner -> Schiffsliste (tab 3): clicking row 0 selects Arcannina
+        const auto s_click =
+            anno::app::click_he_sidebar_view("player", 3, false, hud, uis, mst, 860.0, 335.0);
+        CHECK(s_click.kind == anno::app::HeSidebarActionKind::SelectShipById);
+        CHECK(s_click.ship_id == anno::sim::FigureId{42u});
+
+        // Datenplaner -> Städteliste (tab 2): clicking row 0 focuses Neuheim
+        const auto c_click =
+            anno::app::click_he_sidebar_view("player", 2, false, hud, uis, mst, 860.0, 335.0);
+        CHECK(c_click.kind == anno::app::HeSidebarActionKind::FocusCityByIndex);
+        CHECK(c_click.int_arg == 0);
+
+        // Optionen -> Hauptmenü (tab 0): top-right gears opens Settings; book toggles Active Help
+        CHECK(anno::app::click_he_sidebar_view("options", 0, false, hud, uis, mst, 960.0, 390.0)
+                  .kind == anno::app::HeSidebarActionKind::OpenOptionsSettings);
+        CHECK(anno::app::click_he_sidebar_view("options", 0, false, hud, uis, mst, 960.0, 480.0)
+                  .kind == anno::app::HeSidebarActionKind::ToggleActiveHelp);
+
+        // Optionen -> Musik (tab 3): row 0 toggles track, slider drags volume, note skips track
+        const auto t_click =
+            anno::app::click_he_sidebar_view("options", 3, false, hud, uis, mst, 900.0, 335.0);
+        CHECK(t_click.kind == anno::app::HeSidebarActionKind::ToggleMusicTrack);
+        CHECK(t_click.int_arg == 0);
+        const auto vol_click =
+            anno::app::click_he_sidebar_view("options", 3, false, hud, uis, mst, 904.0, 600.0);
+        CHECK(vol_click.kind == anno::app::HeSidebarActionKind::SetMusicVolume);
+        CHECK(mst.music_slider_dragging);
+        float dragged = 0.0f;
+        CHECK(anno::app::drag_he_sidebar_slider("options", 3, mst, 976.0, dragged));
+        CHECK(dragged > 0.9f);
+        CHECK(anno::app::click_he_sidebar_view("options", 3, false, hud, uis, mst, 975.0, 660.0)
+                  .kind == anno::app::HeSidebarActionKind::NextMusicTrack);
+
+        // Optionen -> Sprachausgabe (tab 4): row 7 toggles Ship Attacks category
+        const auto sp_click =
+            anno::app::click_he_sidebar_view("options", 4, false, hud, uis, mst, 900.0, 322.0 + 7 * 28 + 10);
+        CHECK(sp_click.kind == anno::app::HeSidebarActionKind::ToggleSpeechCategory);
+        CHECK(sp_click.int_arg == 7);
+
+        // Collapsed sidebar ignores body clicks cleanly
+        CHECK(anno::app::click_he_sidebar_view("options", 0, true, hud, uis, mst, 960.0, 390.0)
+                  .kind == anno::app::HeSidebarActionKind::None);
+    }
+
+    // 3. Real-HE asset render test + optional PPM visual QA dump (OPEN1503_SIDEBAR_QA_DIR).
+    const auto dir = anno::test::game_dir();
+    if (!dir) {
+        return;
+    }
+    const auto hud_res = anno::app::load_hud_layout(std::filesystem::path(ANNO_REPO_DIR) /
+                                                    "data/ui/hud.txt");
+    REQUIRE_MESSAGE(hud_res.ok(), hud_res.error());
+    anno::app::UiTexCache cache(*dir);
+    const char* qa_env = std::getenv("OPEN1503_SIDEBAR_QA_DIR");
+    const bool do_dump = (qa_env != nullptr && *qa_env != '\0');
+    auto save_ppm = [&](const std::string& name, const anno::assets::Rgba& img, int x0 = 0,
+                        int y0 = 0, int w = 0, int h = 0) {
+        if (!do_dump) {
+            return;
+        }
+        std::filesystem::create_directories(qa_env);
+        const int cw = (w > 0) ? w : img.width;
+        const int ch = (h > 0) ? h : img.height;
+        std::ofstream f(std::filesystem::path(qa_env) / (name + ".ppm"), std::ios::binary);
+        if (!f) {
+            return;
+        }
+        const std::string hdr =
+            "P6\n" + std::to_string(cw) + " " + std::to_string(ch) + "\n255\n";
+        f.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+        std::vector<char> rgb(static_cast<std::size_t>(cw) * ch * 3u);
+        for (int py = 0; py < ch; ++py) {
+            for (int px = 0; px < cw; ++px) {
+                const std::size_t si =
+                    (static_cast<std::size_t>(y0 + py) * img.width + (x0 + px)) * 4u;
+                const std::size_t di = (static_cast<std::size_t>(py) * cw + px) * 3u;
+                rgb[di] = static_cast<char>(img.pixels[si]);
+                rgb[di + 1] = static_cast<char>(img.pixels[si + 1]);
+                rgb[di + 2] = static_cast<char>(img.pixels[si + 2]);
+            }
+        }
+        f.write(rgb.data(), static_cast<std::streamsize>(rgb.size()));
+    };
+
+    // 3a. Contact sheet of ALL HE FORSCHUNG* sprites (1024..1127) to verify exact index parity!
+    if (do_dump) {
+        anno::assets::Rgba sheet;
+        sheet.width = 760;
+        sheet.height = 460;
+        sheet.pixels.assign(static_cast<std::size_t>(sheet.width) * sheet.height * 4u, 28u);
+        for (std::size_t i = 3; i < sheet.pixels.size(); i += 4) sheet.pixels[i] = 255u;
+        auto blit_tile = [&](int tid, int x, int y, const std::string& lbl) {
+            if (const auto* sp = cache.decode("toolgfx/fenster.tex", tid)) {
+                for (int py = 0; py < sp->height && y + py < sheet.height; ++py) {
+                    for (int px = 0; px < sp->width && x + px < sheet.width; ++px) {
+                        const std::size_t si = (static_cast<std::size_t>(py) * sp->width + px) * 4u;
+                        const std::uint8_t a = sp->pixels[si + 3u];
+                        if (a < 20u) continue;
+                        const std::size_t di =
+                            (static_cast<std::size_t>(y + py) * sheet.width + (x + px)) * 4u;
+                        sheet.pixels[di] = sp->pixels[si];
+                        sheet.pixels[di + 1] = sp->pixels[si + 1];
+                        sheet.pixels[di + 2] = sp->pixels[si + 2];
+                        sheet.pixels[di + 3] = 255u;
+                    }
+                }
+            }
+            anno::app::draw_ui_text_in_rect_rgba(sheet, cache, lbl, x, y + 51, 52, 16,
+                                                 {255, 232, 128});
+        };
+        // Row 0: FORSCHUNGSTAB (1024..1033) + WISSENICON (1034) + FRAGE/X (1125..1126)
+        for (int i = 0; i < 10; ++i) blit_tile(1024 + i, 10 + i * 56, 8, "T" + std::to_string(i));
+        blit_tile(1034, 10 + 10 * 56, 8, "W");
+        blit_tile(1125, 10 + 11 * 56, 8, "?");
+        blit_tile(1126, 10 + 12 * 56, 8, "X");
+        // Row 1: FORSCHUNGMILITAR1 (1035..1047, 13 sprites)
+        for (int i = 0; i < 13; ++i)
+            blit_tile(1035 + i, 10 + i * 56, 82, "M1:" + std::to_string(i));
+        // Row 2: FORSCHUNGMILITAR2 (1064..1072, 9 sprites)
+        for (int i = 0; i < 9; ++i)
+            blit_tile(1064 + i, 10 + i * 56, 156, "M2:" + std::to_string(i));
+        // Row 3: FORSCHUNGSCHIFFE (1083..1091, 9 sprites)
+        for (int i = 0; i < 9; ++i)
+            blit_tile(1083 + i, 10 + i * 56, 230, "SH:" + std::to_string(i));
+        // Row 4: FORSCHUNGZIVIL (1102..1112, 11 sprites)
+        for (int i = 0; i < 11; ++i)
+            blit_tile(1102 + i, 10 + i * 56, 304, "ZV:" + std::to_string(i));
+        // Row 5: OPTION_EXIT (1492, 1493), OPTION_HELPPLAYER (1488, 1489), OPTION_HACKERL (1496, 1497)
+        blit_tile(1492, 10, 380, "EX0");
+        blit_tile(1493, 120, 380, "EX1");
+        blit_tile(1488, 230, 380, "HL0");
+        blit_tile(1489, 310, 380, "HL1");
+        blit_tile(1496, 390, 380, "CK0");
+        blit_tile(1497, 450, 380, "CK1");
+        save_ppm("00_he_research_and_option_sprites", sheet);
+    }
+
+    // 3b. Render all 5 School tabs + University tab + Datenplaner tabs + Optionen tabs on 1024x768 canvas
+    anno::ui::set_active_language(anno::ui::UiLanguage::German);
+    anno::ui::GameHudView hud;
+    hud.gold = 31250;
+    hud.active_research_id = 0u;
+    hud.own_ships.push_back({anno::sim::FigureId{1u}, "Arcannina", 100, 0u});
+    hud.own_ships.push_back({anno::sim::FigureId{2u}, "Santa Maria", 42, 0u});
+    anno::ui::CityHudInfo c0;
+    c0.ref = anno::sim::CityRef{anno::sim::IslandId{0}, anno::sim::CityNo{0}};
+    c0.name = "Neuheim";
+    c0.population = 320;
+    hud.own_cities.push_back(c0);
+    hud.diplomacy.push_back({anno::sim::PlayerId{2u}, "Igor", 12u, 1u, true, false, false, true,
+                             false, 72u, 0u, 0u});
+    hud.diplomacy.push_back({anno::sim::PlayerId{3u}, "Leif", 12u, 2u, true, false, true, false,
+                             false, 12u, 0u, 0u});
+    for (const auto& sp : anno::sim::research_catalog()) {
+        anno::ui::ResearchItemInfo ri;
+        ri.id = sp.id;
+        ri.category = sp.category;
+        ri.name = sp.name;
+        ri.cost_gold = sp.cost_gold;
+        ri.cost_knowledge = sp.cost_knowledge;
+        ri.pre1 = sp.pre1;
+        ri.requires_university = sp.requires_university;
+        ri.researched = (sp.id == 49u); // Well researched (just like Video 4!)
+        ri.prereqs_met = (sp.pre1 == 0u || sp.pre1 == 49u);
+        ri.can_research = (!ri.researched && ri.prereqs_met && !ri.requires_university);
+        hud.research_items.push_back(std::move(ri));
+    }
+    anno::ui::BuildingHudInfo school;
+    school.id = anno::sim::BuildingId{700u};
+    school.city = c0.ref;
+    school.type = anno::sim::TypeId{1346u};
+    school.name = "Schule";
+    school.is_own = true;
+    school.is_school_or_university = true;
+    school.city_knowledge = 18;
+    school.city_knowledge_cap = 50;
+    school.upkeep = 19u;
+    hud.selected_building = school;
+
+    auto fresh_canvas = []() {
+        anno::assets::Rgba c;
+        c.width = 1024;
+        c.height = 768;
+        c.pixels.assign(1024u * 768u * 4u, 24u);
+        for (std::size_t i = 3; i < c.pixels.size(); i += 4) c.pixels[i] = 255u;
+        return c;
+    };
+    anno::app::HeSelectionState st;
+    for (int t = 0; t < 5; ++t) {
+        st.research_subtab = t;
+        auto c = fresh_canvas();
+        anno::app::draw_he_selection_panel(c, 1024, 768, hud_res.value(), cache, nullptr, hud, st,
+                                           false, false);
+        save_ppm("0" + std::to_string(t + 1) + "_school_tab" + std::to_string(t), c, 740, 180, 284,
+                 588);
+    }
+    // University viewing Tab 4 (all civilian techs visible without 'X' and researchable!)
+    hud.selected_building->type = anno::sim::TypeId{1379u};
+    hud.selected_building->is_university = true;
+    hud.selected_building->name = "Hochschule";
+    for (auto& ri : hud.research_items) {
+        ri.can_research = (!ri.researched && ri.prereqs_met);
+    }
+    st.research_subtab = 4;
+    {
+        auto c = fresh_canvas();
+        anno::app::draw_he_selection_panel(c, 1024, 768, hud_res.value(), cache, nullptr, hud, st,
+                                           false, false);
+        save_ppm("06_univ_tab4_civilian", c, 740, 180, 284, 588);
+    }
+    // Also dump fully-unlocked Weapons (Tab 1), Military II (Tab 2) & Maritime (Tab 3)!
+    for (auto& ri : hud.research_items) {
+        ri.prereqs_met = true;
+        ri.can_research = !ri.researched;
+    }
+    for (const auto& [tab_idx, out_name] : std::array<std::pair<int, const char*>, 3>{
+             {{1, "02b_univ_tab1_weapons"},
+              {2, "03b_univ_tab2_mil2"},
+              {3, "04b_univ_tab3_maritime"}}}) {
+        st.research_subtab = tab_idx;
+        auto c = fresh_canvas();
+        anno::app::draw_he_selection_panel(c, 1024, 768, hud_res.value(), cache, nullptr, hud, st,
+                                           false, false);
+        save_ppm(out_name, c, 740, 180, 284, 588);
+    }
+
+    // Datenplaner (tabs 1..4) and Optionen (tabs 0..4 + exit hover + collapsed MAX_PIC)
+    hud.selected_building.reset();
+    anno::ui::UiState uis;
+    uis.saves.push_back({std::filesystem::path{"neu_endless.o153save"}, "neu_endless", 1024u, ""});
+    uis.saves.push_back({std::filesystem::path{"Lastgame.o153save"}, "Lastgame", 1024u, ""});
+    uis.music_tracks = {"Ancient Flutes", "Bonfire", "Captureship", "Dublin", "Georges Sorrow",
+                        "Good harvest"};
+    uis.music_track_enabled = {true, true, false, true, true, true};
+    uis.audio.music = 0.25f;
+    uis.audio.speech = 0.85f;
+    uis.audio.speech_category_mask = 0x7FFu & ~((1u << 2) | (1u << 7));
+    anno::app::HeSidebarMenuState mst;
+    mst.selected_save_idx = 0;
+    mst.save_name_draft = "Colony_2";
+    auto dump_view = [&](const std::string& fname, const std::string& view, int subtab,
+                         bool collapsed) {
+        auto c = fresh_canvas();
+        // Draw base chrome frame (`mainuntergrund`, `plankegross`, `menu_bk` / tabs) like live HUD
+        if (const auto* bg = cache.decode("toolgfx/fenster.tex", 4)) {
+            for (int y = 0; y < bg->height && 244 + y < c.height; ++y)
+                for (int x = 0; x < bg->width && 779 + x < c.width; ++x)
+                    std::memcpy(&c.pixels[(static_cast<std::size_t>(244 + y) * c.width + 779 + x) * 4u],
+                                &bg->pixels[(static_cast<std::size_t>(y) * bg->width + x) * 4u], 4u);
+        }
+        if (const auto* pl = cache.decode("toolgfx/fenster.tex", 1019)) {
+            for (int y = 0; y < pl->height && 252 + y < c.height; ++y)
+                for (int x = 0; x < pl->width && 783 + x < c.width; ++x)
+                    if (pl->pixels[(static_cast<std::size_t>(y) * pl->width + x) * 4u + 3u] > 20u)
+                        std::memcpy(&c.pixels[(static_cast<std::size_t>(252 + y) * c.width + 783 + x) * 4u],
+                                    &pl->pixels[(static_cast<std::size_t>(y) * pl->width + x) * 4u], 4u);
+        }
+        if (view == "options" && subtab == 0 && !collapsed) {
+            for (const auto& [tid, px, py] : std::array<std::tuple<int, int, int>, 4>{
+                     {{1475, 779, 301}, {1580, 793, 348}, {1486, 934, 533}, {1492, 927, 660}}}) {
+                if (const auto* sp = cache.decode("toolgfx/fenster.tex", tid)) {
+                    for (int y = 0; y < sp->height && py + y < c.height; ++y)
+                        for (int x = 0; x < sp->width && px + x < c.width; ++x)
+                            if (sp->pixels[(static_cast<std::size_t>(y) * sp->width + x) * 4u + 3u] > 20u)
+                                std::memcpy(&c.pixels[(static_cast<std::size_t>(py + y) * c.width + px + x) * 4u],
+                                            &sp->pixels[(static_cast<std::size_t>(y) * sp->width + x) * 4u], 4u);
+                }
+            }
+        }
+        anno::app::draw_he_sidebar_view(c, 1024, 768, hud_res.value(), cache, view, subtab,
+                                        collapsed, hud, uis, mst);
+        save_ppm(fname, c, 740, 240, 284, 528);
+    };
+    dump_view("07_planner_tab1_diplo", "player", 1, false);
+    dump_view("08_planner_tab2_cities", "player", 2, false);
+    dump_view("09_planner_tab3_ships", "player", 3, false);
+    dump_view("10_options_tab0_main", "options", 0, false);
+    mst.menu_exit_hovered = true;
+    dump_view("11_options_tab0_exit_hover", "options", 0, false);
+    mst.menu_exit_hovered = false;
+    dump_view("12_options_tab1_load", "options", 1, false);
+    mst.save_input_active = true;
+    dump_view("13_options_tab2_save", "options", 2, false);
+    mst.save_input_active = false;
+    dump_view("14_options_tab3_music", "options", 3, false);
+    dump_view("15_options_tab4_speech", "options", 4, false);
+    dump_view("16_collapsed_max_pic", "options", 0, true);
+    CHECK(cache.decode("toolgfx/fenster.tex", 1024) != nullptr);
+    CHECK(cache.decode("toolgfx/fenster.tex", 1062) != nullptr);
+    CHECK(cache.decode("toolgfx/fenster.tex", 1063) != nullptr);
+    if (const auto gs = anno::formats::GameSource::open(*dir);
+        gs.ok() && gs.value().is_history_edition()) {
+        const auto* gears = cache.decode_he_option_settings();
+        REQUIRE(gears != nullptr);
+        CHECK(gears->width == 62);
+        CHECK(gears->height == 51);
+    }
+    anno::ui::set_active_language(anno::ui::UiLanguage::English);
 }
