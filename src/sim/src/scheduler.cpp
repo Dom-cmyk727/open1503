@@ -1215,7 +1215,9 @@ void Scheduler::merge(World& w, Effects& fx, std::uint64_t tick, std::uint32_t t
             if (!sf->nav->health.has_value()) {
                 sf->nav->health = smax;
             }
-            if (*sf->nav->health <= ce.amount) {
+            const std::uint32_t left = w.extensions_.mission.health_after(
+                sf->id, *sf->nav->health, ce.amount);
+            if (left == 0u) {
                 *sf->nav->health = 0u;
                 if (w.ai_improved() && ce.attacker.valid() && ce.attacker != sf->owner) {
                     record_war_ship_loss(sf->owner, ce.attacker);
@@ -1245,7 +1247,7 @@ void Scheduler::merge(World& w, Effects& fx, std::uint64_t tick, std::uint32_t t
                     merge(w, end_fx, tick, t);
                 }
             } else {
-                *sf->nav->health -= ce.amount;
+                *sf->nav->health = left;
             }
         } else if (ce.kind == CombatEffect::Kind::DamageBuilding) {
             if (!ce.target_building.valid() || ce.amount == 0u) {
@@ -1499,6 +1501,8 @@ void Scheduler::run_figures(World& w, const TickContext& ctx, CountingDraw& draw
                         const FigureId sid = live_ship.id;
                         const FigureIndexKey idx_before = capture_figure_index_key(live_ship);
                         const bool had_stamp = live_ship.expiry_stamp.has_value();
+                        const auto ticket =
+                            live_ship.nav.has_value() ? live_ship.nav->ticket : std::nullopt;
                         scratch_fx.clear();
                         {
                             SerialWorld serial(w.islands_, w.config_.layout, reg, w.players_,
@@ -1510,6 +1514,11 @@ void Scheduler::run_figures(World& w, const TickContext& ctx, CountingDraw& draw
                         live_ship.id = sid;
                         sync_figure_lists(reg, live_ship, had_stamp, scratch_fx);
                         sync_figure_index(reg, live_ship, idx_before);
+                        // A ship that settles beside an occupied berth drops its order; a ticket
+                        // left behind would keep every other ship waiting for its route.
+                        note_ticket(reg, ticket,
+                                    live_ship.nav.has_value() ? live_ship.nav->ticket
+                                                              : std::nullopt);
                         merge(w, scratch_fx, ctx.tick, t);
                     }
                 } else if (seam.fn != nullptr && ctx.wildlife != nullptr &&
@@ -1736,6 +1745,11 @@ void Scheduler::run_ai(void* raw) {
     merge(w, fx, c.ctx->tick, c.ctx->t);
     const InAdvance in_advance{c.ctx, c.draws, true};
     for (const Command& command : commands) {
+        const auto* move = std::get_if<MoveCmd>(&command.body);
+        const auto* stop = std::get_if<StopCmd>(&command.body);
+        if ((move && w.extensions_.mission.leads(move->ship)) ||
+            (stop && w.extensions_.mission.leads(stop->ship)))
+            continue; // the scenario's script steers this ship
         static_cast<void>(Commands::apply(w, command, &in_advance));
     }
 }
