@@ -129,6 +129,8 @@ enum : std::uint32_t {
     kShipDeckHeight = 48,
     kShipCannonArcPeak = 10,
     kSoldierAttackStateBit = 0x0400u,
+    /// Set for the crew of a ship in an original scenario; the script conditions skip such units.
+    kAboardStateBits = 0x0088u,
 };
 
 // Pure integer decode of IEEE-754 f32 at Anlagen HEAD[0x14..0x17] scaled by 16 (1.0 -> 16).
@@ -6857,6 +6859,7 @@ struct EnhancedCommands {
                         scout->hp = compute_land_unit_max_hp(scout->kind, spl);
                     }
                     scout->parent = FigureId{};
+                    scout->state_word &= ~kAboardStateBits;
                     scout->crew_slot.reset();
                     scout->job = kJobScoutPatrol;
                     scout->pos = FixedPos{land_spot->x * 256 + 128, land_spot->y * 256 + 128};
@@ -6873,6 +6876,7 @@ struct EnhancedCommands {
                             mule->hp = compute_land_unit_max_hp(mule->kind, spl);
                         }
                         mule->parent = FigureId{};
+                        mule->state_word &= ~kAboardStateBits;
                         mule->job = kJobScoutMule;
                         mule->home = BuildingId{};
                         mule->home_counter = static_cast<std::uint32_t>(scout->id.v & 0xFFFFFFFFu);
@@ -6932,6 +6936,7 @@ struct EnhancedCommands {
                         sold->hp = compute_land_unit_max_hp(sold->kind, w.players_.find(sold->owner));
                     }
                     sold->parent = FigureId{};
+                    sold->state_word &= ~kAboardStateBits;
                     sold->crew_slot.reset();
                     sold->job = kJobSoldierPatrol;
                     sold->pos = FixedPos{dst.x * 256 + 128 + ox, dst.y * 256 + 128 + oy};

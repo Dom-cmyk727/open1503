@@ -418,6 +418,14 @@ TEST_CASE("UNIT1 authored health and independent HEAD state vectors") {
         CHECK(loaded.value().spec.figures[0].health == hp);
     }
     refused(source(tagged("SCHIFF", unit(0, ship_kind, ship_records({}, 129)))), "health exceeds");
+    for (const auto& [raw, cannons] : {std::pair{0, 0U}, {5, 5U}, {200, 15U}}) {
+        Buf r = tagged("HEAD", head(128, static_cast<std::uint16_t>(raw)));
+        append(r, tagged("WAREN", holds()));
+        auto loaded = sim::load_scenario(source(tagged("SCHIFF", unit(0, ship_kind, r))), *types, {});
+        REQUIRE(loaded);
+        CHECK(loaded.value().spec.figures[0].cannons == cannons);
+        CHECK(loaded.value().spec.figures[0].state_word == (cannons == 0 ? 0x8000U : 0U));
+    }
     const std::array<std::pair<std::uint16_t, std::uint32_t>, 5> health{
         std::pair{std::uint16_t{175}, 175U}, {0, 350}, {0xffff, 350}, {350, 350}, {351, 350}};
     for (const auto& [raw, hp] : health) {

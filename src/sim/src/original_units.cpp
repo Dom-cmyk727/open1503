@@ -216,13 +216,13 @@ class Decoder {
                         return path + ".HEAD: imported ship health exceeds navigation domain";
                     }
                     figure.health = static_cast<std::uint32_t>(hp);
+                    figure.cannons = std::min<std::uint32_t>(p[8], facts->other_crew);
                     figure.state_word =
                         (figure.state_word & ~0x100U) | (std::uint32_t{p[10] & 1U} << 8);
-                    //  excludes class97 scouts from the fallback:
-                    // only a non97 crew type with nonzero slot+0x9c qualifies there. This
-                    // bounded importer admits only class97 crew, so none clears 0x8000.
-                    const bool crew = std::min<std::uint32_t>(p[8], facts->other_crew) != 0;
-                    figure.state_word = (figure.state_word & ~0x8000U) | (crew ? 0U : 0x8000U);
+                    // Byte 8 is the number of cannons: in the original files it is never above the
+                    // type's maximum, and 0 for the types that carry none. 0x8000 = unarmed.
+                    figure.state_word =
+                        (figure.state_word & ~0x8000U) | (figure.cannons != 0 ? 0U : 0x8000U);
                 } else {
                     // Generic HEAD: signed i16, not a ship's ratio byte.
                     const auto raw_hp = formats::u16_le(p, 8);
