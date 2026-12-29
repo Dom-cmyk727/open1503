@@ -4227,9 +4227,10 @@ void render_diplomacy_panel(UiCanvas& c, UiState& st, const GameHudView& game, c
 }
 
 void render_trade_route_panel(UiCanvas& c, UiState& st, const GameHudView& game, const UiInput& in,
-                              UiRenderResult& out) {
+                              UiRenderResult& out, const UiIconProvider* icons) {
+    const bool de = is_german();
     const Rect p = draggable_panel(c, st, in, trade_route_panel_rect(c, st.use_he_hud));
-    c.draw_parchment_panel(p, "TRADE ROUTE EDITOR  -  AUTOMATED MULTI-STOP SHIPPING");
+    c.draw_parchment_panel(p, de ? "HANDELSROUTE" : "TRADE ROUTE");
     if (c.button(Rect{p.right() - 30, p.y + 4, 26, 24}, "X", in, true, theme::kAccentRed)) {
         st.overlay = InGameOverlay::None;
         return;
@@ -4258,27 +4259,20 @@ void render_trade_route_panel(UiCanvas& c, UiState& st, const GameHudView& game,
         return "Kontor #" + std::to_string(wh.v & 0xFFFFu);
     };
 
-    struct RouteGoodOpt {
-        sim::GoodsId id;
-        const char* name;
-    };
-    static constexpr RouteGoodOpt kRouteGoods[] = {
-        {31, "Spices"},   {30, "Tobacco"},  {29, "Alcohol"},  {28, "Salt"},
-        {33, "Cloth"},    {27, "Leather"},  {35, "Lamp Oil"}, {39, "Wine"},
-        {34, "Silk"},     {36, "Clothing"}, {37, "Jewelry"},  {38, "Furs"},
-        {32, "Herbs"},    {19, "Ropes"},    {53, "Cannons"},  {15, "Iron"},
-        {14, "Ore"},      {13, "Coal"},     {16, "Gold Ore"}, {42, "Wood"},
-        {41, "Tools"},    {43, "Bricks"},   {44, "Marble"},   {26, "Food"},
-        {12, "Meat"},     {18, "Hides"},    {22, "Blubber"},  {20, "Hemp"},
-        {21, "Wool"},     {23, "Grapes"},   {24, "Sugar"},    {25, "Cocoa"},
-    };
-    auto good_short_name = [&](sim::GoodsId gid) -> std::string {
-        for (const auto& rg : kRouteGoods) {
-            if (rg.id == gid) {
-                return rg.name;
+    auto good_name = [&](sim::GoodsId gid) -> std::string {
+        for (const auto& [id, name] : game.trade_goods) {
+            if (id == gid) {
+                return name;
             }
         }
         return "G" + std::to_string(gid);
+    };
+    auto good_icon = [&](int ix, int iy, int size, sim::GoodsId gid) {
+        if (icons != nullptr && icons->good_icon != nullptr) {
+            if (const assets::Rgba* picture = icons->good_icon(icons->ctx, gid)) {
+                c.blit_rgba_scaled(Rect{ix, iy, size, size}, *picture);
+            }
+        }
     };
 
     const int x = p.x + 14;
@@ -4286,16 +4280,20 @@ void render_trade_route_panel(UiCanvas& c, UiState& st, const GameHudView& game,
     int y = p.y + 42;
 
     if (!game.selected_ship || !game.selected_ship->is_own) {
-        c.draw_text_centered(p, "Select one of your own ships to configure its trade route.",
+        c.draw_text_centered(p, de ? "Eigenes Schiff auswählen, um seine Handelsroute festzulegen."
+                                : "Select one of your own ships to configure its trade route.",
                              theme::kInkMuted);
     } else if (ports.size() < 2 && !game.selected_ship->has_freight_route) {
-        c.draw_text_centered(p, "Found at least 2 Kontors (or sign a Trade Treaty) to create a route.",
+        c.draw_text_centered(p, de ? "Eine Route braucht 2 Kontore (eigene oder von Handelspartnern)."
+                                : "Found at least 2 Kontors (or sign a Trade Treaty) to create a route.",
                              theme::kInkMuted);
     } else {
         const auto& s = *game.selected_ship;
         // Sync draft when switching ships or first open
         if (!st.route_draft_ship || *st.route_draft_ship != s.id) {
             st.route_draft_ship = s.id;
+            st.route_scroll = 0;
+            st.route_good_open = false;
             st.route_draft_stops = s.route_stops;
             if (st.route_draft_stops.empty() && ports.size() >= 2) {
                 sim::FreightStop s0;
@@ -4313,20 +4311,24 @@ void render_trade_route_panel(UiCanvas& c, UiState& st, const GameHudView& game,
         char hdr[192];
         if (s.has_freight_route) {
             const char* rstat =
-                s.freight_failed ? "FAILED" : (s.freight_suspended ? "PAUSED" : "RUNNING");
+                s.freight_failed      ? (de ? "GESTOPPT" : "STOPPED")
+                : s.freight_suspended ? (de ? "PAUSE" : "PAUSED")
+                                      : (de ? "AKTIV" : "RUNNING");
             if (s.freight_failed && !s.freight_reject_reason.empty()) {
-                std::snprintf(hdr, sizeof(hdr), "%s | FAILED (%s) Stop %u/%zu",
-                              s.label.c_str(), s.freight_reject_reason.c_str(),
+                std::snprintf(hdr, sizeof(hdr), "%s  |  %s: %s (%u/%zu)",
+                              s.label.c_str(), rstat, s.freight_reject_reason.c_str(),
                               s.freight_stop_index + 1u,
                               std::max<std::size_t>(1, s.route_stops.size()));
             } else {
-                std::snprintf(hdr, sizeof(hdr), "%s  |  %s (Stop %u/%zu, Cycles: %llu)",
+                std::snprintf(hdr, sizeof(hdr), de ? "%s  |  %s (Halt %u/%zu, Rundfahrten: %llu)"
+                                 : "%s  |  %s (Stop %u/%zu, Cycles: %llu)",
                               s.label.c_str(), rstat, s.freight_stop_index + 1u,
                               std::max<std::size_t>(1, s.route_stops.size()),
                               static_cast<unsigned long long>(s.freight_cycles));
             }
         } else {
-            std::snprintf(hdr, sizeof(hdr), "%s  |  No Active Route (Drafting %zu Stops)",
+            std::snprintf(hdr, sizeof(hdr), de ? "%s  |  Noch keine Route (%zu Halte im Entwurf)"
+                                 : "%s  |  No Active Route (Drafting %zu Stops)",
                           s.label.c_str(), st.route_draft_stops.size());
         }
         c.draw_text(x, y, hdr,
@@ -4335,7 +4337,9 @@ void render_trade_route_panel(UiCanvas& c, UiState& st, const GameHudView& game,
         y += 20;
 
         if (c.button(Rect{x, y, 118, 24},
-                     (s.freight_suspended || s.freight_failed) ? "Resume Route" : "Pause Route", in,
+                     (s.freight_suspended || s.freight_failed) ? (de ? "Fortsetzen" : "Resume Route")
+                                                               : (de ? "Pause" : "Pause Route"),
+                     in,
                      s.has_freight_route,
                      (s.freight_suspended || s.freight_failed) ? theme::kAccentGreen
                                                                : theme::kAccentAmber)) {
@@ -4345,7 +4349,7 @@ void render_trade_route_panel(UiCanvas& c, UiState& st, const GameHudView& game,
                                                                    : sim::FreightControl::Suspend;
             out.actions.push_back(ActSimCommand{cc});
         }
-        if (c.button(Rect{x + 124, y, 118, 24}, "Cancel Route", in, s.has_freight_route,
+        if (c.button(Rect{x + 124, y, 118, 24}, de ? "Aufheben" : "Cancel Route", in, s.has_freight_route,
                      theme::kAccentRed)) {
             sim::ControlFreightRouteCmd cc;
             cc.ship = s.id;
@@ -4353,123 +4357,141 @@ void render_trade_route_panel(UiCanvas& c, UiState& st, const GameHudView& game,
             out.actions.push_back(ActSimCommand{cc});
             st.route_draft_ship.reset();
         }
-        if (c.button(Rect{x + 248, y, 134, 24}, "Smart Auto-Fill", in, true, theme::kAccentBlue)) {
+        if (c.button(Rect{x + 248, y, 134, 24}, de ? "Automatisch" : "Smart Auto-Fill", in, true, theme::kAccentBlue)) {
             out.actions.push_back(ActToggleAutoFreight{s.id});
             st.route_draft_ship.reset();
         }
-        if (c.button(Rect{x + 388, y, 124, 24}, "+ Add Stop", in,
+        if (c.button(Rect{x + 388, y, 124, 24}, de ? "+ Halt" : "+ Add Stop", in,
                      st.route_draft_stops.size() < 8 && !ports.empty(), theme::kAccentGreen)) {
             sim::FreightStop ns;
             ns.warehouse = ports[st.route_draft_stops.size() % ports.size()].wh;
             st.route_draft_stops.push_back(std::move(ns));
+            st.route_scroll = static_cast<int>(st.route_draft_stops.size()); // show it
         }
         y += 30;
         c.draw_divider(x, y, inner_w);
         y += 6;
 
-        // Cargo selector bar for +Load / +Unload buttons
-        const std::size_t n_goods = std::size(kRouteGoods);
-        st.route_good_idx %= n_goods;
-        c.draw_text(x, y + 4, "Good:", theme::kInkMuted);
-        if (c.button(Rect{x + 44, y, 24, 22}, "<", in)) {
-            st.route_good_idx = (st.route_good_idx + n_goods - 1) % n_goods;
+        // The good and the amount that "Load" and "Unload" add
+        const std::size_t n_goods = game.trade_goods.size();
+        const sim::GoodsId pick_good = st.route_good;
+        c.draw_text(x, y + 6, de ? "Ware:" : "Good:", theme::kInkMuted);
+        if (c.button(Rect{x + 48, y, 174, 26}, good_name(pick_good), in, true,
+                     st.route_good_open ? theme::kAccentBlue : theme::kButtonNorm)) {
+            st.route_good_open = !st.route_good_open;
         }
-        c.draw_text_centered(Rect{x + 70, y, 92, 22}, kRouteGoods[st.route_good_idx].name,
+        good_icon(x + 51, y + 3, 20, pick_good);
+        c.draw_text(x + 236, y + 6, de ? "Menge:" : "Qty:", theme::kInkMuted);
+        const auto tons_button = [&](int bx, const char* label, int by) {
+            if (c.button(Rect{bx, y, 38, 26}, label, in)) {
+                st.route_tons = static_cast<std::uint32_t>(
+                    std::clamp(static_cast<int>(st.route_tons) + by, 1, 500));
+            }
+        };
+        tons_button(x + 290, "-10", -10);
+        tons_button(x + 332, "-1", -1);
+        c.draw_text_centered(Rect{x + 372, y, 54, 26}, std::to_string(st.route_tons) + " t",
                              theme::kInk);
-        if (c.button(Rect{x + 164, y, 24, 22}, ">", in)) {
-            st.route_good_idx = (st.route_good_idx + 1) % n_goods;
-        }
-        c.draw_text(x + 202, y + 4, "Qty:", theme::kInkMuted);
-        static constexpr std::uint32_t kRouteQtys[4] = {5u, 10u, 20u, 50u};
-        static constexpr const char* kRouteQtyLbl[4] = {"5t", "10t", "20t", "50t"};
-        int qx = x + 238;
-        for (int qi = 0; qi < 4; ++qi) {
-            if (c.button(Rect{qx, y, 42, 22}, kRouteQtyLbl[qi], in, true,
-                         st.route_tons == kRouteQtys[qi] ? theme::kAccentBlue
-                                                         : theme::kButtonNorm)) {
-                st.route_tons = kRouteQtys[qi];
+        tons_button(x + 428, "+1", 1);
+        tons_button(x + 470, "+10", 10);
+        y += 32;
+
+        constexpr int kCardH = 98;
+        const Rect list{x, y, inner_w, std::max(1, (p.bottom() - 44 - y) / kCardH) * kCardH};
+        if (st.route_good_open && n_goods > 0) {
+            const int columns = 4, cell_w = inner_w / columns;
+            const int rows = static_cast<int>((n_goods + 3u) / 4u);
+            const int cell_h = std::clamp((p.bottom() - 44 - y) / rows, 18, 36);
+            for (std::size_t gi = 0; gi < n_goods; ++gi) {
+                const Rect cell{x + static_cast<int>(gi % 4u) * cell_w,
+                                y + static_cast<int>(gi / 4u) * cell_h, cell_w - 4, cell_h - 3};
+                if (c.button(cell, "", in, true,
+                             game.trade_goods[gi].first == st.route_good ? theme::kAccentBlue : theme::kButtonNorm)) {
+                    st.route_good = game.trade_goods[gi].first;
+                    st.route_good_open = false;
+                }
+                const int size = std::min(24, cell.h - 2);
+                good_icon(cell.x + 4, cell.y + (cell.h - size) / 2, size, game.trade_goods[gi].first);
+                c.draw_text(cell.x + 32, cell.y + (cell.h - 14) / 2,
+                            font_bytes(game.trade_goods[gi].second, 12), theme::kCreamText);
             }
-            qx += 46;
-        }
-        y += 28;
-
-        // Editable stops cards (up to 4 stops)
-        const sim::GoodsId pick_good = kRouteGoods[st.route_good_idx].id;
-        for (std::size_t si = 0; si < st.route_draft_stops.size(); ++si) {
-            if (y + 76 > p.bottom() - 44) {
-                break;
-            }
-            auto& stop = st.route_draft_stops[si];
-            const int chips_per_row = std::max(1, (inner_w - 12) / 124);
-            const int chip_rows =
-                stop.actions.empty()
-                    ? 1
-                    : static_cast<int>((stop.actions.size() + static_cast<std::size_t>(chips_per_row) - 1u) /
-                                       static_cast<std::size_t>(chips_per_row));
-            const int card_h = 44 + chip_rows * 28;
-            const Rect card{x, y, inner_w, card_h};
-            c.fill_rect(card, theme::kParchmentDark);
-            c.stroke_rect(card, theme::kTimberLight, 1);
-
-            char slbl[64];
-            std::snprintf(slbl, sizeof(slbl), "Stop %zu: %s", si + 1,
-                          font_bytes(port_name_of(stop.warehouse), 16).c_str());
-            c.draw_text(card.x + 8, card.y + 6, slbl, theme::kInk);
-
-            if (c.button(Rect{card.x + 216, card.y + 4, 84, 22}, "Next Port", in)) {
-                std::size_t cur_pi = 0;
-                for (std::size_t pi = 0; pi < ports.size(); ++pi) {
-                    if (ports[pi].wh == stop.warehouse) {
-                        cur_pi = pi;
+        } else {
+            const int bar_w = list_scroll(c, in, list, kCardH,
+                                          static_cast<int>(st.route_draft_stops.size()),
+                                          st.route_scroll, st.route_grab);
+            const int visible = list.h / kCardH;
+            for (int row = 0; row < visible; ++row) {
+                const auto si = static_cast<std::size_t>(st.route_scroll + row);
+                if (si >= st.route_draft_stops.size()) {
+                    break;
+                }
+                auto& stop = st.route_draft_stops[si];
+                const Rect card{x, list.y + row * kCardH, inner_w - bar_w, kCardH - 6};
+                c.fill_rect(card, theme::kParchmentDark);
+                c.stroke_rect(card, theme::kTimberLight, 1);
+                c.draw_text(card.x + 8, card.y + 9, std::to_string(si + 1) + ".", theme::kInk);
+                if (const int step = c.stepper(Rect{card.x + 28, card.y + 4, 216, 24},
+                                               font_bytes(port_name_of(stop.warehouse), 14), in,
+                                               !ports.empty());
+                    step != 0) {
+                    const auto n = ports.size();
+                    std::size_t at = step > 0 ? n - 1 : 0; // a port that is gone: start at the first
+                    for (std::size_t pi = 0; pi < n; ++pi) {
+                        if (ports[pi].wh == stop.warehouse) {
+                            at = pi;
+                            break;
+                        }
+                    }
+                    stop.warehouse = ports[(at + n + (step > 0 ? 1 : n - 1)) % n].wh;
+                    stop.dock_x_q8 = 0;
+                    stop.dock_y_q8 = 0;
+                }
+                const bool room = stop.actions.size() < 8;
+                if (c.button(Rect{card.x + 252, card.y + 4, 84, 24}, de ? "+ Laden" : "+ Load", in,
+                             room, theme::kAccentGreen)) {
+                    stop.actions.push_back(sim::FreightAction{sim::FreightDirection::LoadTarget,
+                                                              pick_good, st.route_tons});
+                }
+                if (c.button(Rect{card.x + 340, card.y + 4, 100, 24},
+                             de ? "+ Entladen" : "+ Unload", in, room, theme::kAccentAmber)) {
+                    stop.actions.push_back(sim::FreightAction{sim::FreightDirection::UnloadAmount,
+                                                              pick_good, st.route_tons});
+                }
+                // The orders, 4 beside each other; a click removes one.
+                const int chip_w = (card.w - 12) / 4;
+                for (std::size_t ai = 0; ai < stop.actions.size(); ++ai) {
+                    const Rect chip{card.x + 6 + static_cast<int>(ai % 4u) * chip_w,
+                                    card.y + 32 + static_cast<int>(ai / 4u) * 29, chip_w - 4, 27};
+                    const auto& act = stop.actions[ai];
+                    const bool load = act.direction == sim::FreightDirection::LoadTarget;
+                    if (chip.bottom() > card.bottom()) {
                         break;
                     }
-                }
-                stop.warehouse = ports[(cur_pi + 1) % ports.size()].wh;
-                stop.dock_x_q8 = 0;
-                stop.dock_y_q8 = 0;
-            }
-            if (c.button(Rect{card.x + 304, card.y + 4, 72, 22}, "+Load", in,
-                         stop.actions.size() < 8, theme::kAccentGreen)) {
-                stop.actions.push_back(
-                    sim::FreightAction{sim::FreightDirection::LoadTarget, pick_good, st.route_tons});
-            }
-            if (c.button(Rect{card.x + 380, card.y + 4, 84, 22}, "+Unload", in,
-                         stop.actions.size() < 8, theme::kAccentAmber)) {
-                stop.actions.push_back(sim::FreightAction{sim::FreightDirection::UnloadAmount,
-                                                          pick_good, st.route_tons});
-            }
-            if (c.button(Rect{card.right() - 36, card.y + 4, 28, 22}, "X", in,
-                         st.route_draft_stops.size() > 2, theme::kAccentRed)) {
-                st.route_draft_stops.erase(st.route_draft_stops.begin() +
-                                           static_cast<std::ptrdiff_t>(si));
-                break;
-            }
-
-            // Action chips rows (wrapped cleanly inside panel width; click chip to delete)
-            if (stop.actions.empty()) {
-                c.draw_text(card.x + 10, card.y + 40, "(No cargo orders yet - click +Load/+Unload)",
-                            theme::kInkMuted);
-            } else {
-                for (std::size_t ai = 0; ai < stop.actions.size(); ++ai) {
-                    const int col_idx = static_cast<int>(ai) % chips_per_row;
-                    const int row_idx = static_cast<int>(ai) / chips_per_row;
-                    const int ax = card.x + 8 + col_idx * 124;
-                    const int ay = card.y + 36 + row_idx * 28;
-                    const auto& act = stop.actions[ai];
-                    const std::string chip =
-                        std::string(act.direction == sim::FreightDirection::LoadTarget ? "L:" : "U:") +
-                        std::to_string(act.tons) + " " + good_short_name(act.goods).substr(0, 6) +
-                        " x";
-                    const Color col = act.direction == sim::FreightDirection::LoadTarget
-                                          ? theme::kAccentGreen
-                                          : theme::kAccentAmber;
-                    if (c.button(Rect{ax, ay, 120, 24}, chip, in, true, col)) {
+                    if (c.button(chip, "", in, true,
+                                 load ? theme::kAccentGreen : theme::kAccentAmber)) {
                         stop.actions.erase(stop.actions.begin() + static_cast<std::ptrdiff_t>(ai));
                         break;
                     }
+                    good_icon(chip.x + 3, chip.y + 3, 21, act.goods);
+                    c.draw_text(chip.x + 28, chip.y + 7,
+                                font_bytes((load ? "+" : "-") + std::to_string(act.tons) + "t " +
+                                               good_name(act.goods),
+                                           static_cast<std::size_t>(std::max(4, (chip.w - 32) / 8))),
+                                theme::kCreamText);
+                }
+                if (stop.actions.empty()) {
+                    c.draw_text(card.x + 10, card.y + 42,
+                                de ? "Noch keine Waren: Laden oder Entladen antippen"
+                                   : "No goods yet: press Load or Unload",
+                                theme::kInkMuted);
+                }
+                if (c.button(Rect{card.right() - 30, card.y + 4, 26, 24}, "X", in,
+                             st.route_draft_stops.size() > 2, theme::kAccentRed)) {
+                    st.route_draft_stops.erase(st.route_draft_stops.begin() +
+                                               static_cast<std::ptrdiff_t>(si));
+                    break;
                 }
             }
-            y += card_h + 6;
         }
 
         // Apply Route button (emits real AssignFreightRouteCmd)
@@ -4501,7 +4523,7 @@ void render_trade_route_panel(UiCanvas& c, UiState& st, const GameHudView& game,
             }
         }
         const bool can_apply = st.route_draft_stops.size() >= 2 && has_action;
-        if (c.button(Rect{x, p.bottom() - 36, 210, 26}, "Apply & Start Route", in, can_apply,
+        if (c.button(Rect{x, p.bottom() - 36, 210, 26}, de ? "Route starten" : "Apply & Start Route", in, can_apply,
                      theme::kAccentGreen)) {
             sim::AssignFreightRouteCmd ac;
             ac.ship = s.id;
@@ -4510,7 +4532,7 @@ void render_trade_route_panel(UiCanvas& c, UiState& st, const GameHudView& game,
             st.route_draft_ship.reset();
         }
         if (s.nearby_kontor.has_value() && s.nearby_kontor_is_own && has_any_cargo) {
-            if (c.button(Rect{x + 218, p.bottom() - 36, 132, 26}, "Unload All Now", in, true,
+            if (c.button(Rect{x + 218, p.bottom() - 36, 132, 26}, de ? "Alles entladen" : "Unload All Now", in, true,
                          theme::kAccentAmber)) {
                 for (const auto& h : s.holds) {
                     if (h.goods != 0u && h.tons > 0u) {
@@ -4521,14 +4543,13 @@ void render_trade_route_panel(UiCanvas& c, UiState& st, const GameHudView& game,
             }
         } else if (leftover_holds > 0u) {
             char lbuf[64];
-            std::snprintf(lbuf, sizeof(lbuf), "%u leftover hold%s auto-clear%s",
-                          leftover_holds, leftover_holds == 1u ? "" : "s",
-                          leftover_holds == 1u ? "s" : "");
+            std::snprintf(lbuf, sizeof(lbuf), "%s",
+                          de ? "Übrige Ladung wird geleert" : "Leftover cargo is cleared");
             c.draw_text(x + 218, p.bottom() - 29, lbuf, theme::kAccentAmber);
         }
     }
 
-    if (c.button(Rect{p.right() - 108, p.bottom() - 36, 94, 26}, "Close (T)", in)) {
+    if (c.button(Rect{p.right() - 108, p.bottom() - 36, 94, 26}, de ? "Zu (T)" : "Close (T)", in)) {
         st.overlay = InGameOverlay::None;
     }
 }
@@ -6383,7 +6404,7 @@ void render_ingame_hud(UiCanvas& c, UiState& st, const GameHudView& game, const 
     if (st.overlay == InGameOverlay::KontorPanel) {
         render_kontor_panel(c, st, game, in, out);
     } else if (st.overlay == InGameOverlay::TradeRoutePanel) {
-        render_trade_route_panel(c, st, game, in, out);
+        render_trade_route_panel(c, st, game, in, out, icons);
     } else if (st.overlay == InGameOverlay::ResearchPanel) {
         render_research_panel(c, st, game, in, out);
     } else if (st.overlay == InGameOverlay::ChroniclePanel) {

@@ -628,6 +628,7 @@ struct GameHudView {
 
     std::vector<CityHudInfo> own_cities;
     std::vector<std::pair<sim::BuildingId, std::string>> trade_partner_ports;
+    std::vector<std::pair<sim::GoodsId, std::string>> trade_goods; ///< names in the game's language
     std::vector<OwnShipSummary> own_ships;
     std::vector<OwnShipSummary> own_units;
     std::size_t selected_city_idx = 0;
@@ -895,8 +896,11 @@ struct UiState {
     // Trade Route Editor, Research & Chronicle Log state (H1, H2, H4)
     std::optional<sim::FigureId> route_draft_ship;
     std::vector<sim::FreightStop> route_draft_stops;
-    std::size_t route_good_idx = 0;
+    sim::GoodsId route_good = 31; // spices
     std::uint32_t route_tons = 10;
+    int route_scroll = 0;
+    std::optional<ListGrab> route_grab; // the list of stops is being dragged
+    bool route_good_open = false;       // the goods are shown to choose from
     std::uint8_t research_category = 0;
     int chronicle_scroll = 0;
     std::deque<EventLogEntry> event_log;

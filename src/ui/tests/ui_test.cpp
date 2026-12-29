@@ -2569,3 +2569,79 @@ TEST_CASE("The campaign goes on with the next mission, and any mission can be ch
     CHECK(click(640, 360 + 115 - 38).empty()); // the last one offers the saved games
     CHECK(st.overlay == InGameOverlay::InGameMenu);
 }
+
+TEST_CASE("The trade route window: ports both ways, goods to choose from, every stop in reach") {
+    using namespace anno::ui;
+    using namespace anno::sim;
+    anno::assets::Rgba target;
+    target.width = 1280;
+    target.height = 720;
+    target.pixels.assign(std::size_t{1280} * 720 * 4u, 0u);
+    UiState st;
+    st.startup_name_prompt = false;
+    st.screen = AppScreen::InGame;
+    st.overlay = InGameOverlay::TradeRoutePanel;
+    GameHudView game;
+    for (std::uint32_t i = 0; i < 3; ++i) {
+        CityHudInfo city;
+        city.ref = CityRef{IslandId{i}, CityNo{1}};
+        city.name = "City " + std::to_string(i + 1);
+        city.kontor_id = BuildingId{101 + i};
+        game.own_cities.push_back(city);
+    }
+    ShipHudInfo ship;
+    ship.id = FigureId{7};
+    ship.is_own = true;
+    ship.label = "Trader";
+    game.selected_ship = ship;
+    game.trade_goods = {{31u, "Gew\xC3\xBCrze"}, {30u, "Tabak"}};
+    std::uint64_t ms = 100;
+    const auto click = [&](int x, int y, int wheel = 0) {
+        UiInput in;
+        in.mouse_x = x;
+        in.mouse_y = y;
+        in.mouse_clicked = in.mouse_down = wheel == 0;
+        in.wheel_y = wheel;
+        auto r = render_and_handle_ui(target, st, game, {}, in, ms += 16);
+        (void)render_and_handle_ui(target, st, game, {}, {}, ms += 16);
+        return r;
+    };
+    (void)click(5, 700);
+    REQUIRE(st.route_draft_stops.size() == 2);
+    // The panel is at (370, 66), 540 x 588; the goods row at y 164, the stops from y 196 on.
+    const int x = 384, goods_y = 66 + 42 + 20 + 30 + 6 + 13, list_y = goods_y - 13 + 32;
+    CHECK(st.route_draft_stops[0].warehouse.v == 101);
+    (void)click(x + 28 + 10, list_y + 16);
+    CHECK(st.route_draft_stops[0].warehouse.v == 103); // back from the first to the last
+    (void)click(x + 28 + 206, list_y + 16);
+    CHECK(st.route_draft_stops[0].warehouse.v == 101);
+
+    (void)click(x + 100, goods_y);
+    CHECK(st.route_good_open);
+    (void)click(x + 128 + 20, goods_y + 32); // the second good, tobacco
+    CHECK_FALSE(st.route_good_open);
+    CHECK(st.route_tons == 10);
+    (void)click(x + 480, goods_y);
+    (void)click(x + 340, goods_y);
+    CHECK(st.route_tons == 19);
+    (void)click(x + 270, list_y + 16);
+    REQUIRE(st.route_draft_stops[0].actions.size() == 2);
+    CHECK(st.route_draft_stops[0].actions[1].goods == 30);
+    CHECK(st.route_draft_stops[0].actions[1].tons == 19);
+    (void)click(x + 20, list_y + 45); // a click on an order removes it
+    CHECK(st.route_draft_stops[0].actions.size() == 1);
+
+    for (int i = 0; i < 6; ++i)
+        (void)click(x + 450, 66 + 42 + 20 + 12);
+    REQUIRE(st.route_draft_stops.size() == 8);
+    CHECK(st.route_scroll == 4); // the new stop is shown
+    (void)click(x + 270, list_y + 3 * 98 + 16);
+    CHECK(st.route_draft_stops[7].actions.size() == 1);
+    (void)click(x + 200, list_y + 100, 9);
+    CHECK(st.route_scroll == 0);
+    const auto r = click(x + 100, 66 + 588 - 23);
+    REQUIRE(r.actions.size() == 1);
+    const auto* sent = std::get_if<ActSimCommand>(&r.actions[0]);
+    REQUIRE(sent != nullptr);
+    CHECK(std::get<AssignFreightRouteCmd>(sent->body).stops.size() == 8);
+}

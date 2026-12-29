@@ -6184,6 +6184,26 @@ std::vector<sim::CombatVfxEvent> GameSessionDriver::drain_combat_vfx() {
     return out;
 }
 
+namespace {
+std::string ship_name(const sim::World& w, const sim::Figure& f) {
+    const std::string_view custom = w.figure_custom_name(f.id);
+    return !custom.empty() ? std::string(custom) : ship_display_name(f.kind);
+}
+std::string freight_failure_text(sim::Reject why) {
+    const bool de = ui::is_german();
+    switch (why) {
+    case sim::Reject::OutOfRange:
+        return de ? "Anleger zu weit weg" : "dock out of reach";
+    case sim::Reject::NotCityOwner:
+        return de ? "kein Handelsvertrag" : "no trade treaty";
+    case sim::Reject::NoBuildingAtTile:
+        return de ? "Kontor fehlt" : "warehouse is gone";
+    default:
+        return de ? "kein Weg dorthin" : "no way there";
+    }
+}
+} // namespace
+
 std::vector<GameSessionDriver::MissionEvent> GameSessionDriver::drain_mission_events() {
     return std::exchange(pending_mission_events_, {});
 }
@@ -6354,8 +6374,12 @@ std::vector<GameSessionDriver::SimNoticeItem> GameSessionDriver::drain_sim_notic
             out.push_back({std::move(msg), true, 0});
         } else if (ev.kind == sim::SimEventKind::Freight) {
             if (ev.code == static_cast<std::uint32_t>(sim::FreightSignal::Failed)) {
-                out.push_back({de ? "Handelsroute gestoppt (Hafen blockiert) — Routen (T) prüfen!"
-                                  : "A trade route stopped (dock blocked or unreachable) — check Trade Routes (T)!",
+                const auto* ship = sim::find_figure(world_->figures(), ev.figure);
+                const std::string name = ship != nullptr ? ship_name(*world_, *ship) : "";
+                const std::string why =
+                    freight_failure_text(ev.freight ? ev.freight->reason : sim::Reject::None);
+                out.push_back({(de ? "Handelsroute gestoppt: " : "Trade route stopped: ") + name +
+                                   " (" + why + ")",
                                true, code16});
             }
         } else if (ev.kind == sim::SimEventKind::Notice) {
@@ -8434,10 +8458,15 @@ ui::GameHudView GameSessionDriver::build_game_hud_view(
     }
 
     // Fleet count, minimap ship markers, flagship tile & selected ship panel data
-    auto ship_label = [&](const sim::Figure& f) -> std::string {
-        const std::string_view custom = w.figure_custom_name(f.id);
-        return !custom.empty() ? std::string(custom) : ship_display_name(f.kind);
-    };
+    const auto ship_label = [&](const sim::Figure& f) { return ship_name(w, f); };
+    if (selected_ship.has_value()) {
+        constexpr std::size_t kGoods = 54; // the rest of the table: crops, buildings, soldiers
+        for (sim::GoodsId g = 1; g < std::min(kGoods, w.types().goods_table().size()); ++g) {
+            if (w.types().goods_table()[g].name != "UNUSED") {
+                v.trade_goods.emplace_back(g, good_name(g));
+            }
+        }
+    }
     for (const auto& slot : w.figures().list.slots) {
         if (!slot.has_value() || !slot->nav.has_value() || slot->expiry_stamp.has_value()) {
             continue;
@@ -8550,14 +8579,7 @@ ui::GameHudView GameSessionDriver::build_game_hud_view(
                 sh.freight_suspended = (fr->status == sim::FreightStatus::Suspended);
                 sh.freight_failed = (fr->status == sim::FreightStatus::Failed);
                 if (sh.freight_failed) {
-                    sh.freight_reject_reason =
-                        fr->last_reject == sim::Reject::OutOfRange
-                            ? "Out of dock range"
-                            : (fr->last_reject == sim::Reject::NotCityOwner
-                                   ? "No trade treaty"
-                                   : (fr->last_reject == sim::Reject::NoBuildingAtTile
-                                          ? "Port missing"
-                                          : "Route blocked"));
+                    sh.freight_reject_reason = freight_failure_text(fr->last_reject);
                 }
                 sh.freight_stop_index = fr->stop_index;
                 sh.freight_cycles = fr->completed_cycles;
