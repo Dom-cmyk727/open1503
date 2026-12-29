@@ -2047,7 +2047,7 @@ TEST_CASE("ui: enlarged menus take clicks where they are drawn, and long lists o
     CHECK(st.save_scroll == 0);
 }
 
-TEST_CASE("The list of scenarios scrolls by dragging, by its bar and by wheel; a tap chooses") {
+TEST_CASE("The list of scenarios scrolls by dragging, by its bar and by wheel, a tap chooses") {
     using namespace anno::ui;
     anno::assets::Rgba target;
     target.width = 1280;
