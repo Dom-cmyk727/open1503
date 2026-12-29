@@ -604,11 +604,11 @@ TEST_CASE("ui: 4h-6h gaps - multi-stop trade route editor, research tree, shipya
     // 2. H2: Research Tree Panel renders branching decision tree & emits kWireResearch on node click
     st.overlay = InGameOverlay::ResearchPanel;
     st.research_category = 3u; // Civilian branch (49 Well -> 51 Fire Brigade)
-    // Panel centered: 960x580 at (160, 70); Civilian col=0 row=0 card at (190, 204, 205, 92);
-    // Research action button at bottom strip (196..389, 272..291).
+    // Panel centered: 960x608 at (160, 56); Civilian col=0 row=0 card at (190, 194, 205, 92);
+    // Research action button at bottom strip (196..389, 262..281).
     UiInput res_click;
     res_click.mouse_x = 292;
-    res_click.mouse_y = 281;
+    res_click.mouse_y = 270;
     res_click.mouse_clicked = true;
     r = render_and_handle_ui(target, st, game, mp, res_click, 4100);
     CHECK(r.captures_mouse);
@@ -623,6 +623,62 @@ TEST_CASE("ui: 4h-6h gaps - multi-stop trade route editor, research tree, shipya
         }
     }
     CHECK(got_research);
+
+    // 2b. Clicking a locked research card emits an explicit error toast explaining why.
+    {
+        ResearchItemInfo locked;
+        locked.id = 58u; // Courthouse (col 2, row 2)
+        locked.category = 3u;
+        locked.name = "Courthouse";
+        locked.cost_knowledge = 30u;
+        locked.cost_gold = 200u;
+        locked.requires_university = true;
+        locked.can_research = false;
+        locked.blocker_reason = "Exceeds city Knowledge cap (30 needed, cap 25)";
+        game.research_items.push_back(locked);
+        st.toasts.clear();
+        UiInput locked_click;
+        locked_click.mouse_x = 190 + 2 * (205 + 26) + 80;
+        locked_click.mouse_y = 194 + 2 * (92 + 24) + 50;
+        locked_click.mouse_clicked = true;
+        (void)render_and_handle_ui(target, st, game, mp, locked_click, 4120);
+        REQUIRE(!st.toasts.empty());
+        CHECK(st.toasts.back().is_error);
+        CHECK(st.toasts.back().text.find("Knowledge cap") != std::string::npos);
+    }
+
+    // 2c. Trade Route Editor rotates cycle to start at docked loading stop instead of sailing empty.
+    {
+        st.overlay = InGameOverlay::TradeRoutePanel;
+        st.route_draft_ship.reset();
+        sh.holds.clear(); // ship is empty
+        sh.nearby_kontor = anno::sim::BuildingId{20}; // docked at Stop 2 (c1)
+        sh.nearby_kontor_is_own = true;
+        anno::sim::FreightStop st0;
+        st0.warehouse = anno::sim::BuildingId{10};
+        st0.actions.push_back({anno::sim::FreightDirection::UnloadAmount, 31u, 50u});
+        anno::sim::FreightStop st1;
+        st1.warehouse = anno::sim::BuildingId{20};
+        st1.actions.push_back({anno::sim::FreightDirection::LoadTarget, 31u, 50u});
+        sh.route_stops = {st0, st1};
+        game.selected_ship = sh;
+        UiInput rot_apply_click;
+        rot_apply_click.mouse_x = 384 + 105;
+        rot_apply_click.mouse_y = 631;
+        rot_apply_click.mouse_clicked = true;
+        const auto ar = render_and_handle_ui(target, st, game, mp, rot_apply_click, 4140);
+        bool rotated_ok = false;
+        for (const auto& act : ar.actions) {
+            if (const auto* sc = std::get_if<ActSimCommand>(&act)) {
+                if (const auto* fc = std::get_if<anno::sim::AssignFreightRouteCmd>(&sc->body)) {
+                    REQUIRE(fc->stops.size() == 2u);
+                    rotated_ok = (fc->stops[0].warehouse == anno::sim::BuildingId{20} &&
+                                  fc->stops[1].warehouse == anno::sim::BuildingId{10});
+                }
+            }
+        }
+        CHECK(rotated_ok);
+    }
 
     // 3. H3: Dedicated Shipyard Inspector emits kWireBuildShip directly
     st.overlay = InGameOverlay::None;

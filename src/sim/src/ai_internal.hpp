@@ -284,6 +284,9 @@ struct CityCensus {
     /// by the overlapping market discs of `road_reach`; valid while the census lives, as above.
     mutable std::vector<std::int8_t> road_pass;
     mutable std::uint32_t road_pass_type = 0u;
+    /// Improved mode only: tiles on `island` reachable on foot/cart from the city's Kontor
+    /// (never crossing unbridged rivers or sheer cliff walls); built once in build_city_census.
+    std::vector<std::uint8_t> kontor_land;
     /// The improved mode's memory while this city takes its build turn (ai_memory.cpp); null in
     /// the mode "as in the original" and for every other city.
     AiMemoryTurn* memory = nullptr;
@@ -437,6 +440,7 @@ UncoveredResult find_uncovered_houses_for_type(const CityCensus& cc, const TickC
 
 // ai_sites.cpp
 TileXY mason_target(const CityCensus& cc, const TickContext& tc);
+void build_kontor_land(CityCensus& cc, const TickContext& tc);
 /// Improved mode: whether `bt` works a quarry (a stonemason: its input is a quarry's output).
 bool works_a_quarry(const TypeRegistry& types, const BuildingType& bt);
 /// Improved mode: where a stonemason of `mason` goes, by the city's quarries of its input, as

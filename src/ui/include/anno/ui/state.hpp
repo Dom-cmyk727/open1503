@@ -113,6 +113,7 @@ struct ResearchItemInfo {
     int progress_pct = 0;
     bool researched = false;
     std::uint8_t pre2 = 0;
+    std::string blocker_reason;
 };
 
 // --- Read-only snapshots fed into the In-Game HUD panels ---

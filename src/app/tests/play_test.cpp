@@ -22,6 +22,7 @@
 #include <anno/app/commands_file.hpp>
 #include <anno/app/construction_menu.hpp>
 #include <anno/app/figure_layer.hpp>
+#include <anno/app/he_selection_panel.hpp>
 #include <anno/app/mp_play_driver.hpp>
 #include <anno/app/play.hpp>
 #include <anno/app/statistics_telemetry.hpp>
@@ -2398,4 +2399,88 @@ TEST_CASE("play: own_commands_done ignores rejects, unlock_hint empty when allow
     for (const auto& br : stats.buildings) {
         CHECK(br.active + br.blocked_input <= br.count);
     }
+}
+
+TEST_CASE("playtest_video_fixes: research blockers, shipyard cannon feedback, stationary wake cutoff, and cached dock resolve") {
+    // 1. Stationary ship with FigureAction::Walk stops emitting frozen wake after >= 0.30s idle.
+    {
+        anno::app::FigureLayer layer(std::filesystem::path{});
+        anno::app::LiveFigureSnapshot ship;
+        ship.id = anno::sim::FigureId{77u};
+        ship.kind = 1504u;
+        ship.is_ship = true;
+        ship.on_water = true;
+        ship.action = anno::app::FigureAction::Walk;
+        ship.pos = anno::sim::FixedPos{80 * 256, 80 * 256};
+        CHECK(layer.compute_wakes({ship}, 0.016).size() == 1u);
+        for (int i = 0; i < 6; ++i) {
+            (void)layer.compute_wakes({ship}, 0.06);
+        }
+        CHECK(layer.compute_wakes({ship}, 0.06).empty());
+    }
+
+    // 2. Shipyard [+] cannon spinner with 0 ship cannons keeps HePanelActionKind::None and
+    //    produces explicit Gunsmith vs Cannon Foundry guidance in feedback_toast.
+    {
+        anno::ui::GameHudView hud;
+        hud.gold = 50000;
+        anno::ui::BuildingHudInfo yard;
+        yard.id = anno::sim::BuildingId{500u};
+        yard.type = anno::sim::TypeId{1020u};
+        yard.is_own = true;
+        yard.is_shipyard = true;
+        yard.shipyard_wood_t = 50u;
+        yard.shipyard_cloth_t = 50u;
+        yard.shipyard_ropes_t = 50u;
+        yard.shipyard_cannons_t = 0u;
+        yard.shipyard_ship_researched = {true, true, true, true, true, true};
+        hud.selected_building = yard;
+        anno::app::HeSelectionState st;
+        const auto act = anno::app::click_he_selection_panel(hud, st, false, false, 960.0, 615.0);
+        CHECK(act.kind == anno::app::HePanelActionKind::None);
+        CHECK(act.feedback_is_error);
+        CHECK(act.feedback_toast.find("Gunsmith") != std::string::npos);
+        const auto tip = anno::app::hover_he_selection_panel(hud, st, false, false, 960.0, 615.0);
+        REQUIRE(tip.has_value());
+        CHECK(tip->find("Gunsmith") != std::string::npos);
+    }
+
+    // 3. Research blocker reasons & cached dock resolution on real HE data.
+    const auto dir = anno::test::game_dir();
+    if (!dir) {
+        return;
+    }
+    anno::app::GameSessionDriver drv(*dir, {});
+    anno::sim::EndlessGenParams ep;
+    ep.seed = 9001u;
+    ep.player_count = 2;
+    ep.human_count = 1;
+    ep.map_size = anno::sim::GenMapSize::Small;
+    ep.island_size = anno::sim::GenIslandSize::Medium;
+    ep.enhanced_rules = true;
+    auto started = drv.start_endless(ep, false);
+    REQUIRE_MESSAGE(started.ok(), started.error());
+    const auto hud = drv.build_game_hud_view(std::nullopt, 0, 60.0, true, true);
+    REQUIRE(hud.research_items.size() == 38u);
+    bool checked_no_school = false;
+    bool checked_no_univ = false;
+    bool checked_prereq = false;
+    for (const auto& ri : hud.research_items) {
+        if (ri.id == 49u) { // Well (School, no prereq)
+            CHECK_FALSE(ri.can_research);
+            CHECK(ri.blocker_reason.find("School") != std::string::npos);
+            checked_no_school = true;
+        } else if (ri.id == 21u) { // Field Cannon (University, no prereq)
+            CHECK_FALSE(ri.can_research);
+            CHECK(ri.blocker_reason.find("University") != std::string::npos);
+            checked_no_univ = true;
+        } else if (ri.id == 51u) { // Fire Brigade (requires Well)
+            CHECK_FALSE(ri.can_research);
+            CHECK(ri.blocker_reason.find("Well") != std::string::npos);
+            checked_prereq = true;
+        }
+    }
+    CHECK(checked_no_school);
+    CHECK(checked_no_univ);
+    CHECK(checked_prereq);
 }

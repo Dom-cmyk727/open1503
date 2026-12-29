@@ -47,6 +47,9 @@ constexpr std::int32_t kMasonQuarryReach = 8;
 
 /// A ship below this share of its hit points (percent) goes home for repair (tuning).
 constexpr std::uint32_t kRepairHpPercent = 45u;
+/// Improved mode: an armed warship actively fighting an enemy ship within cannon range stays in
+/// the battle down to this HP share (percent) unless its opponent is even closer to sinking (tuning).
+constexpr std::uint32_t kEngagedWarshipRetreatHpPercent = 25u;
 /// A ship within this many tiles of its home dock counts as arrived for repair (tuning).
 constexpr std::int64_t kDockArrivalTiles = 10;
 /// Tiles within which a warship looks for a hostile ship to intercept (tuning).

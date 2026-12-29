@@ -159,6 +159,8 @@ struct HePanelAction {
     std::uint32_t trade_tons = 0;
     std::uint32_t trade_price = 0;
     ui::InGameOverlay overlay = ui::InGameOverlay::None;
+    std::string feedback_toast;
+    bool feedback_is_error = false;
 };
 
 /// Maps an authentic Anno 1503 `sim::GoodsId` to its unshifted GOG/HE-Eng `fenster.tex`

@@ -4,6 +4,7 @@
 #include <fstream>
 #include <set>
 #include <thread>
+#include <unordered_set>
 
 #include <anno/app/mp_play_driver.hpp>
 #include <anno/app/user_profile.hpp>
@@ -2229,6 +2230,9 @@ void GameSessionDriver::leave_multiplayer() {
 }
 
 void GameSessionDriver::stop_world() {
+    dock_route_cache_.clear();
+    dock_cache_world_ = nullptr;
+    dock_cache_scene_gen_ = UINT64_MAX;
     join_steps_nothrow();
     cancel_async_snapshot();
     mp_active_turn_.reset();
@@ -5805,7 +5809,14 @@ GameSessionDriver::resolve_warehouse_dock(sim::BuildingId warehouse,
         }
         std::vector<sim::TileXY> q;
         q.reserve(1024);
+        std::unordered_set<std::uint64_t> seen;
+        seen.reserve(1024);
+        auto pack_xy = [](int x, int y) {
+            return (static_cast<std::uint64_t>(static_cast<std::uint32_t>(x)) << 32) |
+                   static_cast<std::uint32_t>(y);
+        };
         q.push_back({sx, sy});
+        seen.insert(pack_xy(sx, sy));
         for (std::size_t head = 0; head < q.size() && q.size() < 1024; ++head) {
             const auto cur = q[head];
             for (int d = 0; d < 4; ++d) {
@@ -5817,14 +5828,7 @@ GameSessionDriver::resolve_warehouse_dock(sim::BuildingId warehouse,
                 if (w.island_at(nx, ny) == nullptr) {
                     return true;
                 }
-                bool seen = false;
-                for (const auto& v : q) {
-                    if (v.x == nx && v.y == ny) {
-                        seen = true;
-                        break;
-                    }
-                }
-                if (!seen) {
+                if (seen.insert(pack_xy(nx, ny)).second) {
                     q.push_back({nx, ny});
                 }
             }
@@ -5958,7 +5962,12 @@ GameSessionDriver::resolve_warehouse_dock(sim::BuildingId warehouse,
             costs.classes.push_back(
                 {c.open_orth, c.open_diag, c.shore_orth, c.shore_diag, i != 3});
         }
-        const sim::CoastIndex coast(wts, {});
+        if (dock_cache_world_ != &w || dock_cache_scene_gen_ != scene_gen_) {
+            dock_route_cache_.clear();
+            dock_cache_world_ = &w;
+            dock_cache_scene_gen_ = scene_gen_;
+        }
+        const sim::CoastIndex& coast = dock_route_cache_.get(w);
         // Pass 1: use virtual K5 stamps only at other ships' persistent docks for THIS warehouse
         // (not transient ships passing nearby) so co-docking routes stay >= 3 tiles apart and
         // still land inside ShipCargo range. Pass 2: zero-stamp reachability fallback for narrow
@@ -6276,7 +6285,7 @@ std::vector<GameSessionDriver::SimNoticeItem> GameSessionDriver::drain_sim_notic
                     last_naval_toast_wall_.time_since_epoch().count() == 0 ||
                     std::chrono::duration_cast<std::chrono::milliseconds>(
                         wall_now - last_naval_toast_wall_)
-                            .count() >= 10000;
+                            .count() >= 35000;
                 if (wall_ready) {
                     last_naval_toast_wall_ = wall_now;
                     last_naval_toast_tick_ = ev.tick;
@@ -6293,9 +6302,25 @@ std::vector<GameSessionDriver::SimNoticeItem> GameSessionDriver::drain_sim_notic
                                   : "One of your ships was sunk in naval combat!",
                                true, code16});
             } else if (ev.code == 0x514Cu) {
-                out.push_back({de ? "Ein K\xC3\xBCstengeb\xC3\xA4ude wurde durch Beschuss zerst\xC3\xB6rt!"
-                                  : "A coastal building was destroyed by naval bombardment!",
-                               true, code16});
+                std::string cname;
+                if (const auto* isl = world_->island_at(ev.x, ev.y)) {
+                    for (std::size_t ci = 0; ci < isl->cities.size(); ++ci) {
+                        if (isl->cities[ci].has_value() &&
+                            isl->cities[ci]->owner == local_player_) {
+                            cname = city_display_name(*isl, *isl->cities[ci], ci);
+                            break;
+                        }
+                    }
+                }
+                std::string msg =
+                    cname.empty()
+                        ? (de ? "Ein K\xC3\xBCstengeb\xC3\xA4ude wurde durch Beschuss zerst\xC3\xB6rt!"
+                              : "A coastal building was destroyed by naval bombardment!")
+                        : (de ? ("Ein K\xC3\xBCstengeb\xC3\xA4ude in " + cname +
+                                 " wurde durch Beschuss zerst\xC3\xB6rt!")
+                              : ("A coastal building in " + cname +
+                                 " was destroyed by naval bombardment!"));
+                out.push_back({std::move(msg), true, code16});
             } else if (ev.code == 0x514Du) {
                 out.push_back({de ? "Eines Ihrer Geb\xC3\xA4ude wurde von feindlichen Truppen zerst\xC3\xB6rt!"
                                   : "One of your buildings was destroyed by enemy troops!",
@@ -8545,6 +8570,12 @@ ui::GameHudView GameSessionDriver::build_game_hud_view(
     // so multi-city UI buttons never light up when knowledge lives in a city without a School/Univ.
     std::int64_t idle_school_k = -1;
     std::int64_t idle_univ_k = -1;
+    std::int64_t best_school_k = -1;
+    std::int64_t best_school_cap = 0;
+    std::int64_t best_univ_k = -1;
+    std::int64_t best_univ_cap = 0;
+    bool any_school_fac = false;
+    bool any_univ_fac = false;
     std::int64_t best_fac_k = -1;
     std::int64_t best_fac_cap = 0;
     for (const auto& isl : w.islands()) {
@@ -8565,9 +8596,19 @@ ui::GameHudView GameSessionDriver::build_game_hud_view(
             }
             const std::int64_t ck = static_cast<std::int64_t>(city->knowledge_q8 >> 8);
             const std::int64_t ccap = static_cast<std::int64_t>(city->knowledge_cap_q8 >> 8);
-            if ((c_sch || c_uni) && ck > best_fac_k) {
-                best_fac_k = ck;
-                best_fac_cap = ccap;
+            if (c_sch || c_uni) {
+                any_school_fac = true;
+                if (ck > best_school_k) best_school_k = ck;
+                if (ccap > best_school_cap) best_school_cap = ccap;
+                if (ck > best_fac_k || (ck == best_fac_k && ccap > best_fac_cap)) {
+                    best_fac_k = ck;
+                    best_fac_cap = ccap;
+                }
+            }
+            if (c_uni) {
+                any_univ_fac = true;
+                if (ck > best_univ_k) best_univ_k = ck;
+                if (ccap > best_univ_cap) best_univ_cap = ccap;
             }
             if (city->active_research_id == 0u) {
                 if ((c_sch || c_uni) && ck > idle_school_k) idle_school_k = ck;
@@ -8590,6 +8631,7 @@ ui::GameHudView GameSessionDriver::build_game_hud_view(
             }
         }
     }
+    const bool de_ui = ui::is_german();
     const auto catalog = sim::research_catalog();
     v.research_items.reserve(catalog.size());
     for (const auto& spec : catalog) {
@@ -8612,6 +8654,10 @@ ui::GameHudView GameSessionDriver::build_game_hud_view(
             (spec.pre1 == 0 || (local_pl != nullptr && local_pl->research.researched(spec.pre1))) &&
             (spec.pre2 == 0 || (local_pl != nullptr && local_pl->research.researched(spec.pre2)));
         const std::int64_t avail_k = spec.requires_university ? idle_univ_k : idle_school_k;
+        const bool has_req_fac = spec.requires_university ? any_univ_fac : any_school_fac;
+        const std::int64_t fac_cap = spec.requires_university ? best_univ_cap : best_school_cap;
+        const std::int64_t fac_k = std::max<std::int64_t>(
+            0, spec.requires_university ? best_univ_k : best_school_k);
         ri.can_research =
             !ri.researched &&
             (free_res ||
@@ -8632,6 +8678,42 @@ ui::GameHudView GameSessionDriver::build_game_hud_view(
                 ri.progress_pct = v.active_research_pct;
             }
             ri.can_research = false;
+        } else if (!ri.researched && !ri.can_research && !free_res) {
+            if (!ri.prereqs_met && !ri.prereq_name.empty()) {
+                ri.blocker_reason =
+                    (de_ui ? "Zuerst erforschen: " : "Research prerequisite first: ") +
+                    ri.prereq_name;
+            } else if (!has_req_fac) {
+                ri.blocker_reason = spec.requires_university
+                                        ? (de_ui ? "Ben\xC3\xB6tigt eine Hochschule in deiner Stadt"
+                                                 : "Requires a University in your city")
+                                        : (de_ui ? "Ben\xC3\xB6tigt eine Schule oder Hochschule"
+                                                 : "Requires a School or University");
+            } else if (avail_k < 0) {
+                ri.blocker_reason =
+                    spec.requires_university
+                        ? (de_ui ? "Hochschule forscht bereits an einer anderen Technologie"
+                                 : "University is already researching another technology")
+                        : (de_ui ? "Schule/Hochschule forscht bereits an einer Technologie"
+                                 : "School/University is already researching another technology");
+            } else if (static_cast<std::int64_t>(spec.cost_knowledge) > fac_cap) {
+                ri.blocker_reason =
+                    (de_ui ? "Wissens-Limit zu niedrig (" : "Exceeds city Knowledge cap (") +
+                    std::to_string(spec.cost_knowledge) + (de_ui ? " n\xC3\xB6tig, Max. " : " needed, cap ") +
+                    std::to_string(fac_cap) +
+                    (de_ui ? " — Bev\xC3\xB6lkerung aufsteigen lassen oder Bibliotheken bauen)"
+                           : " — advance population tier or build Libraries)");
+            } else if (avail_k < static_cast<std::int64_t>(spec.cost_knowledge)) {
+                ri.blocker_reason =
+                    (de_ui ? "Zu wenig Wissen (" : "Not enough Knowledge yet (") +
+                    std::to_string(fac_k) + "/" + std::to_string(fac_cap) +
+                    (de_ui ? ", ben\xC3\xB6tigt " : ", need ") +
+                    std::to_string(spec.cost_knowledge) +
+                    (de_ui ? " — kurz warten bis es ansteigt)" : " — wait for it to accumulate)");
+            } else if (v.gold < static_cast<std::int64_t>(spec.cost_gold)) {
+                ri.blocker_reason = (de_ui ? "Zu wenig Gold (ben\xC3\xB6tigt " : "Not enough Gold (need ") +
+                                    std::to_string(spec.cost_gold) + "g)";
+            }
         }
         if (ri.researched) {
             ++v.researched_count;

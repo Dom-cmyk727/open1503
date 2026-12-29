@@ -3892,7 +3892,7 @@ void render_diplomacy_panel(UiCanvas& c, UiState& st, const GameHudView& game, c
 }
 
 void render_trade_route_panel(UiCanvas& c, UiState& st, const GameHudView& game, const UiInput& in,
-                              UiRenderResult& out) {
+                              std::uint64_t now_ms, UiRenderResult& out) {
     const Rect p = draggable_panel(c, st, in, trade_route_panel_rect(c, st.use_he_hud));
     c.draw_parchment_panel(p, "TRADE ROUTE EDITOR  -  AUTOMATED MULTI-STOP SHIPPING");
     if (c.button(Rect{p.right() - 30, p.y + 4, 26, 24}, "X", in, true, theme::kAccentRed)) {
@@ -4078,10 +4078,19 @@ void render_trade_route_panel(UiCanvas& c, UiState& st, const GameHudView& game,
 
             char slbl[64];
             std::snprintf(slbl, sizeof(slbl), "Stop %zu: %s", si + 1,
-                          font_bytes(port_name_of(stop.warehouse), 16).c_str());
+                          font_bytes(port_name_of(stop.warehouse), 14).c_str());
             c.draw_text(card.x + 8, card.y + 6, slbl, theme::kInk);
 
-            if (c.button(Rect{card.x + 216, card.y + 4, 84, 22}, "Next Port", in)) {
+            if (c.button(Rect{card.x + 178, card.y + 4, 22, 22}, "^", in, si > 0)) {
+                std::swap(st.route_draft_stops[si], st.route_draft_stops[si - 1]);
+                break;
+            }
+            if (c.button(Rect{card.x + 202, card.y + 4, 22, 22}, "v", in,
+                         si + 1 < st.route_draft_stops.size())) {
+                std::swap(st.route_draft_stops[si], st.route_draft_stops[si + 1]);
+                break;
+            }
+            if (c.button(Rect{card.x + 228, card.y + 4, 78, 22}, "Next Port", in)) {
                 std::size_t cur_pi = 0;
                 for (std::size_t pi = 0; pi < ports.size(); ++pi) {
                     if (ports[pi].wh == stop.warehouse) {
@@ -4093,12 +4102,12 @@ void render_trade_route_panel(UiCanvas& c, UiState& st, const GameHudView& game,
                 stop.dock_x_q8 = 0;
                 stop.dock_y_q8 = 0;
             }
-            if (c.button(Rect{card.x + 304, card.y + 4, 72, 22}, "+Load", in,
+            if (c.button(Rect{card.x + 310, card.y + 4, 68, 22}, "+Load", in,
                          stop.actions.size() < 8, theme::kAccentGreen)) {
                 stop.actions.push_back(
                     sim::FreightAction{sim::FreightDirection::LoadTarget, pick_good, st.route_tons});
             }
-            if (c.button(Rect{card.x + 380, card.y + 4, 84, 22}, "+Unload", in,
+            if (c.button(Rect{card.x + 382, card.y + 4, 82, 22}, "+Unload", in,
                          stop.actions.size() < 8, theme::kAccentAmber)) {
                 stop.actions.push_back(sim::FreightAction{sim::FreightDirection::UnloadAmount,
                                                           pick_good, st.route_tons});
@@ -4171,6 +4180,49 @@ void render_trade_route_panel(UiCanvas& c, UiState& st, const GameHudView& game,
             sim::AssignFreightRouteCmd ac;
             ac.ship = s.id;
             ac.stops = st.route_draft_stops;
+            // If the ship is already docked at a later stop that loads cargo while stop 0 has
+            // nothing onboard to unload, rotate the cycle so the ship loads immediately here
+            // instead of sailing away empty across the map!
+            if (s.nearby_kontor.has_value() && !ac.stops.empty() &&
+                ac.stops[0].warehouse != *s.nearby_kontor) {
+                auto ship_has_good = [&](sim::GoodsId g) {
+                    for (const auto& h : s.holds) {
+                        if (h.goods == g && h.tons > 0u) return true;
+                    }
+                    return false;
+                };
+                bool stop0_actionable = false;
+                for (const auto& act : ac.stops[0].actions) {
+                    if (act.direction == sim::FreightDirection::LoadTarget ||
+                        ship_has_good(act.goods)) {
+                        stop0_actionable = true;
+                        break;
+                    }
+                }
+                if (!stop0_actionable) {
+                    for (std::size_t k = 1; k < ac.stops.size(); ++k) {
+                        if (ac.stops[k].warehouse == *s.nearby_kontor) {
+                            const bool has_load = std::any_of(
+                                ac.stops[k].actions.begin(), ac.stops[k].actions.end(),
+                                [](const sim::FreightAction& a) {
+                                    return a.direction == sim::FreightDirection::LoadTarget;
+                                });
+                            if (has_load) {
+                                std::rotate(ac.stops.begin(),
+                                            ac.stops.begin() + static_cast<std::ptrdiff_t>(k),
+                                            ac.stops.end());
+                                const bool de_msg = is_german();
+                                st.push_toast(
+                                    (de_msg ? "Route startet direkt am aktuellen Hafen: "
+                                            : "Route started at docked port: ") +
+                                        port_name_of(ac.stops[0].warehouse),
+                                    now_ms, false, 4500, game.game_seconds);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
             out.actions.push_back(ActSimCommand{ac});
             st.route_draft_ship.reset();
         }
@@ -4198,26 +4250,152 @@ void render_trade_route_panel(UiCanvas& c, UiState& st, const GameHudView& game,
     }
 }
 
+const char* research_effect_desc(std::uint32_t id, bool de) {
+    switch (id) {
+    // Weapons (1..13)
+    case 1:
+        return de ? "Schaltet Schwertschmiede & Schwertk\xC3\xA4mpfer (Nahkampf-Infanterie) frei."
+                  : "Unlocks Swordsmith & Swordsman (durable melee infantry) at the Fortress.";
+    case 2:
+        return de ? "Schaltet Belagerungswerkstatt & Katapult (Fern-Belagerung gegen Geb\xC3\xA4ude) frei."
+                  : "Unlocks Siege Works & Catapult (long-range stone siege vs. buildings/walls).";
+    case 3:
+        return de ? "Schaltet Waffenschmiede (Lanzen/\xC3\x84xte) & Lanzenknecht (stark gegen Reiter) frei."
+                  : "Unlocks Weaponsmith (Lances/Axes) & Lancer (heavy anti-cavalry infantry).";
+    case 4:
+        return de ? "Schaltet Bogenmacher & Bogensch\xC3\xBCtze (Fernkampf-Infanterie) frei."
+                  : "Unlocks Bowyer & Archer (ranged bow infantry) at the Fortress.";
+    case 5:
+        return de ? "Schaltet Belagerungsturm (gepanzerter Sturmangriff auf Mauern & T\xC3\xBCrme) frei."
+                  : "Unlocks Siege Tower (armored assault engine against walls & towers).";
+    case 6:
+        return de ? "Schaltet Kavallerie (schnelle Reiter mit \xC3\x84xten gegen Fernk\xC3\xA4mpfer) frei."
+                  : "Unlocks Cavalry (fast shock horsemen armed with Axes, strong vs. ranged).";
+    case 7:
+        return de ? "Erh\xC3\xB6ht Schaden von Bogensch\xC3\xBCtzen, Wacht\xC3\xBCrmen & J\xC3\xA4gern (+10% Pfeilschaden)."
+                  : "Boosts Archer & Watchtower/Guard Tower arrow damage (+10% piercing power).";
+    case 8:
+        return de ? "Erh\xC3\xB6ht Reichweite von Bogensch\xC3\xBCtzen (+1 Feld Fernkampfreichweite)."
+                  : "Increases Archer firing range (+1 tile bow reach in land combat).";
+    case 9:
+        return de ? "Schaltet Armbrust-Produktion & Armbrustsch\xC3\xBCtze (hoher R\xC3\xBCstungsdurchschlag) frei."
+                  : "Unlocks Crossbow production & Crossbowman (heavy armor-piercing bolts).";
+    case 10:
+        return de ? "Erh\xC3\xB6ht Reichweite von Armbrustsch\xC3\xBCtzen (+1 Feld Schussreichweite)."
+                  : "Increases Crossbowman firing range (+1 tile bolt reach in land combat).";
+    case 11:
+        return de ? "Bogensch\xC3\xBCtzen richten Bonusschaden gegen Geb\xC3\xA4ude & Schiffe an (Brandpfeile)."
+                  : "Archers deal bonus fire damage against enemy buildings & ships.";
+    case 12:
+        return de ? "Schaltet Musketen beim B\xC3\xBC""chsenmacher sowie Musketiere & Sch\xC3\xBCtzen frei."
+                  : "Unlocks Muskets at the Gunsmith, plus Marksman & Musketeer elite troops.";
+    case 13:
+        return de ? "Schnelleres Nachladen (-20% Ladezeit) f\xC3\xBCr Musketensch\xC3\xBCtzen."
+                  : "Faster reload (-20% cooldown) for gunpowder Marksmen in land battles.";
+    // Military (17..25)
+    case 17:
+        return de ? "Schaltet R\xC3\xBCstungsschmiede frei; +15% R\xC3\xBCstungsschutz f\xC3\xBCr alle Infanterie."
+                  : "Unlocks Armorer; grants +15% damage mitigation to all Infantry units.";
+    case 18:
+        return de ? "+15% R\xC3\xBCstungsschutz & h\xC3\xB6here Lebenspunkte f\xC3\xBCr alle Kavallerie-Einheiten."
+                  : "Grants +15% armor mitigation & bonus HP to all Cavalry units.";
+    case 19:
+        return de ? "Schwere Infanterie-Plattenr\xC3\xBCstung (+30% Gesamtschutz & mehr HP f\xC3\xBCr Infanterie)."
+                  : "Heavy Infantry plate armor (+30% total damage reduction & extra HP).";
+    case 20:
+        return de ? "Schwere Kavallerie-R\xC3\xBCstung (+30% Gesamtschutz & mehr HP f\xC3\xBCr Reiter)."
+                  : "Heavy Cavalry barding (+30% total damage reduction & extra HP).";
+    case 21:
+        return de ? "Schaltet Kanonengie\xC3\x9F""erei & Feldkanonen (Land-Artillerie; Schiffskanonen: B\xC3\xBC""chsenmacher)."
+                  : "Unlocks Cannon Foundry & Field Cannon (land siege; for ship cannons, build Gunsmith).";
+    case 22:
+        return de ? "+20% Schaden & h\xC3\xB6here Treffsicherheit f\xC3\xBCr Feldkanonen & Kanonent\xC3\xBCrme."
+                  : "+20% cannon firepower & accuracy for Field Cannons and Cannon Towers.";
+    case 23:
+        return de ? "Explosivgeschosse: erh\xC3\xB6ht Fl\xC3\xA4""chenschaden (Splash) von Feldkanonen & M\xC3\xB6rsern."
+                  : "Explosive shells: widens blast splash damage for Field Cannons & Mortars.";
+    case 24:
+        return de ? "Schaltet M\xC3\xB6rser in Kanonengie\xC3\x9F""erei & Festung (Steilfeuer \xC3\xBC""ber Mauern/H\xC3\xBCgel) frei."
+                  : "Unlocks Mortar at Cannon Foundry & Fortress (high-arc artillery over walls/hills).";
+    case 25:
+        return de ? "+25% Reichweite & Explosionsschaden f\xC3\xBCr M\xC3\xB6rser-Artillerie."
+                  : "+25% blast damage & extended bombardment range for Mortars.";
+    // Maritime (33..38)
+    case 33:
+        return de ? "Schaltet Mittleres Handelsschiff (4 Lader\xC3\xA4ume, 200t, 4 Kanonen) in der Werft frei."
+                  : "Unlocks Medium Trading Vessel (4 holds, 200t, up to 4 cannons) at Shipyard.";
+    case 34:
+        return de ? "Schaltet Mittleres Kriegsschiff (8 Kanonen, hohe Panzerung) in der Werft frei."
+                  : "Unlocks Medium Warship (up to 8 cannons, strong hull) at the Shipyard.";
+    case 35:
+        return de ? "Schaltet Gro\xC3\x9F""es Handelsschiff (6 Lader\xC3\xA4ume, 300t, 6 Kanonen) in Gro\xC3\x9F""er Werft frei."
+                  : "Unlocks Large Trading Vessel (6 holds, 300t, 6 cannons) at Large Shipyard.";
+    case 36:
+        return de ? "Schaltet Gro\xC3\x9F""es Kriegsschiff (12 Kanonen, Flaggschiff) in Gro\xC3\x9F""er Werft frei."
+                  : "Unlocks Large Warship (up to 12 cannons, flagship hull) at Large Shipyard.";
+    case 37:
+        return de ? "Verst\xC3\xA4rkter Rumpf: alle eigenen Schiffe erleiden -25% Schaden durch Kanonen & T\xC3\xBCrme."
+                  : "Reinforced hulls: all own ships take -25% damage from ship & tower fire.";
+    case 38:
+        return de ? "Schaltet B\xC3\xBC""chsenmacher (Schiffskanonen f\xC3\xBCr Werft/Schiffe) & +15% Schiffskanonen-Kraft frei."
+                  : "Unlocks Gunsmith (produces Ship Cannons for Shipyards/ships) & +15% naval firepower.";
+    // Civilian (49..58)
+    case 49:
+        return de ? "Schaltet Brunnen frei (verringert Brandgefahr in umliegenden Geb\xC3\xA4uden)."
+                  : "Unlocks Well (reduces fire risk for surrounding city buildings).";
+    case 50:
+        return de ? "Schaltet Gro\xC3\x9F""e Weberei frei (doppelte Stoff-Produktion auf einem Grundst\xC3\xBC""ck)."
+                  : "Unlocks Large Weaver's Hut (double Cloth output per building footprint).";
+    case 51:
+        return de ? "Schaltet Feuerwehr frei (entsendet automatisch L\xC3\xB6""schtrupps zu brennenden Geb\xC3\xA4uden)."
+                  : "Unlocks Fire Brigade (auto-dispatches firefighters to extinguish city fires).";
+    case 52:
+        return de ? "Schaltet Tiefbrunnen frei (gro\xC3\x9F""er Brandschutz-Radius von 12 Feldern)."
+                  : "Unlocks Deep Well (wide 12-tile fire-prevention radius across dense districts).";
+    case 53:
+        return de ? "Schaltet Steinbr\xC3\xBC""cke frei (dauerhafte, belastbare Fluss\xC3\xBC""berquerung f\xC3\xBCr Stra\xC3\x9F""en)."
+                  : "Unlocks Stone Bridge (durable stone river crossing for city roads & carts).";
+    case 54:
+        return de ? "Schaltet Medikus-Geb\xC3\xA4ude (heilt Seuchen) & Feld-Medikus in der Festung frei."
+                  : "Unlocks Medicus clinic (cures city plagues) & Field Medic at the Fortress.";
+    case 55:
+        return de ? "Schaltet Bibliothek frei (+10% max. Wissens-Kapazit\xC3\xA4t pro Bibliothek in der Stadt!)."
+                  : "Unlocks Library (+10% max Knowledge cap per Library — needed for 60+ Kn techs!).";
+    case 56:
+        return de ? "Verdoppelt die Heilgeschwindigkeit von Medikus-H\xC3\xA4usern & Feld-Medizi."
+                  : "Doubles healing speed for Medicus clinics and Field Medics in combat.";
+    case 57:
+        return de ? "Schaltet Tiefes Erzbergwerk frei (h\xC3\xB6here Erzf\xC3\xB6rderung & tieferer Vorrat)."
+                  : "Unlocks Deep Ore Mine (higher iron/gold extraction output & deeper reserves).";
+    case 58:
+        return de ? "Schaltet Gerichtshof frei (senkt Kriminalit\xC3\xA4t & st\xC3\xA4rkt Zufriedenheit in der Stadt)."
+                  : "Unlocks Courthouse (reduces crime & stabilizes happiness in large cities).";
+    default:
+        return de ? "Schaltet neue Geb\xC3\xA4ude, Einheiten oder Verbesserungen frei."
+                  : "Unlocks new buildings, units, or empire-wide upgrades.";
+    }
+}
+
 void render_research_panel(UiCanvas& c, UiState& st, const GameHudView& game, const UiInput& in,
-                           UiRenderResult& out) {
+                           std::uint64_t now_ms, UiRenderResult& out) {
     const int W = c.width();
     const int H = c.height();
     const bool de = is_german();
     const int pw = std::min(W - 32, 960);
-    const int ph = std::min(H - 60, 580);
-    const Rect p = draggable_panel(c, st, in, {(W - pw) / 2, std::max(36, (H - ph) / 2), pw, ph});
+    const int ph = std::min(H - 48, 608);
+    const Rect p = draggable_panel(c, st, in, {(W - pw) / 2, std::max(28, (H - ph) / 2), pw, ph});
     c.draw_parchment_panel(p, de ? "SCHULE & HOCHSCHULE  -  FORSCHUNGSBAUM"
                                  : "SCHOOL & UNIVERSITY  -  TECHNOLOGY RESEARCH TREE");
 
     const int x = p.x + 18;
     const int bw = p.w - 36;
-    int y = p.y + 42;
+    int y = p.y + 40;
 
-    char st_hdr[224];
+    char st_hdr[256];
     std::snprintf(
         st_hdr, sizeof(st_hdr),
-        de ? "Wissen: %lld/%lld  |  Schule: %s  |  Hochschule: %s  |  Fertig: %u/%zu  |  Gold: %lld"
-           : "Knowledge: %lld/%lld  |  School: %s  |  Univ: %s  |  Done: %u/%zu  |  Gold: %lld",
+        de ? "Wissen: %lld/%lld  |  [S] Schule: %s  |  [HS] Hochschule: %s  |  Fertig: %u/%zu  |  Gold: %lld"
+           : "Knowledge: %lld/%lld  |  [S] School: %s  |  [U] Univ: %s  |  Done: %u/%zu  |  Gold: %lld",
         static_cast<long long>(game.active_knowledge),
         static_cast<long long>(game.active_knowledge_cap),
         game.has_school ? (de ? "Ja" : "Yes") : (de ? "Nein" : "No"),
@@ -4239,8 +4417,8 @@ void render_research_panel(UiCanvas& c, UiState& st, const GameHudView& game, co
     }
     y += 32;
 
-    // Visual branching decision-tree area + bottom detail strip.
-    const Rect tree_box{x, y, bw, p.bottom() - 96 - y};
+    // Visual branching decision-tree area + expanded 3-line bottom detail strip (effect + blockers).
+    const Rect tree_box{x, y, bw, p.bottom() - 114 - y};
     c.fill_rect(tree_box, Color{216, 204, 178, 225});
     c.stroke_rect(tree_box, theme::kTimberLight, 1);
 
@@ -4413,6 +4591,12 @@ void render_research_panel(UiCanvas& c, UiState& st, const GameHudView& game, co
         c.draw_line(tx - 5, ty - 3, tx - 1, ty, col);
         c.draw_line(tx - 5, ty + 3, tx - 1, ty, col);
     };
+    auto draw_arrow_down = [&](int tx, int ty, Color col) {
+        c.draw_line(tx - 4, ty - 5, tx, ty, col);
+        c.draw_line(tx + 4, ty - 5, tx, ty, col);
+        c.draw_line(tx - 3, ty - 5, tx, ty - 1, col);
+        c.draw_line(tx + 3, ty - 5, tx, ty - 1, col);
+    };
     for (const auto& child : nodes) {
         for (const std::uint8_t pid : {child.item->pre1, child.item->pre2}) {
             if (pid == 0u) {
@@ -4424,9 +4608,9 @@ void render_research_panel(UiCanvas& c, UiState& st, const GameHudView& game, co
             }
             const Color lcol = parent->item->researched
                                    ? (child.item->researched ? theme::kAccentGreen
-                                                             : Color{66, 128, 72, 255})
+                                                             : Color{52, 128, 62, 255})
                                    : (parent->item->in_progress ? Color{186, 134, 32, 255}
-                                                                : Color{122, 108, 88, 220});
+                                                                : Color{92, 74, 54, 240});
             const int cy = child.rect.y + child.rect.h / 2;
             const int py = parent->rect.y + parent->rect.h / 2;
             if (child.col > parent->col) {
@@ -4440,16 +4624,16 @@ void render_research_panel(UiCanvas& c, UiState& st, const GameHudView& game, co
                 draw_thick_line(mid_x, cy, cx - 2, cy, lcol);
                 draw_arrow_right(cx - 1, cy, lcol);
             } else {
-                // Row-wrapped continuation (e.g. Weapons 7 Hardened Arrowheads -> 8 Feathered Shafts)
+                // Row-wrapped continuation (e.g. Hardened Arrowheads -> Feathered Shafts):
+                // drop from parent's bottom-center across the row gap cleanly into child's top-center!
                 const int px = parent->rect.x + parent->rect.w / 2;
                 const int py_bot = parent->rect.bottom();
+                const int cx_mid = child.rect.x + child.rect.w / 2;
                 const int mid_y = py_bot + (child.rect.y - py_bot) / 2;
-                const int entry_x = child.rect.x - std::min(10, col_gap / 2);
                 draw_thick_line(px, py_bot, px, mid_y, lcol);
-                draw_thick_line(px, mid_y, entry_x, mid_y, lcol);
-                draw_thick_line(entry_x, mid_y, entry_x, cy, lcol);
-                draw_thick_line(entry_x, cy, child.rect.x - 2, cy, lcol);
-                draw_arrow_right(child.rect.x - 1, cy, lcol);
+                draw_thick_line(px, mid_y, cx_mid, mid_y, lcol);
+                draw_thick_line(cx_mid, mid_y, cx_mid, child.rect.y - 2, lcol);
+                draw_arrow_down(cx_mid, child.rect.y - 1, lcol);
             }
         }
     }
@@ -4522,17 +4706,21 @@ void render_research_panel(UiCanvas& c, UiState& st, const GameHudView& game, co
             c.draw_text_centered(act_r, plbl, Color{255, 250, 238, 255}, 1, true);
         } else {
             char blbl[40];
-            std::snprintf(blbl, sizeof(blbl), de ? "%uW / %ug" : "%uK / %ug", item.cost_knowledge,
-                          item.cost_gold);
+            std::snprintf(blbl, sizeof(blbl), de ? "%u Wi / %ug" : "%u Kn / %ug",
+                          item.cost_knowledge, item.cost_gold);
             if (c.button(act_r, blbl, in, item.can_research, theme::kAccentBlue)) {
                 out.actions.push_back(ActSimCommand{sim::make_research_cmd({item.id})});
+            } else if (!item.can_research && in.mouse_clicked && r.contains(in.mouse_x, in.mouse_y) &&
+                       !item.blocker_reason.empty()) {
+                st.push_toast(item.name + ": " + item.blocker_reason, now_ms, true, 5500,
+                              game.game_seconds);
             }
         }
     }
 
-    // 3. Bottom detail bar: shows FULL prerequisites (tech + School/University) & downstream
-    // unlocks for the hovered tech (or legend when nothing is hovered).
-    const Rect info_r{x, p.bottom() - 88, bw, 44};
+    // 3. Expanded 3-line bottom detail bar: prerequisites, concrete gameplay benefit/effect,
+    // and exact red blocker reason (if locked) or downstream unlocks!
+    const Rect info_r{x, p.bottom() - 106, bw, 62};
     c.fill_rect(info_r, theme::kParchmentDark);
     c.stroke_rect(info_r, theme::kTimberLight, 1);
     if (hovered != nullptr) {
@@ -4556,27 +4744,48 @@ void render_research_panel(UiCanvas& c, UiState& st, const GameHudView& game, co
                 unlocks += other.name;
             }
         }
-        if (unlocks.empty()) {
-            unlocks = de ? "Endstufe dieses Zweigs" : "Branch capstone";
-        }
         char line_top[256];
         std::snprintf(line_top, sizeof(line_top),
                       de ? "%s  —  Kosten: %u Wissen, %u Gold  |  Ben\xC3\xB6tigt: %s"
                          : "%s  —  Cost: %u Knowledge, %u Gold  |  Requires: %s",
                       hovered->name.c_str(), hovered->cost_knowledge, hovered->cost_gold,
                       reqs.c_str());
-        c.draw_text(info_r.x + 10, info_r.y + 6, line_top, theme::kInk);
-        c.draw_text(info_r.x + 10, info_r.y + 23,
-                    (de ? "Schaltet frei: " : "Unlocks: ") + unlocks,
-                    hovered->researched ? theme::kAccentGreen : theme::kInkMuted);
+        c.draw_text(info_r.x + 10, info_r.y + 5, line_top, theme::kInk);
+        const std::string eff = std::string(de ? "Effekt: " : "Effect: ") +
+                                research_effect_desc(hovered->id, de);
+        c.draw_text(info_r.x + 10, info_r.y + 23, eff, theme::kTimberDark);
+        if (!hovered->researched && !hovered->in_progress && !hovered->can_research &&
+            !hovered->blocker_reason.empty()) {
+            c.draw_text(info_r.x + 10, info_r.y + 42,
+                        (de ? "Blockiert: " : "Locked: ") + hovered->blocker_reason,
+                        theme::kAccentRed);
+        } else if (!unlocks.empty()) {
+            c.draw_text(info_r.x + 10, info_r.y + 42,
+                        (de ? "Folge-Technologien: " : "Leads to: ") + unlocks,
+                        hovered->researched ? theme::kAccentGreen : theme::kInkMuted);
+        } else if (hovered->pre1 == 0u && hovered->pre2 == 0u) {
+            c.draw_text(info_r.x + 10, info_r.y + 42,
+                        de ? "Einzeltechnologie (keine Vorg\xC3\xA4nger-Technologie n\xC3\xB6tig)"
+                           : "Standalone unlock (no prerequisite technology)",
+                        hovered->researched ? theme::kAccentGreen : theme::kInkMuted);
+        } else {
+            c.draw_text(info_r.x + 10, info_r.y + 42,
+                        de ? "Abschluss-Verbesserung dieses Forschungszweigs"
+                           : "Final upgrade in this research branch",
+                        hovered->researched ? theme::kAccentGreen : theme::kInkMuted);
+        }
     } else {
         c.draw_text(info_r.x + 10, info_r.y + 6,
-                    de ? "Fahre \xC3\xBC""ber eine Technologie f\xC3\xBCr Voraussetzungen und Folge-Freischaltungen."
-                       : "Hover any technology node to inspect prerequisites and what it unlocks.",
+                    de ? "Fahre \xC3\xBC""ber eine Technologie f\xC3\xBCr Effekt, Kosten und genaue Voraussetzungen."
+                       : "Hover any technology node to see its gameplay effect, cost, and exact requirements.",
+                    theme::kInk);
+        c.draw_text(info_r.x + 10, info_r.y + 24,
+                    de ? "Wissens-Limit steigt mit h\xC3\xB6heren Bev\xC3\xB6lkerungsstufen (Siedler 25, B\xC3\xBCrger 50-70, Kaufleute 90) & Bibliotheken (+10%)."
+                       : "Knowledge cap grows with population tier (Settlers 25, Citizens 50-70, Merchants 90) & Libraries (+10% each).",
                     theme::kInkMuted);
-        c.draw_text(info_r.x + 10, info_r.y + 23,
-                    de ? "Abzeichen: [S] = Schule  |  [HS] = Hochschule (gr\xC3\xBCn = vorhanden, rot = fehlt)"
-                       : "Badges: [S] = School  |  [U] = University (green = built, red = required)",
+        c.draw_text(info_r.x + 10, info_r.y + 42,
+                    de ? "Abzeichen: [S] = Schule  |  [HS] = Hochschule (gr\xC3\xBCn = vorhanden, rot = fehlt)  |  Gesperrte Karte anklicken f\xC3\xBCr Grund."
+                       : "Badges: [S] = School  |  [U] = University (green = built, red = required)  |  Click any locked tech to see why.",
                     theme::kInkMuted);
     }
 
@@ -5949,9 +6158,9 @@ void render_ingame_hud(UiCanvas& c, UiState& st, const GameHudView& game, const 
     if (st.overlay == InGameOverlay::KontorPanel) {
         render_kontor_panel(c, st, game, in, out);
     } else if (st.overlay == InGameOverlay::TradeRoutePanel) {
-        render_trade_route_panel(c, st, game, in, out);
+        render_trade_route_panel(c, st, game, in, now_ms, out);
     } else if (st.overlay == InGameOverlay::ResearchPanel) {
-        render_research_panel(c, st, game, in, out);
+        render_research_panel(c, st, game, in, now_ms, out);
     } else if (st.overlay == InGameOverlay::ChroniclePanel) {
         render_chronicle_panel(c, st, in);
     } else if (st.overlay == InGameOverlay::DiplomacyPanel) {

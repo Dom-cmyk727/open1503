@@ -4852,11 +4852,18 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                  : std::pair<double, double>{tx, ty};
         const auto [sx, sy] = tile_to_scene_px(vx, vy, zoom_group);
 #ifdef ANNO_VIEWER_GPU
-        // On long-distance jumps (minimap click / city jump), allow a capped 12 ms chunk upload
-        // burst so newly visible chunks appear complete on Frame 0 instead of flashing L-shaped
-        // sea placeholders across half an island.
-        if (gpu && gpu->frame && std::hypot(sx - cam_cx, sy - cam_cy) > 256.0) {
-            gpu->frame->request_initial_burst(12.0);
+        // On long-distance jumps (minimap click / city jump), drop stale background rotation work
+        // immediately so worker threads prioritize the destination island, and allow a capped 12 ms
+        // chunk upload burst.
+        if (std::hypot(sx - cam_cx, sy - cam_cy) > 256.0) {
+            reclaim_rot_bg();
+            if (gpu && gpu->frame) {
+                gpu->frame->request_initial_burst(12.0);
+            }
+        }
+#else
+        if (std::hypot(sx - cam_cx, sy - cam_cy) > 256.0) {
+            reclaim_rot_bg();
         }
 #endif
         cam_cx = sx;
@@ -8193,6 +8200,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
             he_hud.gpu_stretch = use_gpu && gpu && gpu->frame;
 #endif
             const bool cursor_on_hud =
+                is_modal_overlay(ui_state.overlay) || prev_ui_captures_mouse ||
                 he_hud.hit_test(win_w, win_h, ui_state.graphics.ui_scale, mouse_x, mouse_y,
                                 driver.is_paused(), &game_hud)
                     .chrome;
@@ -9243,6 +9251,11 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                         he_hud.sel_state.rename_active) {
                         commit_rename_if_active();
                     }
+                    if (!act.feedback_toast.empty()) {
+                        audio.play_ui_click();
+                        ui_state.push_toast(act.feedback_toast, now_ms, act.feedback_is_error,
+                                            6000, game_hud.game_seconds);
+                    }
                     switch (act.kind) {
                     case anno::app::HePanelActionKind::SwitchShipTab:
                     case anno::app::HePanelActionKind::SwitchCityTab:
@@ -9387,11 +9400,19 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                             now_ms);
                         break;
                     }
-                    case anno::app::HePanelActionKind::ShipAdjustCannons:
-                        driver.submit_command(anno::sim::make_ship_cannons_cmd(
+                    case anno::app::HePanelActionKind::ShipAdjustCannons: {
+                        const bool ok = driver.submit_command(anno::sim::make_ship_cannons_cmd(
                             {act.ship_id, act.int_arg}));
                         audio.play_ui_click();
+                        if (!ok && act.int_arg > 0) {
+                            const bool de_m = anno::ui::is_german();
+                            ui_state.push_toast(
+                                de_m ? "Keine Schiffskanonen im Lager! Baue einen B\xC3\xBC""chsenmacher (nach Forschung 'Schiffskanonen')."
+                                     : "No Ship Cannons in city storage! Research 'Ship Cannons' & build a Gunsmith (Cannon Foundry makes land Field Cannons).",
+                                now_ms, true, 6000, game_hud.game_seconds);
+                        }
                         break;
+                    }
                     case anno::app::HePanelActionKind::ShipyardStageShip:
                     case anno::app::HePanelActionKind::ShipyardAdjustCannons:
                         audio.play_ui_click();
@@ -11888,6 +11909,13 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                 s += (de ? " Unterhalt: " : " Upkeep: ") + std::to_string(*ci->upkeep);
                             }
                         }
+                        if (he_hud.hovered_build_type->v == 1012u) {
+                            s += de ? " | Baut Musketen & Schiffskanonen"
+                                    : " | Produces Muskets & Ship Cannons";
+                        } else if (he_hud.hovered_build_type->v == 1038u) {
+                            s += de ? " | Land-Artillerie (Feldkanonen & M\xC3\xB6rser)"
+                                    : " | Land Siege Artillery (Field Cannons & Mortars)";
+                        }
                         if (he_hud.hovered_build_locked &&
                             !he_hud.hovered_build_lock_reason.empty()) {
                             s += " | " + he_hud.hovered_build_lock_reason;
@@ -11958,6 +11986,89 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                         for (std::size_t li = 0; li < tip_lines.size(); ++li) {
                             tc.draw_text(tx + 9, ty + 5 + static_cast<int>(li) * 16, tip_lines[li],
                                          anno::ui::theme::kGoldBright, 1, true);
+                        }
+                    }
+                } else if (in_game_he && !pointer_on_ui && !actively_panning &&
+                           !armed_build_type && !demolish_armed && !founding_armed_ship &&
+                           frame_pf && driver.world() != nullptr) {
+                    bool hov_is_ship = false;
+                    if (const auto hov_id = figures.pick_published(
+                            mouse_x, mouse_y, *frame_pf, driver.local_player(), cam_rot,
+                            &hov_is_ship, nullptr, 8.0);
+                        hov_id && hov_is_ship) {
+                        const auto& w_hv = *driver.world();
+                        if (const auto* f_hv = anno::sim::find_figure(w_hv.figures(), *hov_id);
+                            f_hv != nullptr && f_hv->nav.has_value()) {
+                            const bool de = anno::ui::is_german();
+                            const auto* ft = w_hv.types().find_figure_type(f_hv->kind);
+                            const std::uint32_t mhp =
+                                (ft != nullptr && ft->nav.has_value() && ft->nav->max_hp > 0u)
+                                    ? ft->nav->max_hp
+                                    : 100u;
+                            const std::uint32_t chp = f_hv->nav->health.value_or(mhp);
+                            const int hp_pct = static_cast<int>(
+                                (static_cast<std::uint64_t>(chp) * 100u) /
+                                std::max<std::uint32_t>(1u, mhp));
+                            const std::uint32_t max_c =
+                                anno::sim::ship_max_cannons(w_hv.types(), f_hv->kind);
+                            const std::uint32_t mnt_c = std::min(f_hv->cargo_88, max_c);
+                            std::string sname = [&]() -> std::string {
+                                switch (f_hv->kind) {
+                                case 1501u: return de ? "Gro\xC3\x9F""es Kriegsschiff" : "Large Warship";
+                                case 1502u: return de ? "Kleines Handelsschiff" : "Small Trading Ship";
+                                case 1503u: return de ? "Gro\xC3\x9F""es Handelsschiff" : "Large Trading Ship";
+                                case 1504u: return de ? "Kleines Kriegsschiff" : "Small Warship";
+                                case 1505u: return de ? "Mittleres Handelsschiff" : "Medium Trading Ship";
+                                case 1506u: return de ? "Mittleres Kriegsschiff" : "Medium Warship";
+                                case anno::sim::kGolondrinaKind: return "La Golondrina";
+                                case 1507u:
+                                case 1508u: return de ? "Piratenschiff" : "Pirate Ship";
+                                default: return de ? "Schiff" : "Ship";
+                                }
+                            }();
+                            std::string owner_lbl;
+                            bool at_war = false;
+                            if (const auto* pl = w_hv.players().find(f_hv->owner)) {
+                                owner_lbl = pl->name.empty()
+                                                ? ((pl->kind == 15u)
+                                                       ? (de ? "Piraten" : "Pirates")
+                                                       : ((pl->kind == 16u)
+                                                              ? (de ? "Freier H\xC3\xA4ndler"
+                                                                    : "Free Trader")
+                                                              : ("P" + std::to_string(pl->index.v))))
+                                                : std::string(pl->name.begin(), pl->name.end());
+                                at_war = f_hv->owner != driver.local_player() &&
+                                         anno::sim::diplomacy_at_war(
+                                             w_hv.players(), driver.local_player(), f_hv->owner);
+                            }
+                            std::string line = sname;
+                            if (!owner_lbl.empty()) {
+                                line += " - " + owner_lbl;
+                            }
+                            if (at_war) {
+                                line += de ? " [Krieg]" : " [At War]";
+                            }
+                            line += " | " + std::to_string(hp_pct) + "% HP";
+                            if (max_c > 0u) {
+                                line += " | " + std::to_string(mnt_c) + "/" +
+                                        std::to_string(max_c) +
+                                        (de ? " Kan." : " Guns");
+                            }
+                            ensure_overlay_copied();
+                            anno::ui::UiCanvas tc(ui_overlay);
+                            const int tw = anno::ui::UiCanvas::measure_text(line, 1) + 18;
+                            const int th = 24;
+                            const int tx = std::clamp(mouse_x + 14, 8, std::max(8, win_w - tw - 8));
+                            const int ty = std::clamp(mouse_y - th - 10, 8, std::max(8, win_h - th - 8));
+                            tc.fill_rect({tx, ty, tw, th},
+                                         at_war ? anno::ui::Color{64, 22, 18, 240}
+                                                : anno::ui::Color{28, 22, 16, 238});
+                            tc.stroke_rect({tx, ty, tw, th},
+                                           at_war ? anno::ui::theme::kAccentRed
+                                                  : anno::ui::theme::kGoldBorder,
+                                           1);
+                            tc.draw_text(tx + 9, ty + 5, line, anno::ui::theme::kGoldBright, 1,
+                                         true);
                         }
                     }
                 }

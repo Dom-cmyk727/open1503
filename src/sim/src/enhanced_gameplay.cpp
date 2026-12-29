@@ -3623,8 +3623,8 @@ void enhanced_figure_tick(void* /*ctx*/, const TickContext& tc, SerialWorld& sw,
                         }
                         const std::int32_t trange =
                             (bs->type.v == kTypeCannonTower || bt->cls == RuntimeClass::CannonTower)
-                                ? 11
-                                : 9;
+                                ? 12
+                                : 10;
                         const auto [fw, fh] = footprint(*bt, bs->rotation);
                         const FixedPos tpos{bs->x * 256 + static_cast<std::int32_t>(fw) * 128,
                                             bs->y * 256 + static_cast<std::int32_t>(fh) * 128};
@@ -3828,7 +3828,7 @@ void enhanced_wildlife_player_pass(void* /*ctx*/, const TickContext& tc, SerialW
             if (elapsed < cooldown) {
                 return;
             }
-            const std::int32_t trange = is_cannon ? 11 : 9;
+            const std::int32_t trange = is_cannon ? 12 : 10;
             const std::int64_t trange_q8 = static_cast<std::int64_t>(trange) * 256LL;
             const std::int64_t trange_sq = trange_q8 * trange_q8;
             const auto [fw, fh] = footprint(*bt, b.rotation);
@@ -3838,7 +3838,9 @@ void enhanced_wildlife_player_pass(void* /*ctx*/, const TickContext& tc, SerialW
                 terrain_height_at_tile(isl, b.x, b.y) +
                 static_cast<std::int32_t>(std::max<std::uint32_t>(
                     48u, building_object_height_q4(*bt)));
-            const std::int32_t arc_peak = is_cannon ? 12 : 32;
+            // Plunging arrow volley from Guard/Watchtowers clears an adjacent shoreline Kontor;
+            // flat cannonballs from Cannon Towers keep low ballistic trajectory (12).
+            const std::int32_t arc_peak = is_cannon ? 12 : 48;
 
             const Figure* best_target = nullptr;
             bool best_is_ship = false;
@@ -4583,18 +4585,22 @@ void enhanced_ai_pass(void* ctx, const TickContext& tc, const SerialWorld& sw,
                 }
             }
             if (best_b != nullptr) {
-                // Match kWireAttackMove's range check on the target tile (top-left of footprint)
-                // so out-of-range corner tiles never emit doomed mode-2 commands.
-                const std::int64_t tdx =
-                    static_cast<std::int64_t>(best_b->x * 256 + 128) - fslot->pos.x;
-                const std::int64_t tdy =
-                    static_cast<std::int64_t>(best_b->y * 256 + 128) - fslot->pos.y;
-                if (tdx * tdx + tdy * tdy <= range_sq) {
-                    out.push_back(Command{fslot->owner,
-                                          make_attack_move_cmd(
-                                              AttackMovePayload{fslot->id, best_b->x, best_b->y,
-                                                                2u})});
+                // Target the footprint tile closest to the ship (not top-left corner) so 5x4
+                // Kontors & Shipyards within 8 tiles of their center never fail kWireAttackMove!
+                std::int32_t hit_tx = best_b->x;
+                std::int32_t hit_ty = best_b->y;
+                if (const BuildingType* bbt = tc.types.find(best_b->type); bbt != nullptr) {
+                    const auto [bfw, bfh] = footprint(*bbt, best_b->rotation);
+                    const std::int32_t sx_t = tile_of_q8(fslot->pos.x);
+                    const std::int32_t sy_t = tile_of_q8(fslot->pos.y);
+                    hit_tx = std::clamp(sx_t, best_b->x,
+                                        best_b->x + std::max<std::int32_t>(1, static_cast<std::int32_t>(bfw)) - 1);
+                    hit_ty = std::clamp(sy_t, best_b->y,
+                                        best_b->y + std::max<std::int32_t>(1, static_cast<std::int32_t>(bfh)) - 1);
                 }
+                out.push_back(Command{fslot->owner,
+                                      make_attack_move_cmd(
+                                          AttackMovePayload{fslot->id, hit_tx, hit_ty, 2u})});
             }
         }
     }
@@ -5783,7 +5789,55 @@ struct EnhancedCommands {
             const std::int64_t range_sq =
                 (static_cast<std::int64_t>(kShipCannonRangeTiles) * 256LL) *
                 (static_cast<std::int64_t>(kShipCannonRangeTiles) * 256LL);
-            auto find_standoff_water = [&]() -> std::pair<std::int32_t, std::int32_t> {
+            // Resolve island & hostile building BEFORE checking range so large footprints (e.g.
+            // 5x4 Kontor) test range against their center/nearest tile instead of only top-left.
+            Island* tisl = nullptr;
+            for (auto& iopt : w.islands_) {
+                if (iopt.has_value() && iopt->tiles.contains(tx, ty)) {
+                    tisl = &*iopt;
+                    break;
+                }
+            }
+            Building* target_b = nullptr;
+            BuildingKey target_key{};
+            FixedPos eff_target_pos = target_pos;
+            std::int32_t eff_target_h = kShipDeckHeight;
+            if (tisl != nullptr) {
+                for (auto& copt : tisl->cities) {
+                    if (!copt.has_value()) continue;
+                    for (std::uint32_t li = 0; li < copt->index.lists.size() && target_b == nullptr;
+                         ++li) {
+                        for (std::uint32_t si = 0; si < copt->index.lists[li].slots.size(); ++si) {
+                            auto& bs = copt->index.lists[li].slots[si];
+                            if (!bs.has_value()) continue;
+                            const BuildingType* bt = w.types_->find(bs->type);
+                            if (bt == nullptr) continue;
+                            const auto [fw, fh] = footprint(*bt, bs->rotation);
+                            if (tx >= bs->x && tx < bs->x + static_cast<std::int32_t>(fw) &&
+                                ty >= bs->y && ty < bs->y + static_cast<std::int32_t>(fh)) {
+                                if (players_at_war(w.players_, cmd.issuer, copt->owner)) {
+                                    target_b = &*bs;
+                                    target_key =
+                                        BuildingKey{CityRef{tisl->index, copt->number}, li, si};
+                                    eff_target_pos = FixedPos{
+                                        bs->x * 256 + static_cast<std::int32_t>(fw) * 128,
+                                        bs->y * 256 + static_cast<std::int32_t>(fh) * 128};
+                                    eff_target_h =
+                                        terrain_height_at_tile(*tisl, bs->x, bs->y) +
+                                        static_cast<std::int32_t>(
+                                            building_object_height_q4(*bt) / 2u);
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            const std::int64_t edx = static_cast<std::int64_t>(eff_target_pos.x) - ship->pos.x;
+            const std::int64_t edy = static_cast<std::int64_t>(eff_target_pos.y) - ship->pos.y;
+            const bool in_range =
+                (dx * dx + dy * dy <= range_sq) || (edx * edx + edy * edy <= range_sq);
+            auto find_standoff_water = [&](bool require_los) -> std::pair<std::int32_t, std::int32_t> {
                 const WorldTileSource nav_wts(
                     w, ship_route_terrain_options(w.rules_.forestry_claim_hygiene));
                 auto crowded = [&](std::int32_t qx, std::int32_t qy) {
@@ -5801,18 +5855,21 @@ struct EnhancedCommands {
                     return false;
                 };
                 static constexpr std::array<int, 6> kRadii = {5, 4, 6, 7, 3, 2};
-                for (int pass = 0; pass < 2; ++pass) {
+                const std::int32_t anchor_x = tile_of_q8(eff_target_pos.x);
+                const std::int32_t anchor_y = tile_of_q8(eff_target_pos.y);
+                for (int pass = 0; pass < (require_los ? 3 : 2); ++pass) {
+                    const bool want_los = require_los && (pass == 0 || pass == 1);
                     const bool req_clear = (pass == 0);
                     for (const int rad : kRadii) {
-                        std::int32_t best_wx = tx;
-                        std::int32_t best_wy = ty;
+                        std::int32_t best_wx = anchor_x;
+                        std::int32_t best_wy = anchor_y;
                         std::int64_t best_d2 = std::numeric_limits<std::int64_t>::max();
                         for (int oy = -rad; oy <= rad; ++oy) {
                             for (int ox = -rad; ox <= rad; ++ox) {
                                 const int r2 = ox * ox + oy * oy;
                                 if (r2 > rad * rad || r2 < (rad - 1) * (rad - 1)) continue;
-                                const std::int32_t wx = tx + ox;
-                                const std::int32_t wy = ty + oy;
+                                const std::int32_t wx = anchor_x + ox;
+                                const std::int32_t wy = anchor_y + oy;
                                 if (wx < 2 || wy < 2 ||
                                     wx + 2 >= static_cast<std::int32_t>(w.settings_.world_width) ||
                                     wy + 2 >= static_cast<std::int32_t>(w.settings_.world_height)) {
@@ -5822,6 +5879,14 @@ struct EnhancedCommands {
                                 const std::int32_t qx = wx * 256 + 128;
                                 const std::int32_t qy = wy * 256 + 128;
                                 if (req_clear && crowded(qx, qy)) continue;
+                                if (want_los && target_b != nullptr &&
+                                    !check_cannon_los(w, FixedPos{qx, qy}, kShipDeckHeight,
+                                                      eff_target_pos, eff_target_h,
+                                                      kShipCannonArcPeak, target_b->id,
+                                                      TileXY{INT32_MIN, INT32_MIN})
+                                         .clear) {
+                                    continue;
+                                }
                                 const std::int64_t sdx = static_cast<std::int64_t>(qx) - ship->pos.x;
                                 const std::int64_t sdy = static_cast<std::int64_t>(qy) - ship->pos.y;
                                 const std::int64_t sd2 = sdx * sdx + sdy * sdy;
@@ -5837,7 +5902,7 @@ struct EnhancedCommands {
                         }
                     }
                 }
-                return {tx, ty};
+                return {anchor_x, anchor_y};
             };
             auto orient_broadside = [&](FixedPos toward) {
                 const std::uint8_t b = dir16_from_delta(
@@ -5852,29 +5917,22 @@ struct EnhancedCommands {
                 ship->dir16 =
                     ang_dist(ship->dir16 & 15u, bs1) <= ang_dist(ship->dir16 & 15u, bs2) ? bs1 : bs2;
             };
-            if (dx * dx + dy * dy > range_sq) {
+            if (!in_range) {
                 if (mode == 2u) {
                     res.status = Reject::OutOfRange;
                     return res;
                 }
-                // Sail to a clean ~5-tile broadside standoff water tile around target!
-                const auto [best_wx, best_wy] = find_standoff_water();
+                // Sail to a clean ~5-tile clear-LOS broadside standoff water tile around target!
+                const auto [best_wx, best_wy] = find_standoff_water(target_b != nullptr);
                 MoveCmd mc{sid, best_wx * 256 + 128, best_wy * 256 + 128};
                 return ShipOrders::move(w, Command{cmd.issuer, mc}, mc, nullptr);
             }
             // Target is within 8-tile cannon range: check 3D LOS and apply bombardment!
-            Island* tisl = nullptr;
-            for (auto& iopt : w.islands_) {
-                if (iopt.has_value() && iopt->tiles.contains(tx, ty)) {
-                    tisl = &*iopt;
-                    break;
-                }
-            }
             if (tisl == nullptr) {
                 // Open-water naval target already within 8-tile cannon range: back off if too
                 // close (< 3.2 tiles) or hold position and swing broadside toward the enemy ship.
                 if (dx * dx + dy * dy < (820LL * 820LL)) {
-                    const auto [best_wx, best_wy] = find_standoff_water();
+                    const auto [best_wx, best_wy] = find_standoff_water(false);
                     MoveCmd mc{sid, best_wx * 256 + 128, best_wy * 256 + 128};
                     return ShipOrders::move(w, Command{cmd.issuer, mc}, mc, nullptr);
                 }
@@ -5884,29 +5942,6 @@ struct EnhancedCommands {
                 }
                 orient_broadside(target_pos);
                 return res;
-            }
-            // Locate building at (tx, ty) if any.
-            Building* target_b = nullptr;
-            BuildingKey target_key{};
-            for (auto& copt : tisl->cities) {
-                if (!copt.has_value()) continue;
-                for (std::uint32_t li = 0; li < copt->index.lists.size() && target_b == nullptr; ++li) {
-                    for (std::uint32_t si = 0; si < copt->index.lists[li].slots.size(); ++si) {
-                        auto& bs = copt->index.lists[li].slots[si];
-                        if (!bs.has_value()) continue;
-                        const BuildingType* bt = w.types_->find(bs->type);
-                        if (bt == nullptr) continue;
-                        const auto [fw, fh] = footprint(*bt, bs->rotation);
-                        if (tx >= bs->x && tx < bs->x + static_cast<std::int32_t>(fw) &&
-                            ty >= bs->y && ty < bs->y + static_cast<std::int32_t>(fh)) {
-                            if (players_at_war(w.players_, cmd.issuer, copt->owner)) {
-                                target_b = &*bs;
-                                target_key = BuildingKey{CityRef{tisl->index, copt->number}, li, si};
-                            }
-                            break;
-                        }
-                    }
-                }
             }
             const Player* atk = w.players_.find(cmd.issuer);
             const bool atk_tech = atk != nullptr && atk->research.researched(kResearchShipCannons);
@@ -5918,12 +5953,8 @@ struct EnhancedCommands {
                     res.status = Reject::Unsupported;
                     return res;
                 }
-                const auto [fw, fh] = footprint(*bt, target_b->rotation);
-                const FixedPos bpos{target_b->x * 256 + static_cast<std::int32_t>(fw) * 128,
-                                    target_b->y * 256 + static_cast<std::int32_t>(fh) * 128};
-                const std::int32_t bh =
-                    terrain_height_at_tile(*tisl, target_b->x, target_b->y) +
-                    static_cast<std::int32_t>(building_object_height_q4(*bt) / 2u);
+                const FixedPos bpos = eff_target_pos;
+                const std::int32_t bh = eff_target_h;
                 const auto los = check_cannon_los(w, ship->pos, kShipDeckHeight, bpos, bh,
                                                   kShipCannonArcPeak, target_b->id,
                                                   TileXY{INT32_MIN, INT32_MIN});
@@ -5959,6 +5990,9 @@ struct EnhancedCommands {
                     return res;
                 }
                 const PlayerId def_owner = def_city->owner;
+                const std::int32_t dest_x = target_b->x;
+                const std::int32_t dest_y = target_b->y;
+                const BuildingId dest_bid = target_b->id;
                 if (cur_hp <= dmg) {
                     if (remove_building(w.config_, w.rules_, *w.types_, w.players_, *tisl,
                                         target_key, std::nullopt, false) &&
@@ -5972,6 +6006,9 @@ struct EnhancedCommands {
                     ev.kind = SimEventKind::Notice;
                     ev.tick = w.clock_.tick();
                     ev.player = def_owner;
+                    ev.building = dest_bid;
+                    ev.x = dest_x;
+                    ev.y = dest_y;
                     ev.code = 0x514Cu;
                     w.host_events_.push(ev);
                 } else {

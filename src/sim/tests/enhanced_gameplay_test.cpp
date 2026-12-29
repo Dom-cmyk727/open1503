@@ -2285,7 +2285,7 @@ TEST_CASE("ships: cannon capacities, authentic DPS scaling, Reinforced Hull save
     c2.owner = PlayerId{2};
     c2.capacity = 200u * kTon;
     c2.stock = std::vector<std::uint32_t>(cfg.warehouse_goods, 100u * kTon);
-    c2.buildings.push_back(ScenarioSpec::BuildingSpec{TypeId{1302u}, 18, 11, 0, 48}); // Kontor (4x4)
+    c2.buildings.push_back(ScenarioSpec::BuildingSpec{TypeId{1302u}, 20, 10, 0, 48}); // Kontor (4x4, >8t from Fig 1)
     c2.buildings.push_back(ScenarioSpec::BuildingSpec{TypeId{2220u}, 28, 11, 0, 48}); // Small Fortress
     c2.buildings.push_back(ScenarioSpec::BuildingSpec{TypeId{501u}, 22, 17, 0, 48});  // Clear target (4x4, ctr 24,19)
     c2.buildings.push_back(ScenarioSpec::BuildingSpec{TypeId{501u}, 22, 23, 0, 48});  // Tree-screened (4x4, ctr 24,25)
@@ -2314,7 +2314,7 @@ TEST_CASE("ships: cannon capacities, authentic DPS scaling, Reinforced Hull save
     add_ship(1501u, PlayerId{1}, 17, 19, 12u); // Fig 1: P1 12-cannon Large Warship (7t from 24,19)
     add_ship(1504u, PlayerId{1}, 17, 25, 6u);  // Fig 2: P1 6-cannon Small Warship (tree at 20,25 blocks 24,25)
     add_ship(1504u, PlayerId{1}, 17, 30, 6u);  // Fig 3: P1 6-cannon Small Warship (bldg at 20,29 blocks 25,29)
-    add_ship(1502u, PlayerId{1}, 12, 19, 0u);  // Fig 4: P1 Unarmed Small Trader (0 cannons)
+    add_ship(1502u, PlayerId{1}, 15, 11, 0u);  // Fig 4: P1 Unarmed Small Trader (0 cannons, docked by Kontor)
     add_ship(1506u, PlayerId{2}, 11, 19, 8u);  // Fig 5: P2 Med Warship (6 tiles from Fig 1)
     {
         ScenarioSpec::FigureSpec scout;
@@ -7978,5 +7978,184 @@ TEST_CASE("wildlife proportional HE scaling across 4 stages + Huge-island coasta
                          double(saved.size()) / (1024.0 * 1024.0),
                          save_ms, load_ms, avg_ms, p50, p95, pmax);
         }
+    }
+}
+
+TEST_CASE("playtest_video_fixes_sim: coastal bombardment center-range, tower high-arc arrows, and AI river/cliff isolation") {
+    const auto game_dir = anno::test::game_dir();
+    if (!game_dir) {
+        MESSAGE("skipping: ANNO1503_GAME_DIR not set");
+        return;
+    }
+    const auto loaded =
+        anno::sim_load::load_original_registry(*game_dir, anno::sim_load::FigureEntries::Required);
+    REQUIRE_MESSAGE(loaded.types != nullptr, loaded.error);
+    const SimConfig cfg;
+
+    // 1. Coastal bombardment against a 5x4 Kontor when the warship is within 8 tiles of its
+    //    center (even if top-left corner > 8 tiles) succeeds and emits 0x514C with (x, y) on kill,
+    //    AND a Guard Tower (2230) behind the Kontor shoots back over the Kontor roof!
+    {
+        ScenarioSpec spec = synthetic::empty_scenario(9101);
+        spec.settings.world_width = 64u;
+        spec.settings.world_height = 64u;
+        ScenarioSpec::PlayerSpec p1;
+        p1.id = PlayerId{1};
+        p1.kind = 8u;
+        p1.volk = 1u;
+        p1.money = 50000;
+        p1.flags = 0xFFFFFFFFu;
+        ScenarioSpec::PlayerSpec p2;
+        p2.id = PlayerId{2};
+        p2.kind = 12u;
+        p2.volk = 1u;
+        p2.money = 50000;
+        p2.flags = 0xFFFFFFFFu;
+        spec.players = {p1, p2};
+
+        ScenarioSpec::IslandSpec isl;
+        isl.slot = IslandId{0};
+        isl.x0 = 8;
+        isl.y0 = 8;
+        isl.w = 24u;
+        isl.h = 24u;
+        isl.climate = 2u;
+        isl.players_present = {PlayerId{1}, PlayerId{2}};
+        isl.owner_runs = {{0u, 24u * 24u}};
+        std::vector<std::uint8_t> heights(24u * 24u, 48u);
+        for (std::uint32_t ly = 0; ly < 24u; ++ly) {
+            for (std::uint32_t lx = 0; lx < 24u; ++lx) {
+                if (lx >= 18u || ly >= 18u) heights[ly * 24u + lx] = 16u; // SE harbour sea
+            }
+        }
+        isl.terrain = make_terrain(heights, std::vector<std::uint16_t>(24u * 24u, 0u),
+                                   std::vector<std::uint8_t>(24u * 24u, 10u));
+        ScenarioSpec::CitySpec c;
+        c.no = CityNo{0};
+        c.owner = PlayerId{1};
+        c.capacity = 200u * kTon;
+        // 5x4 Kontor (1302) at (20, 20) -> center (22.5, 22.0), top-left (20, 20);
+        // Guard Tower (2230) directly behind Kontor at (18, 20).
+        c.buildings.push_back(ScenarioSpec::BuildingSpec{TypeId{1302u}, 20, 20, 0u, 48u});
+        c.buildings.push_back(ScenarioSpec::BuildingSpec{TypeId{2230u}, 18, 20, 0u, 48u});
+        isl.cities.push_back(std::move(c));
+        spec.islands.push_back(std::move(isl));
+
+        // Enemy Small Warship (1504, 6 cannons) at (26, 26):
+        // dist to Kontor center (22.5, 22.0) = sqrt(3.5^2 + 4^2) = 5.3t (<= 8t),
+        // dist to Kontor top-left (20, 20) = sqrt(6^2 + 6^2) = 8.48t (> 8t — old corner bug!).
+        ScenarioSpec::FigureSpec eship;
+        eship.kind = 1504u;
+        eship.owner = PlayerId{2};
+        eship.pos = FixedPos{26 * 256 + 128, 26 * 256 + 128};
+        eship.cannons = 6u;
+        eship.health = 7000u;
+        spec.figures.push_back(eship);
+
+        Rules r = enhanced_mode_rules();
+        r.house_updates = false;
+        auto wr = World::create(spec, loaded.types, cfg, r, enhanced_seams(cfg),
+                                serial_executor(), enhanced_mode_extensions());
+        REQUIRE_MESSAGE(wr.ok(), wr.error());
+        World w = std::move(wr).value();
+        REQUIRE(w.apply(Command{PlayerId{1}, make_diplomacy_cmd({PlayerId{2}, DiplomacyKind::DeclareWar, 0u})}).ok());
+        FigureId ship_id{};
+        for (const auto& fsl : w.figures().list.slots) {
+            if (fsl && fsl->nav.has_value()) {
+                ship_id = fsl->id;
+                break;
+            }
+        }
+        REQUIRE(ship_id.valid());
+
+        // Mode-2 bombardment targeting Kontor top-left (20,20) must succeed via center-range check!
+        const auto ar = w.apply(Command{PlayerId{2}, make_attack_move_cmd({ship_id, 20, 20, 2u})});
+        CHECK(ar.ok());
+
+        // Advance 3s: Guard Tower behind Kontor must shoot and damage the warship!
+        w.advance(1500u);
+        const Figure* sh = find_figure(w.figures(), ship_id);
+        REQUIRE(sh != nullptr);
+        REQUIRE(sh->nav.has_value());
+        CHECK(sh->nav->health.value_or(7000u) < 7000u);
+    }
+
+    // 2. Improved AI kontor_land never places a Market/House/Chapel across an unbridged river
+    //    or up on an inaccessible sheer cliff plateau.
+    {
+        ScenarioSpec spec = synthetic::empty_scenario(9102);
+        spec.settings.world_width = 80u;
+        spec.settings.world_height = 80u;
+        ScenarioSpec::PlayerSpec p1;
+        p1.id = PlayerId{1};
+        p1.kind = 12u; // AI
+        p1.volk = 1u;
+        p1.money = 50000;
+        p1.flags = 0xFFFFFFFFu;
+        spec.players = {p1};
+
+        ScenarioSpec::IslandSpec isl;
+        isl.slot = IslandId{0};
+        isl.x0 = 8;
+        isl.y0 = 8;
+        isl.w = 48u;
+        isl.h = 48u;
+        isl.climate = 2u;
+        isl.players_present = {PlayerId{1}};
+        isl.owner_runs = {{0u, 48u * 48u}};
+        std::vector<std::uint8_t> heights(48u * 48u, 48u);
+        for (std::uint32_t ly = 0; ly < 48u; ++ly) {
+            for (std::uint32_t lx = 0; lx < 48u; ++lx) {
+                // Sheer cliff plateau on east side (lx >= 30, height jumps 48 -> 96 with no ramp!)
+                if (lx >= 30u) heights[ly * 48u + lx] = 96u;
+                // Unbridged river slicing north-south at lx == 20 (type 2701)
+                if (lx == 20u) {
+                    isl.objects.push_back(ScenarioSpec::TileObjectSpec{
+                        ly * 48u + lx, 2701u, 0u, 0u, 48u});
+                }
+            }
+        }
+        isl.terrain = make_terrain(heights, std::vector<std::uint16_t>(48u * 48u, 0u),
+                                   std::vector<std::uint8_t>(48u * 48u, 10u));
+        ScenarioSpec::CitySpec c;
+        c.no = CityNo{0};
+        c.owner = PlayerId{1};
+        c.capacity = 200u * kTon;
+        // Kontor on west bank (world x = 14, local lx = 6).
+        c.buildings.push_back(ScenarioSpec::BuildingSpec{TypeId{1302u}, 14, 24, 0u, 48u});
+        isl.cities.push_back(std::move(c));
+        spec.islands.push_back(std::move(isl));
+
+        Rules r = enhanced_mode_rules();
+        r.house_updates = false;
+        ExtensionContext ext = enhanced_mode_extensions();
+        ext.ai_rules.mode = 1u; // improved mode
+        auto wr = World::create(spec, loaded.types, cfg, r, enhanced_seams(cfg),
+                                serial_executor(), std::move(ext));
+        REQUIRE_MESSAGE(wr.ok(), wr.error());
+        World w = std::move(wr).value();
+        sandbox_grant_resources(w, PlayerId{1}, 50000, 150u, false);
+        // Run 40s of AI turns — verify ZERO AI buildings land east of the unbridged river (wx >= 28)
+        // or on the sheer cliff plateau (wx >= 38)!
+        for (int s = 0; s < 20; ++s) {
+            w.advance(1000u);
+        }
+        const Island& is0 = *w.islands()[0];
+        const City* city0 = is0.city(CityNo{0});
+        REQUIRE(city0 != nullptr);
+        int built_west = 0;
+        int built_across_river_or_cliff = 0;
+        for (const auto& bl : city0->index.lists) {
+            for (const auto& bs : bl.slots) {
+                if (!bs) continue;
+                if (bs->x < 28) {
+                    ++built_west;
+                } else {
+                    ++built_across_river_or_cliff;
+                }
+            }
+        }
+        CHECK(built_west >= 2);
+        CHECK(built_across_river_or_cliff == 0);
     }
 }

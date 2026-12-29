@@ -1008,23 +1008,40 @@ void draw_ship_panel(assets::Rgba& canvas, int dx, UiTexCache& cache, const ui::
             draw_ui_text_in_rect_rgba(canvas, cache, ">", 972 + dx, py, 44, 24, kGold);
         }
     } else if (tab == 7) {
-        // S8: Trade Route
+        // S8: Trade Route — show real port names with active stop highlighted!
         blit_tex(canvas, cache, kFenster, kTexRoutePlate, 806 + dx, 321);
+        auto stop_port_name = [&](sim::BuildingId wh, std::size_t idx) -> std::string {
+            for (const auto& oc : hud.own_cities) {
+                if (oc.kontor_id && *oc.kontor_id == wh) {
+                    return oc.name;
+                }
+            }
+            for (const auto& fp : hud.trade_partner_ports) {
+                if (fp.first == wh) {
+                    return fp.second;
+                }
+            }
+            return "Stop " + std::to_string(idx + 1);
+        };
         if (sh.route_stops.empty()) {
             blit_tex(canvas, cache, kFenster, kTexListRow, 806 + dx, 322);
-            draw_ui_text_rgba(canvas, cache, "New entry", 816 + dx, 325, false, 0, kWhite);
+            draw_ui_text_rgba(canvas, cache, trs("New entry"), 816 + dx, 325, false, 0, kWhite);
         } else {
             for (std::size_t i = 0; i < sh.route_stops.size() && i < 5; ++i) {
                 const int ry = 322 + static_cast<int>(i) * 28;
                 blit_tex(canvas, cache, kFenster, kTexListRow, 806 + dx, ry);
-                draw_ui_text_rgba(canvas, cache, "Stop " + std::to_string(i + 1), 816 + dx, ry + 3,
-                                  false, 0, kWhite);
+                const bool active_stop =
+                    sh.has_freight_route && (i == static_cast<std::size_t>(sh.freight_stop_index));
+                const std::string lbl = std::to_string(i + 1) + ". " +
+                                        stop_port_name(sh.route_stops[i].warehouse, i);
+                draw_ui_text_rgba(canvas, cache, lbl, 816 + dx, ry + 3, false, 188,
+                                  active_stop ? kGold : kWhite);
             }
         }
         blit_tex(canvas, cache, kFenster, kTexRouteActive + (sh.has_freight_route && !sh.freight_suspended ? 1 : 0),
                  806 + dx, 476);
         blit_tex(canvas, cache, kFenster, kTexRouteSet, 924 + dx, 485);
-        draw_ui_text_rgba(canvas, cache, "Click icon to edit", 806 + dx, 540, true, 206, kMuted);
+        draw_ui_text_rgba(canvas, cache, trs("Click icon to edit"), 806 + dx, 540, true, 206, kMuted);
     } else {
         // Tabs 4 / 6 (Sell ship / Buy ship)
         blit_tex(canvas, cache, kFenster, kTexShipMainBk, 779 + dx, 301);
@@ -1658,7 +1675,33 @@ void draw_building_panel(assets::Rgba& canvas, int dx, int ui_h, UiTexCache& cac
                                       834 + dx, 382, 135, 135);
     }
     if (!bi.is_own) {
-        // Foreign building privacy: show only building title, 3D preview, and faction owner.
+        // Foreign building privacy: hide the baked-in upkeep coin frame (y >= 662) using matching
+        // stone rows from kTexMainUntergrund so no bare coin icon is left orphaned on foreign panels.
+        if (const assets::Rgba* stone = cache.decode(kFenster, kTexMainUntergrund)) {
+            const int dst_x0 = 779 + dx;
+            const int dst_y0 = 244;
+            const int sw = static_cast<int>(stone->width);
+            const int sh = static_cast<int>(stone->height);
+            const int cw = static_cast<int>(canvas.width);
+            const int ch = static_cast<int>(canvas.height);
+            for (int py = 662; py < dst_y0 + sh && py < ch; ++py) {
+                const int sy = py - dst_y0;
+                if (sy < 0 || sy >= sh) continue;
+                for (int sx = 0; sx < sw; ++sx) {
+                    const int px = dst_x0 + sx;
+                    if (px < 0 || px >= cw) continue;
+                    const std::size_t si =
+                        (static_cast<std::size_t>(sy) * stone->width + static_cast<std::size_t>(sx)) * 4u;
+                    if (stone->pixels[si + 3] == 0u) continue;
+                    const std::size_t di =
+                        (static_cast<std::size_t>(py) * canvas.width + static_cast<std::size_t>(px)) * 4u;
+                    canvas.pixels[di + 0] = stone->pixels[si + 0];
+                    canvas.pixels[di + 1] = stone->pixels[si + 1];
+                    canvas.pixels[di + 2] = stone->pixels[si + 2];
+                    canvas.pixels[di + 3] = 255u;
+                }
+            }
+        }
         draw_foreign_owner_badge(canvas, cache, 798 + dx, 548, 208, bi.owner_name, bi.owner_colour,
                                  bi.owner_is_human, "Foreign Building", "Fremdes Geb\xC3\xA4ude");
         draw_panel_bottom_separator(canvas, dx, ui_h);
@@ -1798,6 +1841,17 @@ void draw_building_panel(assets::Rgba& canvas, int dx, int ui_h, UiTexCache& cac
                                  bi.status_badge == "Inaccessible");
             draw_ui_text_rgba(canvas, cache, trs(bi.status_badge), 800 + dx, 338, true, 206,
                               is_err ? kRed : kGold);
+        }
+        if (bi.type.v == 1038u) {
+            draw_ui_text_rgba(canvas, cache,
+                              ui::is_german() ? "Land-Artillerie (Festung)"
+                                              : "Land Siege Artillery (Fortress)",
+                              795 + dx, 314, true, 214, kGold);
+        } else if (bi.type.v == 1012u) {
+            draw_ui_text_rgba(canvas, cache,
+                              ui::is_german() ? "Musketen & Schiffskanonen"
+                                              : "Muskets & Ship Cannons",
+                              795 + dx, 314, true, 214, kGold);
         }
         // Matches real HE production panels (Small Farm 2-output, Forester/Farm 1-output, Workshops)
         const bool has_inputs = !bi.input_goods_tons.empty();
@@ -2945,6 +2999,25 @@ HePanelAction click_he_selection_panel(const ui::GameHudView& game_hud, HeSelect
                     out.int_arg = static_cast<int>(sel_state.shipyard_staged_cannons);
                     return out;
                 }
+                const bool de_msg = ui::is_german();
+                out.feedback_is_error = true;
+                if (bi.shipyard_cannons_t == 0u) {
+                    out.feedback_toast =
+                        de_msg
+                            ? "Keine Schiffskanonen im Lager! Erforsche 'Schiffskanonen' (U) & baue einen B\xC3\xBC""chsenmacher (Kanonengie\xC3\x9F""erei baut Feldkanonen)."
+                            : "No Ship Cannons in city storage! Research 'Ship Cannons' (U) & build a Gunsmith (Cannon Foundry makes land Field Cannons).";
+                } else if (sel_state.shipyard_staged_cannons >= max_c && staged_sm != nullptr) {
+                    out.feedback_toast =
+                        de_msg
+                            ? ("Dieser Schiffstyp tr\xC3\xA4gt maximal " + std::to_string(max_c) + " Kanonen.")
+                            : ("Selected hull holds at most " + std::to_string(max_c) + " cannons.");
+                } else {
+                    out.feedback_toast =
+                        de_msg
+                            ? ("Nur " + std::to_string(bi.shipyard_cannons_t) + " Schiffskanonen im Stadtlager.")
+                            : ("Only " + std::to_string(bi.shipyard_cannons_t) + " Ship Cannons in city storage.");
+                }
+                return out;
             }
             if (in_rect(rx, ry, 950, 631, 30, 24)) {
                 if (sel_state.shipyard_staged_cannons > 0u) {
@@ -3375,8 +3448,10 @@ hover_he_selection_panel(const ui::GameHudView& game_hud, const HeSelectionState
                       : "200 t, up to 2 cannons. 75% faster than the Large Trader when empty.";
         }
         // Top 4 material stock icons hover -> exact warehouse tons
-        static constexpr const char* kMatNamesEn[4] = {"Wood", "Cloth", "Ropes", "Ship Cannons"};
-        static constexpr const char* kMatNamesDe[4] = {"Holz", "Stoffe", "Seile", "Schiffskanonen"};
+        static constexpr const char* kMatNamesEn[4] = {
+            "Wood", "Cloth", "Ropes", "Ship Cannons (Gunsmith)"};
+        static constexpr const char* kMatNamesDe[4] = {
+            "Holz", "Stoffe", "Seile", "Schiffskanonen (B\xC3\xBC""chsenmacher)"};
         const auto& kMatNames = ui::is_german() ? kMatNamesDe : kMatNamesEn;
         const std::array<std::uint32_t, 4> mat_t = {bi.shipyard_wood_t, bi.shipyard_cloth_t,
                                                     bi.shipyard_ropes_t, bi.shipyard_cannons_t};
@@ -3429,8 +3504,12 @@ hover_he_selection_panel(const ui::GameHudView& game_hud, const HeSelectionState
                                                     : "Clear staged ship order");
         }
         if (in_rect(rx, ry, 950, 605, 30, 24)) {
-            return de ? "1 Kanone hinzuf\xC3\xBCgen (blendet kleinere R\xC3\xBCmpfe aus)"
-                      : "Add 1 cannon to ship order (dims hulls with lower capacity)";
+            if (bi.shipyard_cannons_t == 0u) {
+                return de ? "Keine Schiffskanonen im Lager (B\xC3\xBC""chsenmacher nach Forschung 'Schiffskanonen')"
+                          : "No Ship Cannons in storage (built by Gunsmith after researching 'Ship Cannons')";
+            }
+            return de ? "1 Schiffskanone hinzuf\xC3\xBCgen (blendet kleinere R\xC3\xBCmpfe aus)"
+                      : "Add 1 Ship Cannon to ship order (dims hulls with lower capacity)";
         }
         if (in_rect(rx, ry, 950, 631, 30, 24)) {
             return de ? "1 Kanone entfernen" : "Remove 1 cannon from ship order";
