@@ -499,8 +499,8 @@ void render_main_menu(UiCanvas& c, UiState& st, const GameHudView& game, const U
         const Rect modal{cx - 230, H / 2 - 110, 460, 220};
         c.draw_parchment_panel(modal, "WELCOME TO OPEN1503");
         c.draw_text(modal.x + 24, modal.y + 52,
-                    tr("Enter your Governor name (editable anytime in Main Menu"), theme::kInk);
-        c.draw_text(modal.x + 24, modal.y + 70, tr("or Multiplayer Lobby):"), theme::kInk);
+                    tr("Enter your Governor name (you can change it in the"), theme::kInk);
+        c.draw_text(modal.x + 24, modal.y + 70, tr("main menu or the multiplayer lobby):"), theme::kInk);
         const bool was_foc = st.startup_name_focused;
         c.text_field(Rect{modal.x + 24, modal.y + 100, modal.w - 48, 32}, st.mp_player_name,
                      "Governor", st.startup_name_focused, in, 24);
@@ -4129,7 +4129,7 @@ void render_diplomacy_panel(UiCanvas& c, UiState& st, const GameHudView& game, c
                 }
                 bx += 92;
                 if (d.trade_pact || d.alliance) {
-                    if (c.button(Rect{bx, row.y + 6, 92, 24}, "Cancel", in, d.alive,
+                    if (c.button(Rect{bx, row.y + 6, 92, 24}, de ? "Kündigen" : "Cancel", in, d.alive,
                                  theme::kAccentAmber)) {
                         out.actions.push_back(ActSimCommand{
                             sim::make_diplomacy_cmd({d.id, sim::DiplomacyKind::CancelTreaty, 0})});
@@ -5208,7 +5208,7 @@ void render_mission_panel(UiCanvas& c, UiState& st, const GameHudView& game, con
         }
         c.draw_text(x, y, l.text, done ? theme::kInkMuted : theme::kInk);
     }
-    if (c.button(Rect{p.right() - 116, p.bottom() - 42, 98, 28}, "Close (J)", in)) {
+    if (c.button(Rect{p.right() - 144, p.bottom() - 42, 126, 28}, "Close (J)", in)) {
         st.overlay = InGameOverlay::None;
     }
 }
