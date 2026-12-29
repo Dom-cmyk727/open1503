@@ -710,16 +710,41 @@ bool UiCanvas::slider(Rect r, std::string_view label, float& value, float min_v,
     return false;
 }
 
+namespace {
+/// Where the control of a labelled row begins.
+int row_split(const Rect& r, std::string_view tlabel) {
+    const int hi = std::min(r.w / 2, 190);
+    const int lo = std::min(r.w * 34 / 100, hi);
+    return std::clamp(UiCanvas::measure_text(tlabel) + 12, lo, hi);
+}
+} // namespace
+
 bool UiCanvas::cycle_button(Rect r, std::string_view label, std::string_view current_val,
                             const UiInput& in) {
     const std::string_view tlabel = tr(label);
-    const int label_w = measure_text(tlabel) + 12;
-    const int hi = std::min(r.w / 2, 190);
-    const int lo = std::min(r.w * 34 / 100, hi);
-    const int split = std::clamp(label_w, lo, hi);
+    const int split = row_split(r, tlabel);
     draw_text(r.x, r.y + (r.h - 14) / 2, tlabel, theme::kInk, 1, false);
     const Rect btn{r.x + split, r.y, r.w - split, r.h};
     return button(btn, current_val, in, true, theme::kButtonNorm, 1);
+}
+
+int UiCanvas::stepper(Rect r, std::string_view value, const UiInput& in, bool enabled) {
+    constexpr int kArrowW = 48; // wide enough for a finger
+    const bool back = button(Rect{r.x, r.y, kArrowW, r.h}, "<", in, enabled);
+    const bool on = button(Rect{r.right() - kArrowW, r.y, kArrowW, r.h}, ">", in, enabled);
+    const Rect box{r.x + kArrowW + 2, r.y, r.w - 2 * kArrowW - 4, r.h};
+    fill_rect(box, theme::kParchmentDeep);
+    stroke_rect(box, theme::kTimberLight, 1);
+    draw_text_centered(box, tr(value), enabled ? theme::kInk : theme::kInkMuted);
+    return back ? -1 : (on ? 1 : 0);
+}
+
+int UiCanvas::stepper_row(Rect r, std::string_view label, std::string_view value,
+                          const UiInput& in) {
+    const std::string_view tlabel = tr(label);
+    const int split = row_split(r, tlabel);
+    draw_text(r.x, r.y + (r.h - 14) / 2, tlabel, theme::kInk, 1, false);
+    return stepper(Rect{r.x + split, r.y, r.w - split, r.h}, value, in);
 }
 
 bool UiCanvas::text_field(Rect r, std::string& value, std::string_view placeholder, bool& focused,

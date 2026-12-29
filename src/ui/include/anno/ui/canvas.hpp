@@ -147,6 +147,11 @@ class UiCanvas {
                   int font_scale = 1);
     bool slider(Rect r, std::string_view label, float& value, float min_v, float max_v,
                 const UiInput& in, std::string_view value_fmt = {});
+    /// A value between a "<" and a ">" button. Returns -1 or 1 when one is clicked, else 0.
+    int stepper(Rect r, std::string_view value, const UiInput& in, bool enabled = true);
+    /// The same with a label at the left, laid out like cycle_button.
+    int stepper_row(Rect r, std::string_view label, std::string_view value, const UiInput& in);
+
     bool cycle_button(Rect r, std::string_view label, std::string_view current_val,
                       const UiInput& in);
     bool text_field(Rect r, std::string& value, std::string_view placeholder, bool& focused,

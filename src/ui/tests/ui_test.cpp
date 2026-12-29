@@ -2186,6 +2186,20 @@ TEST_CASE("ui: 4-stage wildlife density bar defaults to Faithful, editable outsi
     REQUIRE(std::holds_alternative<ActStartEndless>(start.actions.front()));
     CHECK(std::get<ActStartEndless>(start.actions.front()).params.wildlife_density == 3u);
 
+    // 5b. "<" and ">" beside the number of parties, around at both ends (row y=123..149).
+    st.endless_params.player_count = 2u;
+    (void)click(710, 136);
+    CHECK(st.endless_params.player_count == 3u);
+    (void)click(550, 136); // the number itself is no button
+    CHECK(st.endless_params.player_count == 3u);
+    (void)click(390, 136);
+    (void)click(390, 136);
+    CHECK(st.endless_params.player_count == 1u);
+    (void)click(390, 136);
+    CHECK(st.endless_params.player_count == anno::sim::kMaxEndlessPlayers);
+    (void)click(710, 136);
+    CHECK(st.endless_params.player_count == 1u);
+
     // 6. MP Lobby Tab 0 Row 7 bar: clients cannot edit; host edits and emits ActLobbyConfig.
     st.screen = AppScreen::MultiplayerLobby;
     st.mp_lobby_settings_tab = 0u;

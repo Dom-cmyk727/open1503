@@ -622,13 +622,16 @@ void render_sp_setup(UiCanvas& c, UiState& st, const GameHudView& game, const Ui
     }
     y += step + extra_gap;
 
-    if (c.cycle_button(Rect{x, y, rw, rh}, "Total Parties (1-12):",
-                       std::to_string(ep.player_count) +
-                           (is_german() ? " Spieler (1 Mensch + " : " Players (1 Human + ") +
-                           std::to_string(ep.player_count > 0 ? ep.player_count - 1 : 0) +
-                           (is_german() ? " KI)" : " AI)"),
-                       in)) {
-        ep.player_count = (ep.player_count % sim::kMaxEndlessPlayers) + 1u;
+    const std::string parties =
+        std::to_string(ep.player_count) +
+        (is_german() ? " Spieler (1 Mensch + " : " Players (1 Human + ") +
+        std::to_string(ep.player_count > 0 ? ep.player_count - 1 : 0) +
+        (is_german() ? " KI)" : " AI)");
+    if (const int d = c.stepper_row(Rect{x, y, rw, rh}, "Total Parties (1-12):", parties, in);
+        d != 0) {
+        const std::uint32_t most = sim::kMaxEndlessPlayers;
+        ep.player_count = d > 0 ? ep.player_count % most + 1u
+                                : (ep.player_count > 1u ? ep.player_count - 1u : most);
         ep.human_count = 1;
     }
     y += step;
