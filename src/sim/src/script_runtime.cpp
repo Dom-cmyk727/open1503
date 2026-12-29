@@ -145,8 +145,9 @@ struct Host final : ScriptHost {
         if (i.action == ScriptAction::GotoScreen)
             return emit(SimEventKind::ScriptCamera, std::bit_cast<std::int32_t>(i.index),
                         std::bit_cast<std::int32_t>(i.other), i.value);
-        if (i.action == ScriptAction::ShowText) {
-            emit(SimEventKind::ScriptText);
+        if (i.action == ScriptAction::ShowText || i.action == ScriptAction::PlayVideo) {
+            emit(i.action == ScriptAction::ShowText ? SimEventKind::ScriptText
+                                                    : SimEventKind::ScriptVideo);
             staged_events.back().wave =
                 ScriptWave{p.assets[i.index], i.offset, WaveAudience::AllLocal};
             return true;
@@ -154,7 +155,7 @@ struct Host final : ScriptHost {
         if (i.action == ScriptAction::MapAlert)
             return emit(SimEventKind::ScriptAlert, std::bit_cast<std::int32_t>(i.index),
                         std::bit_cast<std::int32_t>(i.other));
-        if (i.action == ScriptAction::PlayVideo || i.action == ScriptAction::BeamUp)
+        if (i.action == ScriptAction::BeamUp)
             return true;
         if (i.action == ScriptAction::FreezeCity) {
             if (!staged_mission)

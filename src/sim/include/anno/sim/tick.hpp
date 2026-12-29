@@ -420,7 +420,8 @@ enum class SimEventKind : std::uint8_t {
     ScriptText,     ///< SHOWTEXT: wave.asset = the text file beside the scenario
     ScriptQuestLog, ///< QUESTLOG_DRAW: open the quest log
     ScriptAlert,    ///< MINIMAP_ALERT: something to see at tile x, y
-    ScriptCamera    ///< GOTO_SCREEN: the camera goes to tile x, y at zoom code (0..3)
+    ScriptCamera,   ///< GOTO_SCREEN: the camera goes to tile x, y at zoom code (0..3)
+    ScriptVideo     ///< PLAYVIDEO: wave.asset = the movie beside the scenario
 };
 
 /// UI-facing output of the simulation; not state, never hashed. Which fields a

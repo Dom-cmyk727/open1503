@@ -15,6 +15,7 @@
 #include <anno/net/transport.hpp>
 #include <anno/sim/figure_veto.hpp>
 #include <anno/sim/founding.hpp>
+#include <anno/app/movie.hpp>
 #include <anno/sim/house_transition.hpp>
 #include <anno/sim/market_storage.hpp>
 #include <anno/sim/mine_facts.hpp>
@@ -1190,6 +1191,7 @@ void GameSessionDriver::check_scene_dirty() {
 void GameSessionDriver::reset_world_caches() {
     picture_.reset();
     pending_mission_events_.clear();
+    outcome_seen_ = false;
     prev_island_buildings_.clear();
     seen_building_rev_.clear();
     seen_owner_writes_.clear();
@@ -1420,6 +1422,11 @@ GameSessionDriver::start_scenario(const std::filesystem::path& scenario_file, bo
     map_name_ = pl.name;
     scenario_path_ = scenario_file;
     load_quest_log_texts();
+    if (auto movie = campaign_movie(scenario_path_, false); !movie.empty()) {
+        MissionEvent event;
+        event.movie = std::move(movie);
+        pending_mission_events_.push_back(std::move(event));
+    }
     if (!quest_log_.empty()) {
         pending_mission_events_.push_back({}); // begin with the goals
     }
@@ -1627,6 +1634,7 @@ GameSessionDriver::load_save_file(const std::filesystem::path& save_path, bool w
     load_quest_log_texts();
     (void)world_->repair_legacy_native_coastal_posts();
     reset_world_caches();
+    outcome_seen_ = world_->mission().outcome(local_player_.v) != nullptr;
     sandbox_mode_ = false;
     sp_paused_ = false;
     sp_menu_paused_ = false;
@@ -6190,6 +6198,15 @@ std::vector<GameSessionDriver::SimNoticeItem> GameSessionDriver::drain_sim_notic
     if (!world_) {
         return out;
     }
+    if (const auto* end = world_->mission().outcome(local_player_.v);
+        !outcome_seen_ && end != nullptr) {
+        outcome_seen_ = true;
+        if (auto movie = campaign_movie(scenario_path_, true); end->won != 0 && !movie.empty()) {
+            MissionEvent event;
+            event.movie = std::move(movie);
+            pending_mission_events_.push_back(std::move(event));
+        }
+    }
     for (const auto& ev : world_->drain_events()) {
         if (ev.kind == sim::SimEventKind::CombatVfx && ev.combat_vfx.has_value()) {
             pending_combat_vfx_.push_back(*ev.combat_vfx);
@@ -6198,6 +6215,14 @@ std::vector<GameSessionDriver::SimNoticeItem> GameSessionDriver::drain_sim_notic
         if (ev.kind == sim::SimEventKind::ScriptText && ev.wave.has_value()) {
             if (auto text = load_story_text(scenario_path_, ev.wave->asset); !text.empty()) {
                 pending_mission_events_.push_back({std::move(text), {}, 0u});
+            }
+            continue;
+        }
+        if (ev.kind == sim::SimEventKind::ScriptVideo && ev.wave.has_value()) {
+            MissionEvent event;
+            event.movie = find_movie(scenario_path_, game_dir_ / "Videos", ev.wave->asset);
+            if (!event.movie.empty()) {
+                pending_mission_events_.push_back(std::move(event));
             }
             continue;
         }

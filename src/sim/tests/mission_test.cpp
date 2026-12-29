@@ -135,8 +135,10 @@ TEST_CASE("mission: counting conditions, profit, war, map alert and a frozen cit
                                &w.figures(), &w.settings(), &events, 0, w.islands(), &mission));
         CHECK(bool(runtime.value().state.signals[1]) == expected);
         CHECK(state.is_frozen(0, 1) == expected);
-        CHECK(events.size() == (expected ? 1u : 0u));
+        CHECK(events.size() == (expected ? 2u : 0u));
         if (expected) {
+            CHECK(events[1].kind == SimEventKind::ScriptVideo);
+            CHECK(events[1].wave->asset == "A.BIK");
             CHECK(events[0].kind == SimEventKind::ScriptAlert);
             CHECK(events[0].x == 5);
             CHECK(events[0].y == 6);

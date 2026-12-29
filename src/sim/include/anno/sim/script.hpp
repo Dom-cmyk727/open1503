@@ -120,7 +120,7 @@ enum class ScriptAction : std::uint8_t {
     BeamDown,      ///< index area
     MapAlert,      ///< index x, other y
     FreezeCity,    ///< index city object
-    PlayVideo,     ///< not played yet
+    PlayVideo,     ///< index asset
     BeamUp,        ///< index area; what it keeps is for the campaign, which does not carry it yet
     GotoUnit,      ///< index unit object, value zoom
     Tribute,       ///< index entry of `tributes`

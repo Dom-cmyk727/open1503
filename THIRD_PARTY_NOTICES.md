@@ -8,11 +8,12 @@ It uses the following third-party open-source libraries, each distributed under 
 |---|---|---|---|---|
 | SDL 3 | 3.4.18 | `open1503`, `anno1503` (window, input, audio) | zlib | https://github.com/libsdl-org/SDL |
 | wgpu-native | v29.0.1.1 | `open1503`, `anno1503`, `bench_frame` (WebGPU renderer) | MIT OR Apache-2.0 | https://github.com/gfx-rs/wgpu-native |
+| FFmpeg (libavformat, libavcodec, libavutil; Bink and JPEG decoding only, unmodified) | 8.1.4 | `open1503` (movies) | LGPL-2.1-or-later | https://ffmpeg.org |
 | SDL 3 Android Java sources | 3.4.18 | Android app (`android/app/src/main/java/org/libsdl/app`, unchanged) | zlib | https://github.com/libsdl-org/SDL |
 | Gradle wrapper | 8.12 | builds the Android app | Apache-2.0 | https://github.com/gradle/gradle |
 | doctest | 2.4.12 | unit tests only (not shipped in game binaries) | MIT | https://github.com/doctest/doctest |
 
-Dependency versions and checksums are pinned in [`CMakeLists.txt`](CMakeLists.txt) and [`cmake/WgpuNative.cmake`](cmake/WgpuNative.cmake). Update this table whenever a dependency version changes.
+Dependency versions and checksums are pinned in [`CMakeLists.txt`](CMakeLists.txt), [`cmake/WgpuNative.cmake`](cmake/WgpuNative.cmake) and [`cmake/Ffmpeg.cmake`](cmake/Ffmpeg.cmake). Update this table whenever a dependency version changes.
 
 ## Original Game Assets & Trademarks
 

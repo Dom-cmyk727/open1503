@@ -389,6 +389,7 @@ class GameSessionDriver {
         std::string story;                 ///< a story text, else empty
         std::optional<sim::TileXY> camera; ///< the camera goes there
         std::uint32_t zoom = 0; ///< 1 far, 2 middle, 3 near, 0 as it is. None: the quest log opens
+        std::filesystem::path movie{}; ///< a movie to play first
     };
     [[nodiscard]] std::vector<MissionEvent> drain_mission_events();
 
@@ -660,6 +661,7 @@ class GameSessionDriver {
     std::vector<SimNoticeItem> pending_driver_notices_;
     std::vector<sim::CombatVfxEvent> pending_combat_vfx_;
     std::vector<MissionEvent> pending_mission_events_;
+    bool outcome_seen_ = false; ///< the movie after a won mission is played once
     std::vector<MissionTextEntry> quest_log_; ///< of the scenario being played
     void load_quest_log_texts();
     std::uint64_t last_naval_toast_tick_ = 0;

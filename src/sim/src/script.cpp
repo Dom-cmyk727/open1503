@@ -352,7 +352,14 @@ struct Compiler {
         }
         if (name == "PLAYVIDEO") {
             i.action = ScriptAction::PlayVideo;
-            return args("s");
+            if (!args("s"))
+                return false;
+            auto asset = portable(text(0));
+            if (!relative_asset(asset) || asset.size() > p.limits.asset_bytes)
+                return fail(at, "invalid relative movie asset");
+            i.index = static_cast<std::uint32_t>(p.assets.size());
+            p.assets.push_back(std::move(asset));
+            return true;
         }
         if (name == "GOTO_SCREEN") {
             i.action = ScriptAction::GotoScreen;

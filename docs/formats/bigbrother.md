@@ -323,7 +323,7 @@ The handlers are untraced, so these are choices, not findings. Where noted (B) t
 | `FREEZE_CITY` | the computer player builds nothing more in this city (B) |
 | `MINIMAP_ALERT` | a notice; the place itself is not marked on the small map yet |
 | `SHOWMESSAGE` | the same as `SHOWTEXT` (B) |
-| `PLAYVIDEO` | accepted, but nothing is played yet |
+| `PLAYVIDEO` | the movie beside the scenario, else in the movie folder: a `.bik` file or a `.ddf` picture show (`<IMAGES>`, then per picture `<IMAGEPATH>`, `<IMAGETIME>` seconds, `<BLENDTIME>`, `<BLENDFLAGS>`, `<SOUND>`). The movies before and after a campaign mission (`SzNN.bik`, `SzNN_outro.bik`) are not named in the scripts |
 | `BEAMDOWN` | nothing is carried over from mission 1 yet, so the human player gets what mission 1 asks for at its end, on a large warship |
 | `BEAMUP` | accepted; nothing is kept yet |
 | `OBJECT_FIGUR` | the number is the unit's place in the map's unit list, resolved once when the mission starts |

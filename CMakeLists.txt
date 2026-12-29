@@ -36,6 +36,11 @@ include(AnnoWarnings)
 include(FetchContent)
 include(EmbedFile)
 
+option(ANNO_BUILD_MOVIES "Build the FFmpeg part that plays the game's movies" ON)
+if(ANNO_BUILD_MOVIES)
+  include(Ffmpeg)
+endif()
+
 if(ANNO_BUILD_GPU)
   include(WgpuNative)
 endif()

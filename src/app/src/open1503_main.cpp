@@ -48,6 +48,7 @@ void release_vulkan_spare();
 #include <anno/app/he_selection_panel.hpp>
 #include <anno/app/hud_tabs.hpp>
 #include <anno/app/minimap.hpp>
+#include <anno/app/movie.hpp>
 #include <anno/app/mp_play_driver.hpp>
 #include <anno/app/placement_ghost.hpp>
 #include <anno/app/png.hpp>
@@ -109,16 +110,8 @@ __declspec(dllexport) DWORD NvOptimusEnablement = 1;
 __declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
 }
 #else
-#include <cerrno>
-#include <csignal>
-
-#include <fcntl.h>
-#include <poll.h>
-#include <spawn.h>
-#include <sys/wait.h>
 #include <unistd.h>
 
-extern char** environ;
 #endif
 
 namespace {
@@ -126,102 +119,38 @@ namespace {
 namespace fs = std::filesystem;
 using Clock = std::chrono::steady_clock;
 
-#ifndef _WIN32
-/// A child process whose standard output is a pipe: the intro's ffmpeg decoders on Linux and
-/// macOS (the Windows build uses CreateProcessW). Its standard input and error are /dev/null.
-class PipedChild {
-public:
-    PipedChild() = default;
-    PipedChild(const PipedChild&) = delete;
-    PipedChild& operator=(const PipedChild&) = delete;
-    ~PipedChild() { stop(); }
-
-    /// Starts args[0], looked up in PATH. False (errno set) if it could not be started.
-    bool start(const std::vector<std::string>& args) {
-        int fds[2] = {-1, -1};
-        if (::pipe(fds) != 0) {
-            return false;
-        }
-        ::fcntl(fds[0], F_SETFD, FD_CLOEXEC);
-        posix_spawn_file_actions_t actions;
-        posix_spawn_file_actions_init(&actions);
-        posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
-        posix_spawn_file_actions_adddup2(&actions, fds[1], STDOUT_FILENO);
-        posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
-        posix_spawn_file_actions_addclose(&actions, fds[1]);
-        std::vector<char*> argv;
-        argv.reserve(args.size() + 1);
-        for (const std::string& a : args) {
-            argv.push_back(const_cast<char*>(a.c_str()));
-        }
-        argv.push_back(nullptr);
-        const int rc = ::posix_spawnp(&pid_, argv[0], &actions, nullptr, argv.data(), environ);
-        posix_spawn_file_actions_destroy(&actions);
-        ::close(fds[1]);
-        if (rc != 0) {
-            ::close(fds[0]);
-            pid_ = -1;
-            errno = rc;
-            return false;
-        }
-        out_ = fds[0];
-        return true;
+/// `picture` as large as fits into width x height, centred on black.
+void fit_movie_picture(const anno::assets::Rgba& picture, int width, int height,
+                       anno::assets::Rgba& out) {
+    out.width = static_cast<std::uint16_t>(width);
+    out.height = static_cast<std::uint16_t>(height);
+    out.pixels.assign(static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 4u, 0u);
+    for (std::size_t i = 3; i < out.pixels.size(); i += 4) {
+        out.pixels[i] = 255u;
     }
-
-    /// Waits up to timeout_ms for output: the bytes read (> 0), 0 at the end of the output or on
-    /// an error, -1 if nothing came in time.
-    long read_some(std::uint8_t* buf, std::size_t len, int timeout_ms) {
-        pollfd p{out_, POLLIN, 0};
-        const int ready = ::poll(&p, 1, timeout_ms);
-        if (ready == 0 || (ready < 0 && errno == EINTR)) {
-            return -1;
-        }
-        if (ready < 0) {
-            return 0;
-        }
-        const ssize_t got = ::read(out_, buf, len);
-        if (got < 0) {
-            return errno == EINTR || errno == EAGAIN ? -1 : 0;
-        }
-        return static_cast<long>(got);
+    const int pw = picture.width, ph = picture.height;
+    if (pw == 0 || ph == 0) {
+        return;
     }
-
-    /// Reads exactly len bytes, blocking: false at the end of the output or on an error.
-    bool read_exact(std::uint8_t* buf, std::size_t len) {
-        std::size_t filled = 0;
-        while (filled < len) {
-            const ssize_t got = ::read(out_, buf + filled, len - filled);
-            if (got < 0 && errno == EINTR) {
-                continue;
-            }
-            if (got <= 0) {
-                return false;
-            }
-            filled += static_cast<std::size_t>(got);
-        }
-        return true;
+    const double scale = std::min(static_cast<double>(width) / pw, static_cast<double>(height) / ph);
+    const int dw = std::clamp(static_cast<int>(std::lround(pw * scale)), 1, width);
+    const int dh = std::clamp(static_cast<int>(std::lround(ph * scale)), 1, height);
+    const int ox = (width - dw) / 2, oy = (height - dh) / 2;
+    std::vector<std::size_t> from(static_cast<std::size_t>(dw));
+    for (int x = 0; x < dw; ++x) {
+        from[static_cast<std::size_t>(x)] = static_cast<std::size_t>(x * pw / dw) * 4u;
     }
-
-    /// Closes the pipe, asks the child to end and reaps it.
-    void stop() {
-        if (out_ >= 0) {
-            ::close(out_);
-            out_ = -1;
-        }
-        if (pid_ > 0) {
-            ::kill(pid_, SIGTERM);
-            int status = 0;
-            while (::waitpid(pid_, &status, 0) < 0 && errno == EINTR) {
-            }
-            pid_ = -1;
+    for (int y = 0; y < dh; ++y) {
+        const auto* row = picture.pixels.data() +
+                          static_cast<std::size_t>(y * ph / dh) * static_cast<std::size_t>(pw) * 4u;
+        auto* to = out.pixels.data() + (static_cast<std::size_t>(oy + y) * static_cast<std::size_t>(width) +
+                                        static_cast<std::size_t>(ox)) * 4u;
+        for (const std::size_t x : from) {
+            std::memcpy(to, row + x, 4);
+            to += 4;
         }
     }
-
-private:
-    pid_t pid_ = -1;
-    int out_ = -1;
-};
-#endif
+}
 
 struct LaunchOptions {
     std::optional<fs::path> game_dir;
@@ -4436,6 +4365,156 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
         sdl_ren = SDL_CreateRenderer(window, nullptr);
     }
 
+#ifdef ANNO_VIEWER_GPU
+    // Released after each use (end_movie), so they are gone before gpu.reset() and SDL_Quit().
+    std::shared_ptr<const anno::render::Scene> intro_scene;
+    std::unique_ptr<anno::render::FrameRenderer> intro_fr;
+#endif
+    auto present_intro_rgba = [&](const anno::assets::Rgba& img) {
+        if (img.width == 0 || img.height == 0 || img.pixels.empty()) {
+            return;
+        }
+        const std::uint64_t ts = SDL_GetTicks();
+#ifdef ANNO_VIEWER_GPU
+        if (use_gpu) {
+            const std::uint32_t sw_w = static_cast<std::uint32_t>(win_w);
+            const std::uint32_t sw_h = static_cast<std::uint32_t>(win_h);
+            if (gpu->width != sw_w || gpu->height != sw_h) {
+                gpu->configure(sw_w, sw_h);
+            }
+            WGPUSurfaceTexture stex{};
+            wgpuSurfaceGetCurrentTexture(gpu->surface.get(), &stex);
+            if ((stex.status == WGPUSurfaceGetCurrentTextureStatus_SuccessOptimal ||
+                 stex.status == WGPUSurfaceGetCurrentTextureStatus_SuccessSuboptimal) &&
+                stex.texture != nullptr) {
+                WGPUTextureViewDescriptor vd = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
+                vd.format = gpu->view_format;
+                vd.dimension = WGPUTextureViewDimension_2D;
+                anno::render::gpu::TextureView tview(wgpuTextureCreateView(stex.texture, &vd));
+                if (!intro_scene) {
+                    auto s = anno::render::Scene::create(
+                        "intro", {}, anno::assets::island::GroundTextures{},
+                        anno::formats::anlagen::AnlagenFile{}, anno::render::Lift{});
+                    intro_scene = std::shared_ptr<const anno::render::Scene>(std::move(s));
+                }
+                if (!intro_fr) {
+                    intro_fr = std::make_unique<anno::render::FrameRenderer>(1, false);
+                }
+                const anno::render::Rect mv{0, 0, static_cast<int>(sw_w),
+                                            static_cast<int>(sw_h)};
+                gpu->frame->set_world_size(0.0F, 0.0F);
+                (void)gpu->frame->render(*intro_fr, intro_scene, mv, 2, ts,
+                                         anno::render::WaterStyle::Original, tview.get(),
+                                         nullptr, {}, {}, &img);
+                wgpuSurfacePresent(gpu->surface.get());
+                wgpuTextureRelease(stex.texture);
+            }
+            return;
+        }
+#endif
+        if (sdl_ren != nullptr) {
+            if (tex_w != win_w || tex_h != win_h || sdl_tex == nullptr) {
+                if (sdl_tex != nullptr) {
+                    SDL_DestroyTexture(sdl_tex);
+                }
+                sdl_tex = SDL_CreateTexture(sdl_ren, SDL_PIXELFORMAT_XRGB8888,
+                                            SDL_TEXTUREACCESS_STREAMING, win_w, win_h);
+                tex_w = win_w;
+                tex_h = win_h;
+            }
+            std::vector<std::uint32_t> xrgb(
+                static_cast<std::size_t>(win_w) * static_cast<std::size_t>(win_h), 0u);
+            anno::ui::composite_rgba_over_xrgb(img, xrgb.data(), win_w, win_h);
+            SDL_UpdateTexture(sdl_tex, nullptr, xrgb.data(),
+                              win_w * static_cast<int>(sizeof(std::uint32_t)));
+            SDL_RenderClear(sdl_ren);
+            SDL_RenderTexture(sdl_ren, sdl_tex, nullptr, nullptr);
+            SDL_RenderPresent(sdl_ren);
+        }
+    };
+
+    auto poll_intro_skip = [&](bool& skipped, bool& quit_req) {
+        SDL_Event ev;
+        while (SDL_PollEvent(&ev)) {
+            if (ev.type == SDL_EVENT_QUIT) {
+                quit_req = true;
+                skipped = true;
+            } else if (ev.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) {
+                win_w = std::max(320, ev.window.data1);
+                win_h = std::max(240, ev.window.data2);
+            } else if (ev.type == SDL_EVENT_KEY_DOWN ||
+                       ev.type == SDL_EVENT_FINGER_DOWN ||
+                       ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
+                skipped = true;
+            }
+        }
+    };
+
+    auto end_movie = [&]() {
+#ifdef ANNO_VIEWER_GPU
+        if (gpu && gpu->frame) {
+            gpu->frame->wait();
+        }
+        intro_fr.reset();
+        intro_scene.reset();
+#endif
+    };
+    // Shows a movie over the whole window until it ends or the player skips it. False if it
+    // cannot be read.
+    auto play_movie = [&](const fs::path& file, float gain, bool& quit) -> bool {
+        const auto movie = file.empty() ? nullptr : anno::app::Movie::open(file);
+        if (!movie) {
+            return false;
+        }
+        SDL_AudioStream* sound = nullptr;
+        if (gain > 0.0F && movie->rate() > 0) {
+            const SDL_AudioSpec spec{SDL_AUDIO_S16, movie->channels(), movie->rate()};
+            sound = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, nullptr,
+                                              nullptr);
+            if (sound != nullptr) {
+                SDL_SetAudioStreamGain(sound, gain);
+                SDL_ResumeAudioStreamDevice(sound);
+            }
+        }
+        anno::assets::Rgba picture, screen;
+        double until = 0.0;
+        bool skipped = false;
+        const std::uint64_t t0 = SDL_GetTicks();
+        while (!skipped && movie->next(picture, until)) {
+            const auto samples = movie->take_sound();
+            if (sound != nullptr && !samples.empty()) {
+                SDL_PutAudioStreamData(sound, samples.data(),
+                                       static_cast<int>(samples.size() * sizeof(samples[0])));
+            }
+            const auto end = t0 + static_cast<std::uint64_t>(until * 1000.0);
+            if (SDL_GetTicks() > end) {
+                continue; // behind the sound: drop this picture
+            }
+            int shown_w = 0, shown_h = 0;
+            do {
+                poll_intro_skip(skipped, quit);
+                if (!skipped && (shown_w != win_w || shown_h != win_h)) {
+                    shown_w = win_w;
+                    shown_h = win_h;
+                    fit_movie_picture(picture, win_w, win_h, screen);
+                    anno::ui::UiCanvas vc(screen);
+                    const std::string_view label = anno::ui::tr("Click or press Esc to skip");
+                    const int label_w = anno::ui::UiCanvas::measure_text(label, 1);
+                    vc.draw_text(std::max(16, win_w - label_w - 20), win_h - 28, label,
+                                 anno::ui::Color{220, 210, 185, 220}, 1, true);
+                    present_intro_rgba(screen);
+                }
+                if (!skipped && SDL_GetTicks() < end) {
+                    SDL_Delay(2);
+                }
+            } while (!skipped && SDL_GetTicks() < end);
+        }
+        if (sound != nullptr) {
+            SDL_DestroyAudioStream(sound);
+        }
+        return true;
+    };
+
     // Skippable Health Notice + Original Anno 1503 Intro Video (1001.bik at 300% audio volume!)
     // Auto-skipped in automated smoke/self-test/direct-launch modes or with --skip-intro.
     bool intro_user_quit = false;
@@ -4444,92 +4523,6 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
         !opt.headless && !opt.start_endless && !opt.host_mp && opt.join_addr.empty() &&
         opened_game_source.has_value();
     if (should_play_intro) {
-#ifdef ANNO_VIEWER_GPU
-        // Scoped to the intro block (never function-local static) so SceneReclaimer/FrameRenderer
-        // shut down cleanly before gpu.reset() and SDL_Quit().
-        std::shared_ptr<const anno::render::Scene> intro_scene;
-        std::unique_ptr<anno::render::FrameRenderer> intro_fr;
-#endif
-        auto present_intro_rgba = [&](const anno::assets::Rgba& img) {
-            if (img.width == 0 || img.height == 0 || img.pixels.empty()) {
-                return;
-            }
-            const std::uint64_t ts = SDL_GetTicks();
-#ifdef ANNO_VIEWER_GPU
-            if (use_gpu) {
-                const std::uint32_t sw_w = static_cast<std::uint32_t>(win_w);
-                const std::uint32_t sw_h = static_cast<std::uint32_t>(win_h);
-                if (gpu->width != sw_w || gpu->height != sw_h) {
-                    gpu->configure(sw_w, sw_h);
-                }
-                WGPUSurfaceTexture stex{};
-                wgpuSurfaceGetCurrentTexture(gpu->surface.get(), &stex);
-                if ((stex.status == WGPUSurfaceGetCurrentTextureStatus_SuccessOptimal ||
-                     stex.status == WGPUSurfaceGetCurrentTextureStatus_SuccessSuboptimal) &&
-                    stex.texture != nullptr) {
-                    WGPUTextureViewDescriptor vd = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
-                    vd.format = gpu->view_format;
-                    vd.dimension = WGPUTextureViewDimension_2D;
-                    anno::render::gpu::TextureView tview(wgpuTextureCreateView(stex.texture, &vd));
-                    if (!intro_scene) {
-                        auto s = anno::render::Scene::create(
-                            "intro", {}, anno::assets::island::GroundTextures{},
-                            anno::formats::anlagen::AnlagenFile{}, anno::render::Lift{});
-                        intro_scene = std::shared_ptr<const anno::render::Scene>(std::move(s));
-                    }
-                    if (!intro_fr) {
-                        intro_fr = std::make_unique<anno::render::FrameRenderer>(1, false);
-                    }
-                    const anno::render::Rect mv{0, 0, static_cast<int>(sw_w),
-                                                static_cast<int>(sw_h)};
-                    gpu->frame->set_world_size(0.0F, 0.0F);
-                    (void)gpu->frame->render(*intro_fr, intro_scene, mv, 2, ts,
-                                             anno::render::WaterStyle::Original, tview.get(),
-                                             nullptr, {}, {}, &img);
-                    wgpuSurfacePresent(gpu->surface.get());
-                    wgpuTextureRelease(stex.texture);
-                }
-                return;
-            }
-#endif
-            if (sdl_ren != nullptr) {
-                if (tex_w != win_w || tex_h != win_h || sdl_tex == nullptr) {
-                    if (sdl_tex != nullptr) {
-                        SDL_DestroyTexture(sdl_tex);
-                    }
-                    sdl_tex = SDL_CreateTexture(sdl_ren, SDL_PIXELFORMAT_XRGB8888,
-                                                SDL_TEXTUREACCESS_STREAMING, win_w, win_h);
-                    tex_w = win_w;
-                    tex_h = win_h;
-                }
-                std::vector<std::uint32_t> xrgb(
-                    static_cast<std::size_t>(win_w) * static_cast<std::size_t>(win_h), 0u);
-                anno::ui::composite_rgba_over_xrgb(img, xrgb.data(), win_w, win_h);
-                SDL_UpdateTexture(sdl_tex, nullptr, xrgb.data(),
-                                  win_w * static_cast<int>(sizeof(std::uint32_t)));
-                SDL_RenderClear(sdl_ren);
-                SDL_RenderTexture(sdl_ren, sdl_tex, nullptr, nullptr);
-                SDL_RenderPresent(sdl_ren);
-            }
-        };
-
-        auto poll_intro_skip = [&](bool& skipped, bool& quit_req) {
-            SDL_Event ev;
-            while (SDL_PollEvent(&ev)) {
-                if (ev.type == SDL_EVENT_QUIT) {
-                    quit_req = true;
-                    skipped = true;
-                } else if (ev.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) {
-                    win_w = std::max(320, ev.window.data1);
-                    win_h = std::max(240, ev.window.data2);
-                } else if (ev.type == SDL_EVENT_KEY_DOWN ||
-                           ev.type == SDL_EVENT_FINGER_DOWN ||
-                           ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
-                    skipped = true;
-                }
-            }
-        };
-
         // 1. Brief skippable Health Notice splash (2.5s)
         {
             bool skipped = false;
@@ -4569,7 +4562,13 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
         const fs::path bik_path = opened_game_source->videos_root() / "1001.bik";
         std::error_code bik_ec;
         if (!intro_user_quit && fs::is_regular_file(bik_path, bik_ec)) {
+            const bool played = play_movie(
+                bik_path,
+                ui_state.audio.muted ? 0.0F : std::clamp(ui_state.audio.master, 0.0F, 1.0F),
+                intro_user_quit);
 #ifdef _WIN32
+            // The earlier way, through an installed ffmpeg, while the built-in reader is new here.
+            if (!played) {
             auto spawn_pipe_win = [](const std::wstring& cmd, HANDLE& out_read,
                                      PROCESS_INFORMATION& out_pi) -> bool {
                 SECURITY_ATTRIBUTES sa{};
@@ -4756,137 +4755,12 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                 CloseHandle(v_pi.hProcess);
                 CloseHandle(v_pi.hThread);
             }
+            }
 #else
-            // The same decoding as the Windows branch above, through posix_spawnp and pipes:
-            // ffmpeg turns the Bink file into native-level stereo PCM, then into 640x360 RGBA
-            // frames at 30 fps. Without ffmpeg in PATH the intro is skipped (logged once).
-            const std::string path_u8 = anno::app::to_utf8(bik_path);
-            std::vector<std::uint8_t> pcm_audio;
-            bool audio_skipped = false;
-            bool have_ffmpeg = true;
-            if (!ui_state.audio.muted) {
-                PipedChild a_child;
-                if (a_child.start({"ffmpeg", "-v", "error", "-i", path_u8, "-vn", "-f", "s16le",
-                                   "-ar", "44100", "-ac", "2", "pipe:1"})) {
-                    std::uint8_t chunk[16384];
-                    constexpr std::size_t kMaxPcm = 32u * 1024u * 1024u;
-                    while (!audio_skipped && pcm_audio.size() < kMaxPcm) {
-                        poll_intro_skip(audio_skipped, intro_user_quit);
-                        if (audio_skipped) {
-                            break;
-                        }
-                        const long got = a_child.read_some(chunk, sizeof(chunk), 2);
-                        if (got == 0) {
-                            break;
-                        }
-                        if (got > 0) {
-                            pcm_audio.insert(pcm_audio.end(), chunk,
-                                             chunk + static_cast<std::size_t>(got));
-                        }
-                    }
-                } else {
-                    have_ffmpeg = false;
-                }
-            }
-
-            constexpr int kVidW = 640;
-            constexpr int kVidH = 360;
-            constexpr std::size_t kFrameBytes =
-                static_cast<std::size_t>(kVidW) * static_cast<std::size_t>(kVidH) * 4u;
-            PipedChild v_child;
-            if (have_ffmpeg && !audio_skipped &&
-                !v_child.start({"ffmpeg", "-v", "error", "-i", path_u8, "-an", "-f", "rawvideo",
-                                "-pix_fmt", "rgba", "-s", "640x360", "-r", "30", "pipe:1"})) {
-                have_ffmpeg = false;
-            }
-            if (!have_ffmpeg) {
-                std::fprintf(stderr, "open1503: ffmpeg not found in PATH; skipping the intro video\n");
-            } else if (!audio_skipped) {
-                SDL_AudioStream* intro_aud = nullptr;
-                if (!pcm_audio.empty()) {
-                    SDL_AudioSpec aspec{};
-                    aspec.format = SDL_AUDIO_S16;
-                    aspec.channels = 2;
-                    aspec.freq = 44100;
-                    intro_aud = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &aspec,
-                                                          nullptr, nullptr);
-                    if (intro_aud != nullptr) {
-                        SDL_SetAudioStreamGain(intro_aud,
-                                               std::clamp(ui_state.audio.master, 0.0f, 1.0f));
-                        SDL_PutAudioStreamData(intro_aud, pcm_audio.data(),
-                                               static_cast<int>(pcm_audio.size()));
-                        SDL_ResumeAudioStreamDevice(intro_aud);
-                    }
-                }
-                std::vector<std::uint8_t> raw_frame(kFrameBytes);
-                anno::assets::Rgba out_img;
-                bool skipped = false;
-                const std::uint64_t vid_t0 = SDL_GetTicks();
-                std::uint64_t frame_idx = 0;
-                while (!skipped && v_child.read_exact(raw_frame.data(), kFrameBytes)) {
-                    poll_intro_skip(skipped, intro_user_quit);
-                    if (skipped) {
-                        break;
-                    }
-                    out_img.width = static_cast<std::uint16_t>(win_w);
-                    out_img.height = static_cast<std::uint16_t>(win_h);
-                    out_img.pixels.assign(
-                        static_cast<std::size_t>(win_w) * static_cast<std::size_t>(win_h) * 4u, 0u);
-                    for (std::size_t i = 3; i < out_img.pixels.size(); i += 4) {
-                        out_img.pixels[i] = 255u;
-                    }
-                    const double sx = static_cast<double>(win_w) / kVidW;
-                    const double sy = static_cast<double>(win_h) / kVidH;
-                    const double scale = std::min(sx, sy);
-                    const int dw = std::max(1, static_cast<int>(std::lround(kVidW * scale)));
-                    const int dh = std::max(1, static_cast<int>(std::lround(kVidH * scale)));
-                    const int ox = (win_w - dw) / 2;
-                    const int oy = (win_h - dh) / 2;
-                    for (int dy = 0; dy < dh; ++dy) {
-                        const int src_y = std::min(kVidH - 1, (dy * kVidH) / dh);
-                        const std::uint8_t* src_row =
-                            raw_frame.data() + static_cast<std::size_t>(src_y) * kVidW * 4u;
-                        std::uint8_t* dst_row =
-                            out_img.pixels.data() +
-                            (static_cast<std::size_t>(oy + dy) * static_cast<std::size_t>(win_w) +
-                             static_cast<std::size_t>(ox)) *
-                                4u;
-                        for (int dx = 0; dx < dw; ++dx) {
-                            const int src_x = std::min(kVidW - 1, (dx * kVidW) / dw);
-                            const std::uint8_t* sp = src_row + static_cast<std::size_t>(src_x) * 4u;
-                            std::uint8_t* dp = dst_row + static_cast<std::size_t>(dx) * 4u;
-                            dp[0] = sp[0];
-                            dp[1] = sp[1];
-                            dp[2] = sp[2];
-                            dp[3] = 255u;
-                        }
-                    }
-                    anno::ui::UiCanvas vc(out_img);
-                    const std::string_view skip_lbl = anno::ui::tr("Click or press Esc to skip");
-                    const int skip_w = anno::ui::UiCanvas::measure_text(skip_lbl, 1);
-                    vc.draw_text(std::max(16, win_w - skip_w - 20), win_h - 28, skip_lbl,
-                                 anno::ui::Color{220, 210, 185, 220}, 1, true);
-                    present_intro_rgba(out_img);
-                    ++frame_idx;
-                    const std::uint64_t target_ms = vid_t0 + (frame_idx * 1000u) / 30u;
-                    while (!skipped && SDL_GetTicks() < target_ms) {
-                        poll_intro_skip(skipped, intro_user_quit);
-                        if (!skipped) {
-                            SDL_Delay(2);
-                        }
-                    }
-                }
-                if (intro_aud != nullptr) {
-                    SDL_DestroyAudioStream(intro_aud);
-                }
-            }
+            static_cast<void>(played);
 #endif
         }
-#ifdef ANNO_VIEWER_GPU
-        if (gpu && gpu->frame) {
-            gpu->frame->wait();
-        }
-#endif
+        end_movie();
     }
     if (intro_user_quit) {
         audio.shutdown();
@@ -5961,7 +5835,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
     };
 
     // Apply CLI quick-launch options if provided
-    const auto t0 = Clock::now();
+    auto t0 = Clock::now(); // moved on by the length of each movie
     auto now_ms_fn = [&]() -> std::uint64_t {
         return static_cast<std::uint64_t>(
             std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count());
@@ -8587,6 +8461,37 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
         bool played_notice_sfx = false;
         const auto sim_notices = driver.drain_sim_notices();
         for (auto& event : driver.drain_mission_events()) {
+            if (!event.movie.empty()) {
+                // Everyone else's game goes on during a shared one: no movies there.
+                if (driver.is_multiplayer() || opt.headless || opt.interactive_smoke_dir ||
+                    opt.screenshot_suite_dir) {
+                    continue;
+                }
+                const auto movie_start = Clock::now();
+                const auto mixer = anno::app::mixer_settings(ui_state.audio, false);
+                auto quiet = mixer;
+                quiet.muted = true;
+                audio.set_settings(quiet);
+                bool quit = false;
+                (void)play_movie(event.movie,
+                           ui_state.audio.muted ? 0.0F
+                                                : std::clamp(ui_state.audio.master, 0.0F, 1.0F),
+                           quit);
+                end_movie();
+                audio.set_settings(mixer);
+                if (quit) {
+                    SDL_Event ask{};
+                    ask.type = SDL_EVENT_QUIT;
+                    SDL_PushEvent(&ask);
+                }
+                // The game's clock stood still meanwhile.
+                const auto lasted = Clock::now() - movie_start;
+                t0 += lasted;
+                prev_frame_tp += lasted;
+                left_down = false;
+                he_hud.mark_dirty();
+                continue;
+            }
             if (event.camera || event.zoom != 0u) {
                 if (event.camera) {
                     center_camera_on_tile(event.camera->x, event.camera->y);

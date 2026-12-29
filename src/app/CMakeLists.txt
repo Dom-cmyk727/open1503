@@ -37,6 +37,7 @@ add_library(anno_app_core
   src/legal_workload.cpp
   src/minimap.cpp
   src/mission_text.cpp
+  src/movie.cpp
   src/mp_play_driver.cpp
   src/ragdoll.cpp
   src/sim_pool.cpp
@@ -76,6 +77,10 @@ target_include_directories(anno_app_core PUBLIC include PRIVATE "${CMAKE_CURRENT
 # is LinkTemplate and SceneBuilding in this library.
 target_link_libraries(anno_app_core PUBLIC anno_render anno_sim_load anno_net anno_ui anno_audio)
 target_compile_features(anno_app_core PUBLIC cxx_std_20)
+if(ANNO_HAVE_MOVIES)
+  target_link_libraries(anno_app_core PRIVATE anno_ffmpeg)
+  target_compile_definitions(anno_app_core PRIVATE ANNO_HAVE_MOVIES)
+endif()
 anno_target_defaults(anno_app_core)
 
 add_executable(anno1503 src/main.cpp)
@@ -129,7 +134,7 @@ if(ANNO_BUILD_VIEWER)
 endif()
 
 if(ANNO_BUILD_TESTS)
-  add_executable(anno_app_tests tests/main.cpp tests/app_test.cpp tests/play_test.cpp tests/mission_text_test.cpp
+  add_executable(anno_app_tests tests/main.cpp tests/app_test.cpp tests/play_test.cpp tests/mission_text_test.cpp tests/movie_test.cpp
     tests/building_delta_test.cpp tests/building_mailbox_test.cpp tests/commands_file_test.cpp
     tests/burning_building_test.cpp tests/fallen_test.cpp tests/ragdoll_test.cpp
     tests/golondrina_test.cpp
