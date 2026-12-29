@@ -171,8 +171,12 @@ generate_endless_world(const EndlessGenParams& params, const TypeRegistry& types
     spec.settings.world_width = edge;
     spec.settings.world_height = edge;
     spec.settings.speed_percent = 100;
-    spec.settings.prop2 = 2;  // Generated worlds use default AI difficulty (kAiDefaultDifficulty).
-    spec.settings.prop10 = 1; // Start Endless worlds on Normal market prices (matching scenarios).
+    const WorldChoices choices = params.choices.valid() ? params.choices : WorldChoices{};
+    spec.settings.prop2 = choices.ai_difficulty;
+    spec.settings.prop10 = choices.prices;
+    if (choices.endless_ore != 0u) {
+        spec.settings.prop14 = 1; // the base game's edition value: no deposit depletes
+    }
 
     // 1. Choose target island count and size mix scaled to player count & options.
     const std::uint32_t eff_players = std::max<std::uint32_t>(params.player_count, 4);

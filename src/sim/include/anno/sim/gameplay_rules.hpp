@@ -25,6 +25,18 @@ struct GameplayRules {
     friend bool operator==(const GameplayRules&, const GameplayRules&) = default;
 };
 
+/// Choices for a generated world that its WorldSettings already have a place for, so they are saved
+/// there and not in GameplayRules. A scenario brings its own.
+struct WorldChoices {
+    std::uint8_t ai_difficulty = 2; ///< 0 (easiest) .. 3, prop2; the improved AI only
+    std::uint8_t prices = 1;        ///< 0 low, 1 normal, 2 high: prop10, until a town sets its own
+    std::uint8_t endless_ore = 0;   ///< 1 = no deposit runs out, as in the base game (prop14)
+    [[nodiscard]] bool valid() const {
+        return ai_difficulty <= 3u && prices <= 2u && endless_ore <= 1u;
+    }
+    friend bool operator==(const WorldChoices&, const WorldChoices&) = default;
+};
+
 /// A town without a fire catches one in 1 of this many checks; 0 = never.
 [[nodiscard]] constexpr std::uint32_t fire_outbreak_odds(std::uint8_t level) {
     switch (level) {

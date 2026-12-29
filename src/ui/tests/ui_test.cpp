@@ -2243,9 +2243,20 @@ TEST_CASE("ui: 4-stage wildlife density bar defaults to Faithful, editable outsi
     (void)click(710, 247);
     const anno::sim::GameplayRules chosen{anno::sim::kFiresFrequent, 0u, 25u};
     CHECK(st.endless_params.gameplay == chosen);
-    st.endless_params.enhanced_rules = false; // no fires there, so nothing to choose
+    const anno::sim::WorldChoices usual{2u, 1u, 0u};
+    CHECK(st.endless_params.choices == usual);
+    (void)click(710, 317);
+    (void)click(430, 387);
+    (void)click(710, 457);
+    const anno::sim::WorldChoices picked{st.endless_params.ai_mode != 0u ? std::uint8_t{3u}
+                                                                         : std::uint8_t{2u},
+                                         0u, 1u};
+    CHECK(st.endless_params.choices == picked);
+    st.endless_params.enhanced_rules = false; // no fires and no improved AI there
     (void)click(710, 107);
+    (void)click(710, 317);
     CHECK(st.endless_params.gameplay == chosen);
+    CHECK(st.endless_params.choices == picked);
     st.endless_params.enhanced_rules = true;
     (void)click(430, 247); // "<" goes back: none, then around to everything
     (void)click(430, 247);
@@ -2256,6 +2267,7 @@ TEST_CASE("ui: 4-stage wildlife density bar defaults to Faithful, editable outsi
     const auto start_rules = click(580, 648);
     REQUIRE(start_rules.actions.size() == 1u);
     CHECK(std::get<ActStartEndless>(start_rules.actions.front()).params.gameplay == chosen);
+    CHECK(std::get<ActStartEndless>(start_rules.actions.front()).params.choices == picked);
     (void)click(410, 648);
     CHECK_FALSE(st.sp_setup_rules);
 

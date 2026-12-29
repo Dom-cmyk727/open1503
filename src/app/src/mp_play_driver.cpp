@@ -410,6 +410,7 @@ sim::EndlessGenParams lobby_to_endless_params(const net::LobbyConfig& cfg,
     ep.wildlife_density =
         std::min<std::uint8_t>(cfg.wildlife_density, sim::kWildlifeDensityMax);
     ep.gameplay = cfg.gameplay;
+    ep.choices = cfg.choices;
     ep.multiplayer = true;
 
     // Preserve strict 1:1 mapping seat_index -> PlayerId{seat_index + 1} across ALL max_players
@@ -602,6 +603,9 @@ GameSessionDriver::compute_match_digests(const net::LobbyConfig& cfg) const {
     fnv_mix(rules_h, cfg.gameplay.fires);
     fnv_mix(rules_h, cfg.gameplay.droughts);
     fnv_mix(rules_h, cfg.gameplay.demolish_refund);
+    fnv_mix(rules_h, cfg.choices.ai_difficulty);
+    fnv_mix(rules_h, cfg.choices.prices);
+    fnv_mix(rules_h, cfg.choices.endless_ore);
     fnv_mix(rules_h, cfg.sandbox_mode ? 1u : 0u);
     fnv_mix(rules_h, cfg.resources);
     fnv_mix(rules_h, static_cast<std::uint64_t>(cfg.starting_gold));

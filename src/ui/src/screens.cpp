@@ -129,6 +129,16 @@ const char* fire_level_name(std::uint8_t level) {
     }
 }
 
+const char* ai_difficulty_name(std::uint8_t level) {
+    static constexpr std::array<const char*, 4> kNames = {"Very Easy", "Easy", "Normal", "Hard"};
+    return kNames[std::min<std::size_t>(level, 3u)];
+}
+
+const char* price_level_name(std::uint8_t level) {
+    static constexpr std::array<const char*, 3> kNames = {"Low", "Normal", "High"};
+    return kNames[std::min<std::size_t>(level, 2u)];
+}
+
 std::string refund_name(std::uint8_t percent) {
     return percent == 0u ? std::string(tr("None")) : std::to_string(percent) + "%";
 }
@@ -586,7 +596,7 @@ void render_main_menu(UiCanvas& c, UiState& st, const GameHudView& game, const U
     }
 }
 
-/// The endless setup's second page: accidents, and what a demolished building gives back.
+/// The endless setup's second page: accidents, demolition refund, AI difficulty, prices and ore.
 void draw_sp_rules(UiCanvas& c, sim::EndlessGenParams& ep, Rect area, int rh, const UiInput& in) {
     int y = area.y;
     const auto row = [&](const char* label, const std::string& value, const char* hint,
@@ -613,6 +623,24 @@ void draw_sp_rules(UiCanvas& c, sim::EndlessGenParams& ep, Rect area, int rh, co
             "Share of gold and materials. Less if damaged, nothing while on fire.", true);
         d != 0) {
         g.demolish_refund = step_refund(g.demolish_refund, d > 0);
+    }
+    auto& w = ep.choices;
+    const bool improved_ai = ep.enhanced_rules && ep.ai_mode != 0u;
+    if (const int d = row("AI Difficulty:", ai_difficulty_name(w.ai_difficulty),
+            improved_ai ? "Harder opponents found more towns and act faster."
+                        : "Only the improved AI knows difficulty levels.",
+            improved_ai);
+        d != 0) {
+        w.ai_difficulty = static_cast<std::uint8_t>((w.ai_difficulty + (d > 0 ? 1u : 3u)) % 4u);
+    }
+    if (const int d = row("Market Prices at Start:", price_level_name(w.prices),
+            "High prices bring more gold, low ones please the residents.", true);
+        d != 0) {
+        w.prices = static_cast<std::uint8_t>((w.prices + (d > 0 ? 1u : 2u)) % 3u);
+    }
+    if (row("Ore Deposits:", w.endless_ore != 0u ? "Endless" : "Limited",
+            "Limited deposits run out; then the mine needs another one.", true) != 0) {
+        w.endless_ore = w.endless_ore != 0u ? 0u : 1u;
     }
 }
 
@@ -1067,6 +1095,7 @@ void render_mp_home(UiCanvas& c, UiState& st, const GameHudView& game, const MpH
         cfg.any_side_road_access = st.endless_params.any_side_road_access;
         cfg.wildlife_density = st.graphics.wildlife_density;
         cfg.gameplay = st.endless_params.gameplay;
+        cfg.choices = st.endless_params.choices;
         out.actions.push_back(ActHostMp{parse_port_or(st.mp_port_str, 15030), cfg.host_name, cfg});
     }
 
@@ -1426,10 +1455,10 @@ void render_mp_lobby(UiCanvas& c, UiState& st, const GameHudView& game, const Mp
     c.draw_text(right.right() - 12 - UiCanvas::measure_text(perm_badge), right.y + 6, perm_badge,
                 perm_col);
 
-    // Tabs: World & Map (0) | Rules & Gameplay (1) | Accidents and the demolition refund (2)
+    // Tabs: World & Map (0) | Rules & Gameplay (1) | More Rules (2)
     const int tab_y = right.y + 32;
     static constexpr std::array<const char*, 3> kTabs = {"World & Map", "Rules & Gameplay",
-                                                         "Accidents"};
+                                                         "More Rules"};
     const int tab_w = (right.w - 16) / 3;
     for (int i = 0; i < 3; ++i) {
         const auto tab = static_cast<std::uint8_t>(i);
@@ -1617,6 +1646,24 @@ void render_mp_lobby(UiCanvas& c, UiState& st, const GameHudView& game, const Mp
         draw_setting_stepper(2, "Demolition Refund", refund_name(g.demolish_refund), true, dec, inc);
         if (dec || inc) {
             g.demolish_refund = step_refund(g.demolish_refund, inc);
+            cfg_changed = true;
+        }
+        auto& w = cfg.choices;
+        draw_setting_stepper(3, "AI Difficulty", std::string(tr(ai_difficulty_name(w.ai_difficulty))),
+                             cfg.enhanced_rules && cfg.ai_mode != 0u, dec, inc);
+        if (dec || inc) {
+            w.ai_difficulty = static_cast<std::uint8_t>((w.ai_difficulty + (inc ? 1u : 3u)) % 4u);
+            cfg_changed = true;
+        }
+        draw_setting_stepper(4, "Market Prices at Start", std::string(tr(price_level_name(w.prices))),
+                             true, dec, inc);
+        if (dec || inc) {
+            w.prices = static_cast<std::uint8_t>((w.prices + (inc ? 1u : 2u)) % 3u);
+            cfg_changed = true;
+        }
+        bool endless_ore = w.endless_ore != 0u;
+        if (draw_setting_toggle(5, "Endless Ore Deposits", endless_ore, true)) {
+            w.endless_ore = endless_ore ? 1u : 0u;
             cfg_changed = true;
         }
     } else {

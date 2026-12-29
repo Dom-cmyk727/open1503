@@ -3829,6 +3829,10 @@ std::vector<std::uint8_t> MpSession::encode_lobby_state() const {
     w.u8(config_.gameplay.fires);
     w.u8(config_.gameplay.droughts);
     w.u8(config_.gameplay.demolish_refund);
+    // Trailing v9 fields: choices for a generated world
+    w.u8(config_.choices.ai_difficulty);
+    w.u8(config_.choices.prices);
+    w.u8(config_.choices.endless_ore);
     return w.take();
 }
 
@@ -3924,8 +3928,19 @@ bool MpSession::decode_lobby_state(std::span<const std::uint8_t> payload) {
                 config_.gameplay = g;
             }
         }
+        config_.choices = {};
+        if (r.remaining() >= 3u) {
+            sim::WorldChoices ch;
+            ch.ai_difficulty = r.u8();
+            ch.prices = r.u8();
+            ch.endless_ore = r.u8();
+            if (ch.valid()) {
+                config_.choices = ch;
+            }
+        }
     } else {
         config_.gameplay = {};
+        config_.choices = {};
         config_.any_side_road_access = false;
         config_.allow_golondrina = false;
         config_.wildlife_density = 1u;

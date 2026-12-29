@@ -69,6 +69,8 @@ struct EndlessGenParams {
     std::uint8_t wildlife_density = kWildlifeDensityFaithful;
     /// Accidents and the demolition refund.
     GameplayRules gameplay;
+    /// AI difficulty, price level, ore.
+    WorldChoices choices;
 };
 
 struct GeneratedEndlessSpec {
