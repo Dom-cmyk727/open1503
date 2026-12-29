@@ -691,38 +691,24 @@ void render_sp_setup(UiCanvas& c, UiState& st, const GameHudView& game, const Ui
             ep.human_count = 1;
         }
         y += step;
-        if (c.cycle_button(Rect{x, y, rw, rh}, "World Size:", map_size_name(ep.map_size), in)) {
-            ep.map_size = static_cast<sim::GenMapSize>((static_cast<int>(ep.map_size) + 1) % 4);
-        }
-        y += step;
-        if (c.cycle_button(Rect{x, y, rw, rh}, "Island Size:", island_size_name(ep.island_size), in)) {
-            ep.island_size =
-                static_cast<sim::GenIslandSize>((static_cast<int>(ep.island_size) + 1) % 4);
-        }
-        y += step;
-        if (c.cycle_button(Rect{x, y, rw, rh}, "Island Density:", island_density_name(ep.island_density),
-                           in)) {
-            ep.island_density =
-                static_cast<sim::GenIslandDensity>((static_cast<int>(ep.island_density) + 1) % 3);
-        }
-        y += step;
-        if (c.cycle_button(Rect{x, y, rw, rh}, "Resources:", resources_name(ep.resources), in)) {
-            ep.resources = static_cast<sim::GenResources>((static_cast<int>(ep.resources) + 1) % 3);
-        }
-        y += step;
-        if (c.cycle_button(Rect{x, y, rw, rh}, "Fleet Start Mode:", start_mode_name(ep.start_mode),
-                           in)) {
-            ep.start_mode = ep.start_mode == sim::GenStartMode::Spread ? sim::GenStartMode::Together
-                                                                       : sim::GenStartMode::Spread;
-        }
-        y += step;
-        if (c.cycle_button(Rect{x, y, rw, rh}, "Pirates:", pirates_name(ep.pirates), in)) {
-            ep.pirates = static_cast<sim::GenPirates>((static_cast<int>(ep.pirates) + 1) % 3);
-        }
-        y += step;
-        if (c.cycle_button(Rect{x, y, rw, rh}, "Starting Treasury:",
-                           format_gold(ep.starting_gold) + " Gold", in)) {
-            ep.starting_gold = ep.starting_gold < 40000 ? 40000 : (ep.starting_gold < 80000 ? 80000 : 20000);
+        // A row with "<" and ">" through the first `count` values of an enum, around at both ends.
+        const auto choice = [&]<class E>(const char* label, const char* name, E& value, int count) {
+            const int d = c.stepper_row(Rect{x, y, rw, rh}, label, name, in);
+            value = static_cast<E>((static_cast<int>(value) + d + count) % count);
+            y += step;
+        };
+        choice("World Size:", map_size_name(ep.map_size), ep.map_size, 4);
+        choice("Island Size:", island_size_name(ep.island_size), ep.island_size, 4);
+        choice("Island Density:", island_density_name(ep.island_density), ep.island_density, 3);
+        choice("Resources:", resources_name(ep.resources), ep.resources, 3);
+        choice("Fleet Start Mode:", start_mode_name(ep.start_mode), ep.start_mode, 2);
+        choice("Pirates:", pirates_name(ep.pirates), ep.pirates, 3);
+        static constexpr std::array<std::int64_t, 3> kTreasuries{20000, 40000, 80000};
+        if (const int d = c.stepper_row(Rect{x, y, rw, rh}, "Starting Treasury:",
+                                        format_gold(ep.starting_gold) + " Gold", in);
+            d != 0) {
+            const int at = ep.starting_gold < 40000 ? 0 : (ep.starting_gold < 80000 ? 1 : 2);
+            ep.starting_gold = kTreasuries[static_cast<std::size_t>((at + d + 3) % 3)];
         }
         y += step;
         if (c.cycle_button(Rect{x, y, rw, rh}, "World Seed:",

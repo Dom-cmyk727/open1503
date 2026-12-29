@@ -2200,6 +2200,40 @@ TEST_CASE("ui: 4-stage wildlife density bar defaults to Faithful, editable outsi
     (void)click(710, 136);
     CHECK(st.endless_params.player_count == 1u);
 
+    // The rows below work alike, 33 apart: once forward, then twice back.
+    {
+        using namespace anno::sim;
+        auto& ep = st.endless_params;
+        const EndlessGenParams def = ep;
+        const auto click_rows = [&](int x) {
+            for (int row = 1; row <= 7; ++row) {
+                (void)click(x, 136 + 33 * row);
+            }
+        };
+        click_rows(710);
+        CHECK(ep.map_size == GenMapSize::Large);
+        CHECK(ep.island_size == GenIslandSize::Large);
+        CHECK(ep.island_density == GenIslandDensity::Many);
+        CHECK(ep.resources == GenResources::Plenty);
+        CHECK(ep.start_mode == GenStartMode::Together);
+        CHECK(ep.pirates == GenPirates::Aggressive);
+        CHECK(ep.starting_gold == 80000);
+        click_rows(390);
+        click_rows(390);
+        CHECK(ep.map_size == GenMapSize::Small);
+        CHECK(ep.island_size == GenIslandSize::Small);
+        CHECK(ep.island_density == GenIslandDensity::Few);
+        CHECK(ep.resources == GenResources::Scarce);
+        CHECK(ep.start_mode == GenStartMode::Together);
+        CHECK(ep.pirates == GenPirates::None);
+        CHECK(ep.starting_gold == 20000);
+        click_rows(390); // around from the first to the last
+        CHECK(ep.map_size == GenMapSize::Huge);
+        CHECK(ep.pirates == GenPirates::Aggressive);
+        CHECK(ep.starting_gold == 80000);
+        ep = def;
+    }
+
     // 5c. The setup's second page: fires, droughts and the demolition refund.
     CHECK(st.endless_params.gameplay == anno::sim::GameplayRules{});
     (void)click(410, 648);
