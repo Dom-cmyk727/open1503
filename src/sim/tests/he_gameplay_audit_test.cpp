@@ -1200,6 +1200,35 @@ TEST_CASE("wildlife index: every answer equals the direct one, also after the gr
         }
         std::sort(got.begin(), got.end());
         CHECK(got == want);
+        // Out-of-bounds add followed by removal returning size to herd_agents_ must still
+        // invalidate and rebuild herds so fresh-load and live-continued worlds never diverge.
+        WildlifeAgent far_ag = reborn;
+        far_ag.figure = FigureId{550};
+        far_ag.home_x = 950;
+        far_ag.home_y = 950;
+        ws.upsert_agent(far_ag);
+        index.on_agent_added(ws, far_ag);
+        const WildlifeAgent doomed2 = ws.agents[5];
+        ws.erase_agent(doomed2.figure);
+        index.on_agent_removed(ws, doomed2);
+        bool saw_far = false;
+        (void)index.any_near(ws, far_ag.island, far_ag.home_x, far_ag.home_y, 8,
+                             [&](const WildlifeAgent& a) {
+                                 if (a.figure == far_ag.figure) {
+                                     saw_far = true;
+                                 }
+                                 return false;
+                             });
+        CHECK(saw_far);
+        bool saw_doomed2 = false;
+        (void)index.any_near(ws, doomed2.island, doomed2.home_x, doomed2.home_y, 8,
+                             [&](const WildlifeAgent& a) {
+                                 if (a.figure == doomed2.figure) {
+                                     saw_doomed2 = true;
+                                 }
+                                 return false;
+                             });
+        CHECK_FALSE(saw_doomed2);
     }
     // FigureRegistry non_wildlife_slots / wildlife_slots partition matches invariants, and
     // parallel CoastIndex under enhanced_building_clearance matches clean serial rebuild.

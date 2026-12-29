@@ -78,6 +78,7 @@ class WildlifeIndex {
     /// avoiding full multi-island grid rebuilds on every wildlife kill or respawn.
     void on_agent_added(const WildlifeState& ws, const WildlifeAgent& ag);
     void on_agent_removed(const WildlifeState& ws, const WildlifeAgent& ag);
+    void invalidate_herds() noexcept { herd_built_ = false; }
 
     /// Per-island vacant-spawn readiness guard so SyncChunk skips scanning thousands of occupied
     /// spawn slots when no slot on that island can respawn at `tick`.

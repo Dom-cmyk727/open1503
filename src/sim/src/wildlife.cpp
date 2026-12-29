@@ -1038,12 +1038,17 @@ void WildlifeIndex::sync_herds(const WildlifeState& ws) {
 }
 
 void WildlifeIndex::on_agent_added(const WildlifeState& ws, const WildlifeAgent& ag) {
-    if (!herd_built_ || herd_agents_ + 1u != ws.agents.size() || !ag.island.valid() ||
+    if (!herd_built_) {
+        return;
+    }
+    if (herd_agents_ + 1u != ws.agents.size() || !ag.island.valid() ||
         ag.island.v >= herds_.size()) {
+        herd_built_ = false;
         return;
     }
     Herd& h = herds_[ag.island.v];
     if (!h.contains(ag.home_x, ag.home_y)) {
+        herd_built_ = false;
         return;
     }
     const auto cell = static_cast<std::size_t>(h.row(ag.home_y) * h.columns + h.column(ag.home_x));
@@ -1053,22 +1058,33 @@ void WildlifeIndex::on_agent_added(const WildlifeState& ws, const WildlifeAgent&
 }
 
 void WildlifeIndex::on_agent_removed(const WildlifeState& ws, const WildlifeAgent& ag) {
-    if (!herd_built_ || herd_agents_ != ws.agents.size() + 1u || !ag.island.valid() ||
+    if (!herd_built_) {
+        return;
+    }
+    if (herd_agents_ != ws.agents.size() + 1u || !ag.island.valid() ||
         ag.island.v >= herds_.size()) {
+        herd_built_ = false;
         return;
     }
     Herd& h = herds_[ag.island.v];
     if (!h.contains(ag.home_x, ag.home_y)) {
+        herd_built_ = false;
         return;
     }
     const auto cell = static_cast<std::size_t>(h.row(ag.home_y) * h.columns + h.column(ag.home_x));
     auto& bucket = h.cells[cell];
+    bool erased = false;
     for (std::size_t i = 0; i < bucket.size(); ++i) {
         if (bucket[i].figure == ag.figure) {
             bucket[i] = bucket.back();
             bucket.pop_back();
+            erased = true;
             break;
         }
+    }
+    if (!erased) {
+        herd_built_ = false;
+        return;
     }
     herd_agents_ = ws.agents.size();
     herd_last_ = ws.agents.empty() ? FigureId{} : ws.agents.back().figure;

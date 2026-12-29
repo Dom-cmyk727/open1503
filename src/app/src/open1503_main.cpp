@@ -1428,13 +1428,78 @@ struct HeHudShell {
 
     // Interactive HUD state
     bool construction_open = false;
+    bool sidebar_collapsed = false;
     std::string open_category = "public";
     bool placement_open = false;
     std::optional<anno::sim::TypeId> hovered_build_type;
     bool hovered_build_locked = false;
     std::string hovered_build_lock_reason;
     anno::app::HeSelectionState sel_state;
+    anno::app::HeSidebarMenuState menu_state;
     double minimap_zoom = 1.0;
+
+    // Authentic HE bottom-left discovery alert icons (flush above the gold status bar):
+    // hovering shows deposit tooltip; clicking jumps camera + zooms in one step and dismisses.
+    struct AlertIcon {
+        std::uint8_t ore_kind = 0; // 0 iron, 1 salt, 2 gold, 3 gems, 4 marble
+        int tile_x = 0;
+        int tile_y = 0;
+        std::string tooltip;
+        std::uint64_t expires_ms = 0;
+    };
+    std::vector<AlertIcon> alert_icons;
+    std::vector<std::uint64_t> seen_ore_keys;
+    bool ores_seeded = false;
+    bool last_alert_armed_offset = false;
+
+    static std::uint64_t ore_alert_key(std::uint8_t kind, int x, int y) {
+        return (static_cast<std::uint64_t>(kind) << 40) |
+               ((static_cast<std::uint64_t>(static_cast<std::uint32_t>(x)) & 0xFFFFFu) << 20) |
+               (static_cast<std::uint64_t>(static_cast<std::uint32_t>(y)) & 0xFFFFFu);
+    }
+
+    static std::string ore_alert_tooltip(std::uint8_t kind) {
+        const bool de = anno::ui::is_german();
+        switch (kind) {
+        case 1: return de ? "Salzvorkommen entdeckt! (Klicken)" : "Salt deposit discovered! (Click to jump)";
+        case 2: return de ? "Golderzvorkommen entdeckt! (Klicken)" : "Gold ore deposit discovered! (Click to jump)";
+        case 3: return de ? "Edelsteinvorkommen entdeckt! (Klicken)" : "Gemstone deposit discovered! (Click to jump)";
+        case 4: return de ? "Marmorvorkommen entdeckt! (Klicken)" : "Marble deposit discovered! (Click to jump)";
+        default: return de ? "Eisenerzvorkommen entdeckt! (Klicken)" : "Iron ore deposit discovered! (Click to jump)";
+        }
+    }
+
+    void push_ore_alert(std::uint8_t kind, int tx, int ty, std::uint64_t now_ms) {
+        const std::uint64_t key = ore_alert_key(kind, tx, ty);
+        if (std::find(seen_ore_keys.begin(), seen_ore_keys.end(), key) == seen_ore_keys.end()) {
+            seen_ore_keys.push_back(key);
+        }
+        for (auto& existing : alert_icons) {
+            if (existing.ore_kind == kind && existing.tile_x == tx && existing.tile_y == ty) {
+                existing.expires_ms = now_ms + 28000u;
+                return;
+            }
+        }
+        if (alert_icons.size() >= 8u) {
+            alert_icons.erase(alert_icons.begin());
+        }
+        alert_icons.push_back({kind, tx, ty, ore_alert_tooltip(kind), now_ms + 28000u});
+        dirty = true;
+    }
+
+    anno::ui::Rect alert_icon_rect(std::size_t idx, int ui_h, bool armed_offset) const {
+        const int y = ui_h - 35 - 32 - (armed_offset ? 30 : 0);
+        return anno::ui::Rect{8 + static_cast<int>(idx) * 32, y, 28, 28};
+    }
+
+    std::optional<std::size_t> alert_icon_at_ui(int ux, int uy, int ui_h) const {
+        for (std::size_t i = 0; i < alert_icons.size(); ++i) {
+            if (alert_icon_rect(i, ui_h, last_alert_armed_offset).contains(ux, uy)) {
+                return i;
+            }
+        }
+        return std::nullopt;
+    }
 
     // Cached minimap artifacts (rebuilt only when world/territory/window change)
     std::uint64_t world_gen = 0;
@@ -1497,9 +1562,10 @@ struct HeHudShell {
         construction = std::move(c).value();
         masks = std::move(m).value();
         minimap_cfg = std::move(mm).value();
-        // Live gameplay minimap: always show all players' land-only building ranges in their
-        // chosen banner colours (indices 1..10 -> kExtendedPlayerColours[0..9], 11 = unclaimed land).
-        minimap_cfg.all_visible = true;
+        // Authentic History Edition minimap defaults: hide undiscovered rival territories and do
+        // not display rival/AI ships as red dots on the minimap until discovered (banner colours
+        // 1..10 -> kExtendedPlayerColours[0..9], 11 = unclaimed land).
+        minimap_cfg.all_visible = false;
         minimap_cfg.colours.clear();
         minimap_cfg.colours.push_back(0xe6aa10u); // 0: no_colour fallback
         for (const auto& rgb : anno::assets::figure::kExtendedPlayerColours) {
@@ -1511,8 +1577,8 @@ struct HeHudShell {
         minimap_cfg.overrides = {{minimap_cfg.no_owner, 2u, 0x664400u}};
         minimap_cfg.marker_list0 = 0xffe840u; // own scouts / land units (contrasts with all territory colours)
         minimap_cfg.marker_list1 = 0x00f0ffu; // own ships (vivid cyan contrasts with water & white viewport box)
-        minimap_cfg.marker_others = 0xff3820u; // rival & trader ships (bright orange-red)
-        minimap_cfg.marker_others_shown = true;
+        minimap_cfg.marker_others = 0xff3820u; // rival & trader ships (hidden by default, matching HE)
+        minimap_cfg.marker_others_shown = false;
         minimap_zoom = minimap_cfg.zoom_start;
         palette = anno::app::minimap_palette(minimap_cfg);
         tex_cache.emplace(game_dir);
@@ -1543,10 +1609,16 @@ struct HeHudShell {
         raster_ui_w.fill(-1);
         minimap_zoom = minimap_cfg.zoom_start;
         construction_open = false;
+        sidebar_collapsed = false;
         open_category = "public";
         placement_open = false;
         sel_state = {};
+        menu_state = {};
         fertility_row = {};
+        alert_icons.clear();
+        seen_ore_keys.clear();
+        ores_seeded = false;
+        last_alert_armed_offset = false;
         if (tabs) {
             tabs->overview();
         }
@@ -1650,6 +1722,12 @@ struct HeHudShell {
             }
             return h;
         }
+        if (!paused && alert_icon_at_ui(u->first, u->second, t.ui_h).has_value()) {
+            anno::app::UiHit h;
+            h.chrome = true;
+            h.ref = std::pair{u->first, u->second};
+            return h;
+        }
         if (!paused && game_hud != nullptr &&
             anno::app::he_selection_subtab_hit(*game_hud, construction_open, is_info_view(),
                                                static_cast<double>(u->first - placement.dx),
@@ -1735,7 +1813,8 @@ struct HeHudShell {
             std::optional<anno::sim::CityRef> focus_city, std::uint64_t now_ms,
             const anno::ui::GameHudView* game_hud = nullptr, bool force = false,
             bool show_fps = true, bool cursor_on_hud = false,
-            std::optional<anno::app::ArmedCostPreview> drag_cost_override = std::nullopt) {
+            std::optional<anno::app::ArmedCostPreview> drag_cost_override = std::nullopt,
+            const anno::ui::UiState* ui_state_ptr = nullptr) {
         if (!ok || !tex_cache) {
             return nullptr;
         }
@@ -1967,14 +2046,15 @@ struct HeHudShell {
             }
         }
         anno::app::UiMockSpec spec = current_spec();
-        if (sel_active) {
-            spec.kind = anno::app::UiMockScreen::Hud;
-            spec.view = "overview";
-            spec.subtab = 0;
+        anno::app::UiMockSpec draw_spec = spec;
+        if (sel_active || sidebar_collapsed) {
+            draw_spec.kind = anno::app::UiMockScreen::Hud;
+            draw_spec.view = "overview";
+            draw_spec.subtab = 0;
         }
 
         const std::string err = anno::app::draw_live_screen_rgba_into(
-            base_canvas, t.ui_w, t.ui_h, hud, construction, masks, spec, *tex_cache, &elig,
+            base_canvas, t.ui_w, t.ui_h, hud, construction, masks, draw_spec, *tex_cache, &elig,
             counters, construction_open && placement_open, demolish_armed, driver.is_paused(),
             selected_house, info ? &*info : nullptr, scene ? &scene->anlagen : nullptr, mm_ptr);
         if (!err.empty()) {
@@ -1986,6 +2066,91 @@ struct HeHudShell {
                                                sel_state, construction_open, is_info_view());
         } else if (construction_open && !placement_open) {
             const int dx = t.ui_w - hud.resolution_w;
+            // Authentic HE 3-state build menu cells: locked buildings in the player's current
+            // civilization tier (or research-gated) render as sepia-dimmed preview icons instead
+            // of generic '?' tiles; far-future tiers keep the '?' lock icon.
+            if (const auto* cat = construction.category(open_category);
+                cat != nullptr && cat->thumb_tex != 0 && driver.world() != nullptr) {
+                const auto& w = *driver.world();
+                std::uint32_t cur_tier = 0u;
+                if (const auto* pl = w.players().find(driver.local_player())) {
+                    for (std::uint32_t lv = 0u; lv < 5u; ++lv) {
+                        if (((pl->flags >> lv) & 1u) != 0u) {
+                            cur_tier = lv;
+                        }
+                    }
+                }
+                const auto placement_now = anno::app::place_hud(hud, t.ui_w, t.ui_h);
+                const auto [ox, oy] = placement_now.place(construction.grid.anchor,
+                                                          construction.grid.origin_x,
+                                                          construction.grid.origin_y);
+                const int stride = construction.grid.cell_px;
+                for (const auto& cell : construction.cells) {
+                    if (cell.category != open_category) {
+                        continue;
+                    }
+                    const anno::sim::TypeId ctid{cell.id};
+                    const auto it = std::lower_bound(
+                        elig.begin(), elig.end(), ctid,
+                        [](const auto& a, const anno::sim::TypeId& b) { return a.first < b; });
+                    if (it != elig.end() && it->first == ctid && it->second) {
+                        continue;
+                    }
+                    const auto* bt = w.types().find(ctid);
+                    if (bt == nullptr) {
+                        continue;
+                    }
+                    bool show_sepia_preview = (bt->construction.stage == 31u);
+                    if (!show_sepia_preview) {
+                        for (const auto& sr : w.types().stage_table()) {
+                            if (sr.stage == bt->construction.stage && sr.group <= cur_tier) {
+                                show_sepia_preview = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!show_sepia_preview) {
+                        continue;
+                    }
+                    const int icon_id = cat->thumb_tex + 3 * (cell.row * 4 + cell.col);
+                    const auto* sp = tex_cache->decode("toolgfx/fenster.tex", icon_id);
+                    if (sp == nullptr || sp->width == 0 || sp->height == 0) {
+                        continue;
+                    }
+                    const int cx0 = ox + cell.col * stride;
+                    const int cy0 = oy + cell.row * stride;
+                    for (int py = 0; py < sp->height; ++py) {
+                        const int dy = cy0 + py;
+                        if (dy < 0 || dy >= base_canvas.height) continue;
+                        for (int px = 0; px < sp->width; ++px) {
+                            const int dxp = cx0 + px;
+                            if (dxp < 0 || dxp >= base_canvas.width) continue;
+                            const std::size_t si =
+                                (static_cast<std::size_t>(py) * sp->width + px) * 4u;
+                            const std::uint8_t sa = sp->pixels[si + 3u];
+                            if (sa < 24u) continue;
+                            const int luma =
+                                (sp->pixels[si] * 77 + sp->pixels[si + 1u] * 150 +
+                                 sp->pixels[si + 2u] * 29) >>
+                                8;
+                            // Warm sepia-dimmed preview matching HE's next-milestone build tiles
+                            const int sr_c = std::min(255, (luma * 196) / 255 + 18);
+                            const int sg_c = std::min(255, (luma * 158) / 255 + 10);
+                            const int sb_c = std::min(255, (luma * 112) / 255 + 4);
+                            const std::size_t di =
+                                (static_cast<std::size_t>(dy) * base_canvas.width + dxp) * 4u;
+                            const int inv = 255 - sa;
+                            base_canvas.pixels[di] = static_cast<std::uint8_t>(
+                                (sr_c * sa + base_canvas.pixels[di] * inv) / 255);
+                            base_canvas.pixels[di + 1u] = static_cast<std::uint8_t>(
+                                (sg_c * sa + base_canvas.pixels[di + 1u] * inv) / 255);
+                            base_canvas.pixels[di + 2u] = static_cast<std::uint8_t>(
+                                (sb_c * sa + base_canvas.pixels[di + 2u] * inv) / 255);
+                            base_canvas.pixels[di + 3u] = 255u;
+                        }
+                    }
+                }
+            }
             anno::ui::UiCanvas cc(base_canvas);
             // Keep the keyboard hint on the pickaxe itself, including on 768px-high screens.
             if (const auto* pickaxe = hud.element("abrissicon")) {
@@ -2053,16 +2218,15 @@ struct HeHudShell {
                     bx, by + 2, bw, bh - 4, {248, 238, 212});
             }
         } else if (!sel_active && !construction_open && game_hud != nullptr &&
-                   spec.view != "overview") {
-            // Fill the top wooden header plank on Player/Info/Options views so it is never blank
-            const int dx = t.ui_w - hud.resolution_w;
-            std::string title;
-            if (spec.view == "player") {
-                title = std::string(anno::ui::tr("Empire"));
-            } else if (spec.view == "options") {
-                title = std::string(anno::ui::tr("Options"));
-            } else if (spec.view == "info") {
-                title = std::string(anno::ui::tr("City Info"));
+                   (sidebar_collapsed || spec.view != "overview")) {
+            if (ui_state_ptr != nullptr &&
+                (sidebar_collapsed || spec.view == "player" || spec.view == "options")) {
+                anno::app::draw_he_sidebar_view(base_canvas, t.ui_w, t.ui_h, hud, *tex_cache,
+                                                spec.view, spec.subtab, sidebar_collapsed,
+                                                *game_hud, *ui_state_ptr, menu_state);
+            } else {
+                const int dx = t.ui_w - hud.resolution_w;
+                std::string title = std::string(anno::ui::tr("City Info"));
                 if (active_city) {
                     for (const auto& own : game_hud->own_cities) {
                         if (own.ref == *active_city) {
@@ -2071,10 +2235,57 @@ struct HeHudShell {
                         }
                     }
                 }
+                if (!title.empty()) {
+                    anno::app::draw_ui_text_rgba(base_canvas, *tex_cache, title, 783 + dx, 261,
+                                                 true, 241, {255, 255, 255});
+                }
             }
-            if (!title.empty()) {
-                anno::app::draw_ui_text_rgba(base_canvas, *tex_cache, title, 783 + dx, 261, true,
-                                             241, {255, 255, 255});
+        }
+        // Authentic HE bottom-left discovery alert icons directly above the gold status bar
+        last_alert_armed_offset = counters.armed_cost.has_value();
+        if (!alert_icons.empty()) {
+            anno::ui::UiCanvas ac(base_canvas);
+            static constexpr std::array<anno::sim::GoodsId, 5> kOreGoods = {15u, 16u, 21u, 25u,
+                                                                            44u};
+            for (std::size_t ai = 0; ai < alert_icons.size(); ++ai) {
+                const auto r = alert_icon_rect(ai, t.ui_h, last_alert_armed_offset);
+                ac.fill_rect(r, anno::ui::Color{38, 30, 22, 240});
+                ac.stroke_rect(r, anno::ui::Color{228, 194, 108, 255}, 2);
+                const anno::sim::GoodsId gid =
+                    kOreGoods[std::min<std::size_t>(alert_icons[ai].ore_kind, kOreGoods.size() - 1)];
+                if (const auto tid = anno::app::goods_icon_tex_id(gid)) {
+                    if (const auto* sp = tex_cache->decode("toolgfx/fenster.tex", *tid);
+                        sp != nullptr && sp->width > 0 && sp->height > 0) {
+                        const int dw = r.w - 4;
+                        const int dh = r.h - 4;
+                        for (int py = 0; py < dh; ++py) {
+                            const int sy = (py * sp->height) / dh;
+                            const int dy = r.y + 2 + py;
+                            if (dy < 0 || dy >= base_canvas.height) continue;
+                            for (int px = 0; px < dw; ++px) {
+                                const int sx = (px * sp->width) / dw;
+                                const int dxp = r.x + 2 + px;
+                                if (dxp < 0 || dxp >= base_canvas.width) continue;
+                                const std::size_t si =
+                                    (static_cast<std::size_t>(sy) * sp->width + sx) * 4u;
+                                const std::uint8_t sa = sp->pixels[si + 3u];
+                                if (sa < 24u) continue;
+                                const std::size_t di =
+                                    (static_cast<std::size_t>(dy) * base_canvas.width + dxp) * 4u;
+                                const int inv = 255 - sa;
+                                base_canvas.pixels[di] = static_cast<std::uint8_t>(
+                                    (sp->pixels[si] * sa + base_canvas.pixels[di] * inv) / 255);
+                                base_canvas.pixels[di + 1u] = static_cast<std::uint8_t>(
+                                    (sp->pixels[si + 1u] * sa + base_canvas.pixels[di + 1u] * inv) /
+                                    255);
+                                base_canvas.pixels[di + 2u] = static_cast<std::uint8_t>(
+                                    (sp->pixels[si + 2u] * sa + base_canvas.pixels[di + 2u] * inv) /
+                                    255);
+                                base_canvas.pixels[di + 3u] = 255u;
+                            }
+                        }
+                    }
+                }
             }
         }
         // Subtle bronze top-left Stats (F2) & Pause (P) pills drawn into the cached HE HUD layer
@@ -4404,6 +4615,8 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
     }
     if (opened_game_source.has_value()) {
         (void)audio.init(*opened_game_source);
+        ui_state.music_tracks = audio.normal_music_track_names();
+        ui_state.music_track_enabled.assign(ui_state.music_tracks.size(), true);
         audio.set_settings(anno::app::mixer_settings(
             ui_state.audio, opt.interactive_smoke_dir.has_value() || opt.headless));
         audio.set_music_mood(anno::audio::MusicMood::Menu);
@@ -6746,6 +6959,8 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                        ev.type == SDL_EVENT_WINDOW_MOUSE_LEAVE) {
                 he_ui_press = false;
                 he_hud.sel_state.trade_draft.slider_dragging = false;
+                he_hud.menu_state.music_slider_dragging = false;
+                he_hud.menu_state.speech_slider_dragging = false;
                 minimap_dragging = false;
                 minimap_drag_window.reset();
                 minimap_motion = false;
@@ -6883,6 +7098,8 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                     left_down = false;
                     uin.mouse_down = false;
                     he_hud.sel_state.trade_draft.slider_dragging = false;
+                    he_hud.menu_state.music_slider_dragging = false;
+                    he_hud.menu_state.speech_slider_dragging = false;
                     minimap_dragging = false;
                     minimap_drag_window.reset();
                     if (he_ui_press) {
@@ -6947,7 +7164,18 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                     }
                 }
             } else if (ev.type == SDL_EVENT_TEXT_INPUT) {
-                if (he_hud.sel_state.trade_draft.price_input_active) {
+                if (he_hud.menu_state.save_input_active) {
+                    const char* s = ev.text.text;
+                    for (std::size_t i = 0; s[i] != '\0'; ++i) {
+                        const char ch = s[i];
+                        if ((std::isalnum(static_cast<unsigned char>(ch)) || ch == '_' ||
+                             ch == '-' || ch == ' ') &&
+                            he_hud.menu_state.save_name_draft.size() < 28u) {
+                            he_hud.menu_state.save_name_draft.push_back(ch);
+                            he_hud.mark_dirty();
+                        }
+                    }
+                } else if (he_hud.sel_state.trade_draft.price_input_active) {
                     const char* s = ev.text.text;
                     for (std::size_t i = 0; s[i] != '\0'; ++i) {
                         if (s[i] >= '0' && s[i] <= '9' &&
@@ -7028,6 +7256,35 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                         commit_rename_if_active();
                     } else if (k == SDLK_ESCAPE && !ev.key.repeat) {
                         he_hud.sel_state.cancel_rename();
+                        he_hud.mark_dirty();
+                    }
+                    continue;
+                }
+                if (he_hud.menu_state.save_input_active) {
+                    if (k == SDLK_BACKSPACE && !he_hud.menu_state.save_name_draft.empty()) {
+                        he_hud.menu_state.save_name_draft.pop_back();
+                        he_hud.mark_dirty();
+                    } else if (k == SDLK_DELETE ||
+                               (k == SDLK_A && (ev.key.mod & SDL_KMOD_CTRL) != 0)) {
+                        he_hud.menu_state.save_name_draft.clear();
+                        he_hud.mark_dirty();
+                    } else if ((k == SDLK_RETURN || k == SDLK_KP_ENTER) &&
+                               !he_hud.menu_state.save_name_draft.empty()) {
+                        he_hud.menu_state.save_input_active = false;
+                        auto sr = driver.save_game_file(he_hud.menu_state.save_name_draft);
+                        if (sr) {
+                            refresh_saves();
+                            ui_state.push_toast(
+                                std::string(anno::ui::is_german() ? "Gespeichert -> "
+                                                                  : "Saved -> ") +
+                                    sr.value().filename().string(),
+                                now_ms);
+                        } else {
+                            ui_state.push_toast(sr.error(), now_ms, true);
+                        }
+                        he_hud.mark_dirty();
+                    } else if (k == SDLK_ESCAPE && !ev.key.repeat) {
+                        he_hud.menu_state.save_input_active = false;
                         he_hud.mark_dirty();
                     }
                     continue;
@@ -7130,6 +7387,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                             ui_state.overlay = anno::ui::InGameOverlay::None;
                             if (!he_hud.construction_open) {
                                 he_hud.construction_open = true;
+                                he_hud.sidebar_collapsed = false;
                                 if (he_hud.open_category.empty()) {
                                     he_hud.open_category = "public";
                                 }
@@ -7140,6 +7398,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                             } else {
                                 disarm_tools();
                                 he_hud.construction_open = false;
+                                he_hud.sidebar_collapsed = true;
                             }
                             he_hud.mark_dirty();
                         } else {
@@ -7149,7 +7408,9 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                         ui_state.overlay = anno::ui::InGameOverlay::None;
                         disarm_tools();
                         he_hud.construction_open = false;
+                        he_hud.sidebar_collapsed = false;
                         he_hud.tabs->show("options");
+                        refresh_saves();
                         he_hud.mark_dirty();
                     } else if (k == SDLK_X && !ev.key.repeat) {
                         demolish_armed = !demolish_armed;
@@ -7284,6 +7545,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                     } else if (k == SDLK_C && !ev.key.repeat) {
                         if (he_hud.ok && he_hud.tabs) {
                             he_hud.construction_open = false;
+                            he_hud.sidebar_collapsed = false;
                             he_hud.tabs->show("player");
                             he_hud.tabs->select(2);
                             he_hud.mark_dirty();
@@ -7300,6 +7562,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                     } else if (k == SDLK_F4 && !ev.key.repeat) {
                         if (he_hud.ok && he_hud.tabs) {
                             he_hud.construction_open = false;
+                            he_hud.sidebar_collapsed = false;
                             he_hud.tabs->show("player");
                             he_hud.tabs->select(3);
                             he_hud.mark_dirty();
@@ -7328,6 +7591,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                     } else if (k == SDLK_F11 && !ev.key.repeat) {
                         if (he_hud.ok && he_hud.tabs) {
                             he_hud.construction_open = false;
+                            he_hud.sidebar_collapsed = false;
                             he_hud.tabs->show("player");
                             he_hud.tabs->select(1);
                             he_hud.mark_dirty();
@@ -7472,6 +7736,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
         if (ui_state.screen == anno::ui::AppScreen::InGame && !driver.is_paused() &&
             !is_modal_overlay(ui_state.overlay) && !ui_state.in_game_chat_open &&
             !ui_state.save_name_focused && !he_hud.sel_state.rename_active &&
+            !he_hud.menu_state.save_input_active &&
             !he_hud.sel_state.trade_draft.price_input_active) {
             const bool* keys = SDL_GetKeyboardState(nullptr);
             // Holding Left (or Right) Shift boosts keyboard panning by 2.5x, dynamically even mid-pan.
@@ -7638,8 +7903,12 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                 audio.set_music_mood(anno::audio::MusicMood::Depressed);
             }
             if (sn.code >= 0x0AE1u && sn.code <= 0x0AE5u) {
+                const std::uint8_t okind = static_cast<std::uint8_t>(sn.code - 0x0AE1u);
+                if (sn.focus_tile && he_hud.ok) {
+                    he_hud.push_ore_alert(okind, sn.focus_tile->x, sn.focus_tile->y, now_ms);
+                }
                 // Enqueue every deposit discovery so back-to-back announcements finish in order (U-13).
-                audio.play_deposit_discovered_sound(static_cast<std::uint8_t>(sn.code - 0x0AE1u));
+                audio.play_deposit_discovered_sound(okind);
                 continue;
             }
             if (played_notice_sfx) {
@@ -7684,6 +7953,33 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                        sn.code == 0xBA02u) {
                 audio.play_fire_alarm_sound();
                 played_notice_sfx = true;
+            }
+        }
+        // Prune expired bottom-left discovery alert icons and detect automatic Kontor/Market ore claims.
+        if (he_hud.ok && driver.has_world()) {
+            const std::size_t prev_alerts = he_hud.alert_icons.size();
+            std::erase_if(he_hud.alert_icons, [&](const auto& a) { return now_ms >= a.expires_ms; });
+            if (he_hud.alert_icons.size() != prev_alerts) {
+                he_hud.mark_dirty();
+            }
+            const auto disc_ores = driver.discovered_ore_markers();
+            if (!he_hud.ores_seeded) {
+                he_hud.seen_ore_keys.clear();
+                he_hud.seen_ore_keys.reserve(disc_ores.size());
+                for (const auto& ore : disc_ores) {
+                    he_hud.seen_ore_keys.push_back(
+                        HeHudShell::ore_alert_key(ore.kind, ore.x, ore.y));
+                }
+                he_hud.ores_seeded = true;
+            } else {
+                for (const auto& ore : disc_ores) {
+                    const std::uint64_t k = HeHudShell::ore_alert_key(ore.kind, ore.x, ore.y);
+                    if (std::find(he_hud.seen_ore_keys.begin(), he_hud.seen_ore_keys.end(), k) ==
+                        he_hud.seen_ore_keys.end()) {
+                        he_hud.push_ore_alert(ore.kind, ore.x, ore.y, now_ms);
+                        audio.play_deposit_discovered_sound(ore.kind);
+                    }
+                }
             }
         }
         const auto combat_vfx = driver.drain_combat_vfx();
@@ -8311,7 +8607,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                 anno::app::world_to_view_rot4(build_rot, cam_rot), demolish_armed,
                 selected_building, driver.first_own_city(), now_ms, &game_hud,
                 drag_cost_changed, ui_state.graphics.show_fps, cursor_on_hud,
-                active_drag_cost);
+                active_drag_cost, &ui_state);
             perf.add(FramePerf::HudMinimap, he_hud.last_minimap_ms);
             perf.add(FramePerf::HudDraw, he_hud.last_draw_ms);
             perf.add(FramePerf::HudScale, he_hud.last_scale_ms);
@@ -9134,6 +9430,23 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                             }
                             return true;
                         }
+                        if (!driver.is_paused()) {
+                            if (const auto aidx =
+                                    he_hud.alert_icon_at_ui(hu->first, hu->second, ht.ui_h)) {
+                                const auto alert = he_hud.alert_icons[*aidx];
+                                he_hud.alert_icons.erase(he_hud.alert_icons.begin() +
+                                                         static_cast<std::ptrdiff_t>(*aidx));
+                                he_ui_press = left_down;
+                                left_release_map = false;
+                                center_camera_on_tile(static_cast<double>(alert.tile_x),
+                                                      static_cast<double>(alert.tile_y));
+                                // Match HE: clicking an ore-discovery icon jumps AND zooms in 1 step.
+                                step_zoom(+1);
+                                audio.play_ui_click();
+                                he_hud.mark_dirty();
+                                return true;
+                            }
+                        }
                     }
                 }
                 const auto hit = he_hud.hit_test(win_w, win_h, ui_state.graphics.ui_scale, px, py,
@@ -9213,11 +9526,19 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                     return true;
                 }
 
-                // 4 Main tabs: Construction, Player (Bust), City Info (?), Options (Gears)
+                // 4 Main tabs: Construction (Bauen), Data Planner (Bust), Context Help (?), Options (Gears)
+                // Re-clicking the active tab collapses to MAX_PIC; Build Menu remembers last category.
                 if (he_hud.inside_element("tab_construction", rx, ry)) {
-                    if (!he_hud.construction_open) {
+                    he_hud.menu_state.save_input_active = false;
+                    if (he_hud.construction_open && !he_hud.placement_open) {
+                        he_hud.construction_open = false;
+                        he_hud.sidebar_collapsed = true;
+                    } else {
                         he_hud.construction_open = true;
-                        he_hud.open_category = "public";
+                        he_hud.sidebar_collapsed = false;
+                        if (he_hud.open_category.empty()) {
+                            he_hud.open_category = "public";
+                        }
                         he_hud.placement_open = false;
                     }
                     selected_ship.reset();
@@ -9230,11 +9551,32 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                     for (const auto& v : he_hud.tabs->views()) {
                         if (he_hud.inside_element(v.main_tab.c_str(), rx, ry)) {
                             disarm_tools();
+                            he_hud.menu_state.save_input_active = false;
+                            const bool was_this_view =
+                                !he_hud.construction_open && !selected_ship &&
+                                selected_units.empty() && !selected_building &&
+                                he_hud.tabs->view().name == v.name;
                             he_hud.construction_open = false;
                             selected_ship.reset();
                             selected_units.clear();
                             selected_building.reset();
-                            he_hud.tabs->show(v.name);
+                            if (v.name == "info") {
+                                // Match HE Video 1: clicking '?' with no selection illuminates '?'
+                                // and collapses the sidebar body to blank embossed stone.
+                                he_hud.tabs->show(v.name);
+                                he_hud.sidebar_collapsed = !was_this_view || !he_hud.sidebar_collapsed;
+                            } else if (was_this_view && !he_hud.sidebar_collapsed) {
+                                he_hud.sidebar_collapsed = true;
+                            } else {
+                                he_hud.sidebar_collapsed = false;
+                                he_hud.tabs->show(v.name);
+                                if (v.name == "options") {
+                                    refresh_saves();
+                                    if (he_hud.menu_state.save_name_draft.empty()) {
+                                        he_hud.menu_state.save_name_draft = ui_state.save_name_input;
+                                    }
+                                }
+                            }
                             audio.play_ui_click();
                             return true;
                         }
@@ -9260,10 +9602,18 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                     case anno::app::HePanelActionKind::SwitchShipTab:
                     case anno::app::HePanelActionKind::SwitchCityTab:
                     case anno::app::HePanelActionKind::SwitchUnitTab:
+                    case anno::app::HePanelActionKind::SwitchResearchTab:
                     case anno::app::HePanelActionKind::ShipSelectHold:
                     case anno::app::HePanelActionKind::ShipSetLoadAmount:
                     case anno::app::HePanelActionKind::ShipSelectTradeCat:
                         audio.play_ui_click();
+                        break;
+                    case anno::app::HePanelActionKind::StartResearch:
+                        if (act.u32_arg != 0u) {
+                            driver.submit_command(
+                                anno::sim::make_research_cmd(anno::sim::ResearchPayload{act.u32_arg}));
+                            audio.play_ui_click();
+                        }
                         break;
                     case anno::app::HePanelActionKind::ToggleProductionLine:
                     case anno::app::HePanelActionKind::TogglePauseBuilding:
@@ -9665,85 +10015,185 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                     return true;
                 }
 
-                // Right panel non-construction views: sub-tabs & panel buttons
+                // Right panel non-construction views: inline HE Datenplaner & Optionen sub-tabs
                 if (he_hud.tabs) {
-                    if (const auto k = he_hud.subtab_at(rx, ry)) {
-                        audio.play_ui_click();
-                        const std::string& vname = he_hud.tabs->view().name;
-                        if (vname == "player") {
-                            // Subtabs 1..4 trigger modal panels or ship cycling; keep sidebar on
-                            // populated subtab 0 so no blank placeholder page appears behind them.
-                            he_hud.tabs->select(0);
-                            if (*k == 1) {
-                                ui_state.overlay = anno::ui::InGameOverlay::DiplomacyPanel;
-                            } else if (*k == 2) {
-                                if (!game_hud.own_cities.empty()) {
-                                    ui_state.overlay = anno::ui::InGameOverlay::KontorPanel;
-                                } else {
-                                    ui_state.push_toast(
-                                        std::string(anno::ui::tr(
-                                            "No settlement yet — select your flagship to settle.")),
-                                        now_ms);
+                    if (!he_hud.sidebar_collapsed) {
+                        if (const auto k = he_hud.subtab_at(rx, ry)) {
+                            audio.play_ui_click();
+                            const std::string& vname = he_hud.tabs->view().name;
+                            he_hud.tabs->select(*k);
+                            he_hud.menu_state.save_input_active = false;
+                            if (vname == "player") {
+                                he_hud.menu_state.planner_scroll = 0;
+                            } else if (vname == "options") {
+                                he_hud.menu_state.options_scroll = 0;
+                                if (*k == 1 || *k == 2) {
+                                    refresh_saves();
+                                    if (he_hud.menu_state.save_name_draft.empty()) {
+                                        he_hud.menu_state.save_name_draft = ui_state.save_name_input;
+                                    }
                                 }
-                            } else if (*k == 3) {
-                                cycle_select_ship();
-                            } else if (*k == 4) {
-                                ui_state.overlay = anno::ui::InGameOverlay::TradeRoutePanel;
+                            } else if (vname == "info") {
+                                if (*k == 1) {
+                                    ui_state.overlay = anno::ui::InGameOverlay::KontorPanel;
+                                } else if (*k == 2) {
+                                    ui_state.overlay = anno::ui::InGameOverlay::TradeRoutePanel;
+                                } else if (*k == 3) {
+                                    ui_state.overlay = anno::ui::InGameOverlay::ChroniclePanel;
+                                }
                             }
-                        } else if (vname == "info") {
-                            he_hud.tabs->select(*k);
-                            if (*k == 1) {
-                                ui_state.overlay = anno::ui::InGameOverlay::KontorPanel;
-                            } else if (*k == 2) {
-                                ui_state.overlay = anno::ui::InGameOverlay::TradeRoutePanel;
-                            } else if (*k == 3) {
-                                ui_state.overlay = anno::ui::InGameOverlay::ChroniclePanel;
-                            }
-                        } else if (vname == "options") {
-                            // Keep sidebar on main_menu (subtab 0) when opening modal option tabs.
-                            he_hud.tabs->select(0);
-                            if (*k == 1 || *k == 2) {
-                                refresh_saves();
-                                ui_state.overlay = anno::ui::InGameOverlay::InGameMenu;
-                                ui_state.menu_tab = anno::ui::InGameMenuTab::SaveLoad;
-                                ui_state.save_name_focused = (*k == 2);
-                                ui_state.save_overwrite_pending.clear();
-                            } else if (*k == 3) {
-                                ui_state.overlay = anno::ui::InGameOverlay::InGameMenu;
-                                ui_state.menu_tab = anno::ui::InGameMenuTab::Audio;
-                            } else if (*k == 4) {
-                                ui_state.overlay = anno::ui::InGameOverlay::InGameMenu;
-                                ui_state.menu_tab = anno::ui::InGameMenuTab::GraphicsWater;
-                            }
-                        } else {
-                            he_hud.tabs->select(*k);
+                            return true;
                         }
-                        return true;
                     }
-                    const std::string& body = he_hud.tabs->body();
-                    if (body == "info" && he_hud.inside_element("info_build_stop", rx, ry)) {
-                        ui_state.overlay = anno::ui::InGameOverlay::KontorPanel;
-                        audio.play_ui_click();
-                        return true;
-                    }
-                    if (body == "main_menu") {
-                        if (he_hud.inside_element("menu_statistics", rx, ry)) {
-                            ui_state.overlay = anno::ui::InGameOverlay::StatisticsPanel;
+                    const std::string& vname = he_hud.tabs->view().name;
+                    const int cur_st = he_hud.tabs->subtab();
+                    if (vname == "player" || vname == "options") {
+                        const auto sact = anno::app::click_he_sidebar_view(
+                            vname, cur_st, he_hud.sidebar_collapsed, game_hud, ui_state,
+                            he_hud.menu_state, rx, ry);
+                        switch (sact.kind) {
+                        case anno::app::HeSidebarActionKind::OpenOverlay:
+                            ui_state.overlay = sact.overlay;
                             audio.play_ui_click();
-                        } else if (he_hud.inside_element("menu_balance", rx, ry)) {
-                            he_hud.tabs->show("player");
-                            he_hud.tabs->select(0);
-                            audio.play_ui_click();
-                        } else if (he_hud.inside_element("menu_help", rx, ry)) {
+                            break;
+                        case anno::app::HeSidebarActionKind::OpenOptionsSettings:
                             ui_state.overlay = anno::ui::InGameOverlay::InGameMenu;
-                            ui_state.menu_tab = anno::ui::InGameMenuTab::Controls;
+                            ui_state.menu_tab = anno::ui::InGameMenuTab::GraphicsWater;
                             audio.play_ui_click();
-                        } else if (he_hud.inside_element("menu_exit", rx, ry)) {
+                            break;
+                        case anno::app::HeSidebarActionKind::ToggleActiveHelp:
+                            ui_state.active_help = !ui_state.active_help;
+                            audio.play_ui_click();
+                            break;
+                        case anno::app::HeSidebarActionKind::OpenExitMenu:
                             refresh_saves();
                             ui_state.overlay = anno::ui::InGameOverlay::InGameMenu;
                             ui_state.menu_tab = anno::ui::InGameMenuTab::Game;
                             audio.play_ui_click();
+                            break;
+                        case anno::app::HeSidebarActionKind::SelectShipById:
+                            selected_ship = sact.ship_id;
+                            selected_units.clear();
+                            selected_building.reset();
+                            he_hud.sel_state.ship_subtab = 0;
+                            for (const auto& f : figs) {
+                                if (f.id == sact.ship_id) {
+                                    center_camera_on_tile(static_cast<double>(f.pos.x) / 256.0,
+                                                          static_cast<double>(f.pos.y) / 256.0);
+                                    break;
+                                }
+                            }
+                            audio.play_ship_sound();
+                            break;
+                        case anno::app::HeSidebarActionKind::FocusCityByIndex:
+                            if (!game_hud.own_cities.empty()) {
+                                const std::size_t idx = std::min<std::size_t>(
+                                    static_cast<std::size_t>(std::max(0, sact.int_arg)),
+                                    game_hud.own_cities.size() - 1);
+                                ui_state.selected_city_idx = idx;
+                                center_camera_on_tile(game_hud.own_cities[idx].center_x,
+                                                      game_hud.own_cities[idx].center_y);
+                                audio.play_ui_click();
+                            }
+                            break;
+                        case anno::app::HeSidebarActionKind::LoadSaveByIndex:
+                            if (sact.int_arg >= 0 &&
+                                sact.int_arg < static_cast<int>(ui_state.saves.size())) {
+                                const auto& sl = ui_state.saves[static_cast<std::size_t>(sact.int_arg)];
+                                auto lr = driver.load_save_file(sl.path, true);
+                                if (lr) {
+                                    ui_state.overlay = anno::ui::InGameOverlay::None;
+                                    audio.set_music_mood(anno::audio::MusicMood::Normal);
+                                    on_world_replaced(true);
+                                    ui_state.push_toast(
+                                        std::string(anno::ui::is_german() ? "Spielstand geladen: "
+                                                                          : "Loaded save: ") +
+                                            sl.name,
+                                        now_ms);
+                                } else {
+                                    ui_state.push_toast(lr.error(), now_ms, true);
+                                }
+                                audio.play_ui_click();
+                            }
+                            break;
+                        case anno::app::HeSidebarActionKind::SaveGameByName:
+                            if (!sact.text_arg.empty()) {
+                                auto sr = driver.save_game_file(sact.text_arg);
+                                if (sr) {
+                                    refresh_saves();
+                                    ui_state.save_name_input =
+                                        next_save_slot_name(sact.text_arg, ui_state.saves);
+                                    ui_state.push_toast(
+                                        std::string(anno::ui::is_german() ? "Gespeichert -> "
+                                                                          : "Saved -> ") +
+                                            sr.value().filename().string(),
+                                        now_ms);
+                                } else {
+                                    ui_state.push_toast(sr.error(), now_ms, true);
+                                }
+                                audio.play_ui_click();
+                            }
+                            break;
+                        case anno::app::HeSidebarActionKind::DeleteSaveByIndex:
+                            if (sact.int_arg >= 0 &&
+                                sact.int_arg < static_cast<int>(ui_state.saves.size())) {
+                                std::error_code ec;
+                                std::filesystem::remove(
+                                    ui_state.saves[static_cast<std::size_t>(sact.int_arg)].path, ec);
+                                he_hud.menu_state.selected_save_idx = -1;
+                                refresh_saves();
+                                audio.play_ui_click();
+                            }
+                            break;
+                        case anno::app::HeSidebarActionKind::ToggleMusicTrack:
+                            if (sact.int_arg >= 0 &&
+                                sact.int_arg < static_cast<int>(ui_state.music_track_enabled.size())) {
+                                const std::size_t ti = static_cast<std::size_t>(sact.int_arg);
+                                ui_state.music_track_enabled[ti] = !ui_state.music_track_enabled[ti];
+                                audio.set_music_track_enabled(ti, ui_state.music_track_enabled[ti]);
+                                audio.play_ui_click();
+                            }
+                            break;
+                        case anno::app::HeSidebarActionKind::NextMusicTrack:
+                            audio.next_music_track();
+                            audio.play_ui_click();
+                            break;
+                        case anno::app::HeSidebarActionKind::SetMusicVolume:
+                            ui_state.audio.music = std::clamp(sact.float_arg, 0.0f, 1.0f);
+                            audio.set_settings(anno::app::mixer_settings(
+                                ui_state.audio, opt.interactive_smoke_dir.has_value()));
+                            audio_profile_dirty = true;
+                            break;
+                        case anno::app::HeSidebarActionKind::ToggleSpeechCategory:
+                            if (sact.int_arg >= 0 && sact.int_arg < 11) {
+                                ui_state.audio.speech_category_mask ^= (1u << sact.int_arg);
+                                audio.set_settings(anno::app::mixer_settings(
+                                    ui_state.audio, opt.interactive_smoke_dir.has_value()));
+                                audio_profile_dirty = true;
+                                audio.play_ui_click();
+                            }
+                            break;
+                        case anno::app::HeSidebarActionKind::SetSpeechVolume:
+                            ui_state.audio.speech = std::clamp(sact.float_arg, 0.0f, 1.0f);
+                            audio.set_settings(anno::app::mixer_settings(
+                                ui_state.audio, opt.interactive_smoke_dir.has_value()));
+                            audio_profile_dirty = true;
+                            break;
+                        case anno::app::HeSidebarActionKind::ScrollChanged:
+                        case anno::app::HeSidebarActionKind::SelectSaveRow:
+                        case anno::app::HeSidebarActionKind::FocusSaveInput:
+                            audio.play_ui_click();
+                            break;
+                        case anno::app::HeSidebarActionKind::None:
+                            break;
                         }
+                        return true;
+                    }
+                    const std::string& body = he_hud.tabs->body();
+                    if (body == "info" && !he_hud.sidebar_collapsed &&
+                        he_hud.inside_element("info_build_stop", rx, ry)) {
+                        ui_state.overlay = anno::ui::InGameOverlay::KontorPanel;
+                        audio.play_ui_click();
                         return true;
                     }
                 }
@@ -11694,7 +12144,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                         he_hud.sel_state.shipyard_hover_kind = hovered_ship;
                         he_hud.dirty = true;
                     }
-                    // Smooth direct click-and-drag on the Kontor Buy/Sell tonnage slider.
+                    // Smooth direct click-and-drag on Kontor Buy/Sell & Optionen volume sliders.
                     if (left_down && he_hud.sel_state.trade_draft.slider_dragging &&
                         in_game_he && hover_hit.ref && !ui_res.captures_mouse) {
                         if (anno::app::drag_he_trade_slider(
@@ -11702,6 +12152,37 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                 he_hud.is_info_view(), hover_hit.ref->first)) {
                             he_hud.dirty = true;
                         }
+                    }
+                    if (left_down &&
+                        (he_hud.menu_state.music_slider_dragging ||
+                         he_hud.menu_state.speech_slider_dragging) &&
+                        in_game_he && he_hud.tabs && hover_hit.ref && !ui_res.captures_mouse) {
+                        float next_vol = 0.0f;
+                        if (anno::app::drag_he_sidebar_slider(
+                                he_hud.tabs->view().name, he_hud.tabs->subtab(), he_hud.menu_state,
+                                hover_hit.ref->first, next_vol)) {
+                            if (he_hud.menu_state.music_slider_dragging) {
+                                ui_state.audio.music = next_vol;
+                            } else {
+                                ui_state.audio.speech = next_vol;
+                            }
+                            audio.set_settings(anno::app::mixer_settings(
+                                ui_state.audio, opt.interactive_smoke_dir.has_value()));
+                            audio_profile_dirty = true;
+                            he_hud.dirty = true;
+                        }
+                    }
+                    // Authentic HE Video 1 hover swap on Optionen -> Beenden arch (portrait <-> doorway).
+                    const bool exit_hov =
+                        in_game_he && !he_hud.construction_open && !he_hud.sidebar_collapsed &&
+                        he_hud.tabs && he_hud.tabs->view().name == "options" &&
+                        he_hud.tabs->subtab() == 0 && hover_hit.chrome && hover_hit.ref &&
+                        !ui_res.captures_mouse &&
+                        he_hud.inside_element("menu_exit", hover_hit.ref->first,
+                                              hover_hit.ref->second);
+                    if (exit_hov != he_hud.menu_state.menu_exit_hovered) {
+                        he_hud.menu_state.menu_exit_hovered = exit_hov;
+                        he_hud.dirty = true;
                     }
                 }
                 // Update live hovered construction-menu cell so the lower sidebar card (and 768p
@@ -11748,9 +12229,23 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                 // Stands, Production inputs/outputs, and Construction Grid cells (U7: kept beside
                 // the sidebar on all resolutions, surviving stationary sidebar hover during pan).
                 if (in_game_he && hover_hit.chrome && hover_hit.ref && !ui_res.captures_mouse) {
-                    std::optional<std::string> tip = anno::app::hover_he_selection_panel(
-                        game_hud, he_hud.sel_state, he_hud.construction_open,
-                        he_hud.is_info_view(), hover_hit.ref->first, hover_hit.ref->second);
+                    std::optional<std::string> tip;
+                    {
+                        const auto ht_tf =
+                            he_hud.transform(win_w, win_h, ui_state.graphics.ui_scale);
+                        if (const auto hu = ht_tf.to_ui(static_cast<double>(mouse_x),
+                                                        static_cast<double>(mouse_y))) {
+                            if (const auto aidx =
+                                    he_hud.alert_icon_at_ui(hu->first, hu->second, ht_tf.ui_h)) {
+                                tip = he_hud.alert_icons[*aidx].tooltip;
+                            }
+                        }
+                    }
+                    if (!tip) {
+                        tip = anno::app::hover_he_selection_panel(
+                            game_hud, he_hud.sel_state, he_hud.construction_open,
+                            he_hud.is_info_view(), hover_hit.ref->first, hover_hit.ref->second);
+                    }
                     if (!tip && !he_hud.fertility_row.shown().empty()) {
                         const auto ht_tf =
                             he_hud.transform(win_w, win_h, ui_state.graphics.ui_scale);
@@ -11809,7 +12304,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                         } else if (he_hud.construction_open && !he_hud.placement_open &&
                                    he_hud.inside_element("abrissicon", hrx, hry)) {
                             tip = de ? "Abrei\xC3\x9F""en (X)" : "Demolish (X)";
-                        } else if (!he_hud.construction_open &&
+                        } else if (!he_hud.construction_open && !he_hud.sidebar_collapsed &&
                                    !anno::app::he_selection_panel_active(
                                        game_hud, he_hud.construction_open,
                                        he_hud.is_info_view()) &&
@@ -11818,21 +12313,21 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                 const std::string& vn = he_hud.tabs->view().name;
                                 if (vn == "player" && *sk >= 0 && *sk < 5) {
                                     static constexpr const char* kPlDe[5] = {
-                                        "Reichs\xC3\xBC""bersicht", "Diplomatie (F11)",
-                                        "Kontor & Lager (K)", "N\xC3\xA4""chstes Schiff",
-                                        "Handelsrouten (T)"};
+                                        "Spielerinfo", "Diplomatiestatus",
+                                        "St\xC3\xA4""dteliste", "Schiffsliste",
+                                        "Schiff kaufen / Routen"};
                                     static constexpr const char* kPlEn[5] = {
-                                        "Empire Overview", "Diplomacy (F11)",
-                                        "Kontor & Storage (K)", "Next Ship",
-                                        "Trade Routes (T)"};
+                                        "Player Info", "Diplomacy Status",
+                                        "City List", "Ship List",
+                                        "Ships & Trade Routes"};
                                     tip = de ? kPlDe[*sk] : kPlEn[*sk];
                                 } else if (vn == "options" && *sk >= 0 && *sk < 5) {
                                     static constexpr const char* kOpDe[5] = {
                                         "Hauptmen\xC3\xBC", "Spiel laden", "Spiel speichern",
-                                        "Audio-Optionen", "Grafik & Wasser"};
+                                        "Musik", "Sprachmeldungen"};
                                     static constexpr const char* kOpEn[5] = {
                                         "Main Menu", "Load Game", "Save Game",
-                                        "Audio Options", "Graphics & Water"};
+                                        "Music", "Voice Notifications"};
                                     tip = de ? kOpDe[*sk] : kOpEn[*sk];
                                 } else if (vn == "info" && *sk >= 0 && *sk < 8) {
                                     static constexpr const char* kInDe[8] = {
@@ -11845,17 +12340,10 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                         "Building Materials", "Consumer Goods", "Weapons"};
                                     tip = de ? kInDe[*sk] : kInEn[*sk];
                                 }
-                            } else if (he_hud.tabs->view().name == "options") {
-                                if (he_hud.inside_element("menu_statistics", hrx, hry)) {
-                                    tip = de ? "Statistiken (F2)" : "Statistics (F2)";
-                                } else if (he_hud.inside_element("menu_balance", hrx, hry)) {
-                                    tip = de ? "Bilanz & Finanzen" : "Balance & Finances";
-                                } else if (he_hud.inside_element("menu_help", hrx, hry)) {
-                                    tip = de ? "Steuerung & Hilfe" : "Controls & Help";
-                                } else if (he_hud.inside_element("menu_exit", hrx, hry)) {
-                                    tip = de ? "Hauptmen\xC3\xBC / Beenden (Esc)"
-                                             : "In-Game Menu / Exit (Esc)";
-                                }
+                            } else {
+                                tip = anno::app::hover_he_sidebar_view(
+                                    he_hud.tabs->view().name, he_hud.tabs->subtab(),
+                                    he_hud.sidebar_collapsed, game_hud, ui_state, hrx, hry);
                             }
                         }
                     }
@@ -11864,19 +12352,19 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                 he_hud.menu->category_at(hover_hit.ref->first, hover_hit.ref->second)) {
                             const bool de = anno::ui::is_german();
                             std::string nice = *cat_name;
-                            if (*cat_name == "public") nice = de ? "\xC3\x96" "ffentlich" : "Public";
-                            else if (*cat_name == "roads") nice = de ? "Stra\xC3\x9F" "en" : "Roads";
-                            else if (*cat_name == "farms") nice = de ? "Landwirtschaft" : "Farms";
-                            else if (*cat_name == "workshops") nice = de ? "Handwerk" : "Workshops";
-                            else if (*cat_name == "coastal") nice = de ? "Seefahrt" : "Coastal";
-                            else if (*cat_name == "mines") nice = de ? "Bergbau" : "Mines";
-                            else if (*cat_name == "military") nice = de ? "Milit\xC3\xA4r" : "Military";
-                            else if (*cat_name == "ornamental") nice = de ? "Zierobjekte" : "Ornamental";
+                            if (*cat_name == "public") nice = de ? "\xC3\x96""ffentliche Geb\xC3\xA4ude" : "Public Buildings";
+                            else if (*cat_name == "roads") nice = de ? "Pl\xC3\xA4tze, Stra\xC3\x9F""en" : "Squares & Roads";
+                            else if (*cat_name == "farms") nice = de ? "Farmen, Plantagen" : "Farms & Plantations";
+                            else if (*cat_name == "workshops") nice = de ? "Handwerksbetriebe" : "Workshops & Crafts";
+                            else if (*cat_name == "coastal") nice = de ? "K\xC3\xBCstengeb\xC3\xA4ude" : "Coastal Buildings";
+                            else if (*cat_name == "mines") nice = de ? "Bergwerke, M\xC3\xBChlen" : "Mines & Mills";
+                            else if (*cat_name == "military") nice = de ? "Milit\xC3\xA4rgeb\xC3\xA4ude" : "Military Buildings";
+                            else if (*cat_name == "ornamental") nice = de ? "Zieranlagen" : "Ornamental";
                             else if (!nice.empty()) {
                                 nice[0] = static_cast<char>(
                                     std::toupper(static_cast<unsigned char>(nice[0])));
                             }
-                            tip = (de ? "Kategorie: " : "Category: ") + nice;
+                            tip = nice;
                         }
                     }
                     if (!tip && he_hud.hovered_build_type && he_hud.tex_cache &&
@@ -15118,17 +15606,32 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                     if (auto* wptr = driver.world_mut(); wptr != nullptr && driver.first_own_city()) {
                         const auto lp = driver.local_player();
                         const auto cref = *driver.first_own_city();
+                        // Conclude the staged land battle cleanly before firebreak testing so
+                        // surviving enemy troops do not raze the city's Market during fire spread.
+                        for (auto& sl :
+                             const_cast<std::vector<std::optional<anno::sim::Figure>>&>(
+                                 wptr->figures().list.slots)) {
+                            if (sl && !sl->expiry_stamp && !sl->nav && !sl->parent.valid() &&
+                                sl->owner != lp && (sl->job == 0x3Bu || sl->job == 0x3Cu)) {
+                                sl->hp = 0u;
+                            }
+                        }
                         anno::sim::sandbox_grant_resources(*wptr, lp, 10000000, 5000u, true);
                         // Reuse the existing 4+ adjacent house block placed in phase 4093!
                         std::vector<const anno::sim::Building*> own_houses;
                         if (cref.island.v < wptr->islands().size() &&
                             wptr->islands()[cref.island.v].has_value()) {
-                            if (const auto* city = wptr->islands()[cref.island.v]->city(cref.city)) {
+                            const auto& isl = *wptr->islands()[cref.island.v];
+                            if (const auto* city = isl.city(cref.city)) {
                                 for (const auto& lst : city->index.lists) {
                                     for (const auto& sl : lst.slots) {
                                         if (sl.has_value() &&
                                             std::holds_alternative<anno::sim::House>(sl->payload)) {
-                                            own_houses.push_back(&*sl);
+                                            const auto ti = isl.tile_index(sl->x, sl->y);
+                                            if (ti != anno::sim::kNoSlot &&
+                                                isl.tiles.owner(ti) == cref.city.v) {
+                                                own_houses.push_back(&*sl);
+                                            }
                                         }
                                     }
                                 }
@@ -15226,13 +15729,29 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                         const auto lp = driver.local_player();
                         const auto cref = *driver.first_own_city();
                         if (const auto* b1 = wptr->find_building(*smoke.fire_h1)) {
-                            const bool dem_ok =
-                                wptr->apply(anno::sim::Command{
-                                                lp, anno::sim::DemolishCmd{cref, {{b1->x, b1->y}}}})
-                                    .ok();
+                            const auto dem_res = wptr->apply(anno::sim::Command{
+                                lp, anno::sim::DemolishCmd{cref, {{b1->x, b1->y}}}});
+                            const bool dem_ok = dem_res.ok();
+                            const bool ext_ok =
+                                wptr->extension_rules().fires.find(*smoke.fire_h1) == nullptr;
+                            if (!(dem_ok && ext_ok)) {
+                                const int rec_st = dem_res.records.empty()
+                                                       ? -1
+                                                       : static_cast<int>(dem_res.records[0].status);
+                                const std::uint64_t rec_bid =
+                                    dem_res.records.empty() ? 0u : dem_res.records[0].building.v;
+                                smoke.log("firebreak diag: status=" +
+                                          std::to_string(static_cast<int>(dem_res.status)) +
+                                          " rec_st=" + std::to_string(rec_st) +
+                                          " rec_bid=" + std::to_string(rec_bid) +
+                                          " want_bid=" + std::to_string(smoke.fire_h1->v) +
+                                          " ext_ok=" + std::to_string(ext_ok ? 1 : 0) +
+                                          " b_still=" +
+                                          std::to_string(
+                                              wptr->find_building(*smoke.fire_h1) != nullptr ? 1 : 0));
+                            }
                             smoke.check(
-                                dem_ok &&
-                                    wptr->extension_rules().fires.find(*smoke.fire_h1) == nullptr,
+                                dem_ok && ext_ok,
                                 "Live firebreak DemolishCmd immediately extinguished house #1");
                         }
                         // Place Fire Brigade (1350) + touching Dirt Road (2520) so its road-
@@ -15299,6 +15818,153 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                     }
                     smoke.pending_shot = "live_18_firebreak_and_brigade_z0.png";
                     smoke.wait_frames = 2;
+                    smoke.phase = 40980;
+                    break;
+                }
+                case 40980: { // Live interactive click-through: HE minimap defaults + Optionen + collapse + Datenplaner
+                    smoke.check(!he_hud.minimap_cfg.all_visible &&
+                                    !he_hud.minimap_cfg.marker_others_shown,
+                                "Minimap defaults match authentic HE (fogged islands, hidden enemy markers)");
+                    selected_building.reset();
+                    selected_ship.reset();
+                    selected_units.clear();
+                    he_hud.construction_open = false;
+                    smoke.check(click_hud_elem("tab_options"), "Clicked HE tab_options (Optionen)");
+                    smoke.wait_frames = 4;
+                    smoke.phase = 40981;
+                    break;
+                }
+                case 40981: {
+                    smoke.check(he_hud.tabs && he_hud.tabs->view().name == "options" &&
+                                    !he_hud.sidebar_collapsed,
+                                "Live click on tab_options opened inline Optionen");
+                    smoke.pending_shot = "live_20_options_main.png";
+                    smoke.wait_frames = 2;
+                    smoke.phase = 40982;
+                    break;
+                }
+                case 40982: {
+                    smoke.check(click_hud_elem("menu_tab_4"),
+                                "Clicked Optionen Sprachausgabe subtab (menu_tab_4)");
+                    smoke.wait_frames = 4;
+                    smoke.phase = 40983;
+                    break;
+                }
+                case 40983: {
+                    smoke.check(he_hud.tabs && he_hud.tabs->subtab() == 4,
+                                "Optionen switched to 11-category Speech tab (subtab=4)");
+                    smoke.check(click_hud_elem("tab_options"),
+                                "Re-clicked active tab_options to collapse sidebar");
+                    smoke.wait_frames = 4;
+                    smoke.phase = 40984;
+                    break;
+                }
+                case 40984: {
+                    smoke.check(he_hud.sidebar_collapsed,
+                                "Re-clicking active mode tab collapsed right sidebar to MAINUNTERGRUND");
+                    smoke.pending_shot = "live_21_sidebar_collapsed.png";
+                    smoke.wait_frames = 2;
+                    smoke.phase = 40985;
+                    break;
+                }
+                case 40985: {
+                    smoke.check(click_hud_elem("tab_military"),
+                                "Clicked HE tab_military (Datenplaner) from collapsed state");
+                    smoke.wait_frames = 4;
+                    smoke.phase = 40986;
+                    break;
+                }
+                case 40986: {
+                    smoke.check(he_hud.tabs && he_hud.tabs->view().name == "player" &&
+                                    !he_hud.sidebar_collapsed,
+                                "Live click on tab_military opened inline Datenplaner");
+                    smoke.check(click_hud_elem("player_subtab_3"),
+                                "Clicked Datenplaner Ships subtab (player_subtab_3)");
+                    smoke.wait_frames = 4;
+                    smoke.phase = 40987;
+                    break;
+                }
+                case 40987: {
+                    smoke.check(he_hud.tabs && he_hud.tabs->subtab() == 3,
+                                "Datenplaner switched to Ships list (subtab=3)");
+                    smoke.pending_shot = "live_19_datenplaner_ships.png";
+                    smoke.wait_frames = 2;
+                    smoke.phase = 40988;
+                    break;
+                }
+                case 40988: { // Place & select a real School (1346) -> verify 5-tab right-sidebar research menu!
+                    bool placed_school = false;
+                    if (auto* wptr = driver.world_mut(); wptr != nullptr && driver.first_own_city()) {
+                        const auto lp = driver.local_player();
+                        const auto cref = *driver.first_own_city();
+                        for (int rad = 2; rad <= 22 && !placed_school; ++rad) {
+                            for (int dy = -rad; dy <= rad && !placed_school; ++dy) {
+                                for (int dx = -rad; dx <= rad && !placed_school; ++dx) {
+                                    if (std::abs(dx) != rad && std::abs(dy) != rad) continue;
+                                    const anno::sim::PlacementWire pw{
+                                        anno::sim::TypeId{1346u}, smoke.kontor_tile.x + dx,
+                                        smoke.kontor_tile.y + dy, 0u};
+                                    if (wptr->check_build_record(cref, pw) ==
+                                        anno::sim::Reject::None) {
+                                        anno::sim::BuildCmd bc;
+                                        bc.city = cref;
+                                        bc.placements.push_back(pw);
+                                        const auto br = wptr->apply(anno::sim::Command{lp, bc});
+                                        if (br.ok() && !br.records.empty() &&
+                                            br.records[0].building.valid()) {
+                                            selected_building = br.records[0].building;
+                                            placed_school = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    smoke.check(placed_school, "Placed & selected School (1346) for 5-tab sidebar QA");
+                    he_hud.mark_dirty();
+                    smoke.wait_frames = 4;
+                    smoke.phase = 40989;
+                    break;
+                }
+                case 40989: {
+                    // Click Tab 1 (Weapons) on the 5-tab left vertical research tab rail (ref x=782, y=372).
+                    const auto [tx, ty] = ref_to_win(782.0, 372.0);
+                    push_click(SDL_BUTTON_LEFT, tx, ty);
+                    smoke.wait_frames = 4;
+                    smoke.phase = 40990;
+                    break;
+                }
+                case 40990: {
+                    smoke.check(he_hud.sel_state.research_subtab == 1,
+                                "Live click on School Tab 1 switched right-sidebar research tree to Weapons");
+                    smoke.pending_shot = "live_22_school_research_sidebar.png";
+                    smoke.wait_frames = 2;
+                    smoke.phase = 40991;
+                    break;
+                }
+                case 40991: { // Trigger & live-click bottom-left Ore Discovery icon!
+                    const int alert_tx = smoke.kontor_tile.x + 14;
+                    const int alert_ty = smoke.kontor_tile.y + 14;
+                    he_hud.push_ore_alert(0u, alert_tx, alert_ty, now_ms);
+                    smoke.check(!he_hud.alert_icons.empty(),
+                                "Ore discovery pushed clickable bottom-left alert icon");
+                    const auto tr = he_hud.transform(win_w, win_h, ui_state.graphics.ui_scale);
+                    const auto rc = he_hud.alert_icon_rect(0u, tr.ui_h, he_hud.last_alert_armed_offset);
+                    const int ax = static_cast<int>(std::lround(tr.off_x + (rc.x + rc.w * 0.5) * tr.k));
+                    const int ay = static_cast<int>(std::lround(tr.off_y + (rc.y + rc.h * 0.5) * tr.k));
+                    push_click(SDL_BUTTON_LEFT, ax, ay);
+                    smoke.wait_frames = 4;
+                    smoke.phase = 40992;
+                    break;
+                }
+                case 40992: {
+                    const double dist_to_ore =
+                        std::hypot(cam_tx_d - (smoke.kontor_tile.x + 14),
+                                   cam_ty_d - (smoke.kontor_tile.y + 14));
+                    smoke.check(he_hud.alert_icons.empty() && dist_to_ore < 6.0,
+                                "Live click on bottom-left ore icon jumped camera (dist=" +
+                                    std::to_string(dist_to_ore) + ") and dismissed alert");
+                    selected_building.reset();
                     smoke.phase = 4097;
                     break;
                 }

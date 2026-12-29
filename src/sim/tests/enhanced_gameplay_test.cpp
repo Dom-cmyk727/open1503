@@ -8159,3 +8159,111 @@ TEST_CASE("playtest_video_fixes_sim: coastal bombardment center-range, tower hig
         CHECK(built_across_river_or_cliff == 0);
     }
 }
+
+TEST_CASE("discovery: prospect emits exact deposit tile coordinates and post-visit AI city discovery updates player_mask") {
+    const auto dir = anno::test::game_dir();
+    if (!dir) {
+        return;
+    }
+    EndlessGenParams ep;
+    ep.seed = 4207;
+    ep.player_count = 2;
+    ep.human_count = 1;
+    ep.map_size = GenMapSize::Small;
+    ep.enhanced_rules = true;
+    auto base = anno::sim_load::create_endless_world(*dir, ep);
+    REQUIRE(base.ok());
+    const auto types = std::make_shared<TypeRegistry>(base.value().world.types());
+    const SimConfig cfg = base.value().world.config();
+
+    ScenarioSpec spec = synthetic::empty_scenario(7701);
+    spec.settings.world_width = 64;
+    spec.settings.world_height = 64;
+    for (std::uint32_t p = 1u; p <= 2u; ++p) {
+        ScenarioSpec::PlayerSpec ps;
+        ps.id = PlayerId{p};
+        ps.kind = (p == 1u) ? 8u : 12u;
+        ps.money = 50000;
+        ps.flags = 0xFFFFFFFFu;
+        spec.players.push_back(ps);
+    }
+    ScenarioSpec::IslandSpec isl;
+    isl.slot = IslandId{0};
+    isl.x0 = 20;
+    isl.y0 = 20;
+    isl.w = 16;
+    isl.h = 16;
+    isl.climate = 2u;
+    // Player 1 previously visited the island BEFORE Player 2 founded City 0 (not in c0.player_mask).
+    isl.players_present = {PlayerId{1}, PlayerId{2}};
+    isl.terrain = make_terrain(std::vector<std::uint8_t>(256u, 48u),
+                               std::vector<std::uint16_t>(256u, 0u),
+                               std::vector<std::uint8_t>(256u, 0u));
+    ScenarioSpec::CitySpec c0;
+    c0.no = CityNo{0};
+    c0.owner = PlayerId{2};
+    c0.player_mask = {PlayerId{2}};
+    c0.buildings.push_back(ScenarioSpec::BuildingSpec{TypeId{1302u}, 24, 24, 0u, 48u});
+    isl.cities.push_back(std::move(c0));
+    isl.owner_runs = {{0u, 256u}};
+    // Place an undiscovered Salt deposit at (28, 30) and Iron deposit at (25, 29).
+    OreObject salt_ore;
+    salt_ore.x = 28;
+    salt_ore.y = 30;
+    salt_ore.type = 1562u;
+    salt_ore.amount = 1000u;
+    isl.ore_objects.push_back(salt_ore);
+    OreObject iron_ore;
+    iron_ore.x = 25;
+    iron_ore.y = 29;
+    iron_ore.type = 1560u;
+    iron_ore.amount = 1000u;
+    isl.ore_objects.push_back(iron_ore);
+    spec.islands.push_back(std::move(isl));
+
+    // Player 1 sailing ship within 14 tiles of the island.
+    ScenarioSpec::FigureSpec ship;
+    ship.kind = 1502u;
+    ship.owner = PlayerId{1};
+    ship.pos = FixedPos{15 * 256 + 128, 25 * 256 + 128};
+    ship.health = 1000u;
+    spec.figures.push_back(ship);
+
+    Rules r = enhanced_mode_rules({});
+    r.house_updates = false;
+    auto wr = World::create(spec, types, cfg, r, enhanced_seams(cfg), serial_executor(),
+                            enhanced_mode_extensions());
+    REQUIRE_MESSAGE(wr.ok(), wr.error());
+    World w = std::move(wr).value();
+
+    // 1. Prospect around (26, 29) -> Iron notice carries (25, 29) and Salt notice carries (28, 30).
+    (void)w.drain_events();
+    REQUIRE(w.apply(Command{PlayerId{1}, make_prospect_ore_cmd({IslandId{0}, 26, 29})}).ok());
+    const auto evs = w.drain_events();
+    bool saw_iron = false;
+    bool saw_salt = false;
+    for (const auto& ev : evs) {
+        if (ev.kind == SimEventKind::Notice && ev.code == 0x0AE1u) {
+            CHECK(ev.x == 25);
+            CHECK(ev.y == 29);
+            saw_iron = true;
+        } else if (ev.kind == SimEventKind::Notice && ev.code == 0x0AE2u) {
+            CHECK(ev.x == 28);
+            CHECK(ev.y == 30);
+            saw_salt = true;
+        }
+    }
+    CHECK(saw_iron);
+    CHECK(saw_salt);
+
+    // 2. Advance past the 500-tick proximity discovery tick -> Player 1 learns Player 2's city!
+    const City* before_city = w.islands()[0]->city(CityNo{0});
+    REQUIRE(before_city != nullptr);
+    CHECK_FALSE(std::binary_search(before_city->player_mask.begin(), before_city->player_mask.end(),
+                                   PlayerId{1}));
+    w.advance(1000u);
+    const City* after_city = w.islands()[0]->city(CityNo{0});
+    REQUIRE(after_city != nullptr);
+    CHECK(std::binary_search(after_city->player_mask.begin(), after_city->player_mask.end(),
+                             PlayerId{1}));
+}

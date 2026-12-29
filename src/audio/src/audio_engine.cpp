@@ -120,6 +120,7 @@ struct AudioEngine::Impl {
     MusicMood mood = MusicMood::Menu;
     std::size_t mood_track_idx = 0;
     std::map<MusicMood, std::vector<fs::path>> mood_tracks;
+    std::vector<bool> normal_track_enabled;
     struct Effect {
         PcmBuffer pcm;
         std::uint64_t next_ms = 0;
@@ -481,8 +482,27 @@ struct AudioEngine::Impl {
             return;
         }
         ensure_music_worker();
-        const fs::path path = it->second[mood_track_idx % it->second.size()];
-        ++mood_track_idx;
+        const auto& list = it->second;
+        std::size_t chosen = mood_track_idx % list.size();
+        if (it->first == MusicMood::Normal && normal_track_enabled.size() == list.size()) {
+            bool found = false;
+            for (std::size_t step = 0; step < list.size(); ++step) {
+                const std::size_t cand = (mood_track_idx + step) % list.size();
+                if (normal_track_enabled[cand]) {
+                    chosen = cand;
+                    mood_track_idx = cand + 1u;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                SDL_ClearAudioStream(music_stream);
+                return;
+            }
+        } else {
+            ++mood_track_idx;
+        }
+        const fs::path path = list[chosen];
         {
             const std::lock_guard lock(music_feed->mutex);
             if (force_now) {
@@ -517,6 +537,7 @@ bool AudioEngine::init(const formats::GameSource& source) {
     }
     impl_->mood_tracks[MusicMood::Normal] =
         collect_wavs(resolve_child_ci(music, "normal", /*want_dir=*/true));
+    impl_->normal_track_enabled.assign(impl_->mood_tracks[MusicMood::Normal].size(), true);
     impl_->mood_tracks[MusicMood::Upbeat] =
         collect_wavs(resolve_child_ci(music, "upbeat", /*want_dir=*/true));
     impl_->mood_tracks[MusicMood::Discover] =
@@ -629,6 +650,7 @@ void AudioEngine::shutdown() {
 #endif
     impl_->ready = false;
     impl_->mood_tracks.clear();
+    impl_->normal_track_enabled.clear();
     impl_->mood_track_idx = 0;
     impl_->schedule = {};
     impl_->ambient_voice_gain = 0.0F;
@@ -761,13 +783,14 @@ void AudioEngine::play_ship_order_sound(bool attack) {
     if (!impl_->ready || impl_->settings.muted) {
         return;
     }
+    const bool voice_ok = (impl_->settings.speech_category_mask & (1u << 8)) != 0u;
     static constexpr std::array<std::string_view, 4> kMoveAck{
         "2307.wav", "2308.wav", "2309.wav", "2311.wav"};
     static constexpr std::array<std::string_view, 3> kAttackAck{
         "2300.wav", "2298.wav", "2299.wav"};
     const auto now = SDL_GetTicks();
     bool voiced = false;
-    if (now >= impl_->next_order_voice_ms && impl_->speech_queue.empty()) {
+    if (voice_ok && now >= impl_->next_order_voice_ms && impl_->speech_queue.empty()) {
         const std::string_view wav =
             attack ? kAttackAck[impl_->order_variant++ % kAttackAck.size()]
                    : kMoveAck[impl_->order_variant++ % kMoveAck.size()];
@@ -788,11 +811,12 @@ void AudioEngine::play_unit_order_sound() {
     if (!impl_->ready || impl_->settings.muted) {
         return;
     }
+    const bool voice_ok = (impl_->settings.speech_category_mask & (1u << 10)) != 0u;
     static constexpr std::array<std::string_view, 4> kMoveAck{
         "2307.wav", "2308.wav", "2309.wav", "2311.wav"};
     const auto now = SDL_GetTicks();
     bool voiced = false;
-    if (now >= impl_->next_order_voice_ms && impl_->speech_queue.empty()) {
+    if (voice_ok && now >= impl_->next_order_voice_ms && impl_->speech_queue.empty()) {
         const std::string_view wav = kMoveAck[impl_->order_variant++ % kMoveAck.size()];
         voiced = impl_->play_speech_clip(wav, /*interrupt=*/false);
         if (voiced) {
@@ -894,7 +918,8 @@ void AudioEngine::play_combat_alert_sound(CombatAlertKind kind) {
     case CombatAlertKind::ShipUnderAttack:
     case CombatAlertKind::PirateAttack: {
         set_music_mood(MusicMood::Fight);
-        if (now >= impl_->next_combat_voice_ms) {
+        if ((impl_->settings.speech_category_mask & (1u << 7)) != 0u &&
+            now >= impl_->next_combat_voice_ms) {
             const std::string_view wav =
                 (kind == CombatAlertKind::PirateAttack)
                     ? kPirateAttack[v % kPirateAttack.size()]
@@ -907,7 +932,8 @@ void AudioEngine::play_combat_alert_sound(CombatAlertKind kind) {
     }
     case CombatAlertKind::ShipSunk: {
         const std::string_view wav = kShipSunk[v % kShipSunk.size()];
-        if (!impl_->play_speech_clip(wav, /*interrupt=*/true)) {
+        const bool ship_voice = (impl_->settings.speech_category_mask & (1u << 8)) != 0u;
+        if (!ship_voice || !impl_->play_speech_clip(wav, /*interrupt=*/true)) {
             impl_->one_shot("Schiff sinkt.wav", 1500, "Klick2.wav", 0.78F);
         }
         break;
@@ -921,7 +947,8 @@ void AudioEngine::play_combat_alert_sound(CombatAlertKind kind) {
     case CombatAlertKind::WarDeclared: {
         set_music_mood(MusicMood::Fight);
         const std::string_view wav = kWarDecl[v % kWarDecl.size()];
-        if (!impl_->play_speech_clip(wav, /*interrupt=*/true)) {
+        const bool diplo_voice = (impl_->settings.speech_category_mask & (1u << 5)) != 0u;
+        if (!diplo_voice || !impl_->play_speech_clip(wav, /*interrupt=*/true)) {
             impl_->one_shot("Klick2.wav", 1800, {}, 0.75F);
         }
         break;
@@ -1040,6 +1067,33 @@ void AudioEngine::update_ambience(Ambience levels, std::uint64_t now_ms) {
     (void)levels;
     (void)now_ms;
 #endif
+}
+
+std::vector<std::string> AudioEngine::normal_music_track_names() const {
+    std::vector<std::string> out;
+    const auto it = impl_->mood_tracks.find(MusicMood::Normal);
+    if (it == impl_->mood_tracks.end()) {
+        return out;
+    }
+    out.reserve(it->second.size());
+    for (const auto& p : it->second) {
+        out.push_back(p.stem().string());
+    }
+    return out;
+}
+
+bool AudioEngine::is_music_track_enabled(std::size_t idx) const {
+    return idx >= impl_->normal_track_enabled.size() || impl_->normal_track_enabled[idx];
+}
+
+void AudioEngine::set_music_track_enabled(std::size_t idx, bool enabled) {
+    if (idx < impl_->normal_track_enabled.size()) {
+        impl_->normal_track_enabled[idx] = enabled;
+    }
+}
+
+void AudioEngine::next_music_track() {
+    impl_->start_mood_track(/*force_now=*/true);
 }
 
 void AudioEngine::tick() {

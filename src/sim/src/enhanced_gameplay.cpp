@@ -4424,9 +4424,20 @@ void enhanced_ai_pass(void* ctx, const TickContext& tc, const SerialWorld& sw,
                 if (isl == nullptr) {
                     continue;
                 }
-                if (std::binary_search(isl->players_present.begin(), isl->players_present.end(),
-                                       fslot->owner)) {
-                    continue;
+                const bool on_island = std::binary_search(
+                    isl->players_present.begin(), isl->players_present.end(), fslot->owner);
+                bool any_unknown_city = false;
+                if (on_island) {
+                    for (const auto& c_opt : isl->cities) {
+                        if (c_opt && !std::binary_search(c_opt->player_mask.begin(),
+                                                         c_opt->player_mask.end(), fslot->owner)) {
+                            any_unknown_city = true;
+                            break;
+                        }
+                    }
+                    if (!any_unknown_city) {
+                        continue;
+                    }
                 }
                 const TileRect r = isl->rect();
                 if (r.w == 0u || r.h == 0u) {
@@ -6414,6 +6425,7 @@ struct EnhancedCommands {
             std::uint32_t found_gold = 0;
             std::uint32_t found_gems = 0;
             std::uint32_t found_marble = 0;
+            std::optional<TileXY> iron_xy, salt_xy, gold_xy, gems_xy, marble_xy;
             for (OreObject& ore : isl.ore_objects) {
                 if (radius_limited) {
                     const std::int32_t dx = ore.x - px;
@@ -6431,38 +6443,43 @@ struct EnhancedCommands {
                 const std::string_view ware = (ft != nullptr) ? std::string_view(ft->ware) : "";
                 if (ware.find("SALZ") != std::string_view::npos || ore.type == 1562u ||
                     ore.type == 1538u) {
+                    if (!salt_xy) salt_xy = TileXY{ore.x, ore.y};
                     ++found_salt;
                 } else if (ware.find("EDELSTEIN") != std::string_view::npos || ore.type == 1563u) {
+                    if (!gems_xy) gems_xy = TileXY{ore.x, ore.y};
                     ++found_gems;
                 } else if (ware.find("MAMOR") != std::string_view::npos ||
                            ware.find("MARMOR") != std::string_view::npos || ore.type == 1564u) {
+                    if (!marble_xy) marble_xy = TileXY{ore.x, ore.y};
                     ++found_marble;
                 } else if (ware.find("GOLD") != std::string_view::npos || ore.type == 1561u) {
+                    if (!gold_xy) gold_xy = TileXY{ore.x, ore.y};
                     ++found_gold;
                 } else {
+                    if (!iron_xy) iron_xy = TileXY{ore.x, ore.y};
                     ++found_iron;
                 }
             }
             const std::uint32_t found_any =
                 found_iron + found_salt + found_gold + found_gems + found_marble;
-            auto emit_ore_notice = [&](std::uint32_t code) {
+            auto emit_ore_notice = [&](std::uint32_t code, std::optional<TileXY> spot) {
                 SimEvent ev;
                 ev.kind = SimEventKind::Notice;
                 ev.tick = w.clock_.tick();
                 ev.player = cmd.issuer;
                 ev.code = code;
-                ev.x = px;
-                ev.y = py;
+                ev.x = spot ? spot->x : px;
+                ev.y = spot ? spot->y : py;
                 w.host_events_.push(ev);
             };
             if (found_any > 0u) {
-                if (found_iron > 0u) emit_ore_notice(0x0AE1u);
-                if (found_salt > 0u) emit_ore_notice(0x0AE2u);
-                if (found_gold > 0u) emit_ore_notice(0x0AE3u);
-                if (found_gems > 0u) emit_ore_notice(0x0AE4u);
-                if (found_marble > 0u) emit_ore_notice(0x0AE5u);
+                if (found_iron > 0u) emit_ore_notice(0x0AE1u, iron_xy);
+                if (found_salt > 0u) emit_ore_notice(0x0AE2u, salt_xy);
+                if (found_gold > 0u) emit_ore_notice(0x0AE3u, gold_xy);
+                if (found_gems > 0u) emit_ore_notice(0x0AE4u, gems_xy);
+                if (found_marble > 0u) emit_ore_notice(0x0AE5u, marble_xy);
             } else {
-                emit_ore_notice(0x0AE0u);
+                emit_ore_notice(0x0AE0u, std::nullopt);
             }
             return res;
         }

@@ -8,6 +8,7 @@
 #include <anno/assets/figure.hpp>
 #include <anno/sim/types.hpp>
 #include <anno/ui/i18n.hpp>
+#include <anno/ui/screens.hpp>
 
 namespace anno::app {
 
@@ -19,10 +20,45 @@ constexpr const char* kFenster = "toolgfx/fenster.tex";
 
 // Unshifted GOG / HE-Eng fenster.inc ACCESS IDs
 constexpr int kTexMainUntergrund = 4;
+constexpr int kTexMaxPic = 5;            // MAX_PIC (245x524 embossed castle blank stone slate)
 constexpr int kTexMainTabIdle[4] = {8, 9, 10, 11};
 constexpr int kTexMainTabHelpSel = 14;
+constexpr int kTexMainTabOptionsSel = 15;
 constexpr int kTexPlankeKlein = 1018;
 constexpr int kTexPlankeGross = 1019;
+constexpr int kTexForschungTab = 1024;          // FORSCHUNGSTAB (5 x 2: idle/selected, 42x46)
+constexpr int kTexWissenIcon = 1034;            // WISSENICON (50x50 scholar/knowledge)
+constexpr int kTexForschungMil1 = 1035;         // FORSCHUNGMILITAR1 (13 color icons, IDs 1..13)
+constexpr int kTexForschungMil1Grey = 1048;     // FORSCHUNGMILITAR1_GRAU
+constexpr int kTexForschungMainBk = 1062;       // FORSCHUNG_MAINBK (245x468 Tab 0 status)
+constexpr int kTexForschungTreeBk = 1063;       // FORSCHUNG_ZIVILBK (245x468 Tabs 1..4 trees)
+constexpr int kTexForschungMil2 = 1064;         // FORSCHUNGMILITAR2 (9 color icons, IDs 17..25)
+constexpr int kTexForschungMil2Grey = 1073;     // FORSCHUNGMILITAR2_GRAU
+constexpr int kTexForschungShips = 1083;        // FORSCHUNGSCHIFFE (color icons, IDs 33..38)
+constexpr int kTexForschungShipsGrey = 1092;    // FORSCHUNGSCHIFFE_GRAU
+constexpr int kTexForschungCivil = 1102;        // FORSCHUNGZIVIL (color icons, IDs 49..58)
+constexpr int kTexForschungCivilGrey = 1113;    // FORSCHUNGZIVIL_GRAU
+constexpr int kTexForschungQuestion = 1125;     // FORSCHUNGFRAGEUNDX (1125=?, 1126=X)
+constexpr int kTexForschungFrame = 1127;        // FORSCHUNGRAHMEN (48x48)
+constexpr int kTexDipScrollUp = 1141;           // DIPLISTE_SCROLL_PFEILE up
+constexpr int kTexDipScrollDown = 1143;         // DIPLISTE_SCROLL_PFEILE down
+constexpr int kTexListPlateSmall = 1145;        // SCHATTENPLATTE_KLEIN (212x181, 6 rows)
+constexpr int kTexOptionSliderMinus = 1470;     // OPTION_SLIDER minus cap
+constexpr int kTexOptionSliderPlus = 1472;      // OPTION_SLIDER plus cap
+constexpr int kTexOptionSliderTrack = 1474;     // OPTION_SLIDER track (159x32)
+constexpr int kTexOptionHelp = 1488;            // OPTION_HELPPLAYER (1488=on, 1489=off)
+constexpr int kTexOptionLoad = 1490;            // OPTION_LADEN (94x81)
+constexpr int kTexOptionExit = 1492;            // OPTION_EXIT (1492=closed door, 1493=open door)
+constexpr int kTexOptionMusicBtn = 1494;        // OPTION_MUSIKICONS (51x55)
+constexpr int kTexOptionUnchecked = 1496;       // OPTION_HACKERL empty box
+constexpr int kTexOptionCheck = 1497;           // OPTION_HACKERL gold check tick
+constexpr int kTexOptionBgList = 1498;          // OPTION_BACKGROUND_LIST (245x467)
+constexpr int kTexOptionBgSaveList = 1499;      // OPTION_BK_SAVELIST (245x467)
+constexpr int kTexOptionSave = 1500;            // OPTION_SPEICHERN (94x83)
+constexpr int kTexOptionDelete = 1502;          // OPTION_LOESCHEN (56x69)
+constexpr int kTexOptionScrollUp = 1504;        // OPTION_SCROLLER up
+constexpr int kTexOptionScrollDown = 1506;      // OPTION_SCROLLER down
+constexpr int kTexOptionNamePlank = 1508;       // OPTION_EINGABEPLANKE (239x52)
 constexpr int kTexTownEmblem = 1421; // GRNATIVESCHILDER + 0 (Town/Kontor emblem)
 constexpr int kTexShipEmblem = 1422; // GRNATIVESCHILDER + 1
 constexpr int kTexChooseWarenTab = 836; // CHOOSEWAREN_TAB (4 categories x 2)
@@ -620,7 +656,7 @@ const std::vector<sim::GoodsId>& warehouse_category_goods(int city_subtab) {
     }
 }
 
-enum class ActivePanelMode { None, Ship, Unit, CityKontor, House, Shipyard, Building };
+enum class ActivePanelMode { None, Ship, Unit, CityKontor, House, Shipyard, SchoolResearch, Building };
 
 ActivePanelMode resolve_panel_mode(const ui::GameHudView& hud, bool construction_open,
                                    bool info_view_open) {
@@ -645,6 +681,9 @@ ActivePanelMode resolve_panel_mode(const ui::GameHudView& hud, bool construction
         }
         if (hud.selected_building->is_shipyard) {
             return ActivePanelMode::Shipyard;
+        }
+        if (hud.selected_building->is_school_or_university) {
+            return ActivePanelMode::SchoolResearch;
         }
         return ActivePanelMode::Building;
     }
@@ -993,8 +1032,17 @@ void draw_ship_panel(assets::Rgba& canvas, int dx, UiTexCache& cache, const ui::
             const auto& os = hud.own_ships[start_i + r];
             const int ry = 320 + static_cast<int>(r) * 28;
             blit_tex(canvas, cache, kFenster, kTexListRow, 806 + dx, ry);
-            draw_ui_text_rgba(canvas, cache, os.label, 814 + dx, ry + 3, false, 0,
+            draw_ui_text_rgba(canvas, cache, os.label, 814 + dx, ry + 3, false, 184,
                               os.id == sh.id ? kGold : kWhite);
+            // Authentic HE slim vertical HP bar on the right end of each ship list row.
+            const int hp = std::clamp(os.hp_pct, 0, 100);
+            const int bh = 20;
+            const int fh = (bh * hp) / 100;
+            fill_rect_rgba(canvas, 1000 + dx, ry + 4, 4, bh, 22, 16, 12, 235);
+            if (fh > 0) {
+                fill_rect_rgba(canvas, 1001 + dx, ry + 4 + (bh - fh), 2, fh,
+                               hp > 50 ? 64 : 232, hp > 50 ? 228 : 112, 54, 255);
+            }
         }
         if (pages > 1u) {
             const int py = 666;
@@ -2319,6 +2367,297 @@ void draw_shipyard_panel(assets::Rgba& canvas, int dx, int ui_h, UiTexCache& cac
     draw_panel_bottom_separator(canvas, dx, ui_h);
 }
 
+// --- Authentic 5-tab HE School / University right-sidebar research menu ---
+struct SidebarTechPos {
+    std::uint32_t id = 0;
+    int col = 0; // 0..2
+    int row = 0; // 0..5
+};
+
+constexpr std::array<SidebarTechPos, 38> kSidebarTechLayout = {{
+    // Tab 1: Weapons Production (cat 0, IDs 1..13) — top-to-bottom 3-col tree
+    {1, 1, 0},
+    {2, 0, 1}, {3, 1, 1}, {4, 2, 1},
+    {5, 0, 2}, {6, 1, 2}, {7, 2, 2},
+    {8, 1, 3}, {11, 2, 3},
+    {9, 0, 4}, {10, 1, 4},
+    {12, 1, 5}, {13, 2, 5},
+    // Tab 2: Military Enhancements (cat 1, IDs 17..25) — exact HE Video 4 layout
+    {17, 0, 0}, {18, 2, 0},
+    {19, 0, 1}, {20, 2, 1},
+    {21, 1, 2},
+    {22, 0, 3}, {23, 2, 3},
+    {24, 2, 4},
+    {25, 2, 5},
+    // Tab 3: Maritime Research (cat 2, IDs 33..38) — exact HE Video 4 two-chain layout
+    {38, 0, 0},
+    {34, 0, 1}, {33, 2, 1},
+    {36, 0, 2}, {35, 2, 2},
+    {37, 2, 3},
+    // Tab 4: Civilian Research (cat 3, IDs 49..58) — matching HE Video 4 layout
+    {50, 0, 0}, {49, 1, 0}, {53, 2, 0},
+    {51, 1, 1}, {52, 2, 1},
+    {54, 0, 3}, {55, 1, 3}, {58, 2, 3},
+    {56, 0, 4}, {57, 2, 4},
+}};
+
+std::pair<int, int> research_node_xy(int col, int row) {
+    // 3 centered columns of native 50x50 icons inside x 804..1024 (12px tab clearance, 18px gaps),
+    // 6 rows inside y 308..698 (24px above footer at y=722).
+    return {816 + col * 68, 308 + row * 68};
+}
+
+std::optional<std::pair<int, int>> research_node_pos(std::uint32_t tech_id) {
+    for (const auto& p : kSidebarTechLayout) {
+        if (p.id == tech_id) {
+            return research_node_xy(p.col, p.row);
+        }
+    }
+    return std::nullopt;
+}
+
+int research_icon_tex_id(std::uint32_t tech_id, bool grey) {
+    if (tech_id >= 1u && tech_id <= 13u) {
+        // Verified against HE FORSCHUNGMILITAR1 sprite sheet: offset 8 is Fire Arrows (ID 11),
+        // offset 9 is Crossbow Range (ID 10), offset 10 is Crossbow (ID 9).
+        int off = static_cast<int>(tech_id - 1u);
+        if (tech_id == 9u) off = 10;
+        else if (tech_id == 11u) off = 8;
+        return (grey ? kTexForschungMil1Grey : kTexForschungMil1) + off;
+    }
+    if (tech_id >= 17u && tech_id <= 25u) {
+        return (grey ? kTexForschungMil2Grey : kTexForschungMil2) + static_cast<int>(tech_id - 17u);
+    }
+    if (tech_id >= 33u && tech_id <= 38u) {
+        // Verified against HE FORSCHUNGSCHIFFE sprite sheet: offset 0 is Ship Cannons (ID 38),
+        // offsets 1..5 are Med Trader (33), Med Warship (34), Lg Trader (35), Lg Warship (36),
+        // Reinforced Hull (37).
+        const int off = (tech_id == 38u) ? 0 : static_cast<int>(tech_id - 32u);
+        return (grey ? kTexForschungShipsGrey : kTexForschungShips) + off;
+    }
+    if (tech_id >= 49u && tech_id <= 58u) {
+        return (grey ? kTexForschungCivilGrey : kTexForschungCivil) +
+               static_cast<int>(tech_id - 49u);
+    }
+    return kTexForschungQuestion;
+}
+
+const ui::ResearchItemInfo* find_research_item(const ui::GameHudView& hud, std::uint32_t id) {
+    for (const auto& ri : hud.research_items) {
+        if (ri.id == id) {
+            return &ri;
+        }
+    }
+    return nullptr;
+}
+
+struct TreeSeg {
+    int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+    bool lit = false;
+};
+
+void draw_school_research_panel(assets::Rgba& canvas, int dx, int ui_h, UiTexCache& cache,
+                                const formats::anlagen::AnlagenFile* anlagen,
+                                const ui::GameHudView& hud, const ui::BuildingHudInfo& bi,
+                                const HeSelectionState& st) {
+    draw_help_tab_selected(canvas, cache, dx);
+    blit_tex(canvas, cache, kFenster, kTexMainUntergrund, 779 + dx, 244);
+    blit_tex(canvas, cache, kFenster, kTexPlankeGross, 783 + dx, 252);
+    const bool de = ui::is_german();
+    const bool is_univ = (bi.is_university || bi.type.v == 1379u || bi.type.v == 1347u);
+    const std::string title =
+        !bi.name.empty() ? bi.name : (is_univ ? (de ? "Hochschule" : "University")
+                                              : (de ? "Schule" : "School"));
+    draw_ui_text_rgba(canvas, cache, title, 783 + dx, 261, true, 241, kWhite);
+
+    const int tab = std::clamp(st.research_subtab, 0, 4);
+    if (tab == 0) {
+        // Tab 0: Forschungsstatus (scholar portrait, building thumbnail inside frame, active slot,
+        // knowledge bar, and centered gold coin + upkeep readout).
+        blit_tex(canvas, cache, kFenster, kTexForschungMainBk, 779 + dx, 301);
+        blit_tex(canvas, cache, kFenster, kTexWissenIcon, 877 + dx, 314);
+        if (anlagen != nullptr) {
+            draw_ui_building_preview_rgba(canvas, cache, *anlagen, bi.type,
+                                          world_to_view_rot4(bi.rotation, hud.camera_rotation),
+                                          836 + dx, 388, 132, 132);
+        }
+        // Active research slot cleanly below FORSCHUNG_MAINBK's preview bezel (y=533)
+        const int slot_x = 877 + dx;
+        const int slot_y = 540;
+        const std::uint32_t act_id = hud.active_research_id;
+        if (act_id != 0u) {
+            blit_tex(canvas, cache, kFenster, research_icon_tex_id(act_id, false), slot_x, slot_y);
+            blit_tex(canvas, cache, kFenster, kTexForschungFrame, slot_x + 1, slot_y + 1);
+            const std::string active_lbl =
+                !bi.active_research_name.empty()
+                    ? (bi.active_research_name + " " + std::to_string(bi.active_research_pct) + "%")
+                    : (std::to_string(hud.active_research_pct) + "%");
+            draw_ui_text_in_rect_rgba(canvas, cache, active_lbl, 796 + dx, 594, 210, 18, kGreen);
+            const int pct = std::clamp(
+                !bi.active_research_name.empty() ? bi.active_research_pct : hud.active_research_pct,
+                0, 100);
+            fill_rect_rgba(canvas, 816 + dx, 612, 170, 8, 22, 16, 12, 235);
+            fill_rect_rgba(canvas, 818 + dx, 614, (166 * pct) / 100, 4, 82, 224, 72, 255);
+        } else {
+            blit_tex(canvas, cache, kFenster, kTexForschungQuestion, slot_x, slot_y);
+            if (bi.city_knowledge_cap == 0) {
+                draw_ui_text_in_rect_rgba(canvas, cache,
+                                          de ? "Braucht 50 Siedler" : "Needs 50 Settlers",
+                                          796 + dx, 594, 210, 18, kGold);
+            } else {
+                draw_ui_text_in_rect_rgba(canvas, cache,
+                                          de ? "Links Kategorie w\xC3\xA4hlen"
+                                             : "Pick category tab on left",
+                                          796 + dx, 594, 210, 18, kMuted);
+            }
+        }
+        // Compact Knowledge readout + fill bar
+        draw_ui_text_rgba(canvas, cache,
+                          (de ? "Wissen: " : "Knowledge: ") + std::to_string(bi.city_knowledge) +
+                              " / " + std::to_string(bi.city_knowledge_cap),
+                          802 + dx, 630, true, 200, kWhite);
+        const int kpct =
+            bi.city_knowledge_cap > 0
+                ? static_cast<int>(std::clamp<std::int64_t>(
+                      (bi.city_knowledge * 100) / bi.city_knowledge_cap, 0, 100))
+                : 0;
+        fill_rect_rgba(canvas, 816 + dx, 654, 170, 8, 22, 16, 12, 235);
+        fill_rect_rgba(canvas, 818 + dx, 656, (166 * kpct) / 100, 4, 78, 172, 236, 255);
+        // Centered coin icon + upkeep cost (FORSCHUNG_MAINBK has no baked coin bar)
+        blit_tex(canvas, cache, kFenster, kTexGoldCoin, 864 + dx, 686);
+        draw_ui_text_rgba(canvas, cache, std::to_string(bi.upkeep), 892 + dx, 688, false, 70,
+                          kWhite);
+    } else {
+        // Tabs 1..4: Top-to-bottom authentic HE tech tree directly in the right sidebar
+        blit_tex(canvas, cache, kFenster, kTexForschungTreeBk, 779 + dx, 301);
+        const std::uint8_t cat = static_cast<std::uint8_t>(tab - 1);
+        // 1. Collect orthogonal connector segments and render in two passes (outlines then fills)
+        //    so T-junctions and corners merge seamlessly with zero dark notch artifacts.
+        std::vector<TreeSeg> segs;
+        for (const auto& ri : hud.research_items) {
+            if (ri.category != cat || ri.pre1 == 0u) {
+                continue;
+            }
+            const auto p_xy = research_node_pos(ri.pre1);
+            const auto c_xy = research_node_pos(ri.id);
+            if (!p_xy || !c_xy) {
+                continue;
+            }
+            const auto* parent = find_research_item(hud, ri.pre1);
+            const bool lit = (parent != nullptr && parent->researched);
+            if (p_xy->second == c_xy->second) {
+                // Same-row dependency (e.g. 9->10, 12->13): direct horizontal bridge between tiles.
+                const int lx = std::min(p_xy->first, c_xy->first) + dx + 50;
+                const int rx = std::max(p_xy->first, c_xy->first) + dx;
+                const int cy = p_xy->second + 25;
+                segs.push_back({lx, cy, rx, cy, lit});
+            } else {
+                const int px = p_xy->first + dx + 25;
+                const int py = p_xy->second + 50;
+                const int cx = c_xy->first + dx + 25;
+                const int cy = c_xy->second;
+                if (px == cx) {
+                    segs.push_back({px, py, cx, cy, lit});
+                } else {
+                    const int mid_y = (py + cy) / 2;
+                    segs.push_back({px, py, px, mid_y, lit});
+                    segs.push_back({px, mid_y, cx, mid_y, lit});
+                    segs.push_back({cx, mid_y, cx, cy, lit});
+                }
+            }
+        }
+        // Pass 1: 5px dark outline for all segments
+        for (const auto& s : segs) {
+            const int lx = std::min(s.x0, s.x1);
+            const int rx = std::max(s.x0, s.x1);
+            const int ty = std::min(s.y0, s.y1);
+            const int by = std::max(s.y0, s.y1);
+            fill_rect_rgba(canvas, lx - 2, ty - 2, (rx - lx) + 5, (by - ty) + 5, 24, 20, 16, 225);
+        }
+        // Pass 2: 3px colored core (unlit grey first, then bright green on top at shared hubs)
+        for (int lit_pass = 0; lit_pass < 2; ++lit_pass) {
+            const bool want_lit = (lit_pass == 1);
+            const std::uint8_t lr = want_lit ? 84u : 138u;
+            const std::uint8_t lg = want_lit ? 228u : 130u;
+            const std::uint8_t lb = want_lit ? 72u : 118u;
+            for (const auto& s : segs) {
+                if (s.lit != want_lit) continue;
+                const int lx = std::min(s.x0, s.x1);
+                const int rx = std::max(s.x0, s.x1);
+                const int ty = std::min(s.y0, s.y1);
+                const int by = std::max(s.y0, s.y1);
+                fill_rect_rgba(canvas, lx - 1, ty - 1, (rx - lx) + 3, (by - ty) + 3, lr, lg, lb,
+                               255);
+            }
+        }
+        // 2. Research nodes at native 50x50 resolution (authentic color / grey / '?' / 'X' states)
+        for (const auto& ri : hud.research_items) {
+            if (ri.category != cat) {
+                continue;
+            }
+            const auto xy = research_node_pos(ri.id);
+            if (!xy) {
+                continue;
+            }
+            const int nx = xy->first + dx;
+            const int ny = xy->second;
+            const bool blocked_univ = (ri.requires_university && !is_univ && !ri.researched);
+            if (ri.researched) {
+                blit_tex(canvas, cache, kFenster, research_icon_tex_id(ri.id, false), nx, ny);
+                fill_rect_rgba(canvas, nx, ny, 50, 2, 84, 228, 72, 255);
+                fill_rect_rgba(canvas, nx, ny + 48, 50, 2, 84, 228, 72, 255);
+                fill_rect_rgba(canvas, nx, ny, 2, 50, 84, 228, 72, 255);
+                fill_rect_rgba(canvas, nx + 48, ny, 2, 50, 84, 228, 72, 255);
+            } else if (ri.in_progress) {
+                blit_tex(canvas, cache, kFenster, research_icon_tex_id(ri.id, false), nx, ny);
+                fill_rect_rgba(canvas, nx, ny, 50, 2, 246, 210, 96, 255);
+                fill_rect_rgba(canvas, nx, ny + 48, 50, 2, 246, 210, 96, 255);
+                fill_rect_rgba(canvas, nx, ny, 2, 50, 246, 210, 96, 255);
+                fill_rect_rgba(canvas, nx + 48, ny, 2, 50, 246, 210, 96, 255);
+                const int pct = std::clamp(ri.progress_pct, 0, 100);
+                fill_rect_rgba(canvas, nx + 4, ny + 41, 42, 5, 20, 14, 10, 240);
+                fill_rect_rgba(canvas, nx + 5, ny + 42, (40 * pct) / 100, 3, 84, 228, 72, 255);
+            } else if (blocked_univ) {
+                // Authentic HE 'X' icon when University-only tech is viewed inside a School
+                blit_tex(canvas, cache, kFenster, kTexForschungQuestion + 1, nx, ny);
+            } else if (!ri.prereqs_met) {
+                // Authentic HE '?' icon when prerequisite tech is not yet researched
+                blit_tex(canvas, cache, kFenster, kTexForschungQuestion, nx, ny);
+            } else {
+                // Researchable / prerequisite met: native 50x50 greyscale tech sprite
+                blit_tex(canvas, cache, kFenster, research_icon_tex_id(ri.id, true), nx, ny);
+                if (ri.can_research) {
+                    fill_rect_rgba(canvas, nx, ny, 50, 1, 242, 206, 92, 210);
+                    fill_rect_rgba(canvas, nx, ny + 49, 50, 1, 242, 206, 92, 210);
+                    fill_rect_rgba(canvas, nx, ny, 1, 50, 242, 206, 92, 210);
+                    fill_rect_rgba(canvas, nx + 49, ny, 1, 50, 242, 206, 92, 210);
+                }
+            }
+        }
+        // Compact footer inside y=722..760 showing Knowledge & active research without clutter
+        fill_rect_rgba(canvas, 792 + dx, 722, 218, 38, 30, 24, 18, 228);
+        fill_rect_rgba(canvas, 792 + dx, 722, 218, 1, 162, 134, 82, 255);
+        const std::string kn_line = (de ? "Wissen: " : "Knowledge: ") +
+                                    std::to_string(bi.city_knowledge) + "/" +
+                                    std::to_string(bi.city_knowledge_cap);
+        draw_ui_text_in_rect_rgba(canvas, cache, kn_line, 796 + dx, 724, 210, 16, kGold);
+        const std::string foot =
+            !bi.active_research_name.empty()
+                ? (bi.active_research_name + " " + std::to_string(bi.active_research_pct) + "%")
+                : (is_univ ? (de ? "Hochschule: alle Techs" : "University: all techs")
+                           : (de ? "[X] braucht Hochschule" : "[X] needs University"));
+        draw_ui_text_in_rect_rgba(canvas, cache, foot, 796 + dx, 741, 210, 17,
+                                  !bi.active_research_name.empty() ? kGreen : kMuted);
+    }
+
+    // 5 authentic left-edge vertical research tabs (FORSCHUNGSTAB 1024..1033)
+    for (int i = 0; i < 5; ++i) {
+        blit_tex(canvas, cache, kFenster, kTexForschungTab + i * 2 + (i == tab ? 1 : 0), 762 + dx,
+                 303 + i * 46);
+    }
+    draw_panel_bottom_separator(canvas, dx, ui_h);
+}
+
 } // namespace
 
 std::optional<int> goods_icon_tex_id(sim::GoodsId g) {
@@ -2350,6 +2689,9 @@ bool he_selection_subtab_hit(const ui::GameHudView& hud_view, bool construction_
     const auto mode = resolve_panel_mode(hud_view, construction_open, info_view_open);
     if (mode == ActivePanelMode::Unit) {
         return in_rect(rx, ry, 762, 303, 42, 2 * 46);
+    }
+    if (mode == ActivePanelMode::SchoolResearch) {
+        return in_rect(rx, ry, 762, 303, 42, 5 * 46);
     }
     if (mode != ActivePanelMode::Ship && mode != ActivePanelMode::CityKontor) {
         return false;
@@ -2385,6 +2727,10 @@ void draw_he_selection_panel(assets::Rgba& canvas, int ui_w, int ui_h, const Hud
     case ActivePanelMode::Shipyard:
         draw_shipyard_panel(canvas, dx, ui_h, cache, game_hud, *game_hud.selected_building,
                             sel_state);
+        break;
+    case ActivePanelMode::SchoolResearch:
+        draw_school_research_panel(canvas, dx, ui_h, cache, anlagen, game_hud,
+                                   *game_hud.selected_building, sel_state);
         break;
     case ActivePanelMode::Building:
         draw_building_panel(canvas, dx, ui_h, cache, anlagen, game_hud, *game_hud.selected_building,
@@ -2959,6 +3305,65 @@ HePanelAction click_he_selection_panel(const ui::GameHudView& game_hud, HeSelect
         return out;
     }
 
+    if (mode == ActivePanelMode::SchoolResearch && game_hud.selected_building) {
+        const auto& bi = *game_hud.selected_building;
+        const bool de = ui::is_german();
+        const bool is_univ = (bi.is_university || bi.type.v == 1379u || bi.type.v == 1347u);
+        for (int i = 0; i < 5; ++i) {
+            if (in_rect(rx, ry, 762, 303 + i * 46, 42, 46)) {
+                sel_state.research_subtab = i;
+                out.kind = HePanelActionKind::SwitchResearchTab;
+                out.int_arg = i;
+                return out;
+            }
+        }
+        const int tab = std::clamp(sel_state.research_subtab, 0, 4);
+        if (tab >= 1 && tab <= 4) {
+            const std::uint8_t cat = static_cast<std::uint8_t>(tab - 1);
+            for (const auto& ri : game_hud.research_items) {
+                if (ri.category != cat) {
+                    continue;
+                }
+                const auto xy = research_node_pos(ri.id);
+                if (!xy || !in_rect(rx, ry, xy->first, xy->second, 50, 50)) {
+                    continue;
+                }
+                if (ri.researched) {
+                    out.feedback_toast =
+                        ri.name + (de ? ": bereits erforscht." : ": already researched.");
+                    return out;
+                }
+                if (ri.in_progress) {
+                    out.feedback_toast =
+                        ri.name + (de ? ": wird derzeit erforscht (" : ": currently researching (") +
+                        std::to_string(ri.progress_pct) + "%).";
+                    return out;
+                }
+                if (ri.requires_university && !is_univ) {
+                    out.feedback_toast =
+                        ri.name + (de ? ": Ben\xC3\xB6tigt eine Hochschule!"
+                                      : ": Requires a University!");
+                    out.feedback_is_error = true;
+                    return out;
+                }
+                if (ri.can_research) {
+                    out.kind = HePanelActionKind::StartResearch;
+                    out.u32_arg = ri.id;
+                    out.city_ref = bi.city;
+                    return out;
+                }
+                out.feedback_toast =
+                    !ri.blocker_reason.empty()
+                        ? (ri.name + ": " + ri.blocker_reason)
+                        : (ri.name + (de ? ": Forschung derzeit nicht m\xC3\xB6glich."
+                                         : ": Cannot start research yet."));
+                out.feedback_is_error = true;
+                return out;
+            }
+        }
+        return out;
+    }
+
     if (mode == ActivePanelMode::Shipyard && game_hud.selected_building) {
         const auto& bi = *game_hud.selected_building;
         if (!bi.is_own) {
@@ -3183,6 +3588,59 @@ hover_he_selection_panel(const ui::GameHudView& game_hud, const HeSelectionState
                          bool construction_open, bool info_view_open, double rx, double ry) {
     const auto mode = resolve_panel_mode(game_hud, construction_open, info_view_open);
     const bool de = ui::is_german();
+    if (mode == ActivePanelMode::SchoolResearch && game_hud.selected_building) {
+        const auto& bi = *game_hud.selected_building;
+        const bool is_univ = (bi.is_university || bi.type.v == 1379u || bi.type.v == 1347u);
+        static constexpr const char* kTabDe[5] = {
+            "Forschungsstatus", "Waffenproduktion", "Milit\xC3\xA4rische Erweiterungen",
+            "Marineforschung", "Zivile Forschung"};
+        static constexpr const char* kTabEn[5] = {
+            "Research Status", "Weapons Production", "Military Enhancements",
+            "Maritime Research", "Civilian Research"};
+        for (int i = 0; i < 5; ++i) {
+            if (in_rect(rx, ry, 762, 303 + i * 46, 42, 46)) {
+                return std::string(de ? kTabDe[i] : kTabEn[i]);
+            }
+        }
+        const int tab = std::clamp(sel_state.research_subtab, 0, 4);
+        if (tab == 0) {
+            if (in_rect(rx, ry, 800, 626, 204, 40)) {
+                return de ? "Wissen (Forschungspunkte) dieser Stadt — Kapazit\xC3\xA4t steigt mit Bev\xC3\xB6lkerungsstufe & Bibliothek"
+                          : "City Knowledge (research points) — cap rises with population tier & Library";
+            }
+            return std::nullopt;
+        }
+        const std::uint8_t cat = static_cast<std::uint8_t>(tab - 1);
+        for (const auto& ri : game_hud.research_items) {
+            if (ri.category != cat) {
+                continue;
+            }
+            const auto xy = research_node_pos(ri.id);
+            if (!xy || !in_rect(rx, ry, xy->first, xy->second, 50, 50)) {
+                continue;
+            }
+            std::string tip = ri.name + " (" + std::to_string(ri.cost_gold) + "g, " +
+                              std::to_string(ri.cost_knowledge) + (de ? " Wi)" : " Kn)");
+            const char* eff = ui::research_effect_description(ri.id, de);
+            if (eff != nullptr && *eff != '\0') {
+                tip += " — ";
+                tip += eff;
+            }
+            if (ri.researched) {
+                tip += de ? " [Erforscht]" : " [Researched]";
+            } else if (ri.in_progress) {
+                tip += " [" + std::to_string(ri.progress_pct) + "%]";
+            } else if (ri.requires_university && !is_univ) {
+                tip += de ? " [Ben\xC3\xB6tigt Hochschule]" : " [Requires University]";
+            } else if (!ri.blocker_reason.empty()) {
+                tip += " [" + ri.blocker_reason + "]";
+            } else if (ri.can_research) {
+                tip += de ? " [Klicken zum Erforschen]" : " [Click to research]";
+            }
+            return tip;
+        }
+        return std::nullopt;
+    }
     if (mode == ActivePanelMode::House && game_hud.selected_building) {
         const auto& bi = *game_hud.selected_building;
         if (!bi.is_own) {
@@ -3695,6 +4153,579 @@ hover_he_selection_panel(const ui::GameHudView& game_hud, const HeSelectionState
         }
     }
     return std::nullopt;
+}
+
+namespace {
+
+constexpr std::array<const char*, 11> kSpeechCatDe = {
+    "Katastrophen", "Belohnungsbauten", "Einwohnerzahl",  "Bed\xC3\xBCrfnisse",
+    "Volksstimmung", "Handelspartner",   "Routen",         "Schiff Attacken",
+    "Schiff Meldung", "Soldat Attacken", "Soldat Meldung"};
+constexpr std::array<const char*, 11> kSpeechCatEn = {
+    "Disasters",       "Reward Buildings", "Population",      "Needs",
+    "Happiness",       "Trade Partners",   "Trade Routes",    "Ship Attacks",
+    "Ship Reports",    "Soldier Attacks",  "Soldier Reports"};
+
+std::array<std::uint8_t, 3> player_text_rgb(std::uint8_t colour_slot) {
+    const auto& pal = assets::figure::kExtendedPlayerColours;
+    const auto rgb = pal[colour_slot % pal.size()];
+    // Lift very dark player colours slightly so faction-coloured row text stays crisp on slate.
+    return {static_cast<std::uint8_t>(std::min<int>(255, rgb[0] + 44)),
+            static_cast<std::uint8_t>(std::min<int>(255, rgb[1] + 44)),
+            static_cast<std::uint8_t>(std::min<int>(255, rgb[2] + 44))};
+}
+
+void draw_he_volume_slider(assets::Rgba& canvas, UiTexCache& cache, int x, int y, float val) {
+    const float clamped = std::clamp(val, 0.0f, 1.0f);
+    blit_tex(canvas, cache, kFenster, kTexOptionSliderMinus, x - 24, y - 3);
+    blit_tex(canvas, cache, kFenster, kTexOptionSliderTrack, x, y);
+    blit_tex(canvas, cache, kFenster, kTexOptionSliderPlus, x + 159, y - 3);
+    const int fill_w = static_cast<int>(std::lround(clamped * 155.0f));
+    if (fill_w > 0) {
+        fill_rect_rgba(canvas, x + 2, y + 10, fill_w, 6, 224, 186, 86, 225);
+    }
+    const int kx = x + 3 + static_cast<int>(std::lround(clamped * 143.0f));
+    fill_rect_rgba(canvas, kx, y + 4, 10, 20, 186, 152, 92, 255);
+    fill_rect_rgba(canvas, kx + 1, y + 5, 8, 18, 240, 214, 146, 255);
+}
+
+} // namespace
+
+void draw_he_sidebar_view(assets::Rgba& canvas, int ui_w, int ui_h, const HudLayout& hud,
+                          UiTexCache& cache, const std::string& view_name, int subtab,
+                          bool collapsed, const ui::GameHudView& game_hud,
+                          const ui::UiState& ui_state, const HeSidebarMenuState& menu_state) {
+    const int dx = ui_w - hud.resolution_w;
+    const bool de = ui::is_german();
+
+    if (collapsed) {
+        // Authentic HE collapsed right sidebar: clean blank embossed stone slate (MAINUNTERGRUND;
+        // note MAX_PIC id 5 contains the Max Design developer photo easter egg).
+        blit_tex(canvas, cache, kFenster, kTexMainUntergrund, 779 + dx, 244);
+        draw_panel_bottom_separator(canvas, dx, ui_h);
+        return;
+    }
+
+    auto draw_banner_title = [&](const std::string& title) {
+        draw_ui_text_rgba(canvas, cache, title, 783 + dx, 261, true, 241, kWhite);
+    };
+
+    if (view_name == "player") {
+        draw_banner_title(de ? "Datenplaner" : "Data Planner");
+        if (subtab == 1) {
+            // Diplomatiestatus: 6-row SCHATTENPLATTE_KLEIN (1145) + faction-colored rows + stance
+            blit_tex(canvas, cache, kFenster, kTexListPlateSmall, 804 + dx, 319);
+            blit_tex(canvas, cache, kFenster, kTexDipScrollUp, 871 + dx, 300);
+            blit_tex(canvas, cache, kFenster, kTexDipScrollDown, 871 + dx, 498);
+            constexpr int kRows = 6;
+            const int max_scr = std::max(0, static_cast<int>(game_hud.diplomacy.size()) - kRows);
+            const int scr = std::clamp(menu_state.planner_scroll, 0, max_scr);
+            for (int r = 0; r < kRows && scr + r < static_cast<int>(game_hud.diplomacy.size()); ++r) {
+                const auto& dp = game_hud.diplomacy[static_cast<std::size_t>(scr + r)];
+                const int ry = 320 + r * 28;
+                blit_tex(canvas, cache, kFenster, kTexListRow, 806 + dx, ry);
+                const auto col = dp.alive ? player_text_rgb(dp.colour) : kMuted;
+                draw_ui_text_rgba(canvas, cache, dp.name, 814 + dx, ry + 3, false, 128, col);
+                const char* st_txt = !dp.alive     ? (de ? "Besiegt" : "Out")
+                                     : dp.at_war   ? (de ? "Krieg" : "War")
+                                     : dp.alliance ? (de ? "Allianz" : "Ally")
+                                     : dp.trade_pact ? (de ? "Handel" : "Trade")
+                                                     : (de ? "Frieden" : "Peace");
+                const auto st_col = dp.at_war ? kRed : (dp.alliance || dp.trade_pact ? kGreen : kWhite);
+                draw_ui_text_rgba(canvas, cache, st_txt, 814 + dx, ry + 3, false, 188, st_col, true);
+            }
+            fill_rect_rgba(canvas, 808 + dx, 540, 204, 34, 48, 34, 22, 240);
+            fill_rect_rgba(canvas, 808 + dx, 540, 204, 1, 214, 182, 102, 255);
+            fill_rect_rgba(canvas, 808 + dx, 573, 204, 1, 214, 182, 102, 255);
+            fill_rect_rgba(canvas, 808 + dx, 540, 1, 34, 214, 182, 102, 255);
+            fill_rect_rgba(canvas, 1011 + dx, 540, 1, 34, 214, 182, 102, 255);
+            fill_rect_rgba(canvas, 810 + dx, 542, 200, 30, 106, 76, 44, 255);
+            draw_ui_text_rgba(canvas, cache, de ? "Diplomatie \xC3\xB6""ffnen" : "Open Diplomacy",
+                              808 + dx, 545, true, 204, kGold);
+        } else if (subtab == 2) {
+            // Städteliste: full 14-row SCHATTENPLATTE (1011) with aligned down-scroll arrow below
+            blit_tex(canvas, cache, kFenster, kTexListPlate, 806 + dx, 320);
+            blit_tex(canvas, cache, kFenster, kTexDipScrollUp, 871 + dx, 300);
+            blit_tex(canvas, cache, kFenster, kTexDipScrollDown, 871 + dx, 715);
+            constexpr int kRows = 14;
+            const int max_scr = std::max(0, static_cast<int>(game_hud.own_cities.size()) - kRows);
+            const int scr = std::clamp(menu_state.planner_scroll, 0, max_scr);
+            if (game_hud.own_cities.empty()) {
+                draw_ui_text_rgba(canvas, cache, de ? "Keine Siedlung" : "No settlements",
+                                  806 + dx, 360, true, 210, kMuted);
+            }
+            for (int r = 0; r < kRows && scr + r < static_cast<int>(game_hud.own_cities.size()); ++r) {
+                const std::size_t ci = static_cast<std::size_t>(scr + r);
+                const auto& oc = game_hud.own_cities[ci];
+                const int ry = 320 + r * 28;
+                blit_tex(canvas, cache, kFenster, kTexListRow, 806 + dx, ry);
+                draw_ui_text_rgba(canvas, cache, oc.name, 814 + dx, ry + 3, false, 142,
+                                  ci == game_hud.selected_city_idx ? kGold : kWhite);
+                draw_ui_text_rgba(canvas, cache, std::to_string(oc.population), 814 + dx, ry + 3,
+                                  false, 188, kWhite, true);
+            }
+        } else if (subtab == 3) {
+            // Schiffsliste: full 14-row SCHATTENPLATTE (1011), faction-colored names + inset HP bar
+            blit_tex(canvas, cache, kFenster, kTexListPlate, 806 + dx, 320);
+            blit_tex(canvas, cache, kFenster, kTexDipScrollUp, 871 + dx, 300);
+            blit_tex(canvas, cache, kFenster, kTexDipScrollDown, 871 + dx, 715);
+            constexpr int kRows = 14;
+            const int max_scr = std::max(0, static_cast<int>(game_hud.own_ships.size()) - kRows);
+            const int scr = std::clamp(menu_state.planner_scroll, 0, max_scr);
+            for (int r = 0; r < kRows && scr + r < static_cast<int>(game_hud.own_ships.size()); ++r) {
+                const auto& os = game_hud.own_ships[static_cast<std::size_t>(scr + r)];
+                const int ry = 320 + r * 28;
+                blit_tex(canvas, cache, kFenster, kTexListRow, 806 + dx, ry);
+                draw_ui_text_rgba(canvas, cache, os.label, 814 + dx, ry + 3, false, 180,
+                                  player_text_rgb(os.owner_colour));
+                const int hp = std::clamp(os.hp_pct, 0, 100);
+                const int bh = 20;
+                const int fh = (bh * hp) / 100;
+                fill_rect_rgba(canvas, 1000 + dx, ry + 4, 4, bh, 22, 16, 12, 235);
+                if (fh > 0) {
+                    fill_rect_rgba(canvas, 1001 + dx, ry + 4 + (bh - fh), 2, fh,
+                                   hp > 50 ? 64 : 232, hp > 50 ? 228 : 112, 54, 255);
+                }
+            }
+        } else if (subtab == 4) {
+            // Schiff kaufen / Handelsrouten
+            blit_tex(canvas, cache, kFenster, kTexListPlateSmall, 804 + dx, 319);
+            draw_ui_text_rgba(canvas, cache,
+                              (de ? "Aktive Routen: " : "Active Routes: ") +
+                                  std::to_string(game_hud.active_route_count),
+                              806 + dx, 356, true, 206, kWhite);
+            draw_ui_text_rgba(canvas, cache,
+                              (de ? "Eigene Schiffe: " : "Own Ships: ") +
+                                  std::to_string(game_hud.own_ship_count),
+                              806 + dx, 384, true, 206, kMuted);
+            fill_rect_rgba(canvas, 808 + dx, 434, 204, 34, 48, 34, 22, 240);
+            fill_rect_rgba(canvas, 808 + dx, 434, 204, 1, 214, 182, 102, 255);
+            fill_rect_rgba(canvas, 808 + dx, 467, 204, 1, 214, 182, 102, 255);
+            fill_rect_rgba(canvas, 808 + dx, 434, 1, 34, 214, 182, 102, 255);
+            fill_rect_rgba(canvas, 1011 + dx, 434, 1, 34, 214, 182, 102, 255);
+            fill_rect_rgba(canvas, 810 + dx, 436, 200, 30, 106, 76, 44, 255);
+            draw_ui_text_rgba(canvas, cache, de ? "Handelsrouten (T)" : "Trade Routes (T)",
+                              808 + dx, 439, true, 204, kGold);
+        }
+        draw_panel_bottom_separator(canvas, dx, ui_h);
+        return;
+    }
+
+    if (view_name == "options") {
+        if (subtab == 0) {
+            draw_banner_title(de ? "Optionen" : "Options");
+            // Authentic HE transparent gears OPTION_GAMESETTINGS (raw id 1492) at (938, 372),
+            // falling back to a wood-framed Settings button on GOG where 1492 is absent.
+            if (const auto* gears = cache.decode_he_option_settings()) {
+                blit_scaled(canvas, gears, 938 + dx, 372, gears->width, gears->height, false);
+            } else {
+                fill_rect_rgba(canvas, 926 + dx, 374, 84, 34, 48, 34, 22, 235);
+                fill_rect_rgba(canvas, 926 + dx, 374, 84, 1, 214, 182, 102, 255);
+                fill_rect_rgba(canvas, 926 + dx, 407, 84, 1, 214, 182, 102, 255);
+                fill_rect_rgba(canvas, 926 + dx, 374, 1, 34, 214, 182, 102, 255);
+                fill_rect_rgba(canvas, 1009 + dx, 374, 1, 34, 214, 182, 102, 255);
+                fill_rect_rgba(canvas, 928 + dx, 376, 80, 30, 106, 76, 44, 255);
+                draw_ui_text_in_rect_rgba(canvas, cache, de ? "Optionen" : "Settings", 928 + dx,
+                                          380, 80, 22, kGold);
+            }
+            // Active Help book toggle reflects current state (1488=on, 1489=off with X)
+            blit_tex(canvas, cache, kFenster, kTexOptionHelp + (ui_state.active_help ? 0 : 1),
+                     936 + dx, 455);
+            // Authentic HE hover swap: closed wooden door (1492) -> swung-open doorway (1493)
+            blit_tex(canvas, cache, kFenster,
+                     kTexOptionExit + (menu_state.menu_exit_hovered ? 1 : 0), 927 + dx, 660);
+        } else if (subtab == 1) {
+            // Spiel laden ("Laden")
+            draw_banner_title(de ? "Laden" : "Load");
+            blit_tex(canvas, cache, kFenster, kTexOptionBgSaveList, 779 + dx, 301);
+            blit_tex(canvas, cache, kFenster, kTexOptionScrollUp, 868 + dx, 303);
+            blit_tex(canvas, cache, kFenster, kTexOptionScrollDown, 871 + dx, 494);
+            constexpr int kRows = 6;
+            const int max_scr = std::max(0, static_cast<int>(ui_state.saves.size()) - kRows);
+            const int scr = std::clamp(menu_state.options_scroll, 0, max_scr);
+            for (int r = 0; r < kRows && scr + r < static_cast<int>(ui_state.saves.size()); ++r) {
+                const int idx = scr + r;
+                const int ry = 331 + r * 26;
+                const bool sel = (idx == menu_state.selected_save_idx);
+                if (sel) {
+                    fill_rect_rgba(canvas, 811 + dx, ry, 198, 24, 96, 72, 36, 220);
+                }
+                draw_ui_text_rgba(canvas, cache, ui_state.saves[static_cast<std::size_t>(idx)].name,
+                                  816 + dx, ry + 2, false, 188, sel ? kGold : kWhite);
+            }
+            const bool can_load = menu_state.selected_save_idx >= 0 &&
+                                  menu_state.selected_save_idx < static_cast<int>(ui_state.saves.size());
+            if (can_load) {
+                blit_tex(canvas, cache, kFenster, kTexOptionLoad, 916 + dx, 605);
+            } else {
+                blit_tex_art_dimmed(canvas, cache, kFenster, kTexOptionLoad, 916 + dx, 605);
+            }
+        } else if (subtab == 2) {
+            // Spiel speichern ("Speichern")
+            draw_banner_title(de ? "Speichern" : "Save");
+            blit_tex(canvas, cache, kFenster, kTexOptionBgSaveList, 779 + dx, 301);
+            blit_tex(canvas, cache, kFenster, kTexOptionScrollUp, 868 + dx, 303);
+            blit_tex(canvas, cache, kFenster, kTexOptionScrollDown, 871 + dx, 494);
+            constexpr int kRows = 6;
+            const int max_scr = std::max(0, static_cast<int>(ui_state.saves.size()) - kRows);
+            const int scr = std::clamp(menu_state.options_scroll, 0, max_scr);
+            for (int r = 0; r < kRows && scr + r < static_cast<int>(ui_state.saves.size()); ++r) {
+                const int idx = scr + r;
+                const int ry = 331 + r * 26;
+                const bool sel = (idx == menu_state.selected_save_idx);
+                if (sel) {
+                    fill_rect_rgba(canvas, 811 + dx, ry, 198, 24, 96, 72, 36, 220);
+                }
+                draw_ui_text_rgba(canvas, cache, ui_state.saves[static_cast<std::size_t>(idx)].name,
+                                  816 + dx, ry + 2, false, 188, sel ? kGold : kWhite);
+            }
+            // Authentic wooden save-name entry plank (OPTION_EINGABEPLANKE 1508 at 785, 553)
+            blit_tex(canvas, cache, kFenster, kTexOptionNamePlank, 785 + dx, 553);
+            const std::string shown_name = menu_state.save_input_active
+                                               ? (menu_state.save_name_draft + "_")
+                                               : menu_state.save_name_draft;
+            draw_ui_text_rgba(canvas, cache, shown_name, 804 + dx, 563, true, 200,
+                              menu_state.save_input_active ? kGold : kWhite);
+            const bool can_save = !menu_state.save_name_draft.empty();
+            const bool can_del = menu_state.selected_save_idx >= 0 &&
+                                 menu_state.selected_save_idx < static_cast<int>(ui_state.saves.size());
+            if (can_del) {
+                blit_tex(canvas, cache, kFenster, kTexOptionDelete, 816 + dx, 616);
+            } else {
+                blit_tex_art_dimmed(canvas, cache, kFenster, kTexOptionDelete, 816 + dx, 616);
+            }
+            if (can_save) {
+                blit_tex(canvas, cache, kFenster, kTexOptionSave, 916 + dx, 608);
+            } else {
+                blit_tex_art_dimmed(canvas, cache, kFenster, kTexOptionSave, 916 + dx, 608);
+            }
+        } else if (subtab == 3) {
+            // Musik: scrollable 6-row track list aligned to OPTION_BACKGROUND_LIST's baked plate
+            draw_banner_title(de ? "Musik" : "Music");
+            blit_tex(canvas, cache, kFenster, kTexOptionBgList, 779 + dx, 301);
+            blit_tex(canvas, cache, kFenster, kTexOptionScrollUp, 868 + dx, 303);
+            blit_tex(canvas, cache, kFenster, kTexOptionScrollDown, 871 + dx, 494);
+            constexpr int kRows = 6;
+            const int n_tracks = static_cast<int>(ui_state.music_tracks.size());
+            const int max_scr = std::max(0, n_tracks - kRows);
+            const int scr = std::clamp(menu_state.options_scroll, 0, max_scr);
+            if (n_tracks == 0) {
+                draw_ui_text_rgba(canvas, cache, de ? "Keine Musiktitel" : "No music tracks",
+                                  806 + dx, 370, true, 206, kMuted);
+            }
+            for (int r = 0; r < kRows && scr + r < n_tracks; ++r) {
+                const std::size_t ti = static_cast<std::size_t>(scr + r);
+                const int ry = 322 + r * 28;
+                blit_tex(canvas, cache, kFenster, kTexListRow, 806 + dx, ry);
+                const bool on = ti >= ui_state.music_track_enabled.size() ||
+                                ui_state.music_track_enabled[ti];
+                draw_ui_text_rgba(canvas, cache, ui_state.music_tracks[ti], 814 + dx, ry + 3, false,
+                                  170, on ? kWhite : kMuted);
+                blit_tex(canvas, cache, kFenster, on ? kTexOptionCheck : kTexOptionUnchecked,
+                         989 + dx, ry + (on ? 5 : 7));
+            }
+            draw_he_volume_slider(canvas, cache, 825 + dx, 585, ui_state.audio.music);
+            blit_tex(canvas, cache, kFenster, kTexOptionMusicBtn, 954 + dx, 635);
+        } else if (subtab == 4) {
+            // Sprachausgabe: exact 11 authentic HE voice notification categories + slider
+            draw_banner_title(de ? "Sprachausgabe" : "Voice Output");
+            blit_tex(canvas, cache, kFenster, kTexOptionBgList, 779 + dx, 301);
+            for (int i = 0; i < 11; ++i) {
+                const int ry = 322 + i * 28;
+                blit_tex(canvas, cache, kFenster, kTexListRow, 806 + dx, ry);
+                const bool on = (ui_state.audio.speech_category_mask & (1u << i)) != 0u;
+                draw_ui_text_rgba(canvas, cache, de ? kSpeechCatDe[i] : kSpeechCatEn[i], 814 + dx,
+                                  ry + 3, false, 170, on ? kWhite : kMuted);
+                blit_tex(canvas, cache, kFenster, on ? kTexOptionCheck : kTexOptionUnchecked,
+                         989 + dx, ry + (on ? 5 : 7));
+            }
+            draw_he_volume_slider(canvas, cache, 825 + dx, 655, ui_state.audio.speech);
+        }
+        draw_panel_bottom_separator(canvas, dx, ui_h);
+    }
+}
+
+HeSidebarAction click_he_sidebar_view(const std::string& view_name, int subtab, bool collapsed,
+                                      const ui::GameHudView& game_hud, const ui::UiState& ui_state,
+                                      HeSidebarMenuState& menu_state, double rx, double ry) {
+    HeSidebarAction out;
+    if (collapsed) {
+        return out;
+    }
+    if (view_name == "player") {
+        if (subtab == 1) {
+            constexpr int kRows = 6;
+            const int max_scr = std::max(0, static_cast<int>(game_hud.diplomacy.size()) - kRows);
+            if (in_rect(rx, ry, 871, 300, 87, 20)) {
+                menu_state.planner_scroll = std::max(0, menu_state.planner_scroll - 1);
+                out.kind = HeSidebarActionKind::ScrollChanged;
+                return out;
+            }
+            if (in_rect(rx, ry, 871, 498, 84, 25)) {
+                menu_state.planner_scroll = std::min(max_scr, menu_state.planner_scroll + 1);
+                out.kind = HeSidebarActionKind::ScrollChanged;
+                return out;
+            }
+            if (in_rect(rx, ry, 808, 540, 204, 34) || in_rect(rx, ry, 806, 320, 210, kRows * 28)) {
+                out.kind = HeSidebarActionKind::OpenOverlay;
+                out.overlay = ui::InGameOverlay::DiplomacyPanel;
+                return out;
+            }
+        } else if (subtab == 2) {
+            constexpr int kRows = 14;
+            const int max_scr = std::max(0, static_cast<int>(game_hud.own_cities.size()) - kRows);
+            const int scr = std::clamp(menu_state.planner_scroll, 0, max_scr);
+            if (in_rect(rx, ry, 871, 300, 87, 20)) {
+                menu_state.planner_scroll = std::max(0, scr - 1);
+                out.kind = HeSidebarActionKind::ScrollChanged;
+                return out;
+            }
+            if (in_rect(rx, ry, 871, 715, 84, 25)) {
+                menu_state.planner_scroll = std::min(max_scr, scr + 1);
+                out.kind = HeSidebarActionKind::ScrollChanged;
+                return out;
+            }
+            for (int r = 0; r < kRows && scr + r < static_cast<int>(game_hud.own_cities.size()); ++r) {
+                if (in_rect(rx, ry, 806, 320 + r * 28, 210, 28)) {
+                    out.kind = HeSidebarActionKind::FocusCityByIndex;
+                    out.int_arg = scr + r;
+                    return out;
+                }
+            }
+        } else if (subtab == 3) {
+            constexpr int kRows = 14;
+            const int max_scr = std::max(0, static_cast<int>(game_hud.own_ships.size()) - kRows);
+            const int scr = std::clamp(menu_state.planner_scroll, 0, max_scr);
+            if (in_rect(rx, ry, 871, 300, 87, 20)) {
+                menu_state.planner_scroll = std::max(0, scr - 1);
+                out.kind = HeSidebarActionKind::ScrollChanged;
+                return out;
+            }
+            if (in_rect(rx, ry, 871, 715, 84, 25)) {
+                menu_state.planner_scroll = std::min(max_scr, scr + 1);
+                out.kind = HeSidebarActionKind::ScrollChanged;
+                return out;
+            }
+            for (int r = 0; r < kRows && scr + r < static_cast<int>(game_hud.own_ships.size()); ++r) {
+                if (in_rect(rx, ry, 806, 320 + r * 28, 210, 28)) {
+                    out.kind = HeSidebarActionKind::SelectShipById;
+                    out.ship_id = game_hud.own_ships[static_cast<std::size_t>(scr + r)].id;
+                    return out;
+                }
+            }
+        } else if (subtab == 4) {
+            if (in_rect(rx, ry, 808, 434, 204, 34)) {
+                out.kind = HeSidebarActionKind::OpenOverlay;
+                out.overlay = ui::InGameOverlay::TradeRoutePanel;
+                return out;
+            }
+        }
+        return out;
+    }
+
+    if (view_name == "options") {
+        if (subtab == 0) {
+            if (in_rect(rx, ry, 793, 348, 94, 82)) {
+                out.kind = HeSidebarActionKind::OpenOverlay;
+                out.overlay = ui::InGameOverlay::StatisticsPanel;
+                return out;
+            }
+            if (in_rect(rx, ry, 926, 366, 84, 66)) {
+                out.kind = HeSidebarActionKind::OpenOptionsSettings;
+                return out;
+            }
+            if (in_rect(rx, ry, 936, 455, 64, 55)) {
+                out.kind = HeSidebarActionKind::ToggleActiveHelp;
+                return out;
+            }
+            if (in_rect(rx, ry, 934, 533, 69, 61)) {
+                out.kind = HeSidebarActionKind::OpenOverlay;
+                out.overlay = ui::InGameOverlay::StatisticsPanel;
+                return out;
+            }
+            if (in_rect(rx, ry, 927, 660, 92, 100)) {
+                out.kind = HeSidebarActionKind::OpenExitMenu;
+                return out;
+            }
+        } else if (subtab == 1 || subtab == 2) {
+            constexpr int kRows = 6;
+            const int max_scr = std::max(0, static_cast<int>(ui_state.saves.size()) - kRows);
+            const int scr = std::clamp(menu_state.options_scroll, 0, max_scr);
+            if (in_rect(rx, ry, 868, 303, 87, 20)) {
+                menu_state.options_scroll = std::max(0, scr - 1);
+                out.kind = HeSidebarActionKind::ScrollChanged;
+                return out;
+            }
+            if (in_rect(rx, ry, 871, 494, 84, 25)) {
+                menu_state.options_scroll = std::min(max_scr, scr + 1);
+                out.kind = HeSidebarActionKind::ScrollChanged;
+                return out;
+            }
+            for (int r = 0; r < kRows && scr + r < static_cast<int>(ui_state.saves.size()); ++r) {
+                if (in_rect(rx, ry, 811, 331 + r * 26, 198, 26)) {
+                    menu_state.selected_save_idx = scr + r;
+                    menu_state.save_name_draft =
+                        ui_state.saves[static_cast<std::size_t>(scr + r)].name;
+                    menu_state.save_input_active = false;
+                    out.kind = HeSidebarActionKind::SelectSaveRow;
+                    out.int_arg = scr + r;
+                    return out;
+                }
+            }
+            if (subtab == 1 && in_rect(rx, ry, 916, 605, 94, 81) &&
+                menu_state.selected_save_idx >= 0 &&
+                menu_state.selected_save_idx < static_cast<int>(ui_state.saves.size())) {
+                out.kind = HeSidebarActionKind::LoadSaveByIndex;
+                out.int_arg = menu_state.selected_save_idx;
+                return out;
+            }
+            if (subtab == 2) {
+                if (in_rect(rx, ry, 785, 553, 239, 52)) {
+                    menu_state.save_input_active = true;
+                    out.kind = HeSidebarActionKind::FocusSaveInput;
+                    return out;
+                }
+                menu_state.save_input_active = false;
+                if (in_rect(rx, ry, 916, 608, 94, 83) && !menu_state.save_name_draft.empty()) {
+                    out.kind = HeSidebarActionKind::SaveGameByName;
+                    out.text_arg = menu_state.save_name_draft;
+                    return out;
+                }
+                if (in_rect(rx, ry, 816, 616, 56, 69) && menu_state.selected_save_idx >= 0 &&
+                    menu_state.selected_save_idx < static_cast<int>(ui_state.saves.size())) {
+                    out.kind = HeSidebarActionKind::DeleteSaveByIndex;
+                    out.int_arg = menu_state.selected_save_idx;
+                    return out;
+                }
+            }
+        } else if (subtab == 3) {
+            constexpr int kRows = 6;
+            const int n_tracks = static_cast<int>(ui_state.music_tracks.size());
+            const int max_scr = std::max(0, n_tracks - kRows);
+            const int scr = std::clamp(menu_state.options_scroll, 0, max_scr);
+            if (in_rect(rx, ry, 868, 303, 87, 20)) {
+                menu_state.options_scroll = std::max(0, scr - 1);
+                out.kind = HeSidebarActionKind::ScrollChanged;
+                return out;
+            }
+            if (in_rect(rx, ry, 871, 494, 84, 25)) {
+                menu_state.options_scroll = std::min(max_scr, scr + 1);
+                out.kind = HeSidebarActionKind::ScrollChanged;
+                return out;
+            }
+            for (int r = 0; r < kRows && scr + r < n_tracks; ++r) {
+                if (in_rect(rx, ry, 806, 322 + r * 28, 210, 28)) {
+                    out.kind = HeSidebarActionKind::ToggleMusicTrack;
+                    out.int_arg = scr + r;
+                    return out;
+                }
+            }
+            if (in_rect(rx, ry, 801, 582, 24, 35)) {
+                out.kind = HeSidebarActionKind::SetMusicVolume;
+                out.float_arg = std::max(0.0f, ui_state.audio.music - 0.10f);
+                return out;
+            }
+            if (in_rect(rx, ry, 984, 582, 24, 35)) {
+                out.kind = HeSidebarActionKind::SetMusicVolume;
+                out.float_arg = std::min(1.0f, ui_state.audio.music + 0.10f);
+                return out;
+            }
+            if (in_rect(rx, ry, 825, 585, 159, 32)) {
+                menu_state.music_slider_dragging = true;
+                out.kind = HeSidebarActionKind::SetMusicVolume;
+                out.float_arg = static_cast<float>(std::clamp((rx - 827.0) / 155.0, 0.0, 1.0));
+                return out;
+            }
+            if (in_rect(rx, ry, 954, 635, 51, 55)) {
+                out.kind = HeSidebarActionKind::NextMusicTrack;
+                return out;
+            }
+        } else if (subtab == 4) {
+            for (int i = 0; i < 11; ++i) {
+                if (in_rect(rx, ry, 806, 322 + i * 28, 210, 28)) {
+                    out.kind = HeSidebarActionKind::ToggleSpeechCategory;
+                    out.int_arg = i;
+                    return out;
+                }
+            }
+            if (in_rect(rx, ry, 801, 652, 24, 35)) {
+                out.kind = HeSidebarActionKind::SetSpeechVolume;
+                out.float_arg = std::max(0.0f, ui_state.audio.speech - 0.10f);
+                return out;
+            }
+            if (in_rect(rx, ry, 984, 652, 24, 35)) {
+                out.kind = HeSidebarActionKind::SetSpeechVolume;
+                out.float_arg = std::min(1.0f, ui_state.audio.speech + 0.10f);
+                return out;
+            }
+            if (in_rect(rx, ry, 825, 655, 159, 32)) {
+                menu_state.speech_slider_dragging = true;
+                out.kind = HeSidebarActionKind::SetSpeechVolume;
+                out.float_arg = static_cast<float>(std::clamp((rx - 827.0) / 155.0, 0.0, 1.0));
+                return out;
+            }
+        }
+    }
+    return out;
+}
+
+std::optional<std::string> hover_he_sidebar_view(const std::string& view_name, int subtab,
+                                                 bool collapsed, const ui::GameHudView&,
+                                                 const ui::UiState& ui_state, double rx,
+                                                 double ry) {
+    if (collapsed) {
+        return std::nullopt;
+    }
+    const bool de = ui::is_german();
+    if (view_name == "options") {
+        if (subtab == 0) {
+            if (in_rect(rx, ry, 793, 348, 94, 82)) {
+                return de ? "Spieler Statistik (F2)" : "Player Statistics (F2)";
+            }
+            if (in_rect(rx, ry, 926, 366, 84, 66)) {
+                return de ? "Optionen (Grafik & Einstellungen)" : "Options (Graphics & Settings)";
+            }
+            if (in_rect(rx, ry, 936, 455, 64, 55)) {
+                return ui_state.active_help
+                           ? (de ? "Aktive Hilfe ein" : "Active Help On")
+                           : (de ? "Aktive Hilfe aus" : "Active Help Off");
+            }
+            if (in_rect(rx, ry, 934, 533, 69, 61)) {
+                return de ? "Bewertung & Bilanz" : "Rating & Balance";
+            }
+            if (in_rect(rx, ry, 927, 660, 92, 100)) {
+                return de ? "Beenden (Esc)" : "Exit / In-Game Menu (Esc)";
+            }
+        } else if (subtab == 1 && in_rect(rx, ry, 916, 605, 94, 81)) {
+            return de ? "Ausgew\xC3\xA4hlten Spielstand laden" : "Load selected savegame";
+        } else if (subtab == 2) {
+            if (in_rect(rx, ry, 916, 608, 94, 83)) {
+                return de ? "Spiel speichern" : "Save game";
+            }
+            if (in_rect(rx, ry, 816, 616, 56, 69)) {
+                return de ? "Spielstand l\xC3\xB6schen" : "Delete saved game";
+            }
+        } else if (subtab == 3 && in_rect(rx, ry, 954, 635, 51, 55)) {
+            return de ? "N\xC3\xA4""chstes Musikst\xC3\xBC""ck abspielen" : "Play next music track";
+        }
+    }
+    return std::nullopt;
+}
+
+bool drag_he_sidebar_slider(const std::string& view_name, int subtab,
+                            const HeSidebarMenuState& menu_state, double rx, float& out_volume) {
+    if (view_name != "options") {
+        return false;
+    }
+    if (subtab == 3 && menu_state.music_slider_dragging) {
+        out_volume = static_cast<float>(std::clamp((rx - 827.0) / 155.0, 0.0, 1.0));
+        return true;
+    }
+    if (subtab == 4 && menu_state.speech_slider_dragging) {
+        out_volume = static_cast<float>(std::clamp((rx - 827.0) / 155.0, 0.0, 1.0));
+        return true;
+    }
+    return false;
 }
 
 } // namespace anno::app

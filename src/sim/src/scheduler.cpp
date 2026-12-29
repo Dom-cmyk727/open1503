@@ -367,6 +367,7 @@ void Scheduler::merge(World& w, Effects& fx, std::uint64_t tick, std::uint32_t t
             }
             w.wildlife_index_.set_island_min_ready(op.island, min_ready);
             w.wildlife_index_.mark_island_chunks_synced(*isl);
+            w.wildlife_index_.invalidate_herds();
             std::sort(ws.agents.begin(), ws.agents.end(),
                       [](const WildlifeAgent& a, const WildlifeAgent& b) {
                           return a.figure < b.figure;
@@ -1793,7 +1794,7 @@ std::uint64_t Scheduler::advance(World& w, std::uint32_t game_ms) {
         });
         if (w.figures_.wildlife_gc_dirty) {
             w.figures_.wildlife_gc_dirty = false;
-            std::erase_if(wl.agents, [&](const WildlifeAgent& ag) {
+            const std::size_t erased_agents = std::erase_if(wl.agents, [&](const WildlifeAgent& ag) {
                 const Figure* f = w.wildlife_index_.figure_of(w.figures_, ag.figure);
                 const bool gone = f == nullptr || f->expiry_stamp.has_value();
                 if (gone) {
@@ -1803,6 +1804,9 @@ std::uint64_t Scheduler::advance(World& w, std::uint32_t game_ms) {
                 }
                 return gone;
             });
+            if (erased_agents > 0u) {
+                w.wildlife_index_.invalidate_herds();
+            }
         }
         std::erase_if(wl.missions, [&](const HunterMission& m) {
             const Figure* f = find_figure(w.figures_, m.figure);

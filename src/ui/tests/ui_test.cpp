@@ -1991,36 +1991,23 @@ TEST_CASE("ui: 4-stage wildlife density bar defaults to Faithful, editable outsi
     CHECK(st.graphics.wildlife_density == 1u);
     CHECK(st.endless_params.wildlife_density == 1u);
 
-    // 2. Main Menu bar is editable (outside active game) and syncs endless_params + ActApplyGraphics.
-    // Main Menu 1280x720: panel=(402,201,476,456), bx=430, bw=420, bar y=585..617, track x~516..850.
+    // 2. Main Menu no longer exposes a Wildlife control below Exit to Desktop.
     st.screen = AppScreen::MainMenu;
     st.overlay = InGameOverlay::None;
     {
-        // Click stage 0 (Less, left quarter of Main Menu bar)
-        const auto r0 = click(580, 601);
-        CHECK(st.graphics.wildlife_density == 0u);
-        CHECK(st.endless_params.wildlife_density == 0u);
-        CHECK(std::ranges::any_of(r0.actions, [](const auto& a) {
-            const auto* g = std::get_if<ActApplyGraphics>(&a);
-            return g != nullptr && g->settings.wildlife_density == 0u;
-        }));
-        // Click stage 3 (Lush, right quarter of Main Menu bar)
-        const auto r3 = click(810, 601);
-        CHECK(st.graphics.wildlife_density == 3u);
-        CHECK(st.endless_params.wildlife_density == 3u);
-        CHECK(std::ranges::any_of(r3.actions, [](const auto& a) {
-            const auto* g = std::get_if<ActApplyGraphics>(&a);
-            return g != nullptr && g->settings.wildlife_density == 3u;
-        }));
+        const auto r_below = click(640, 601);
+        CHECK(st.graphics.wildlife_density == 1u);
+        CHECK(r_below.actions.empty());
     }
 
-    // 3. Settings modal from Main Menu (!in_game) allows changing Wildlife Density.
-    // Settings 1280x720: body y=160, GraphicsWater wildlife bar at y=528..558, track x~430..1018.
+    // 3. Settings modal from Main Menu (!in_game) cycles Wildlife Density (matching Language:).
+    // Settings 1280x720: p=(220,80,840,560), body=(240,160,800,344), x=262, bw=756.
+    // Wildlife cycle_button at (262, 528, 366, 28) -> button right half around x=480, y=542.
     st.screen = AppScreen::MainMenu;
     st.overlay = InGameOverlay::InGameMenu;
     st.menu_tab = InGameMenuTab::GraphicsWater;
     {
-        const auto r2 = click(800, 543);
+        const auto r2 = click(520, 542);
         CHECK(st.graphics.wildlife_density == 2u);
         CHECK(st.endless_params.wildlife_density == 2u);
         CHECK(std::ranges::any_of(r2.actions, [](const auto& a) {
@@ -2029,42 +2016,44 @@ TEST_CASE("ui: 4-stage wildlife density bar defaults to Faithful, editable outsi
         }));
     }
 
-    // 4. Inside an active game (AppScreen::InGame), the Settings Wildlife bar is STRICTLY locked.
+    // 4. Inside an active game (AppScreen::InGame), Settings Wildlife Density is strictly read-only.
     st.screen = AppScreen::InGame;
     st.overlay = InGameOverlay::InGameMenu;
     st.menu_tab = InGameMenuTab::GraphicsWater;
     game.wildlife_density = 1u;
-    for (int sx : {480, 620, 760, 900}) {
-        const auto locked_r = click(sx, 543);
+    for (int sx : {380, 480, 560}) {
+        const auto locked_r = click(sx, 542);
         CHECK(st.graphics.wildlife_density == 2u);
         CHECK(locked_r.actions.empty());
     }
 
-    // 5. Endless Setup screen bar lets the player choose any of the 4 stages and propagates to ActStartEndless.
-    // 1280x720 SP Setup: p=(142,40,620,640), x=170, rw=564, wildlife bar y=581..613, track x~338..734.
+    // 5. Endless Setup uses matching dark-brown cycle_button and propagates to ActStartEndless.
+    // 1280x720 SP Setup: p=(142,40,620,640), x=170, rw=564, wildlife cycle_button y=581..611.
     st.screen = AppScreen::SingleplayerSetup;
     st.overlay = InGameOverlay::None;
     st.sp_player_colour = 0u;
     st.endless_params.wildlife_density = 1u;
-    (void)click(680, 597); // stage 3 (Lush)
+    (void)click(560, 600); // Faithful (1) -> More (2)
+    (void)click(560, 600); // More (2) -> Lush (3)
     CHECK(st.endless_params.wildlife_density == 3u);
     const auto start = click(580, 648);
     REQUIRE(start.actions.size() == 1u);
     REQUIRE(std::holds_alternative<ActStartEndless>(start.actions.front()));
     CHECK(std::get<ActStartEndless>(start.actions.front()).params.wildlife_density == 3u);
 
-    // 6. MP Lobby Tab 0 Row 7 bar: clients cannot edit; host edits and emits ActLobbyConfig.
+    // 6. MP Lobby Tab 0 Row 7 uses matching [ < ] Value [ > ] stepper: clients cannot edit;
+    //    host clicks '>' button (right edge of row 7) to increment and emit ActLobbyConfig.
     st.screen = AppScreen::MultiplayerLobby;
     st.mp_lobby_settings_tab = 0u;
     mp.active = true;
     mp.config.wildlife_density = 1u;
     mp.is_host = false;
-    CHECK(click(1030, 478).actions.empty());
+    CHECK(click(1070, 478).actions.empty());
     mp.is_host = true;
-    const auto mp_chg = click(1030, 478);
+    const auto mp_chg = click(1070, 478);
     REQUIRE(mp_chg.actions.size() == 1u);
     REQUIRE(std::holds_alternative<ActLobbyConfig>(mp_chg.actions.front()));
-    CHECK(std::get<ActLobbyConfig>(mp_chg.actions.front()).config.wildlife_density == 3u);
+    CHECK(std::get<ActLobbyConfig>(mp_chg.actions.front()).config.wildlife_density == 2u);
 
     // 7. Render all 5 wildlife-bar screens in EN & DE at 1280x720 (1.0x / 1080p@1.5x) and
     //    1092x614 (768p@1.25x) to verify zero crashes/clipping; optionally dump PPMs for visual QA.

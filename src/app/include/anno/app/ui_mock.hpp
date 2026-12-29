@@ -51,6 +51,9 @@ class UiTexCache {
     /// The decoded texture `tex_id` of `rel_path` (game-dir-relative), kept for the session; null
     /// when the file or the id is missing (UI-MINIMAP-1: the minimap's parchment).
     [[nodiscard]] const assets::Rgba* decode(const std::string& rel_path, int tex_id);
+    /// Decodes the HE-only transparent `OPTION_GAMESETTINGS` gears sprite (root HE fenster.tex
+    /// raw id 1492), or nullptr on GOG / localized unshifted fenster.tex.
+    [[nodiscard]] const assets::Rgba* decode_he_option_settings();
 
     /// Reads FigurenHeader entry `figure` (the info panel's entrance arrows) on a worker thread
     /// now, so the first placement info panel does not stall the window thread on it.

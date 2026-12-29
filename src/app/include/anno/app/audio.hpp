@@ -20,7 +20,8 @@ inline bool save_audio_profile(const std::filesystem::path& saves, const ui::Aud
     std::ostringstream out;
     out.imbue(std::locale::classic());
     out << std::setprecision(std::numeric_limits<float>::max_digits10) << s.master << ' '
-        << s.music << ' ' << s.sfx << ' ' << s.speech << ' ' << s.muted;
+        << s.music << ' ' << s.sfx << ' ' << s.speech << ' ' << s.muted << ' '
+        << s.speech_category_mask;
     return save_profile_value(saves, "audio", out.str());
 }
 
@@ -28,7 +29,16 @@ inline ui::AudioSettings load_audio_profile(const std::filesystem::path& saves) 
     std::istringstream in(load_profile_value(saves, "audio").value_or(""));
     in.imbue(std::locale::classic());
     ui::AudioSettings s;
-    if (!(in >> s.master >> s.music >> s.sfx >> s.speech >> s.muted) || !(in >> std::ws).eof()) {
+    if (!(in >> s.master >> s.music >> s.sfx >> s.speech >> s.muted)) {
+        return {};
+    }
+    if (in >> s.speech_category_mask) {
+        s.speech_category_mask &= 0x7FFu;
+    } else {
+        in.clear();
+        s.speech_category_mask = 0x7FFu;
+    }
+    if (!(in >> std::ws).eof()) {
         return {};
     }
     for (float v : {s.master, s.music, s.sfx, s.speech}) {
@@ -40,7 +50,7 @@ inline ui::AudioSettings load_audio_profile(const std::filesystem::path& saves) 
 }
 
 inline audio::AudioSettings mixer_settings(const ui::AudioSettings& s, bool force_mute) {
-    return {s.master, s.music, s.sfx, s.speech, s.muted || force_mute};
+    return {s.master, s.music, s.sfx, s.speech, s.muted || force_mute, s.speech_category_mask};
 }
 
 struct SettlementListener {

@@ -6231,26 +6231,29 @@ std::vector<GameSessionDriver::SimNoticeItem> GameSessionDriver::drain_sim_notic
                                true, code16});
             }
         } else if (ev.kind == sim::SimEventKind::Notice) {
+            const auto ore_tile = (ev.x != 0 || ev.y != 0)
+                                      ? std::optional<sim::TileXY>{sim::TileXY{ev.x, ev.y}}
+                                      : std::nullopt;
             if (ev.code == 0x0AE1u) {
-                out.push_back({de ? "Ein Eisenerzvorkommen wurde entdeckt!"
-                                  : "An iron ore deposit has been discovered!",
-                               false, code16});
+                out.push_back({de ? "Eisenerzvorkommen entdeckt!"
+                                  : "Iron ore deposit discovered!",
+                               false, code16, 0, std::nullopt, ore_tile});
             } else if (ev.code == 0x0AE2u) {
-                out.push_back({de ? "Ein Salzvorkommen wurde entdeckt!"
-                                  : "A salt deposit has been discovered!",
-                               false, code16});
+                out.push_back({de ? "Salzvorkommen entdeckt!"
+                                  : "Salt deposit discovered!",
+                               false, code16, 0, std::nullopt, ore_tile});
             } else if (ev.code == 0x0AE3u) {
-                out.push_back({de ? "Ein Golderzvorkommen wurde entdeckt!"
-                                  : "A gold ore deposit has been discovered!",
-                               false, code16});
+                out.push_back({de ? "Golderzvorkommen entdeckt!"
+                                  : "Gold ore deposit discovered!",
+                               false, code16, 0, std::nullopt, ore_tile});
             } else if (ev.code == 0x0AE4u) {
-                out.push_back({de ? "Ein Edelsteinvorkommen wurde entdeckt!"
-                                  : "A gemstone deposit has been discovered!",
-                               false, code16});
+                out.push_back({de ? "Edelsteinvorkommen entdeckt!"
+                                  : "Gemstone deposit discovered!",
+                               false, code16, 0, std::nullopt, ore_tile});
             } else if (ev.code == 0x0AE5u) {
-                out.push_back({de ? "Ein Marmorvorkommen wurde entdeckt!"
-                                  : "A marble quarry deposit has been discovered!",
-                               false, code16});
+                out.push_back({de ? "Marmorvorkommen entdeckt!"
+                                  : "Marble deposit discovered!",
+                               false, code16, 0, std::nullopt, ore_tile});
             } else if (ev.code == 0x0AE0u) {
                 const bool local_survey = (ev.x != 0 || ev.y != 0);
                 out.push_back({local_survey
@@ -7429,6 +7432,9 @@ ui::GameHudView GameSessionDriver::build_game_hud_view(
                 bi.is_shipyard = (bt->cls == sim::RuntimeClass::Shipyard);
                 bi.is_castle = sim::is_fortress_building(*bt);
                 bi.is_school_or_university = (bt->cls == sim::RuntimeClass::School);
+                bi.is_university =
+                    bi.is_school_or_university &&
+                    (bt->prodtype == 73u || bt->id.v == 1379u || bt->id.v == 1347u);
                 if (bi.is_school_or_university && building_city != nullptr) {
                     bi.city_knowledge = static_cast<std::int64_t>(building_city->knowledge_q8 >> 8);
                     bi.city_knowledge_cap =
@@ -8321,7 +8327,16 @@ ui::GameHudView GameSessionDriver::build_game_hud_view(
         const std::int32_t sty = slot->pos.y / 256;
         if (slot->owner == local_player_) {
             ++v.own_ship_count;
-            v.own_ships.push_back(ui::OwnShipSummary{slot->id, ship_label(*slot)});
+            const auto* sft = w.types().find_figure_type(slot->kind);
+            const std::uint32_t max_hp =
+                (sft != nullptr && sft->nav.has_value() && sft->nav->max_hp > 0u)
+                    ? sft->nav->max_hp
+                    : 100u;
+            const std::uint32_t cur_hp = slot->nav->health.value_or(max_hp);
+            const int hp_pct =
+                static_cast<int>(std::min<std::uint32_t>(100u, (cur_hp * 100u) / max_hp));
+            v.own_ships.push_back(ui::OwnShipSummary{slot->id, ship_label(*slot), hp_pct,
+                                                     player_colour_slot(slot->owner)});
             if (w.freight_route(slot->id) != nullptr) {
                 ++v.active_route_count;
             }
@@ -8330,10 +8345,6 @@ ui::GameHudView GameSessionDriver::build_game_hud_view(
             }
             v.minimap.markers.push_back(
                 ui::MinimapMarker{static_cast<float>(stx), static_cast<float>(sty), 0u,
-                                  player_colour_slot(slot->owner)});
-        } else {
-            v.minimap.markers.push_back(
-                ui::MinimapMarker{static_cast<float>(stx), static_cast<float>(sty), 1u,
                                   player_colour_slot(slot->owner)});
         }
         if (selected_ship && slot->id == *selected_ship) {

@@ -31,6 +31,7 @@ struct HeSelectionState {
     int city_subtab = 0;                 // 0..7 (VIEWINFOSTADTTAB)
     int last_goods_subtab = 4;
     int unit_subtab = 0;                 // 0=Overview (?), 1=Trade/Explore (->)
+    int research_subtab = 0;             // 0=Status (?), 1=Weapons, 2=Military, 3=Maritime, 4=Civilian
     int ship_trade_cat = 1;              // 0=Raw, 1=Building, 2=Consumer, 3=Weapons
     int ship_trade_page = 0;             // pagination for >12/16 goods in Ship Tab 3
     int ship_list_page = 0;              // pagination for >12 ships in Ship Tab 5
@@ -111,6 +112,8 @@ enum class HePanelActionKind : std::uint8_t {
     SwitchShipTab,
     SwitchCityTab,
     SwitchUnitTab,
+    SwitchResearchTab,
+    StartResearch,
     TogglePauseBuilding,
     ToggleProductionLine,
     AutoPlantFields,
@@ -199,9 +202,77 @@ hover_shipyard_grid_kind(const ui::GameHudView& game_hud, bool construction_open
                          bool info_view_open, double rx, double ry);
 
 /// Returns a hover tooltip string when `(rx, ry)` hovers a House need/service icon, Ship
-/// cargo/crew/cannon slot, or Market Stand good/price control.
+/// cargo/crew/cannon slot, Market Stand good/price control, or School/University research node.
 [[nodiscard]] std::optional<std::string>
 hover_he_selection_panel(const ui::GameHudView& game_hud, const HeSelectionState& sel_state,
                          bool construction_open, bool info_view_open, double rx, double ry);
+
+/// Interactive state for the right-hand HE `Datenplaner` (player) and `Optionen` (options) views.
+struct HeSidebarMenuState {
+    int planner_scroll = 0;
+    int options_scroll = 0;
+    int selected_save_idx = -1;
+    bool save_input_active = false;
+    std::string save_name_draft = "Colony_1";
+    bool menu_exit_hovered = false;
+    bool music_slider_dragging = false;
+    bool speech_slider_dragging = false;
+};
+
+enum class HeSidebarActionKind : std::uint8_t {
+    None = 0,
+    OpenOverlay,
+    OpenOptionsSettings,
+    ToggleActiveHelp,
+    OpenExitMenu,
+    SelectShipById,
+    FocusCityByIndex,
+    LoadSaveByIndex,
+    SaveGameByName,
+    DeleteSaveByIndex,
+    ToggleMusicTrack,
+    NextMusicTrack,
+    SetMusicVolume,
+    ToggleSpeechCategory,
+    SetSpeechVolume,
+    ScrollChanged,
+    SelectSaveRow,
+    FocusSaveInput,
+};
+
+struct HeSidebarAction {
+    HeSidebarActionKind kind = HeSidebarActionKind::None;
+    int int_arg = 0;
+    float float_arg = 0.0f;
+    sim::FigureId ship_id;
+    ui::InGameOverlay overlay = ui::InGameOverlay::None;
+    std::string text_arg;
+};
+
+/// Draws the inline HE right-sidebar content for `Datenplaner` (`player` subtabs 0..4),
+/// `Optionen` (`options` subtabs 0..4), or the collapsed embossed stone slate (`MAX_PIC`).
+void draw_he_sidebar_view(assets::Rgba& canvas, int ui_w, int ui_h, const HudLayout& hud,
+                          UiTexCache& cache, const std::string& view_name, int subtab,
+                          bool collapsed, const ui::GameHudView& game_hud,
+                          const ui::UiState& ui_state, const HeSidebarMenuState& menu_state);
+
+/// Handles a left click at reference `(rx, ry)` inside `Datenplaner` or `Optionen` sidebar pages.
+[[nodiscard]] HeSidebarAction click_he_sidebar_view(const std::string& view_name, int subtab,
+                                                    bool collapsed, const ui::GameHudView& game_hud,
+                                                    const ui::UiState& ui_state,
+                                                    HeSidebarMenuState& menu_state, double rx,
+                                                    double ry);
+
+/// Returns a hover tooltip string for `Datenplaner` / `Optionen` sidebar items and buttons.
+[[nodiscard]] std::optional<std::string> hover_he_sidebar_view(const std::string& view_name,
+                                                               int subtab, bool collapsed,
+                                                               const ui::GameHudView& game_hud,
+                                                               const ui::UiState& ui_state,
+                                                               double rx, double ry);
+
+/// Updates an active music or speech volume slider drag inside `Optionen` tabs 3..4.
+[[nodiscard]] bool drag_he_sidebar_slider(const std::string& view_name, int subtab,
+                                          const HeSidebarMenuState& menu_state, double rx,
+                                          float& out_volume);
 
 } // namespace anno::app
