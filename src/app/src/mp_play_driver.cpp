@@ -15,6 +15,7 @@
 #include <anno/net/transport.hpp>
 #include <anno/sim/figure_veto.hpp>
 #include <anno/sim/founding.hpp>
+#include <anno/app/campaign.hpp>
 #include <anno/app/movie.hpp>
 #include <anno/sim/house_transition.hpp>
 #include <anno/sim/market_storage.hpp>
@@ -525,6 +526,7 @@ GameSessionDriver::GameSessionDriver(std::filesystem::path game_dir,
                 original_building_names(original_texte(source_, game_dir_, german));
         }
     }
+    campaign_won_ = anno::app::campaign_won(saves_dir_);
     catalog_entries_ = default_construction_catalog();
     host_hooks_.executor = &sim_pool_;
     host_hooks_.phase_ctx = this;
@@ -1388,6 +1390,9 @@ GameSessionDriver::start_scenario(const std::filesystem::path& scenario_file, bo
     opt.extensions.wildlife_rules.density =
         std::min<std::uint8_t>(wildlife_density, sim::kWildlifeDensityMax);
     opt.extensions.gameplay_rules = gameplay;
+    if (!multiplayer) {
+        opt.extensions.mission.carried = campaign_cargo(saves_dir_, campaign_mission(scenario_file));
+    }
     auto loaded = [&] {
         if (wait_hook_) {
             auto job = std::async(std::launch::async,
@@ -6201,6 +6206,13 @@ std::vector<GameSessionDriver::SimNoticeItem> GameSessionDriver::drain_sim_notic
     if (const auto* end = world_->mission().outcome(local_player_.v);
         !outcome_seen_ && end != nullptr) {
         outcome_seen_ = true;
+        if (const auto name = campaign_mission(scenario_path_);
+            end->won != 0 && !name.empty() && !is_multiplayer()) {
+            if (!save_campaign_win(saves_dir_, name, world_->mission().carried)) {
+                std::fprintf(stderr, "open1503: could not save the campaign's progress\n");
+            }
+            campaign_won_ = anno::app::campaign_won(saves_dir_);
+        }
         if (auto movie = campaign_movie(scenario_path_, true); end->won != 0 && !movie.empty()) {
             MissionEvent event;
             event.movie = std::move(movie);
@@ -8859,6 +8871,7 @@ ui::GameHudView GameSessionDriver::build_game_hud_view(
             v.mission_lines.push_back({e.text, mark});
         }
     }
+    v.campaign_mission = is_multiplayer() ? std::string{} : campaign_mission(scenario_path_);
     if (const auto* end = mission.outcome(local_player_.v); end != nullptr) {
         v.mission_over = true;
         v.local_player_victorious = end->won != 0;

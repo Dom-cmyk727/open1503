@@ -7396,6 +7396,9 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
             }
         }
         ui_state.touch_controls = finger_row;
+        if (ui_state.campaign_won.size() != driver.campaign_won().size()) {
+            ui_state.campaign_won = driver.campaign_won();
+        }
         if (ui_state.screen == anno::ui::AppScreen::ScenarioBrowser && !scenario_check.started) {
             scenario_check.started = true;
             std::vector<std::filesystem::path> files;

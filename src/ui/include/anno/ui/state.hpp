@@ -651,6 +651,7 @@ struct GameHudView {
     bool local_player_bankrupt = false;
     bool local_player_victorious = false;
     std::vector<MissionLine> mission_lines; ///< empty without a quest log
+    std::string campaign_mission; ///< the name of the campaign mission being played
     bool mission_over = false; ///< the scenario's script declared the victory or defeat
     bool at_war_any = false;
 
@@ -837,6 +838,9 @@ struct UiState {
     int scenario_scroll = 0;
     std::optional<ListGrab> scenario_grab; // the list of scenarios is being dragged
     int scenario_selected = 0;
+    std::vector<std::string> campaign_won; // names of the missions
+    /// The first campaign mission not won yet, or the one after `after`; none at the end.
+    [[nodiscard]] std::optional<std::size_t> next_mission(std::string_view after = {}) const;
     bool scenario_enhanced_rules = true;
     std::uint8_t scenario_ai_mode = 1;
     bool scenario_ai_subsidy = false;

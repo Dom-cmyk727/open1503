@@ -78,6 +78,19 @@ struct MissionTribute {
     friend bool operator==(const MissionTribute&, const MissionTribute&) = default;
 };
 
+/// BEAMUP and BEAMDOWN: a ship on its way to the next mission, or one aboard of it.
+struct CarriedUnit {
+    std::uint32_t kind = 0;
+    std::uint32_t health = 0;
+    /// The unit it is aboard of, as its place in the list counted from 1. 0: a ship itself. Always
+    /// earlier in the list.
+    std::uint32_t parent = 0;
+    std::uint32_t crew_slot = 0; ///< counted from 1, 0 without one
+    std::uint32_t goods = 0, amount_88 = 0; ///< its own load; a ship's amount is its cannons
+    std::vector<ShipHold> holds;
+    friend bool operator==(const CarriedUnit&, const CarriedUnit&) = default;
+};
+
 struct MissionState {
     std::vector<MissionQuest> quests; ///< in the order the script first named them
     std::vector<MissionOutcome> outcomes;
@@ -96,6 +109,8 @@ struct MissionState {
     std::vector<MissionWatch> watches;
     /// Buildings the script wants captured (OBJECT .. OWNER): siege weapons spare them.
     std::vector<BuildingId> spared;
+    /// Before BEAMDOWN what the mission before took along, after BEAMUP what this one does.
+    std::vector<CarriedUnit> carried;
     friend bool operator==(const MissionState& a, const MissionState& b) {
         const auto same = [](const auto& x, const auto& y) {
             return std::equal(x.begin(), x.end(), y.begin(), y.end());
@@ -105,7 +120,7 @@ struct MissionState {
                same(a.frozen, b.frozen) && same(a.units, b.units) &&
                same(a.buildings, b.buildings) && same(a.moves, b.moves) &&
                same(a.tributes, b.tributes) && same(a.watches, b.watches) &&
-               same(a.spared, b.spared) &&
+               same(a.spared, b.spared) && same(a.carried, b.carried) &&
                std::equal(a.hidden.begin(), a.hidden.end(), b.hidden.begin(), b.hidden.end(),
                           [](const Figure& x, const Figure& y) {
                               return x.id == y.id && x.owner == y.owner && x.hp == y.hp;
@@ -284,7 +299,7 @@ template <class A, class P> void mission_fields(A& a, P& m) {
     // Came later: written only if there is one, so that older saves still load.
     bool objects = !m.units.empty() || !m.buildings.empty() || !m.hidden.empty() ||
                    !m.moves.empty() || !m.tributes.empty() || !m.watches.empty() ||
-                   !m.spared.empty();
+                   !m.spared.empty() || !m.carried.empty();
     bool more = !m.frozen.empty() || objects;
     if constexpr (A::kReading) {
         more = !a.failed() && a.remaining() > 0u;
@@ -336,13 +351,33 @@ template <class A, class P> void mission_fields(A& a, P& m) {
         m.watches.clear();
         m.spared.clear();
     }
+    bool carries = !m.carried.empty();
+    if constexpr (A::kReading) {
+        carries = !a.failed() && a.remaining() > 0u;
+    }
+    if (carries) {
+        ar::seq(a, m.carried, 28, [&](auto& c) {
+            a.u32(c.kind);
+            a.u32(c.health);
+            a.u32(c.parent);
+            a.u32(c.crew_slot);
+            a.u32(c.goods);
+            a.u32(c.amount_88);
+            ar::seq(a, c.holds, 12, [&](auto& h) {
+                a.u32(h.goods);
+                a.u64(h.amount_88);
+            });
+        });
+    } else if constexpr (A::kReading) {
+        m.carried.clear();
+    }
 }
 
 [[nodiscard]] inline std::string validate_mission_state(const MissionState& m) {
     if (std::max({m.quests.size(), m.outcomes.size(), m.trades.size(), m.offers.size(),
                   m.attacks.size(), m.frozen.size(), m.units.size(), m.buildings.size(),
                   m.hidden.size(), m.moves.size(), m.tributes.size(),
-                  m.watches.size(), m.spared.size()}) > kMissionMaxRows) {
+                  m.watches.size(), m.spared.size(), m.carried.size()}) > kMissionMaxRows) {
         return "mission has too many entries";
     }
     for (const auto& q : m.quests) {
@@ -358,6 +393,11 @@ template <class A, class P> void mission_fields(A& a, P& m) {
     for (const auto& t : m.tributes) {
         if (t.paid > 1u) {
             return "mission tribute must be 0 or 1";
+        }
+    }
+    for (std::size_t i = 0; i < m.carried.size(); ++i) {
+        if (m.carried[i].parent > i || m.carried[i].holds.size() > kMissionMaxRows) {
+            return "mission carries a unit it cannot";
         }
     }
     for (std::size_t i = 0; i < m.hidden.size(); ++i) {

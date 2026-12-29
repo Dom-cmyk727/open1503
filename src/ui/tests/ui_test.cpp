@@ -2517,3 +2517,55 @@ TEST_CASE("ui: mission goals, story texts one after another, then the result") {
     r = render_and_handle_ui(target, st, game, mp, {}, 500);
     CHECK(r.captures_mouse);
 }
+
+TEST_CASE("The campaign goes on with the next mission, and any mission can be chosen") {
+    using namespace anno::ui;
+    anno::assets::Rgba target;
+    target.width = 1280;
+    target.height = 720;
+    target.pixels.assign(std::size_t{1280} * 720 * 4u, 0u);
+    UiState st;
+    st.startup_name_prompt = false;
+    st.screen = AppScreen::ScenarioBrowser;
+    st.scenarios.resize(4);
+    for (std::size_t i = 0; i < 4; ++i) {
+        st.scenarios[i].category = i == 0 ? "0010SingleEndlos" : "0100Kampagne01";
+        st.scenarios[i].name = i == 0 ? "first" : "S01_0" + std::to_string(i) + "_01";
+        st.scenarios[i].path = st.scenarios[i].name + ".sze";
+    }
+    CHECK(st.next_mission() == 1u);
+    st.campaign_won = {"S01_01_01", "S01_03_01"};
+    CHECK(st.next_mission() == 2u);
+    CHECK(st.next_mission("S01_02_01") == 3u);
+    CHECK_FALSE(st.next_mission("S01_03_01"));
+
+    std::uint64_t ms = 100;
+    GameHudView game;
+    const auto click = [&](int x, int y) {
+        UiInput in;
+        in.mouse_x = x;
+        in.mouse_y = y;
+        in.mouse_clicked = true;
+        in.mouse_down = true;
+        std::string started;
+        for (const auto& act : render_and_handle_ui(target, st, game, {}, in, ms += 16).actions)
+            if (const auto* s = std::get_if<ActStartScenario>(&act))
+                started = s->file.string();
+        return started;
+    };
+    CHECK(click(640, 142 + 336 + 20) == "S01_02_01.sze"); // continue
+    CHECK(click(500, 144 + 28 * 3 + 13).empty());
+    CHECK(st.scenario_selected == 3); // won already, still free to choose
+    CHECK(click(890, 90 + 540 - 34) == "S01_03_01.sze");
+    st.campaign_won = {"S01_01_01", "S01_02_01", "S01_03_01"};
+    CHECK_FALSE(st.next_mission());
+    CHECK(click(640, 142 + 336 + 20).empty());
+
+    st.screen = AppScreen::InGame;
+    game.mission_over = game.local_player_victorious = true;
+    game.campaign_mission = "S01_02_01";
+    CHECK(click(640, 360 + 115 - 38) == "S01_03_01.sze"); // the next one from the result
+    game.campaign_mission = "S01_03_01";
+    CHECK(click(640, 360 + 115 - 38).empty()); // the last one offers the saved games
+    CHECK(st.overlay == InGameOverlay::InGameMenu);
+}

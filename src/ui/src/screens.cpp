@@ -853,6 +853,35 @@ int save_list_scroll(UiCanvas& c, UiState& st, const UiInput& in, Rect list, int
                        st.save_grab);
 }
 
+/// A mission of the campaign: its files are "S01_01_01" and on.
+bool is_mission(const formats::ScenarioEntry& s) {
+    return s.category.find("Kampagne") != std::string::npos && s.name.size() == 9 &&
+           s.name.compare(0, 1, "S") == 0 && s.name[3] == '_' && s.name[6] == '_';
+}
+
+} // namespace
+
+std::optional<std::size_t> UiState::next_mission(std::string_view after) const {
+    bool passed = after.empty();
+    for (std::size_t i = 0; i < scenarios.size(); ++i) {
+        const auto& s = scenarios[i];
+        if (!is_mission(s))
+            continue;
+        if (passed && (!after.empty() || std::find(campaign_won.begin(), campaign_won.end(),
+                                                   s.name) == campaign_won.end()))
+            return i;
+        passed = passed || s.name == after;
+    }
+    return std::nullopt;
+}
+
+namespace {
+ActStartScenario start_scenario(const UiState& st, std::size_t idx) {
+    return ActStartScenario{st.scenarios[idx].path,       st.scenario_enhanced_rules,
+                            st.scenario_ai_mode,          st.scenario_ai_subsidy,
+                            st.scenario_allow_golondrina, st.graphics.wildlife_density};
+}
+
 void render_scenario_browser(UiCanvas& c, UiState& st, const GameHudView& game, const UiInput& in,
                              std::uint64_t now_ms, UiRenderResult& out) {
     draw_maritime_backdrop(c, now_ms, game.edition_label);
@@ -861,7 +890,8 @@ void render_scenario_browser(UiCanvas& c, UiState& st, const GameHudView& game, 
     const Rect p{cx - 350, std::max(24, cy - 270), 700, 540};
     c.draw_parchment_panel(p, "SCENARIOS & HISTORY EDITION MAPS");
 
-    const Rect list_box{p.x + 24, p.y + 52, p.w - 48, 376};
+    const bool campaign = std::any_of(st.scenarios.begin(), st.scenarios.end(), is_mission);
+    const Rect list_box{p.x + 24, p.y + 52, p.w - 48, campaign ? 336 : 376};
     c.fill_rect(list_box, theme::kParchmentDeep);
     c.stroke_rect(list_box, theme::kTimberLight, 1);
 
@@ -883,6 +913,19 @@ void render_scenario_browser(UiCanvas& c, UiState& st, const GameHudView& game, 
         const auto i = static_cast<std::size_t>(idx);
         return i >= st.scenario_errors.size() || st.scenario_errors[i].empty();
     };
+    const auto start = [&](std::size_t idx) {
+        out.actions.push_back(start_scenario(st, idx));
+    };
+    const auto next = st.next_mission();
+    if (campaign) {
+        const auto label = next ? std::string(tr("Continue campaign")) + ":  " + st.scenarios[*next].name
+                                : std::string(tr("Campaign completed"));
+        if (c.button(Rect{p.x + 24, list_box.bottom() + 6, p.w - 48, 32}, label, in,
+                     next && starts(static_cast<int>(*next)), theme::kAccentGreen)) {
+            start(*next);
+        }
+    }
+    const int options_y = list_box.bottom() + (campaign ? 50 : 10);
     if (st.scenarios.empty()) {
         c.draw_text_centered(list_box, "No .sze scenarios found in game directory.", theme::kInkMuted);
     } else {
@@ -910,22 +953,28 @@ void render_scenario_browser(UiCanvas& c, UiState& st, const GameHudView& game, 
             const Color ink = !starts(idx) ? (sel ? theme::kParchmentDark : theme::kInkMuted)
                                            : (sel ? theme::kGoldBright : theme::kInk);
             c.draw_text(row.x + 10, row.y + 6, label, ink, 1, sel);
-            if (!starts(idx)) {
-                const auto mark = tr("not playable yet");
-                c.draw_text(row.right() - 10 - c.measure_text(mark), row.y + 6, mark, ink);
+            const bool won = is_mission(sc) && std::find(st.campaign_won.begin(), st.campaign_won.end(),
+                                                         sc.name) != st.campaign_won.end();
+            const auto mark = !starts(idx)                                     ? tr("not playable yet")
+                              : won                                            ? tr("won")
+                              : next && *next == static_cast<std::size_t>(idx) ? tr("next")
+                                                                               : std::string_view{};
+            if (!mark.empty()) {
+                c.draw_text(row.right() - 10 - c.measure_text(mark), row.y + 6, mark,
+                            won && !sel ? theme::kAccentGreen : ink);
             }
         }
     }
 
-    c.checkbox(Rect{p.x + 24, list_box.bottom() + 10, 290, 28},
+    c.checkbox(Rect{p.x + 24, options_y, 290, 28},
                "Enable Enhanced Rules", st.scenario_enhanced_rules, in);
     if (st.scenario_enhanced_rules) {
-        if (c.cycle_button(Rect{p.x + 324, list_box.bottom() + 10, 170, 28}, "AI:",
+        if (c.cycle_button(Rect{p.x + 324, options_y, 170, 28}, "AI:",
                            st.scenario_ai_mode != 0u ? "Improved" : "Classic", in)) {
             st.scenario_ai_mode = st.scenario_ai_mode != 0u ? 0u : 1u;
         }
         if (st.scenario_ai_mode != 0u) {
-            c.checkbox(Rect{p.x + 502, list_box.bottom() + 10, 114, 28}, "AI Bonus",
+            c.checkbox(Rect{p.x + 502, options_y, 114, 28}, "AI Bonus",
                        st.scenario_ai_subsidy, in);
         }
     }
@@ -942,11 +991,7 @@ void render_scenario_browser(UiCanvas& c, UiState& st, const GameHudView& game, 
         starts(st.scenario_selected);
     if (c.button(Rect{p.right() - 224, fy, 200, 36}, "Play Scenario", in, has_sel,
                  theme::kAccentGreen)) {
-        const auto& sc = st.scenarios[static_cast<std::size_t>(st.scenario_selected)];
-        out.actions.push_back(ActStartScenario{sc.path, st.scenario_enhanced_rules,
-                                               st.scenario_ai_mode, st.scenario_ai_subsidy,
-                                               st.scenario_allow_golondrina,
-                                               st.graphics.wildlife_density});
+        start(static_cast<std::size_t>(st.scenario_selected));
     }
 }
 
@@ -6390,8 +6435,17 @@ void render_ingame_hud(UiCanvas& c, UiState& st, const GameHudView& game, const 
                      theme::kAccentGreen)) {
             st.match_result_dismissed = true;
         }
-        if (c.button(Rect{mr.x + 186, mr.bottom() - 54, 148, 32}, "Load Saved Game", in, true,
-                     theme::kAccentBlue)) {
+        const auto after = game.mission_over && game.local_player_victorious &&
+                                   !game.campaign_mission.empty()
+                               ? st.next_mission(game.campaign_mission)
+                               : std::nullopt;
+        if (after) {
+            if (c.button(Rect{mr.x + 186, mr.bottom() - 54, 148, 32}, "Next Mission", in, true,
+                         theme::kAccentBlue)) {
+                out.actions.push_back(start_scenario(st, *after));
+            }
+        } else if (c.button(Rect{mr.x + 186, mr.bottom() - 54, 148, 32}, "Load Saved Game", in, true,
+                            theme::kAccentBlue)) {
             st.match_result_dismissed = true;
             st.overlay = InGameOverlay::InGameMenu;
             st.menu_tab = InGameMenuTab::SaveLoad;

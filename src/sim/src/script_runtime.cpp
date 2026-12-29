@@ -71,7 +71,7 @@ struct Host final : ScriptHost {
     ScriptMission* mission = nullptr;
     std::optional<MissionState> staged_mission;
     std::optional<AiProfileTable> staged_profiles;
-    std::vector<ScriptArea> staged_beams;
+    std::vector<ScriptArea> staged_beams, staged_beams_up;
     std::vector<ScriptInstruction> staged_orders;
     bool ends_visit() const override { return !staged_orders.empty(); }
     void clear() {
@@ -82,6 +82,7 @@ struct Host final : ScriptHost {
         staged_mission.reset();
         staged_profiles.reset();
         staged_beams.clear();
+        staged_beams_up.clear();
         staged_orders.clear();
     }
     /// The working copy of a player, with the money booked so far in this visit.
@@ -155,8 +156,10 @@ struct Host final : ScriptHost {
         if (i.action == ScriptAction::MapAlert)
             return emit(SimEventKind::ScriptAlert, std::bit_cast<std::int32_t>(i.index),
                         std::bit_cast<std::int32_t>(i.other));
-        if (i.action == ScriptAction::BeamUp)
+        if (i.action == ScriptAction::BeamUp) {
+            staged_beams_up.push_back(p.areas[i.index]);
             return true;
+        }
         if (i.action == ScriptAction::FreezeCity) {
             if (!staged_mission)
                 staged_mission = mission->state;
@@ -587,6 +590,8 @@ struct Host final : ScriptHost {
             mission->profiles = std::move(*staged_profiles);
         for (auto& area : staged_beams)
             mission->beamed_down.push_back(std::move(area));
+        for (auto& area : staged_beams_up)
+            mission->beamed_up.push_back(std::move(area));
         if (mission)
             for (const auto& order : staged_orders)
                 mission->orders.push_back(order);

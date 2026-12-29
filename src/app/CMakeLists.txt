@@ -25,6 +25,7 @@ add_library(anno_app_core
   src/dev_session.cpp
   src/dev_input.cpp
   src/dev_tool.cpp
+  src/campaign.cpp
   src/fallen.cpp
   src/fertility_indicator.cpp
   src/figure_layer.cpp
@@ -134,7 +135,7 @@ if(ANNO_BUILD_VIEWER)
 endif()
 
 if(ANNO_BUILD_TESTS)
-  add_executable(anno_app_tests tests/main.cpp tests/app_test.cpp tests/play_test.cpp tests/mission_text_test.cpp tests/movie_test.cpp
+  add_executable(anno_app_tests tests/main.cpp tests/app_test.cpp tests/play_test.cpp tests/mission_text_test.cpp tests/movie_test.cpp tests/campaign_test.cpp
     tests/building_delta_test.cpp tests/building_mailbox_test.cpp tests/commands_file_test.cpp
     tests/burning_building_test.cpp tests/fallen_test.cpp tests/ragdoll_test.cpp
     tests/golondrina_test.cpp

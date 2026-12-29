@@ -13,6 +13,8 @@ struct MissionOps {
 
   private:
     static void beam_down(World& w, const ScriptArea& area);
+    static bool land_carried(World& w, PlayerId owner, const ScriptArea& area);
+    static void beam_up(World& w, const ScriptArea& area);
     static void keep_offers(World& w);
     /// Finds the units and buildings the script names, once, before its first visit.
     static void find_objects(World& w);

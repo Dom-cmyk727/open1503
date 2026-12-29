@@ -72,6 +72,8 @@ class GameSessionDriver {
 
     [[nodiscard]] const std::filesystem::path& game_dir() const { return game_dir_; }
     [[nodiscard]] const std::filesystem::path& saves_dir() const { return saves_dir_; }
+    /// The campaign missions won so far.
+    [[nodiscard]] const std::vector<std::string>& campaign_won() const { return campaign_won_; }
     [[nodiscard]] std::string edition_label() const;
     [[nodiscard]] std::vector<formats::ScenarioEntry> list_scenarios() const;
 
@@ -472,6 +474,7 @@ class GameSessionDriver {
 
     std::filesystem::path game_dir_;
     std::filesystem::path saves_dir_;
+    std::vector<std::string> campaign_won_;
     std::optional<formats::GameSource> source_;
     /// In English and in German.
     std::array<std::map<std::uint32_t, std::string>, 2> building_names_;

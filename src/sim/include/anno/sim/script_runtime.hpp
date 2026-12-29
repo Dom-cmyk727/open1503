@@ -45,6 +45,7 @@ struct ScriptMission {
     bool ruins_are_destroyed = false;
     /// Areas of the BEAMDOWN commands of this visit; the world places the ships.
     std::vector<ScriptArea> beamed_down{};
+    std::vector<ScriptArea> beamed_up{}; ///< of the BEAMUP commands
     /// What the script ordered of named units and cities in this visit, for the world to carry out.
     std::vector<ScriptInstruction> orders{};
 };

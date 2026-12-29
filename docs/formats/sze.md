@@ -26,7 +26,7 @@ All integers little-endian.
 | `MONOPOL` / `MONOPOL2` | 23 / 27 | 224 | 28 × (`u32` count, `i32` owner), all `(0, −1)` in the shipped files; the `MonopolyTable` of O-24 | P (resurvey §4) |
 | `LIMITS` | 23 + 27 | 4 | `u16` ship cap, `u16` soldier cap (40 / 100 endless, 20 / 100 missions, up to 50 / 400 add-on; ISS-061) | P (resurvey §4) |
 | `AUFTRAGTEXT` | 13 + 25 | 19–27 | NUL-terminated file name of the mission page (`.htm` in the scenario folder) | P (resurvey §4) |
-| `K_DATA` | 12 + 3 | 172 | ? (campaign files) | P (size) |
+| `K_DATA` | 12 + 3 | 172 | the mission's place in its campaign: three NUL-padded file names (briefing movie at 0, closing movie at 50, next mission at 100), at 152 the `GUID` of the next mission, at 168 one byte: 1 in the first mission. The padding holds leftovers | P (all 15) |
 | `COMPPROFIL2` | 23 + 27 | 136, 840 or 2248 | [AI profiles](#ai-profiles-compprofil2): 0, 4 or 12 `ENTRY` (168 B: 19 four-byte columns, GUID, name, `Profil<nn>.htm`) and one `DEF` (128 B: profile per player) | P (all 50 parse exactly), D |
 | `SPIELER` | 192 + 532 blocks | 104–88,425 | [players](#players-spieler) | P |
 | `INSEL5` | 326 + 342 in 44 files | | islands, [`insel.md`](insel.md) | P |

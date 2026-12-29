@@ -8,6 +8,7 @@
 
 #include <anno/sim/enhanced_gameplay.hpp>
 #include <anno/sim/founding.hpp>
+#include <anno/sim/ship.hpp>
 #include <anno/sim/site_checks.hpp>
 #include <anno/sim/script_runtime.hpp>
 #include <anno/sim/state_fields.hpp>
@@ -30,7 +31,7 @@ struct Game {
     Rules rules = enhanced_mode_rules();
     Seams seams = enhanced_seams(cfg);
 
-    World start(const std::string& name) const {
+    World start(const std::string& name, const std::vector<CarriedUnit>& carried = {}) const {
         std::filesystem::path file;
         for (const auto& e :
              std::filesystem::recursive_directory_iterator(anno::test::scenes_dir(dir)))
@@ -44,6 +45,7 @@ struct Game {
         REQUIRE_MESSAGE(loaded.ok(), (loaded.ok() ? "" : loaded.error()));
         auto ext = enhanced_mode_extensions();
         ext.ai_profiles = loaded.value().loaded.ai_profiles;
+        ext.mission.carried = carried;
         auto made = World::create(loaded.value().loaded.spec, types, cfg, rules, seams,
                                   serial_executor(), ext);
         REQUIRE_MESSAGE(made.ok(), (made.ok() ? "" : made.error()));
@@ -618,4 +620,90 @@ TEST_CASE("takeover: a scout founds a settlement on free land from its load (gam
     w = g->reloaded(w);
     run(w, 30);
     CHECK(w.check_invariants() == "");
+}
+
+TEST_CASE("campaign: the ships gathered at the end of mission 1 sail on in mission 2 (game files)") {
+    const auto g = game();
+    if (!g)
+        return;
+    auto w = g->start("S01_01_01.sze");
+    run(w, 2);
+    const auto add = [&](std::uint32_t kind, FigureId parent, std::optional<std::uint32_t> slot) {
+        Figure f;
+        f.id = FigureId{Access::ids(w).next_figure++};
+        f.kind = kind;
+        f.owner = kHuman;
+        f.pos = FixedPos{970 * 256 + 128, 50 * 256 + 128};
+        f.parent = parent;
+        f.crew_slot = slot;
+        f.stamp = static_cast<std::uint16_t>(Access::clock(w).tick());
+        const auto id = f.id;
+        const auto* type = g->types->find_figure_type(kind);
+        REQUIRE(type != nullptr);
+        if (type->nav) {
+            f.nav = make_nav_motion(f.pos, f.stamp);
+            f.nav->health = 77;
+            f.cargo_88 = 1;
+            f.holds.resize(type->nav->hold_count_a);
+            const auto fill = [&](std::size_t hold, GoodsId goods, std::uint64_t tons) {
+                f.holds.at(hold) = ShipHold{goods, tons * 256u};
+            };
+            fill(0, 42, 50); // wood
+            fill(1, 41, 50); // tools
+            fill(2, 41, 50);
+            fill(3, 26, 50); // food
+        } else {
+            f.hp = 5;
+        }
+        REQUIRE(add_figure(Access::figures(w), std::move(f), w.config(), w.rules()) != kNoSlot);
+        return id;
+    };
+    const auto ship = add(1501, {}, std::nullopt);
+    for (std::uint32_t i = 0; i < 4; ++i) {
+        add(701, ship, 2 * i);
+        add(704, ship, 2 * i + 1);
+    }
+    const auto scout = add(717, ship, 8);
+    add(718, scout, std::nullopt);
+    signal(w, "PART1", false);
+    signal(w, "PART4", true);
+    CHECK(w.mission().carried.empty());
+    run(w, 30, [&] { return outcome(w).has_value(); });
+    REQUIRE(outcome(w) == true);
+    CHECK(find_figure(w.figures(), ship) != nullptr); // playing on keeps it
+    w = g->reloaded(w);
+    const auto carried = w.mission().carried;
+    REQUIRE(carried.size() == 11);
+    CHECK(carried[0].kind == 1501);
+    CHECK(carried[0].health == 77);
+    CHECK(carried[10].kind == 718);
+    CHECK(carried[carried[10].parent - 1].kind == 717);
+
+    auto next = g->start("S01_02_01.sze", carried);
+    run(next, 2);
+    CHECK(next.check_invariants() == "");
+    CHECK(next.mission().carried.empty());
+    std::map<std::uint32_t, int> kinds;
+    const Figure* landed = nullptr;
+    for (const auto& f : next.figures().list.slots)
+        if (f && f->owner == kHuman) {
+            ++kinds[f->kind];
+            if (f->nav)
+                landed = &*f;
+        }
+    CHECK(kinds == std::map<std::uint32_t, int>{{701, 4}, {704, 4}, {717, 1}, {718, 1}, {1501, 1}});
+    REQUIRE(landed != nullptr);
+    CHECK(landed->nav->health == 77);
+    CHECK(landed->cargo_88 == 1);
+    CHECK(landed->holds == find_figure(w.figures(), ship)->holds);
+    (void)g->reloaded(next);
+
+    // Nonsense from a damaged profile: the mission starts with its usual ship.
+    auto wrong = carried;
+    wrong[0].kind = 999999;
+    auto usual = g->start("S01_02_01.sze", wrong);
+    run(usual, 2);
+    CHECK(usual.check_invariants() == "");
+    CHECK(std::any_of(usual.figures().list.slots.begin(), usual.figures().list.slots.end(),
+                      [](const auto& f) { return f && f->owner == kHuman && f->nav; }));
 }

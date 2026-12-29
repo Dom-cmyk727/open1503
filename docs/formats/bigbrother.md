@@ -324,8 +324,8 @@ The handlers are untraced, so these are choices, not findings. Where noted (B) t
 | `MINIMAP_ALERT` | a notice; the place itself is not marked on the small map yet |
 | `SHOWMESSAGE` | the same as `SHOWTEXT` (B) |
 | `PLAYVIDEO` | the movie beside the scenario, else in the movie folder: a `.bik` file or a `.ddf` picture show (`<IMAGES>`, then per picture `<IMAGEPATH>`, `<IMAGETIME>` seconds, `<BLENDTIME>`, `<BLENDFLAGS>`, `<SOUND>`). The movies before and after a campaign mission (`SzNN.bik`, `SzNN_outro.bik`) are not named in the scripts |
-| `BEAMDOWN` | nothing is carried over from mission 1 yet, so the human player gets what mission 1 asks for at its end, on a large warship |
-| `BEAMUP` | accepted; nothing is kept yet |
+| `BEAMDOWN` | the ships kept by the mission before arrive on the water of the area. Without any (the mission was chosen from the list), the human player gets what mission 1 asks for at its end, on a large warship |
+| `BEAMUP` | the human player's ships in the area, with load, cannons and all aboard, are kept for the next mission; units standing on land are not |
 | `OBJECT_FIGUR` | the number is the unit's place in the map's unit list, resolved once when the mission starts |
 | `OBJECT_ANLAGE` | x and y are a tile of the building, often not its corner; without a building of the type there, the nearest one up to 3 tiles away is meant |
 | `KILLED` of a unit or building | it is gone. What the map does not have at the start never counts as lost |

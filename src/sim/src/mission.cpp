@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <bit>
 #include <cstdlib>
+#include <utility>
 
 #include <anno/sim/enhanced_gameplay.hpp>
 #include <anno/sim/building.hpp>
@@ -56,6 +57,103 @@ std::optional<TileXY> ship_place(const World& w, const ScriptArea& a, bool keep_
 }
 } // namespace
 
+/// BEAMUP takes along the human player's ships in the area with load, cannons and all aboard. They
+/// also stay here, for those who play on. Units standing on land are not taken: whether the original
+/// does is unknown.
+void MissionOps::beam_up(World& w, const ScriptArea& area) {
+    auto& carried = w.extensions_.mission.carried;
+    carried.clear();
+    const auto x0 = std::min(area.x0, area.x1), x1 = std::max(area.x0, area.x1);
+    const auto y0 = std::min(area.y0, area.y1), y1 = std::max(area.y0, area.y1);
+    std::vector<FigureId> from; // of each entry
+    const auto take = [&](const Figure& f, std::uint32_t parent) {
+        CarriedUnit c;
+        c.kind = f.kind;
+        c.health = f.nav ? f.nav->health.value_or(0u) : f.hp;
+        c.parent = parent;
+        c.crew_slot = f.crew_slot ? *f.crew_slot + 1u : 0u;
+        c.goods = f.cargo_goods;
+        c.amount_88 = f.cargo_88;
+        c.holds = f.holds;
+        carried.push_back(std::move(c));
+        from.push_back(f.id);
+    };
+    for (const auto& f : w.figures_.list.slots) {
+        const auto* owner = f ? w.players_.find(f->owner) : nullptr;
+        const auto x = f ? f->pos.x / 256 : 0, y = f ? f->pos.y / 256 : 0;
+        if (owner && (owner->kind == 8u || owner->kind == 11u) && f->nav && !f->expiry_stamp &&
+            !f->parent.valid() && x >= x0 && x < x1 && y >= y0 && y < y1)
+            take(*f, 0);
+    }
+    for (std::size_t i = 0; i < from.size(); ++i) {
+        const auto aboard = w.figures_.children.find(from[i]);
+        if (aboard == w.figures_.children.end())
+            continue;
+        for (const auto id : aboard->second)
+            if (const auto* f = find_figure(w.figures_, id); f && !f->expiry_stamp)
+                take(*f, static_cast<std::uint32_t>(i + 1));
+    }
+    if (carried.size() > kMissionMaxRows)
+        carried.clear();
+}
+
+/// Puts the carried ships on the water of the area. What this world does not know is left out.
+/// False: not one ship arrived.
+bool MissionOps::land_carried(World& w, PlayerId owner, const ScriptArea& area) {
+    const auto carried = std::exchange(w.extensions_.mission.carried, {});
+    const auto now = w.clock_.tick();
+    std::vector<FigureId> landed(carried.size());
+    bool any = false;
+    for (std::size_t i = 0; i < carried.size(); ++i) {
+        const auto& c = carried[i];
+        const auto* type = w.types_->find_figure_type(c.kind);
+        const bool ship = c.parent == 0;
+        if (!type || ship != type->nav.has_value() || (!ship && !landed[c.parent - 1].valid()))
+            continue;
+        Figure f;
+        f.kind = c.kind;
+        f.owner = owner;
+        f.born = static_cast<std::uint32_t>(now);
+        f.stamp = static_cast<std::uint16_t>(now);
+        if (w.types_->goods(c.goods)) {
+            f.cargo_goods = c.goods;
+            f.cargo_88 = c.amount_88;
+        }
+        for (const auto& hold : c.holds)
+            f.holds.push_back(hold.amount_88 > 0 && w.types_->goods(hold.goods) ? hold : ShipHold{});
+        if (ship) {
+            auto place = ship_place(w, area);
+            if (!place)
+                place = ship_place(w, area, false);
+            if (!place)
+                continue;
+            f.pos = FixedPos{place->x * 256 + 128, place->y * 256 + 128};
+            f.holds.resize(type->nav->hold_count_a);
+            for (auto& hold : f.holds)
+                hold.amount_88 = std::min<std::uint64_t>(hold.amount_88, type->capacity_88);
+            f.cargo_goods = 0;
+            f.cargo_88 = std::min(c.amount_88, ship_max_cannons(*w.types_, c.kind));
+            const auto full = type->nav->max_hp > 0 ? type->nav->max_hp : 100u;
+            f.nav = make_nav_motion(f.pos, f.stamp);
+            f.nav->health = std::clamp(c.health, 1u, full);
+        } else {
+            const auto& parent = *find_figure(w.figures_, landed[c.parent - 1]);
+            f.pos = parent.pos;
+            f.parent = parent.id;
+            if (c.crew_slot > 0)
+                f.crew_slot = c.crew_slot - 1u;
+            f.hp = std::clamp(c.health, 1u, std::max(land_unit_max_hp(c.kind, nullptr), 1u));
+        }
+        f.id = FigureId{w.ids_.next_figure++};
+        const auto id = f.id;
+        if (add_figure(w.figures_, std::move(f), w.config_, w.rules_) == kNoSlot)
+            continue;
+        landed[i] = id;
+        any = any || ship;
+    }
+    return any;
+}
+
 /// BEAMDOWN lands what BEAMUP took along at the end of the mission before. A mission started on its
 /// own has nothing to land, so its human player gets what mission 1 asks for before it can be won:
 /// 4 archers, 4 swordsmen, 50 t wood, 100 t tools and 50 t food.
@@ -66,6 +164,8 @@ void MissionOps::beam_down(World& w, const ScriptArea& area) {
             human = &*p;
             break;
         }
+    if (human && !w.extensions_.mission.carried.empty() && land_carried(w, human->index, area))
+        return;
     const auto place = ship_place(w, area);
     std::uint32_t kind = kLargeWarship; // the one ship with crew room for all of them
     const auto* type = w.types_->find_figure_type(kind);
@@ -372,6 +472,8 @@ bool MissionOps::run_script(World& w, std::uint32_t arg, std::vector<SimEvent>& 
         return false;
     for (const auto& area : mission.beamed_down)
         beam_down(w, area);
+    for (const auto& area : mission.beamed_up)
+        beam_up(w, area);
     for (const auto& order : mission.orders)
         carry_out(w, order);
     if (!w.extensions_.mission.moves.empty())
