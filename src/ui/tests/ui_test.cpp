@@ -2047,6 +2047,76 @@ TEST_CASE("ui: enlarged menus take clicks where they are drawn, and long lists o
     CHECK(st.save_scroll == 0);
 }
 
+TEST_CASE("The list of scenarios scrolls by dragging, by its bar and by wheel; a tap chooses") {
+    using namespace anno::ui;
+    anno::assets::Rgba target;
+    target.width = 1280;
+    target.height = 720;
+    target.pixels.assign(std::size_t{1280} * 720 * 4u, 0u);
+    UiState st;
+    st.startup_name_prompt = false;
+    st.screen = AppScreen::ScenarioBrowser;
+    st.scenarios.resize(50);
+    st.scenario_selected = 0;
+    std::uint64_t ms = 100;
+    const auto at = [&](int x, int y, bool clicked, bool down, int wheel = 0) {
+        UiInput in;
+        in.mouse_x = x;
+        in.mouse_y = y;
+        in.mouse_clicked = clicked;
+        in.mouse_down = down;
+        in.wheel_y = wheel;
+        (void)render_and_handle_ui(target, st, {}, {}, in, ms += 16);
+    };
+    // The panel starts at (290, 90), so the 13 rows of 28 units start at y 144.
+    const auto row_y = [](int row) { return 144 + 28 * row + 13; };
+    at(500, row_y(10), true, true);
+    at(500, row_y(4), false, true);
+    CHECK(st.scenario_scroll == 6);
+    at(500, row_y(4), false, false);
+    CHECK(st.scenario_scroll == 6);
+    CHECK(st.scenario_selected == 0); // dragging chose nothing
+
+    at(500, row_y(3), true, true);
+    CHECK(st.scenario_selected == 0);
+    at(500, row_y(3), false, false);
+    CHECK(st.scenario_selected == 6 + 3);
+    at(500, row_y(5), true, false); // pressed and released within one frame
+    CHECK(st.scenario_selected == 6 + 5);
+
+    at(955, row_y(12), true, true); // the end of the bar
+    at(955, row_y(12), false, false);
+    CHECK(st.scenario_scroll == 50 - 13);
+    CHECK(st.scenario_selected == 6 + 5);
+    at(500, row_y(2), false, false, 4);
+    CHECK(st.scenario_scroll < 50 - 13);
+
+    st.scenarios.resize(5); // all fit: no bar, and pressing is enough
+    at(500, row_y(2), true, true);
+    CHECK(st.scenario_scroll == 0);
+    CHECK(st.scenario_selected == 2);
+    if (const char* dir = std::getenv("OPEN1503_UI_DUMP_DIR")) {
+        st.scenarios.resize(50);
+        for (std::size_t i = 0; i < st.scenarios.size(); ++i) {
+            st.scenarios[i].category = "0100Example";
+            st.scenarios[i].name = "Mission " + std::to_string(i + 1);
+        }
+        for (const bool german : {false, true}) {
+            st.language = german ? UiLanguage::German : UiLanguage::English;
+            set_active_language(st.language);
+            at(500, row_y(2), false, false);
+            std::ofstream out(std::string(dir) + (german ? "/08_scenarios_de.ppm"
+                                                        : "/08_scenarios_en.ppm"),
+                              std::ios::binary);
+            out << "P6\n1280 720\n255\n";
+            for (std::size_t i = 0; i < target.pixels.size(); i += 4) {
+                out.write(reinterpret_cast<const char*>(&target.pixels[i]), 3);
+            }
+        }
+        set_active_language(UiLanguage::English);
+    }
+}
+
 TEST_CASE("German messages and names of the original's English Texte.dat") {
     using namespace anno::ui;
     set_active_language(UiLanguage::English);

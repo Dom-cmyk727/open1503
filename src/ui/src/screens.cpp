@@ -812,6 +812,47 @@ void render_sp_setup(UiCanvas& c, UiState& st, const GameHudView& game, const Ui
     }
 }
 
+/// Scrolls a list of `count` rows by wheel, by dragging the rows and by its bar. Returns the width
+/// the bar takes from the rows, 0 when all of them fit.
+int list_scroll(UiCanvas& c, const UiInput& in, Rect list, int row_h, int count, int& scroll,
+                std::optional<ListGrab>& grab) {
+    const int visible = std::max(1, list.h / row_h);
+    const int max_scroll = std::max(0, count - visible);
+    constexpr int kBarW = 26;
+    const Rect bar{list.right() - kBarW + 4, list.y, kBarW - 4, list.h};
+    if (!in.mouse_down || max_scroll == 0) {
+        grab.reset();
+    }
+    if (max_scroll > 0) {
+        const int thumb_h = std::max(28, bar.h * visible / count);
+        const int travel = std::max(1, bar.h - thumb_h);
+        if (list.contains(in.mouse_x, in.mouse_y)) {
+            scroll -= in.wheel_y;
+            if (in.mouse_clicked && in.mouse_down) {
+                grab = {in.mouse_y, scroll, bar.contains(in.mouse_x, in.mouse_y)};
+            }
+        }
+        if (grab && grab->bar) {
+            scroll = ((in.mouse_y - bar.y - thumb_h / 2) * max_scroll + travel / 2) / travel;
+        } else if (grab) {
+            scroll = grab->scroll + (grab->y - in.mouse_y) / row_h;
+        }
+        scroll = std::clamp(scroll, 0, max_scroll);
+        c.fill_rect(bar, theme::kParchmentDark);
+        c.stroke_rect(bar, theme::kTimberLight, 1);
+        c.fill_rect(Rect{bar.x + 2, bar.y + travel * scroll / max_scroll, bar.w - 4, thumb_h},
+                    theme::kButtonHover);
+        return kBarW;
+    }
+    scroll = 0;
+    return 0;
+}
+
+int save_list_scroll(UiCanvas& c, UiState& st, const UiInput& in, Rect list, int row_h) {
+    return list_scroll(c, in, list, row_h, static_cast<int>(st.saves.size()), st.save_scroll,
+                       st.save_grab);
+}
+
 void render_scenario_browser(UiCanvas& c, UiState& st, const GameHudView& game, const UiInput& in,
                              std::uint64_t now_ms, UiRenderResult& out) {
     draw_maritime_backdrop(c, now_ms, game.edition_label);
@@ -825,11 +866,18 @@ void render_scenario_browser(UiCanvas& c, UiState& st, const GameHudView& game, 
     c.stroke_rect(list_box, theme::kTimberLight, 1);
 
     const int visible_rows = list_box.h / 28;
-    if (in.wheel_y != 0 && list_box.contains(in.mouse_x, in.mouse_y)) {
-        st.scenario_scroll -= in.wheel_y * 2;
+    const Rect rows{list_box.x + 2, list_box.y + 2, list_box.w - 4, visible_rows * 28};
+    const auto held = st.scenario_grab;
+    const int bar_w = list_scroll(c, in, rows, 28, static_cast<int>(st.scenarios.size()),
+                                  st.scenario_scroll, st.scenario_grab);
+    // A row is chosen when the finger leaves it without having scrolled, so that dragging the list
+    // chooses nothing. A tap within one frame, or in a list that fits, counts at once.
+    std::optional<int> tapped_y;
+    if (in.mouse_clicked && !st.scenario_grab) {
+        tapped_y = in.mouse_y;
+    } else if (held && !held->bar && !in.mouse_down && held->scroll == st.scenario_scroll) {
+        tapped_y = held->y;
     }
-    const int max_scroll = std::max(0, static_cast<int>(st.scenarios.size()) - visible_rows);
-    st.scenario_scroll = std::clamp(st.scenario_scroll, 0, max_scroll);
 
     if (st.scenarios.empty()) {
         c.draw_text_centered(list_box, "No .sze scenarios found in game directory.", theme::kInkMuted);
@@ -840,7 +888,10 @@ void render_scenario_browser(UiCanvas& c, UiState& st, const GameHudView& game, 
                 break;
             }
             const auto& sc = st.scenarios[static_cast<std::size_t>(idx)];
-            const Rect row{list_box.x + 2, list_box.y + 2 + i * 28, list_box.w - 4, 26};
+            const Rect row{rows.x, rows.y + i * 28, rows.w - bar_w, 26};
+            if (tapped_y && row.contains(held ? row.x : in.mouse_x, *tapped_y)) {
+                st.scenario_selected = idx;
+            }
             const bool sel = (idx == st.scenario_selected);
             const bool hov = row.contains(in.mouse_x, in.mouse_y);
             if (sel) {
@@ -854,14 +905,11 @@ void render_scenario_browser(UiCanvas& c, UiState& st, const GameHudView& game, 
             }
             c.draw_text(row.x + 10, row.y + 6, label, sel ? theme::kGoldBright : theme::kInk, 1,
                         sel);
-            if (hov && in.mouse_clicked) {
-                st.scenario_selected = idx;
-            }
         }
     }
 
     c.checkbox(Rect{p.x + 24, list_box.bottom() + 10, 290, 28},
-               "Enable Enhanced Rules (Living Economy + AI)", st.scenario_enhanced_rules, in);
+               "Enable Enhanced Rules", st.scenario_enhanced_rules, in);
     if (st.scenario_enhanced_rules) {
         if (c.cycle_button(Rect{p.x + 324, list_box.bottom() + 10, 170, 28}, "AI:",
                            st.scenario_ai_mode != 0u ? "Improved" : "Classic", in)) {
@@ -890,42 +938,6 @@ void render_scenario_browser(UiCanvas& c, UiState& st, const GameHudView& game, 
                                                st.scenario_allow_golondrina,
                                                st.graphics.wildlife_density});
     }
-}
-
-/// Scrolls the list of saves by wheel, by dragging the rows and by its bar. Returns the width the
-/// bar takes from the rows, 0 when all of them fit.
-int save_list_scroll(UiCanvas& c, UiState& st, const UiInput& in, Rect list, int row_h) {
-    const int count = static_cast<int>(st.saves.size());
-    const int visible = std::max(1, list.h / row_h);
-    const int max_scroll = std::max(0, count - visible);
-    constexpr int kBarW = 26;
-    const Rect bar{list.right() - kBarW + 4, list.y, kBarW - 4, list.h};
-    if (!in.mouse_down || max_scroll == 0) {
-        st.save_grab.reset();
-    }
-    if (max_scroll > 0) {
-        const int thumb_h = std::max(28, bar.h * visible / count);
-        const int travel = std::max(1, bar.h - thumb_h);
-        if (list.contains(in.mouse_x, in.mouse_y)) {
-            st.save_scroll -= in.wheel_y;
-            if (in.mouse_clicked && in.mouse_down) {
-                st.save_grab = {in.mouse_y, st.save_scroll, bar.contains(in.mouse_x, in.mouse_y)};
-            }
-        }
-        if (st.save_grab && st.save_grab->bar) {
-            st.save_scroll = ((in.mouse_y - bar.y - thumb_h / 2) * max_scroll + travel / 2) / travel;
-        } else if (st.save_grab) {
-            st.save_scroll = st.save_grab->scroll + (st.save_grab->y - in.mouse_y) / row_h;
-        }
-        st.save_scroll = std::clamp(st.save_scroll, 0, max_scroll);
-        c.fill_rect(bar, theme::kParchmentDark);
-        c.stroke_rect(bar, theme::kTimberLight, 1);
-        c.fill_rect(Rect{bar.x + 2, bar.y + travel * st.save_scroll / max_scroll, bar.w - 4, thumb_h},
-                    theme::kButtonHover);
-        return kBarW;
-    }
-    st.save_scroll = 0;
-    return 0;
 }
 
 void render_load_screen(UiCanvas& c, UiState& st, const GameHudView& game, const UiInput& in,

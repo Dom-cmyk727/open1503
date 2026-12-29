@@ -772,6 +772,12 @@ using UiAction =
                  ActToggleDemolish, ActMinimapPan, ActZoomStep, ActJumpToShip, ActJumpToCity,
                  ActToggleAutoFreight, ActRotateCamera, ActReturnToMainMenu, ActQuit>;
 
+/// A list being dragged: where it was taken, how far it was scrolled then, and whether by its bar.
+struct ListGrab {
+    int y = 0, scroll = 0;
+    bool bar = false;
+};
+
 /// Mutable interactive UI state owned by the application shell.
 struct UiState {
     AppScreen screen = AppScreen::MainMenu;
@@ -815,6 +821,7 @@ struct UiState {
     // Scenario Browser fields
     std::vector<formats::ScenarioEntry> scenarios;
     int scenario_scroll = 0;
+    std::optional<ListGrab> scenario_grab; // the list of scenarios is being dragged
     int scenario_selected = 0;
     bool scenario_enhanced_rules = true;
     std::uint8_t scenario_ai_mode = 1;
@@ -826,11 +833,7 @@ struct UiState {
     std::string save_name_input = "Colony_1";
     bool save_name_focused = false;
     int save_scroll = 0;
-    struct SaveGrab {
-        int y = 0, scroll = 0;
-        bool bar = false;
-    };
-    std::optional<SaveGrab> save_grab; // the list of saves is being dragged
+    std::optional<ListGrab> save_grab; // the list of saves is being dragged
     /// Largest enlargement of menus and panels, for touch screens; each uses what fits it.
     float max_zoom = 1.0f;
     /// Upper end of the interface scale slider (the History Edition's 2.0; Android: what fits).
