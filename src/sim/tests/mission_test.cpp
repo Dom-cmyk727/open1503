@@ -205,6 +205,104 @@ TEST_CASE("mission: a frozen city is saved, and a state without one keeps its ol
     CHECK(read(after) == state);
 }
 
+TEST_CASE("mission: units of the maps, and mission 6 won by landing and lost without guns "
+          "(game files)") {
+    const auto game = anno::test::game_dir();
+    if (!game) {
+        MESSAGE("skipped: ANNO1503_GAME_DIR not set");
+        return;
+    }
+    const auto registry =
+        anno::sim_load::load_original_registry(*game, anno::sim_load::FigureEntries::Required);
+    REQUIRE(registry.error.empty());
+    const auto templates = anno::sim_load::scan_island_templates(*game);
+    const SimConfig cfg;
+    const auto rules = enhanced_mode_rules();
+    const auto seams = enhanced_seams(cfg);
+    std::size_t land = 0, mules = 0, guns = 0, maps = 0;
+    std::optional<World> sixth;
+    for (const auto& e :
+         std::filesystem::recursive_directory_iterator(anno::test::scenes_dir(*game))) {
+        if (e.path().extension() != ".sze")
+            continue;
+        CAPTURE(e.path().filename().string());
+        std::ifstream in(e.path(), std::ios::binary);
+        const std::vector<std::uint8_t> bytes{std::istreambuf_iterator<char>(in), {}};
+        auto loaded = anno::sim_load::load_scenario_with_context(bytes, e.path(), *game, templates,
+                                                                 *registry.types, cfg, rules);
+        REQUIRE_MESSAGE(loaded.ok(), (loaded.ok() ? "" : loaded.error()));
+        ++maps;
+        for (const auto& f : loaded.value().loaded.spec.figures) {
+            land += f.on_land && !f.follows ? 1u : 0u;
+            mules += f.follows ? 1u : 0u;
+            guns += f.cannons;
+        }
+        if (e.path().filename() == "S01_06_01.sze") {
+            auto ext = enhanced_mode_extensions();
+            ext.ai_profiles = loaded.value().loaded.ai_profiles;
+            auto made = World::create(loaded.value().loaded.spec, registry.types, cfg, rules, seams,
+                                      serial_executor(), ext);
+            REQUIRE_MESSAGE(made.ok(), (made.ok() ? "" : made.error()));
+            sixth = std::move(made).value();
+        }
+    }
+    CHECK(maps == 50);
+    CHECK(land == 2317); // every SOLDAT record of the game
+    CHECK(mules == 29);
+    CHECK(guns > 1000);
+
+    REQUIRE(sixth.has_value());
+    auto& w = *sixth;
+    REQUIRE(w.initialize_scripts().empty());
+    run(w, 30);
+    REQUIRE(w.mission().outcome(0) == nullptr);
+    auto lost = reloaded(w, registry.types, seams);
+    const PlayerId human{0};
+    FigureId ship;
+    for (const auto& f : w.figures().list.slots)
+        if (f && f->owner == human && f->nav)
+            ship = f->id;
+    REQUIRE(ship.valid());
+    // Landing in the area the script names wins.
+    const auto& area = w.script().program->areas.at(0);
+    ApplyResult landed;
+    landed.status = Reject::OutOfRange;
+    for (auto y = std::min(area.y0, area.y1) + 4; y < std::max(area.y0, area.y1) && !landed.ok(); y += 8)
+        for (auto x = std::min(area.x0, area.x1) + 4; x < std::max(area.x0, area.x1) && !landed.ok();
+             x += 8) {
+            Access::relocate(w, ship, FixedPos{x * 256 + 128, y * 256 + 128});
+            landed = w.apply(Command{human, make_disembark_scout_cmd({ship, x, y})});
+        }
+    REQUIRE(landed.ok());
+    std::size_t marching = 0;
+    for (const auto& f : w.figures().list.slots)
+        if (f && f->owner == human && f->job == kJobSoldierPatrol)
+            for (auto y = std::min(area.y0, area.y1) + 1; y < std::max(area.y0, area.y1); ++y)
+                if (w.apply(Command{human, make_move_land_unit_cmd(
+                                               {f->id, (area.x0 + area.x1) / 2, y})})
+                        .ok()) {
+                    ++marching;
+                    break;
+                }
+    CHECK(marching > 0);
+    for (int i = 0; i < 60 && w.mission().outcome(0) == nullptr; ++i)
+        run(w, 5);
+    REQUIRE(w.mission().outcome(0) != nullptr);
+    CHECK(w.mission().outcome(0)->won);
+
+    // Without mortars and gunners the mission is lost.
+    std::vector<FigureId> gone;
+    for (const auto& f : lost.figures().list.slots)
+        if (f && f->owner == human && (f->kind == 711 || f->kind == 713))
+            gone.push_back(f->id);
+    CHECK_FALSE(gone.empty());
+    for (auto id = gone.rbegin(); id != gone.rend(); ++id) // gunners after their guns
+        (void)remove_figure(Access::figures(lost), *id);
+    run(lost, 5);
+    REQUIRE(lost.mission().outcome(0) != nullptr);
+    CHECK_FALSE(lost.mission().outcome(0)->won);
+}
+
 TEST_CASE("mission: campaign mission 2 from its start to victory and to defeat (game files)") {
     const auto game = anno::test::game_dir();
     if (!game) {

@@ -18,6 +18,7 @@
 #include <doctest/doctest.h>
 
 #include <anno/formats/sha256.hpp>
+#include <anno/sim/enhanced_gameplay.hpp>
 #include <anno/sim/scenario_formats.hpp>
 #include <anno/sim/ship.hpp>
 #include <anno/sim/synthetic.hpp>
@@ -577,6 +578,115 @@ TEST_CASE("UNIT1 held donkey hierarchy uses the nonspatial parent cache through 
     CHECK(restored.value().check_invariants().empty());
 }
 
+TEST_CASE("UNIT2 soldiers, gun crews, mules on land and ship cannons") {
+    constexpr std::uint16_t gun = 60004, gunner = 60005;
+    sim::TypeRegistry::Builder b;
+    sim::FigureType ship{ship_kind, 0, 2560, 0, 0};
+    ship.bewohntype = 113;
+    ship.nav = sim::NavFacts{154618816, 472446400, 12000, 2, 2, 0, 1280};
+    const auto walker = [](std::uint32_t kind, std::uint32_t type) {
+        sim::FigureType t{kind, 0, 2560, 0, 0};
+        t.bewohntype = type;
+        return t;
+    };
+    b.figure_type(ship)
+        .figure_type(walker(scout_kind, 97))
+        .figure_type(walker(donkey_kind, 53))
+        .figure_type(walker(gun, 108))
+        .figure_type(walker(gunner, 107))
+        .unit_import_facts(ship_kind, {12000, 2, 2, 6})
+        .unit_import_facts(scout_kind, {350, 2, 0, 0})
+        .unit_import_facts(donkey_kind, {400, 0, 0, 0})
+        .unit_import_facts(gun, {1100, 0, 1, 0})
+        .unit_import_facts(gunner, {700, 0, 0, 0});
+    auto built = b.build();
+    REQUIRE_MESSAGE(built, (built ? "" : built.error()));
+    const auto types = built.value();
+
+    const auto entry = [](std::uint16_t id, std::uint16_t kind, std::uint8_t slot, const Buf& rest) {
+        Buf e;
+        u16(e, id);
+        u16(e, kind);
+        e.push_back(slot);
+        e.push_back(0);
+        append(e, rest);
+        return tagged("CREW", tagged("ENTRY", e));
+    };
+    const auto gun_records = [&](std::uint16_t crew_id) {
+        Buf r = tagged("HEAD", walker_head(900));
+        append(r, tagged("PRIVAT", entry(crew_id, gunner, 0, tagged("HEAD", walker_head(700)))));
+        append(r, tagged("TASK", Buf{20, 2, 2, 0x77, 0xf4, 0, 1, 0}));
+        return r;
+    };
+    Buf mule;
+    u16(mule, donkey_kind);
+    u16(mule, 11);
+    u16(mule, 25); // 2.5, 3.5 tiles
+    u16(mule, 35);
+    append(mule, tagged("HEAD", walker_head(400)));
+
+    Buf armed = head(128, 0);
+    armed[8] = 5; // cannons
+    Buf ship_rest = tagged("HEAD", armed);
+    append(ship_rest, tagged("WAREN", holds()));
+    Buf aboard = entry(21, gun, 1, gun_records(22));
+    append(aboard, tagged("ROUTE", tagged("ENTRY", Buf{9, 0, 1, 0, 2, 0})));
+    append(ship_rest, tagged("PRIVAT", aboard));
+    Buf over = armed;
+    over[8] = 9; // above the type's 6
+    Buf over_rest = tagged("HEAD", over);
+    append(over_rest, tagged("WAREN", holds()));
+
+    Buf actors = tagged("SOLDAT", unit(10, scout_kind, scout_records(350, tagged("ESEL", mule))));
+    append(actors, tagged("SOLDAT", unit(12, gun, gun_records(13))));
+    append(actors, tagged("SCHIFF", unit(20, ship_kind, ship_rest)));
+    append(actors, tagged("SCHIFF", unit(30, ship_kind, over_rest)));
+    auto loaded = sim::load_scenario(source(actors), *types, {});
+    REQUIRE_MESSAGE(loaded, (loaded ? "" : loaded.error()));
+    // What is not carried over is said: three orders, one route.
+    std::size_t orders = 0, routes = 0;
+    for (const auto& w : loaded.value().warnings) {
+        orders += w.message.find("unit order 20") != std::string::npos ? 1u : 0u;
+        routes += w.message.find("trade route") != std::string::npos ? 1u : 0u;
+    }
+    CHECK(orders == 2);
+    CHECK(routes == 1);
+
+    auto w = made(loaded.value().spec, types);
+    const auto at = [&](sim::Slot slot) -> const sim::Figure& {
+        REQUIRE(w.figures().list.slots[slot].has_value());
+        return *w.figures().list.slots[slot];
+    };
+    CHECK(at(10).job == sim::kJobSoldierPatrol); // 717 alone is the scout; this kind is authored
+    CHECK(at(10).transport.wait == sim::kManualMoveSentinel);
+    CHECK(at(11).job == sim::kJobScoutMule);
+    CHECK_FALSE(at(11).parent.valid());
+    CHECK((at(11).home_counter | std::uint64_t{at(11).cargo_88} << 32) == at(10).id.v);
+    CHECK(at(11).pos == sim::FixedPos{640, 896});
+    CHECK(at(12).job == sim::kJobSoldierPatrol);
+    CHECK(at(12).hp == 900);
+    CHECK(at(13).parent == at(12).id);
+    CHECK(at(13).crew_slot == 0);
+    CHECK(at(13).job == 0);
+    CHECK(at(20).cargo_88 == 5);
+    CHECK((at(20).state_word & 0x8000u) == 0);
+    CHECK(at(21).parent == at(20).id);
+    CHECK(at(22).parent == at(21).id);
+    CHECK(at(30).cargo_88 == 6);
+    CHECK(w.check_invariants().empty());
+    const auto saved = w.save();
+    auto restored = sim::World::load(saved, types);
+    REQUIRE(restored);
+    CHECK(restored.value().save() == saved);
+
+    // A gunner is not a gun: nothing can be nested without end.
+    Buf deep = tagged("HEAD", walker_head(900));
+    append(deep, tagged("PRIVAT", entry(13, gun, 0, gun_records(14))));
+    auto nested = sim::load_scenario(source(tagged("SOLDAT", unit(12, gun, deep))), *types, {});
+    REQUIRE_FALSE(nested);
+    CHECK(nested.error().find("unsupported required") != std::string::npos);
+}
+
 TEST_CASE("UNIT1 malformed and unsupported actors refuse the complete import") {
     const auto legal = source(tagged("SCHIFF", unit(37, ship_kind, ship_records(crew()))));
     auto positive = sim::load_scenario(legal, *registry(), {});
@@ -609,9 +719,9 @@ TEST_CASE("UNIT1 malformed and unsupported actors refuse the complete import") {
         {"scout in ESEL",
          tagged("SCHIFF", unit(37, ship_kind, ship_records(crew(2, 1, 350, esel(4, scout_kind))))),
          "unsupported actor"});
-    cases.push_back({"unheld ESEL",
+    cases.push_back({"mule on land outside the world",
                      tagged("SOLDAT", unit(2, scout_kind, scout_records(350, esel()))),
-                     "unheld ESEL"});
+                     "ESEL: position"});
     Buf r = ship_records();
     append(r, tagged("HEAD", head(128, 0)));
     cases.push_back({"duplicate HEAD", tagged("SCHIFF", unit(37, ship_kind, r)), "HEAD"});

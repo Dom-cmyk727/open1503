@@ -1077,10 +1077,6 @@ void enhanced_city_pass(void* /*ctx*/, const TickContext& tc, Island& island, Ci
 }
 
 // --- 2. Enhanced Figure Tick: Workers, Civilians, Wildlife, Hunter/Scout/Soldier & Naval ---
-enum : std::uint32_t {
-    kManualMoveSentinel = 0xFFFF0000u,
-};
-
 std::int64_t det_isqrt64(std::int64_t n) {
     if (n <= 0) return 0;
     std::uint64_t x = static_cast<std::uint64_t>(n);
@@ -1717,6 +1713,20 @@ std::uint32_t compute_land_unit_upkeep(std::uint32_t kind) {
     }
 }
 
+/// The recruitable unit that natives, pirates and the persons of the missions fight like: the one
+/// of the same BEWOHNTYPE (FigurenHeader.dat).
+std::uint32_t fights_like(std::uint32_t kind) {
+    switch (kind) {
+    case 251u: case 310u: case 385u: case 388u: case 397u: case 607u:
+    case 800u: case 801u: case 802u: case 817u: case 818u: return 704u; // swordsman
+    case 339u: return 701u;            // archer
+    case 373u: return 702u;            // lancer
+    case 345u: case 383u: return 705u; // cavalry
+    case 609u: return 708u;            // marksman
+    default: return kind;
+    }
+}
+
 LandUnitCombatStats compute_land_combat_stats(std::uint32_t kind, std::uint32_t job,
                                               const Player* owner) {
     const auto has = [&](std::uint32_t rid) {
@@ -1732,7 +1742,7 @@ LandUnitCombatStats compute_land_combat_stats(std::uint32_t kind, std::uint32_t 
         s.upkeep = 1u;
         return s;
     }
-    switch (kind) {
+    switch (fights_like(kind)) {
     case 700u: // Pikeman
         s.range_tiles = 1; s.range_q8 = 192; s.dmg = 40u; s.cooldown_ticks = 750u;
         return s;
@@ -1828,6 +1838,18 @@ std::uint32_t compute_land_unit_max_hp(std::uint32_t kind, const Player* /*owner
     case 716u: return 350u;  // Medic
     case 717u: return 350u;  // Scout
     case 718u: return 400u;  // Pack Mule
+    // Natives, pirates and the persons of the missions (FigurenHeader.dat).
+    case 251u: return 200u;
+    case 346u: return 40u;
+    case 339u: case 373u: return 600u;
+    case 397u: return 700u;
+    case 383u: case 609u: return 800u;
+    case 385u: case 801u: return 900u;
+    case 310u: case 388u: case 800u: case 817u: return 1000u;
+    case 802u: return 1050u;
+    case 345u: return 1100u;
+    case 607u: return 1300u;
+    case 818u: return 1800u;
     default: return 350u;
     }
 }
@@ -7374,6 +7396,13 @@ struct EnhancedCommands {
                             break;
                         }
                     }
+                }
+            }
+            // The crew of a war machine goes with it.
+            if (const auto crew = w.figures_.children.find(unit_id);
+                crew != w.figures_.children.end()) {
+                for (const FigureId child : std::vector<FigureId>(crew->second)) {
+                    (void)remove_figure(w.figures_, child);
                 }
             }
             (void)remove_figure(w.figures_, unit_id);

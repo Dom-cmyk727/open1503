@@ -134,15 +134,16 @@ TEST_CASE("play: startup fault pauses and repeated synchronous turns cannot cons
     CHECK(runner.state_hash() == frozen);
 }
 
-TEST_CASE("play loader: unsupported original actors are refused instead of silently omitted") {
+TEST_CASE("play loader: units of a map load, a script that cannot be read refuses it") {
     const auto dir = anno::test::game_dir();
     if (!dir) {
         MESSAGE("skipped: ANNO1503_GAME_DIR not set");
         return;
     }
-    auto loaded = anno::app::load_play(*dir, *dir / "Scenes/0200Single/Single_01.sze");
-    REQUIRE_FALSE(loaded);
-    CHECK_MESSAGE(loaded.error() == "players[7].SCHIFF[0].PRIVAT.CREW.ENTRY[0].PRIVAT.ESEL.TASK: "
-                                    "unsupported unit record/state",
-                  loaded.error());
+    CHECK(anno::app::load_play(*dir, *dir / "Scenes/0200Single/Single_01.sze").ok());
+    auto refused = anno::app::load_play(*dir, *dir / "Scenes/0100Kampagne01/S01_04_01.sze");
+    REQUIRE_FALSE(refused);
+    CHECK_MESSAGE(refused.error().find("unsupported object definition: OBJECT_ANLAGE") !=
+                      std::string::npos,
+                  refused.error());
 }

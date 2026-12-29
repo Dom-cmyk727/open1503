@@ -107,6 +107,8 @@ enum EnhancedFigureJob : std::uint32_t {
     kJobWildlife = 0x3Eu,
     kJobWhalerBoat = 0x3Fu,
 };
+/// TransportState::wait of a scout or soldier that holds its place instead of wandering.
+enum : std::uint32_t { kManualMoveSentinel = 0xFFFF0000u };
 
 /// Default service & overlay radius (tiles) for Fire Brigades (1350, whose Anlagen HEAD radius is 0).
 inline constexpr std::uint32_t kFireBrigadeServiceRadius = 40u;

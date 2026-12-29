@@ -21,7 +21,7 @@ namespace {
 namespace tagged = formats::tagged;
 using formats::Bytes;
 using FigureSpec = ScenarioSpec::FigureSpec;
-enum class Role { Ship, Scout, CrewScout, HeldDonkey };
+enum class Role { Ship, Land, Crew, Gunner, HeldDonkey, LandDonkey };
 
 struct Coordinate {
     std::int32_t q8 = 0;
@@ -146,7 +146,8 @@ class Decoder {
                 if (ship) {
                     f.nav_position_q32 = std::array{x.value().q32, y.value().q32};
                 }
-                if (auto error = actor(u.id, std::move(f), ship ? Role::Ship : Role::Scout,
+                f.on_land = !ship;
+                if (auto error = actor(u.id, std::move(f), ship ? Role::Ship : Role::Land,
                                        u.records, path, record.offset);
                     !error.empty()) {
                     return error;
@@ -176,8 +177,12 @@ class Decoder {
                       std::uint64_t offset) {
         const auto* type = types_.find_figure_type(f.kind);
         const auto* facts = types_.unit_import_facts(f.kind);
-        const auto expected = role == Role::Ship ? 113U : role == Role::HeldDonkey ? 53U : 97U;
-        if (type == nullptr || type->bewohntype != expected || facts == nullptr ||
+        const bool donkey = role == Role::HeldDonkey || role == Role::LandDonkey;
+        // 97 is the scout, 98 to 112 are the soldiers, war machines and armed natives.
+        const auto expected = [&](std::uint32_t c) {
+            return role == Role::Ship ? c == 113U : donkey ? c == 53U : c >= 97U && c <= 112U;
+        };
+        if (type == nullptr || !expected(type->bewohntype) || facts == nullptr ||
             ((role == Role::Ship) != type->nav.has_value())) {
             return path + ": unsupported actor kind/class/import facts " + std::to_string(f.kind) +
                    " at offset " + std::to_string(offset);
@@ -270,8 +275,12 @@ class Decoder {
                 if (auto error = private_records(index, role, record, path); !error.empty()) {
                     return error;
                 }
-            } else if (record.name == "TASK" && record.payload.empty()) {
-                // No task is the sole supported task state; nonempty tasks must not vanish.
+            } else if (record.name == "TASK" && known_task(record.payload)) {
+                if (!record.payload.empty()) {
+                    warning(path + ".TASK", record,
+                            "unit order " + std::to_string(record.payload[0]) +
+                                " is not carried over; the unit stays where it is");
+                }
             } else {
                 return path + "." + std::string(record.name) + ": unsupported unit record/state";
             }
@@ -282,7 +291,15 @@ class Decoder {
         return {};
     }
 
-    // Only Ship -> CrewScout -> HeldDonkey calls actor again. Role checks precede those calls;
+    // The orders of the original files: byte 0 is the order, 1 to a place (two f32 follow), 3 only
+    // for ships, 20 and 21 only for land units. What 3, 20 and 21 mean is not known.
+    static bool known_task(formats::Bytes task) {
+        return task.empty() || (task.size() == 14 && task[0] == 1) ||
+               (task.size() == 8 && (task[0] == 3 || task[0] == 20 || task[0] == 21));
+    }
+
+    // Only Ship -> Crew, Land or Crew -> Gunner (a war machine) and Land or Crew -> donkey call
+    // actor again. Role checks precede those calls;
     // arbitrary nested tags never cause unbounded recursion or an actor to be silently skipped.
     std::string private_records(std::uint32_t index, Role role, const tagged::Record& record,
                                 const std::string& path) {
@@ -291,9 +308,12 @@ class Decoder {
             return path + ".PRIVAT: " + records.error();
         }
         bool crew = false, donkey = false, private_head = false;
+        const auto* carrier = types_.unit_import_facts(out_.figures[index].kind);
+        const bool takes_crew = role == Role::Ship || ((role == Role::Land || role == Role::Crew) &&
+                                                       carrier->crew_slots != 0);
         for (const auto& child : records.value()) {
             const auto where = path + ".PRIVAT." + std::string(child.name);
-            if (role == Role::Ship && child.name == "CREW") {
+            if (takes_crew && child.name == "CREW") {
                 if (crew) {
                     return where + ": duplicate crew record";
                 }
@@ -302,7 +322,6 @@ class Decoder {
                 if (!entries) {
                     return where + ": " + entries.error();
                 }
-                const auto* facts = types_.unit_import_facts(out_.figures[index].kind);
                 std::set<std::uint32_t> slots;
                 std::uint32_t ordinal = 0;
                 for (const auto& entry : entries.value()) {
@@ -312,7 +331,7 @@ class Decoder {
                         return at + ": malformed or unsupported crew prefix";
                     }
                     const auto slot = entry.payload[4];
-                    if (slot >= facts->crew_slots || !slots.insert(slot).second) {
+                    if (slot >= carrier->crew_slots || !slots.insert(slot).second) {
                         return at + ": duplicate or unavailable crew slot";
                     }
                     auto body =
@@ -328,20 +347,19 @@ class Decoder {
                     f.pos = out_.figures[index].pos; // Ship reader.
                     f.state_word = 0x88; // Constructor8; attach (&AE)|80; stop preserves8.
                     if (auto error = actor(formats::u16_le(entry.payload, 0), std::move(f),
-                                           Role::CrewScout, body.value(), at, entry.offset);
+                                           role == Role::Ship ? Role::Crew : Role::Gunner,
+                                           body.value(), at, entry.offset);
                         !error.empty()) {
                         return error;
                     }
                 }
-            } else if ((role == Role::Scout || role == Role::CrewScout) && child.name == "ESEL") {
+            } else if ((role == Role::Land || role == Role::Crew) && child.name == "ESEL") {
                 if (donkey || child.payload.size() < 8) {
                     return where + ": duplicate or malformed ESEL";
                 }
                 donkey = true;
                 const auto state = out_.figures[index].state_word;
-                if (role != Role::CrewScout || (state & 0x80U) == 0) {
-                    return where + ": unheld ESEL placement is unsupported";
-                }
+                const bool land = role == Role::Land;
                 auto body =
                     tagged::parse_records(child.payload.subspan(8), payload_offset(child) + 8);
                 if (!body) {
@@ -350,13 +368,28 @@ class Decoder {
                 FigureSpec f;
                 f.kind = formats::u16_le(child.payload, 0);
                 f.owner = out_.figures[index].owner;
-                f.parent = index;
-                // Original held ownxyz is uninitialized; normalize only this nonspatial
-                // cached point to its effective parent, as the established carrier model does.
                 f.pos = out_.figures[index].pos;
-                f.state_word = (state & 0xafU) | 0x80U;
+                if (land) {
+                    // Its own place, in tenths of a tile.
+                    const auto x = std::int64_t{formats::u16_le(child.payload, 4)} * 256 / 10;
+                    const auto y = std::int64_t{formats::u16_le(child.payload, 6)} * 256 / 10;
+                    if (x >= std::int64_t{settings_.world_width} * 256 ||
+                        y >= std::int64_t{settings_.world_height} * 256) {
+                        return where + ": position outside world";
+                    }
+                    f.pos = {static_cast<std::int32_t>(x), static_cast<std::int32_t>(y)};
+                    f.dir16 = out_.figures[index].dir16;
+                    f.on_land = true;
+                    f.follows = index;
+                } else {
+                    // Original held ownxyz is uninitialized; normalize only this nonspatial
+                    // cached point to its effective parent, as the established carrier model does.
+                    f.parent = index;
+                    f.state_word = (state & 0xafU) | 0x80U;
+                }
                 if (auto error = actor(formats::u16_le(child.payload, 2), std::move(f),
-                                       Role::HeldDonkey, body.value(), where, child.offset);
+                                       land ? Role::LandDonkey : Role::HeldDonkey, body.value(),
+                                       where, child.offset);
                     !error.empty()) {
                     return error;
                 }
@@ -369,8 +402,13 @@ class Decoder {
                 }
                 private_head = true;
                 warning(where, child, "inactive private route state is not projected");
-            } else if (role == Role::Ship && child.name == "ROUTE" && child.payload.empty()) {
-                // An empty inactive route has no commands. Nonempty routes refuse below.
+            } else if (role == Role::Ship && child.name == "ROUTE" &&
+                       tagged::parse_records(child.payload, payload_offset(child))) {
+                if (!child.payload.empty()) {
+                    warning(where, child, "the trade route is not carried over; the ship waits");
+                }
+            } else if (role == Role::Land && child.name == "SBT" && child.payload.size() == 16) {
+                warning(where, child, "siege tower state is not known");
             } else {
                 return where + ": unsupported required unit private record/state";
             }

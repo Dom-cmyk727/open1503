@@ -196,6 +196,10 @@ struct ScenarioSpec {
         /// A navigating import's initial tile coordinates in Q32. Its Q8 view must equal pos.
         /// Absent retains make_nav_motion(pos); this is input, not a new native field.
         std::optional<std::array<std::int64_t, 2>> nav_position_q32 = std::nullopt;
+        /// A soldier, scout or mule that starts on land; it holds its place until it gets an order.
+        bool on_land = false;
+        /// A mule on land: the index in `figures` of its scout; an earlier figure on land.
+        std::optional<std::uint32_t> follows = std::nullopt;
         /// Initial mounted ship cannons (projected into Figure::cargo_88 for navigating ships).
         std::uint32_t cannons = 0;
     };

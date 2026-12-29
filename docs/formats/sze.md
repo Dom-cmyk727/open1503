@@ -210,6 +210,16 @@ Ships per figure: 1501: 29, 1502: 64, 1503: 38, 1504: 42, 1505: 25, 1506: 61, 15
 
 `x`/`y` are kept as raw IEEE 754 bits in `crates/formats` (byte-identical round trip). They are file data, not sim state; the simulation converts them to its fixed-point positions.
 
+### What the engine takes over
+All 2,317 land units, the crews and the ships of the 50 scenarios are loaded.
+
+- **Ship `HEAD` byte 8:** the number of cannons (P: never above the type's maximum, `LOGIC[0x26]`, on all 327 ships, and 0 on every ship of a type that carries none).
+- **War machines** (class 108 to 112) have their gunners in `PRIVAT/CREW`, on land and on board.
+- **`ESEL` on land** has its own place; the two words are tenths of a tile (P: all 29 stand exactly where their scout does).
+- **`TASK`, not taken over:** byte 0 is the order: 1 with two f32 (a place), 3 only on ships, 20 and 21 only on land units. What 3, 20 and 21 mean is not known. Land units hold their place until they get an order or an enemy comes near.
+- **`ROUTE`, not taken over:** the trade routes of 38 ships; those ships wait.
+- Natives, pirates and the persons of the missions fight like the recruitable unit of the same class, with their own health. This is a choice, not a finding.
+
 ### Unit cargo (`WAREN`)
 
 An array of eight-byte cargo-hold entries, in hold order. D: `AnnoWelt.dll`

@@ -290,8 +290,9 @@ struct Host final : ScriptHost {
                     continue;
             } else if (f.owner != bindings[e.mapping])
                 continue;
-            if (in_area && !inside(p.areas[e.index], *carrier(f)))
-                continue;
+            const auto& holder = *carrier(f);
+            if (holder.expiry_stamp || (in_area && !inside(p.areas[e.index], holder)))
+                continue; // the crew of a lost gun or ship goes with it
             if (e.query == ScriptQuery::ShipCount)
                 count += f.nav ? 1u : 0u;
             else if (e.query == ScriptQuery::SoldierCount)
