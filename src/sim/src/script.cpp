@@ -114,6 +114,90 @@ struct Compiler {
         fail(at, "unknown inhabitant level: " + std::string(name));
         return std::nullopt;
     }
+    /// The figure type of a unit name.
+    static std::optional<std::uint32_t> unit(std::string_view name) {
+        static constexpr std::pair<std::string_view, std::uint32_t> kUnits[]{
+            {"BOGENSCHUETZE", 701},    {"SPIESSTRAEGER", 702}, {"MUSKETENSCHUETZE", 703},
+            {"SCHWERTKAEMPFER", 704},  {"KAVALERIE", 705},     {"KATAPULT", 706},
+            {"ARMBRUSTSCHUETZE", 709}, {"KANONEN", 710},       {"MOERSER", 711},
+            {"BEDIENER", 713},         {"MEDICUS", 716},       {"PIONIER", 717}};
+        for (const auto& [n, kind] : kUnits)
+            if (n == upper(name))
+                return kind;
+        return std::nullopt;
+    }
+    std::optional<std::uint32_t> city_object(std::string_view name, std::size_t at) {
+        for (std::size_t i = 0; i < p.city_objects.size(); ++i)
+            if (upper(p.city_objects[i].name) == upper(name))
+                return static_cast<std::uint32_t>(i);
+        fail(at, "unknown city object: " + std::string(name));
+        return std::nullopt;
+    }
+    /// The queries that count something of a player or an area, and WAR_STATUS and MAKES_PROFIT.
+    /// nullopt: not one of them.
+    std::optional<bool> count_query(const bb::Primary& l, ScriptExpr& e) {
+        const auto subject = upper(l.subject), query = upper(l.query);
+        const bool of_player = subject == "PLAYER", of_area = subject == "AREA";
+        bool compared = true, argument = true;
+        if (of_player && query == "INHABITANT_AMOUNT") {
+            e.query = ScriptQuery::InhabitantsTotal;
+            argument = false;
+        } else if (of_player && query == "SHIPCNT") {
+            e.query = ScriptQuery::ShipCount;
+            argument = false;
+        } else if (of_player && query == "MAKES_PROFIT") {
+            e.query = ScriptQuery::Profit;
+            argument = compared = false;
+        } else if (of_player && query == "WAR_STATUS") {
+            e.query = ScriptQuery::AtWar;
+            compared = false;
+        } else if (of_player && query == "SOLDIERCOUNT")
+            e.query = ScriptQuery::SoldierCount;
+        else if (of_area && query == "SOLDIERCNT_FROM")
+            e.query = ScriptQuery::AreaSoldiers;
+        else if (of_area && query == "CONTAINS")
+            e.query = ScriptQuery::AreaGoods;
+        else
+            return std::nullopt;
+        if (l.arg.has_value() != argument || l.value.has_value() != compared ||
+            (compared && l.value->kind != bb::ValueKind::Number))
+            return fail(l.offset, "unsupported query: " + bb::describe(l));
+        if (compared) {
+            const auto n = number(l.value->text, l.offset);
+            if (!n)
+                return false;
+            e.value = *n;
+            e.compare = l.op == "=="  ? ScriptCompare::Equal
+                        : l.op == "<" ? ScriptCompare::Less
+                                      : ScriptCompare::Greater;
+        }
+        const auto set = [](std::uint32_t& out, const std::optional<std::uint32_t>& v) {
+            if (v)
+                out = *v;
+            return v.has_value();
+        };
+        if (of_player ? !set(e.mapping, mapping(l.name, l.offset))
+                      : !set(e.index, area(l.name, l.offset)))
+            return false;
+        if (e.query == ScriptQuery::AtWar)
+            return set(e.other, mapping(*l.arg, l.offset));
+        if (e.query == ScriptQuery::AreaSoldiers)
+            return set(e.mapping, mapping(*l.arg, l.offset));
+        if (e.query == ScriptQuery::SoldierCount) {
+            const auto kind = upper(*l.arg) == "ALL" ? std::optional{kScriptAllLevels}
+                                                     : unit(*l.arg);
+            return set(e.index, kind) || fail(l.offset, "unknown unit: " + *l.arg);
+        }
+        if (e.query == ScriptQuery::AreaGoods) {
+            if (const auto kind = unit(*l.arg)) {
+                e.query = ScriptQuery::AreaUnits;
+                e.other = *kind;
+                return true;
+            }
+            return set(e.goods, good(*l.arg, l.offset));
+        }
+        return true;
+    }
     /// The commands of quest log, story, diplomacy and outcome. nullopt: not one of them.
     std::optional<bool> mission_statement(const std::string& name, const bb::Call& c,
                                           std::size_t at, ScriptInstruction& i) {
@@ -156,7 +240,7 @@ struct Compiler {
             i.action = ScriptAction::QuestDraw;
             return args("");
         }
-        if (name == "SHOWTEXT") {
+        if (name == "SHOWTEXT" || name == "SHOWMESSAGE") {
             i.action = ScriptAction::ShowText;
             if (!args("s"))
                 return false;
@@ -170,7 +254,21 @@ struct Compiler {
         if (name == "WON" || name == "LOST") {
             i.action = ScriptAction::Outcome;
             i.value = name == "WON" ? 1u : 0u;
-            return args("s") && set(i.index, mapping(text(0), at));
+            // What the number of the second form means is not known; it does not change who wins.
+            return (c.args.size() == 2 ? args("sn") : args("s")) &&
+                   set(i.index, mapping(text(0), at));
+        }
+        if (name == "MINIMAP_ALERT") {
+            i.action = ScriptAction::MapAlert;
+            return args("nn") && signed_number(0, i.index) && signed_number(1, i.other);
+        }
+        if (name == "FREEZE_CITY") {
+            i.action = ScriptAction::FreezeCity;
+            return args("s") && set(i.index, city_object(text(0), at));
+        }
+        if (name == "PLAYVIDEO") {
+            i.action = ScriptAction::PlayVideo;
+            return args("s");
         }
         if (name == "GOTO_SCREEN") {
             i.action = ScriptAction::GotoScreen;
@@ -349,6 +447,12 @@ struct Compiler {
             e.offset = static_cast<std::uint32_t>(l.offset);
             if (!l.subject.empty()) {
                 const auto query = upper(l.query);
+                if (const auto counted = count_query(l, e)) {
+                    if (!*counted)
+                        return std::nullopt;
+                    p.expressions.push_back(e);
+                    return static_cast<std::uint32_t>(p.expressions.size() - 1);
+                }
                 if (upper(l.subject) == "OBJECT" && query == "KILLED" && !l.arg && !l.value) {
                     auto object =
                         std::find_if(p.city_objects.begin(), p.city_objects.end(),
@@ -430,7 +534,8 @@ struct Compiler {
                     return static_cast<std::uint32_t>(p.expressions.size() - 1);
                 }
                 if (upper(l.subject) != "AREA" || !l.arg || l.value ||
-                    (query != "TOUCHED_BY_SHIP_FROM" && query != "TOUCHED_BY_SOLDIER_FROM")) {
+                    (query != "TOUCHED_BY_SHIP_FROM" && query != "TOUCHED_BY_SOLDIER_FROM" &&
+                     query != "TOUCHED_BY_SOLDIERS_FROM")) {
                     fail(l.offset, "unsupported query: " + bb::describe(l));
                     return std::nullopt;
                 }

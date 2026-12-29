@@ -50,18 +50,26 @@ struct MissionAttack {
     friend bool operator==(const MissionAttack&, const MissionAttack&) = default;
 };
 
+/// FREEZE_CITY: the computer player no longer builds in this city.
+struct MissionFrozen {
+    std::uint32_t island = 0, city = 0;
+    friend bool operator==(const MissionFrozen&, const MissionFrozen&) = default;
+};
+
 struct MissionState {
     std::vector<MissionQuest> quests; ///< in the order the script first named them
     std::vector<MissionOutcome> outcomes;
     std::vector<MissionTrade> trades;
     std::vector<MissionOffer> offers;
     std::vector<MissionAttack> attacks;
+    std::vector<MissionFrozen> frozen;
     friend bool operator==(const MissionState& a, const MissionState& b) {
         const auto same = [](const auto& x, const auto& y) {
             return std::equal(x.begin(), x.end(), y.begin(), y.end());
         };
         return same(a.quests, b.quests) && same(a.outcomes, b.outcomes) &&
-               same(a.trades, b.trades) && same(a.offers, b.offers) && same(a.attacks, b.attacks);
+               same(a.trades, b.trades) && same(a.offers, b.offers) && same(a.attacks, b.attacks) &&
+               same(a.frozen, b.frozen);
     }
 
     void show_quest(std::uint32_t player, const std::string& key, bool shown) {
@@ -127,6 +135,14 @@ struct MissionState {
             return o.player == player.v && o.goods == goods;
         });
     }
+    [[nodiscard]] bool is_frozen(std::uint32_t island, std::uint32_t city) const {
+        return std::find(frozen.begin(), frozen.end(), MissionFrozen{island, city}) != frozen.end();
+    }
+    void freeze(std::uint32_t island, std::uint32_t city) {
+        if (!is_frozen(island, city)) {
+            frozen.push_back({island, city});
+        }
+    }
     void attack(const MissionAttack& order) {
         for (auto& a : attacks) {
             if (a.player == order.player) {
@@ -174,11 +190,24 @@ template <class A, class P> void mission_fields(A& a, P& m) {
         a.i32(t.x1);
         a.i32(t.y1);
     });
+    // Came later: written only if there is one, so that older saves still load.
+    bool more = !m.frozen.empty();
+    if constexpr (A::kReading) {
+        more = !a.failed() && a.remaining() > 0u;
+    }
+    if (more) {
+        ar::seq(a, m.frozen, 8, [&](auto& c) {
+            a.u32(c.island);
+            a.u32(c.city);
+        });
+    } else if constexpr (A::kReading) {
+        m.frozen.clear();
+    }
 }
 
 [[nodiscard]] inline std::string validate_mission_state(const MissionState& m) {
     if (std::max({m.quests.size(), m.outcomes.size(), m.trades.size(), m.offers.size(),
-                  m.attacks.size()}) > kMissionMaxRows) {
+                  m.attacks.size(), m.frozen.size()}) > kMissionMaxRows) {
         return "mission has too many entries";
     }
     for (const auto& q : m.quests) {

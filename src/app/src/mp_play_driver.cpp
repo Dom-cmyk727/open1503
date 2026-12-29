@@ -6164,6 +6164,14 @@ std::vector<GameSessionDriver::SimNoticeItem> GameSessionDriver::drain_sim_notic
             pending_mission_events_.push_back({});
             continue;
         }
+        if (ev.kind == sim::SimEventKind::ScriptAlert) {
+            SimNoticeItem item;
+            item.text = ui::is_german() ? "Auf der Karte ist etwas geschehen."
+                                        : "Something happened on the map.";
+            item.focus_tile = sim::TileXY{ev.x, ev.y};
+            out.push_back(std::move(item));
+            continue;
+        }
         if (ev.kind == sim::SimEventKind::ScriptCamera) {
             // At the start the view is on the player's ship; do not leave it for a spot close by.
             constexpr std::int32_t kSamePlaceTiles = 48;

@@ -58,7 +58,15 @@ enum class ScriptQuery : std::uint8_t {
     Inhabitants, ///< PLAYER .. INHABITANTCOUNT
     PlayerDead,  ///< PLAYER .. DEAD
     Bought,      ///< PLAYER .. BOUGHT "SELLER@GOOD"
-    WareCount    ///< OBJECT .. WARECOUNT
+    WareCount,   ///< OBJECT .. WARECOUNT
+    InhabitantsTotal, ///< PLAYER .. INHABITANT_AMOUNT, over all cities
+    AtWar,            ///< PLAYER .. WAR_STATUS "OTHER"
+    Profit,           ///< PLAYER .. MAKES_PROFIT
+    ShipCount,        ///< PLAYER .. SHIPCNT
+    SoldierCount,     ///< PLAYER .. SOLDIERCOUNT, index the figure type or kScriptAllLevels
+    AreaSoldiers,     ///< AREA .. SOLDIERCNT_FROM
+    AreaUnits,        ///< AREA .. CONTAINS a unit, other the figure type
+    AreaGoods         ///< AREA .. CONTAINS a good
 };
 inline constexpr std::uint32_t kScriptAllLevels = 0xffffffffu;
 enum class ScriptCompare : std::uint8_t { Truth, Equal, Less, Greater };
@@ -90,7 +98,10 @@ enum class ScriptAction : std::uint8_t {
     TradeLogClear, ///< index buyer, other seller, goods
     BuyOffer,      ///< index player, goods, value tons
     AttackArea,    ///< index player, other area
-    BeamDown       ///< index area
+    BeamDown,      ///< index area
+    MapAlert,      ///< index x, other y
+    FreezeCity,    ///< index city object
+    PlayVideo      ///< not played yet
 };
 struct ScriptInstruction {
     ScriptAction action = ScriptAction::Assign;

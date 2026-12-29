@@ -4,6 +4,7 @@
 #include <set>
 #include <utility>
 
+#include <anno/sim/enhanced_gameplay.hpp>
 #include <anno/sim/hash.hpp>
 #include <anno/sim/house_transition.hpp>
 #include <anno/sim/script_runtime.hpp>
@@ -147,6 +148,18 @@ struct Host final : ScriptHost {
                 ScriptWave{p.assets[i.index], i.offset, WaveAudience::AllLocal};
             return true;
         }
+        if (i.action == ScriptAction::MapAlert)
+            return emit(SimEventKind::ScriptAlert, std::bit_cast<std::int32_t>(i.index),
+                        std::bit_cast<std::int32_t>(i.other));
+        if (i.action == ScriptAction::PlayVideo)
+            return true;
+        if (i.action == ScriptAction::FreezeCity) {
+            if (!staged_mission)
+                staged_mission = mission->state;
+            const auto& city = p.city_objects[i.index];
+            staged_mission->freeze(city.island.v, city.city.v);
+            return true;
+        }
         if (i.action == ScriptAction::BeamDown) {
             staged_beams.push_back(p.areas[i.index]);
             return true;
@@ -195,18 +208,104 @@ struct Host final : ScriptHost {
         }
     }
     /// Of the player's largest city: the goals ask for "a city with" so many inhabitants.
-    std::int64_t inhabitants(PlayerId player, std::uint32_t level) const {
-        std::int64_t most = 0;
+    std::int64_t inhabitants(PlayerId player, std::uint32_t level, bool together = false) const {
+        std::int64_t most = 0, all = 0;
         for (const auto& island : islands) {
             if (!island)
                 continue;
             for (const auto& city : island->cities)
-                if (city && city->owner == player)
-                    most = std::max(most,
-                                    residents_at_or_above(mission->config, types, *city,
-                                                          level == kScriptAllLevels ? 0 : level));
+                if (city && city->owner == player) {
+                    const auto here = residents_at_or_above(
+                        mission->config, types, *city, level == kScriptAllLevels ? 0 : level);
+                    most = std::max(most, here);
+                    all += here;
+                }
         }
-        return most;
+        return together ? all : most;
+    }
+    /// The balance the city information shows: sales and trade less upkeep.
+    bool makes_profit(PlayerId id) const {
+        const auto* player = players.find(id);
+        const auto& cfg = mission->config;
+        if (!player || cfg.stat_decay_den == 0)
+            return false;
+        const auto shown = [&](std::uint64_t raw) {
+            return static_cast<std::int64_t>(raw / cfg.stat_decay_den * cfg.upkeep_slices +
+                                             raw % cfg.stat_decay_den * cfg.upkeep_slices /
+                                                 cfg.stat_decay_den);
+        };
+        std::int64_t net = -static_cast<std::int64_t>(player->upkeep_a) - player->upkeep_b;
+        for (const auto& island : islands) {
+            if (!island)
+                continue;
+            for (const auto& city : island->cities)
+                if (city && city->owner == id) {
+                    const auto& a = city->accounts;
+                    net += shown(a.sales) + shown(a.trade_sales) - shown(a.trade_purchases) -
+                           static_cast<std::int64_t>(a.civil_cost) -
+                           static_cast<std::int64_t>(a.military_cost);
+                }
+        }
+        return net >= 0;
+    }
+    /// The figure itself or, on board, the ship that carries it.
+    const Figure* carrier(const Figure& f) const {
+        const auto* at = &f;
+        for (int depth = 0; depth < 4 && at->parent.valid(); ++depth) {
+            const auto* up = find_figure(*figures, at->parent);
+            if (!up)
+                break;
+            at = up;
+        }
+        return at;
+    }
+    static bool inside(const ScriptArea& a, const Figure& f) {
+        const auto x = f.pos.x / 256, y = f.pos.y / 256;
+        return x >= std::min(a.x0, a.x1) && x < std::max(a.x0, a.x1) &&
+               y >= std::min(a.y0, a.y1) && y < std::max(a.y0, a.y1);
+    }
+    /// Ships and soldiers: of a player, or in an area. The goods of an area are those on the ships
+    /// and in the packs of the human players there.
+    bool count_figures(const ScriptProgram& p, const ScriptExpr& e, ScriptWork& work,
+                       std::int64_t& value) const {
+        const bool in_area = e.query >= ScriptQuery::AreaSoldiers;
+        if (!figures || (in_area ? e.index >= p.areas.size() : e.mapping >= bindings.size()) ||
+            (e.query == ScriptQuery::AreaSoldiers && e.mapping >= bindings.size()))
+            return false;
+        std::uint64_t count = 0;
+        for (const auto& slot : figures->list.slots) {
+            if (!slot || slot->expiry_stamp)
+                continue;
+            if (!work.consume())
+                return false;
+            const auto& f = *slot;
+            const auto* type = types.find_figure_type(f.kind);
+            if (!type)
+                continue;
+            const bool soldier = type->bewohntype >= 97 && type->bewohntype <= 112 &&
+                                 f.kind != 717u && f.kind != 718u; // scout and mule
+            if (e.query == ScriptQuery::AreaUnits || e.query == ScriptQuery::AreaGoods) {
+                const auto* owner = players.find(f.owner);
+                if (!owner || (owner->kind != 8u && owner->kind != 11u))
+                    continue;
+            } else if (f.owner != bindings[e.mapping])
+                continue;
+            if (in_area && !inside(p.areas[e.index], *carrier(f)))
+                continue;
+            if (e.query == ScriptQuery::ShipCount)
+                count += f.nav ? 1u : 0u;
+            else if (e.query == ScriptQuery::SoldierCount)
+                count += (e.index == kScriptAllLevels ? soldier : f.kind == e.index) ? 1u : 0u;
+            else if (e.query == ScriptQuery::AreaSoldiers)
+                count += soldier && !f.parent.valid() ? 1u : 0u;
+            else if (e.query == ScriptQuery::AreaUnits)
+                count += f.kind == e.other ? 1u : 0u;
+            else
+                for (const auto& hold : f.holds)
+                    count += hold.goods == e.goods ? hold.amount_88 : 0u;
+        }
+        value = static_cast<std::int64_t>(e.query == ScriptQuery::AreaGoods ? count / 256u : count);
+        return true;
     }
     bool dead(PlayerId id) const {
         const auto* player = players.find(id);
@@ -218,13 +317,22 @@ struct Host final : ScriptHost {
             if (!island)
                 continue;
             for (const auto& city : island->cities)
-                if (city && city->owner == id && city_stands(*city, mission->config))
+                if (city && city->owner == id &&
+                    (city_stands(*city, mission->config) ||
+                     (player->kind >= 14u && has_building(*city)))) // a village has no warehouse
                     return false;
         }
         for (const auto& slot : figures->list.slots)
             if (slot && slot->owner == id && slot->nav && !slot->expiry_stamp)
                 return false;
         return true;
+    }
+    static bool has_building(const City& city) {
+        for (const auto& list : city.index.lists)
+            for (const auto& b : list.slots)
+                if (b)
+                    return true;
+        return false;
     }
     bool mission_query(const ScriptProgram& p, const ScriptExpr& e, ScriptWork& work,
                        std::int64_t& value) override {
@@ -241,10 +349,18 @@ struct Host final : ScriptHost {
                         : 0;
             return true;
         }
+        if (e.query >= ScriptQuery::ShipCount)
+            return count_figures(p, e, work, value);
         if (e.mapping >= bindings.size())
             return false;
         const auto player = bindings[e.mapping];
-        if (e.query == ScriptQuery::Inhabitants)
+        if (e.query == ScriptQuery::InhabitantsTotal)
+            value = inhabitants(player, kScriptAllLevels, true);
+        else if (e.query == ScriptQuery::Profit)
+            value = makes_profit(player) ? 1 : 0;
+        else if (e.query == ScriptQuery::AtWar && e.other < bindings.size())
+            value = diplomacy_at_war(players, player, bindings[e.other]) ? 1 : 0;
+        else if (e.query == ScriptQuery::Inhabitants)
             value = inhabitants(player, e.index);
         else if (e.query == ScriptQuery::PlayerDead)
             value = dead(player) ? 1 : 0;

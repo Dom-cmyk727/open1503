@@ -419,6 +419,7 @@ enum class SimEventKind : std::uint8_t {
     CombatVfx,
     ScriptText,     ///< SHOWTEXT: wave.asset = the text file beside the scenario
     ScriptQuestLog, ///< QUESTLOG_DRAW: open the quest log
+    ScriptAlert,    ///< MINIMAP_ALERT: something to see at tile x, y
     ScriptCamera    ///< GOTO_SCREEN: the camera goes to tile x, y at zoom code (0..3)
 };
 

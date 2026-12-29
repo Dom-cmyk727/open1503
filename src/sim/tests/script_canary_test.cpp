@@ -244,8 +244,8 @@ TEST_CASE("SCRIPT2 original capability inventory distinguishes parsing compilati
     }
     CHECK(parsed == 50);
     CHECK(permission_programs == 6);
-    CHECK(permission_compiled == 1);
-    CHECK(compiled == 22);
+    CHECK(permission_compiled == 2);
+    CHECK(compiled == 30);
     MESSAGE("CAPABILITY_TOTAL parsed=" << parsed << " compiled=" << compiled
                                        << " executed_full_scenario=0 permission_compiled="
                                        << permission_compiled);

@@ -99,12 +99,110 @@ TEST_CASE("mission: unknown values and arguments are refused when the script is 
     };
     refused("WON(\"NOBODY\")", "unknown player mapping");
     refused("WON(1)", "argument types/count");
+    refused("FREEZE_CITY(\"NOWHERE\")", "unknown city object");
+    refused("MINIMAP_ALERT(1)", "argument types/count");
     refused("GOTO_SCREEN(1,2,4)", "zoom");
     refused("SET_DIPLOMACY(\"ME\",\"OTHER\",-129)", "SET_DIPLOMACY value");
     refused("SET_PROFILE(\"ME\",\"COMPCAPS_SUSPEND\",TRUE)", "unsupported SET_PROFILE");
     refused("SET_FOR_BUY(\"NOTHING\",\"ME\",5)", "unknown good");
     refused("SHOWTEXT(\"../X.HTM\")", "invalid relative");
     refused("ATTACK_AREA(\"ME\",\"NOWHERE\")", "unknown area");
+}
+
+TEST_CASE("mission: counting conditions, profit, war, map alert and a frozen city") {
+    auto f = script_test::make();
+    REQUIRE(f.world.initialize_scripts().empty());
+    auto& w = f.world;
+    const auto& reg = *f.types.registry;
+    // The player's cities and what the conditions should find in them.
+    auto& money = *Access::players(w).find(PlayerId{0});
+    const auto check = [&](const std::string& condition, bool expected) {
+        CAPTURE(condition);
+        auto text = script_test::source("SET HIT=FALSE;\nIF " + condition +
+                                        " THEN { HIT=TRUE; FREEZE_CITY(\"TOWN\");"
+                                        " MINIMAP_ALERT(5,6); PLAYVIDEO(\"A.BIK\"); }");
+        text.replace(0, std::string("[OBJECT_DEFINE]\n[AREA_DEFINE]\n").size(),
+                     "[OBJECT_DEFINE]\nOBJECT_STADT \"TOWN\" 256\n"
+                     "[AREA_DEFINE]\n\"ALL_MAP\" 0,0,4096,4096\n");
+        auto runtime = prepare_script(text, reg, w.players(), w.config());
+        REQUIRE_MESSAGE(runtime, (runtime ? "" : runtime.error()));
+        MissionState state;
+        AiProfileTable profiles;
+        ScriptMission mission{state, profiles, w.config(), true, {}};
+        std::vector<SimEvent> events;
+        REQUIRE(advance_script(runtime.value(), Access::players(w), Access::timers(w), reg, 250,
+                               &w.figures(), &w.settings(), &events, 0, w.islands(), &mission));
+        CHECK(bool(runtime.value().state.signals[1]) == expected);
+        CHECK(state.is_frozen(0, 1) == expected);
+        CHECK(events.size() == (expected ? 1u : 0u));
+        if (expected) {
+            CHECK(events[0].kind == SimEventKind::ScriptAlert);
+            CHECK(events[0].x == 5);
+            CHECK(events[0].y == 6);
+        }
+    };
+    std::int64_t most = 0, all = 0;
+    for (const auto& island : w.islands())
+        if (island)
+            for (const auto& city : island->cities)
+                if (city && city->owner == PlayerId{0}) {
+                    const auto n = residents_at_or_above(w.config(), reg, *city, 0);
+                    most = std::max(most, n);
+                    all += n;
+                }
+    check("PLAYER \"ME\" INHABITANTCOUNT \"ALL\" == " + std::to_string(most), true);
+    check("PLAYER \"ME\" INHABITANT_AMOUNT == " + std::to_string(all), true);
+    check("PLAYER \"ME\" INHABITANT_AMOUNT > " + std::to_string(all), false);
+
+    std::int64_t ships = 0;
+    for (const auto& slot : w.figures().list.slots)
+        if (slot && slot->owner == PlayerId{0} && slot->nav)
+            ++ships;
+    check("PLAYER \"ME\" SHIPCNT == " + std::to_string(ships), true);
+    check("AREA \"ALL_MAP\" CONTAINS \"PIONIER\" > 0", false);
+    check("AREA \"ALL_MAP\" SOLDIERCNT_FROM \"ME\" > 0", false);
+    check("PLAYER \"ME\" SOLDIERCOUNT \"MOERSER\" == 0", true);
+
+    money.upkeep_a = 0;
+    money.upkeep_b = 0;
+    for (auto& island : Access::islands(w))
+        if (island)
+            for (auto& city : island->cities)
+                if (city && city->owner == PlayerId{0})
+                    city->accounts = {};
+    check("PLAYER \"ME\" MAKES_PROFIT", true);
+    money.upkeep_a = 5;
+    check("PLAYER \"ME\" MAKES_PROFIT", false);
+
+    const bool war = diplomacy_at_war(w.players(), PlayerId{0}, PlayerId{1});
+    check("PLAYER \"ME\" WAR_STATUS \"OTHER\"", war);
+}
+
+TEST_CASE("mission: a frozen city is saved, and a state without one keeps its old form") {
+    MissionState state;
+    state.finish(0, true);
+    const auto bytes = [](const MissionState& m) {
+        WriteArchive a;
+        auto copy = m;
+        mission_fields(a, copy);
+        return a.take();
+    };
+    const auto read = [](const auto& data) {
+        ReadArchive a(data);
+        MissionState m;
+        mission_fields(a, m);
+        CHECK_FALSE(a.failed());
+        CHECK(a.remaining() == 0);
+        return m;
+    };
+    const auto before = bytes(state);
+    CHECK(read(before) == state);
+    state.freeze(3, 1);
+    state.freeze(3, 1);
+    CHECK(state.frozen.size() == 1);
+    const auto after = bytes(state);
+    CHECK(after.size() == before.size() + 8 + 8); // the count and one city
+    CHECK(read(after) == state);
 }
 
 TEST_CASE("mission: campaign mission 2 from its start to victory and to defeat (game files)") {
@@ -163,6 +261,41 @@ TEST_CASE("mission: campaign mission 2 from its start to victory and to defeat (
     run(w, 30);
     CHECK(w.mission().outcome(0) == nullptr);
     auto lost = reloaded(w, registry.types, seams);
+
+    // The enemy's cities count one by one for "a city with", together for the whole amount.
+    {
+        std::int64_t most = 0, all = 0;
+        for (const auto& island : w.islands())
+            if (island)
+                for (const auto& city : island->cities)
+                    if (city && city->owner == PlayerId{2}) {
+                        const auto n = residents_at_or_above(cfg, *registry.types, *city, 0);
+                        most = std::max(most, n);
+                        all += n;
+                    }
+        CHECK(most > 0);
+        CHECK(all > most);
+        auto runtime = prepare_script(
+            script_test::source("SET A=FALSE;\nSET B=FALSE;\n"
+                                "IF PLAYER \"ENEMY\" INHABITANTCOUNT \"ALL\" == " +
+                                std::to_string(most) +
+                                " THEN { A=TRUE; }\nIF PLAYER \"ENEMY\" INHABITANT_AMOUNT == " +
+                                std::to_string(all) + " THEN { B=TRUE; }")
+                .replace(std::string("[OBJECT_DEFINE]\n[AREA_DEFINE]\n[PLAYERMAPPER_DEFINE]\n").size(),
+                         0, "\"ENEMY\" 2\n"),
+            *registry.types, w.players(), cfg);
+        REQUIRE_MESSAGE(runtime, (runtime ? "" : runtime.error()));
+        MissionState state;
+        AiProfileTable profiles;
+        ScriptMission mission{state, profiles, cfg, true, {}};
+        std::vector<SimEvent> events;
+        for (std::uint32_t i = 0; i < 2; ++i)
+            REQUIRE(advance_script(runtime.value(), Access::players(w), Access::timers(w),
+                                   *registry.types, 250, &w.figures(), &w.settings(), &events, 0,
+                                   w.islands(), &mission));
+        CHECK(runtime.value().state.signals[1] == 1);
+        CHECK(runtime.value().state.signals[2] == 1);
+    }
 
     // The ship and what is on board are enough to found the first city.
     const auto founds = [&](const Island& island) {

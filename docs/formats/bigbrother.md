@@ -304,7 +304,7 @@ The handlers are untraced, so these are choices, not findings. Where noted (B) t
 |---|---|
 | `QUESTLOG_SHOW` | saved per player and key. An entry the script never named is shown unless its text file marks it `***HIDE***` |
 | `SHOWTEXT`, `QUESTLOG_DRAW`, `GOTO_SCREEN` | events for the display; zoom 1 is far, 2 middle, 3 near (B) |
-| `WON`, `LOST` (player only) | the first one a player gets stays; the game can go on. The form with a number is refused |
+| `WON`, `LOST` | the first one a player gets stays; the game can go on. The number of the second form is not used |
 | `INHABITANTCOUNT` | residents at this level **or above** (B) of the player's largest city: the texts of these goals say "a city with", and only mission 16, with `INHABITANT_AMOUNT`, says "on these islands"; `ADEL` is the fifth level |
 | `DEAD` | defeated, or without a ship and without a standing city |
 | `KILLED`, `WARECOUNT` | with the enhanced rules a city counts as destroyed when its last warehouse and market are gone |
@@ -313,6 +313,17 @@ The handlers are untraced, so these are choices, not findings. Where noted (B) t
 | `SET_PROFILE` | only `COMPCAPS_KAMPFTYP`: the low two bits are for fights at sea, the high two for land. The comments in S01_02 (1) and S01_07 (2) call both values the ship fight; (B) has 1 as land, 2 as sea |
 | `SET_FOR_BUY` | n is the tons to buy up to (B), at the good's normal price |
 | `ATTACK_AREA` | the target of the player's warships; they stay near their own cities while the sea bits of `KAMPFTYP` are 0 |
+| `INHABITANT_AMOUNT` | residents of all the player's cities together |
+| `MAKES_PROFIT` | the balance the city information shows, all cities and units, is 0 or more (B) |
+| `WAR_STATUS` | the two are at war, whichever is named first (B) |
+| `SHIPCNT`, `SOLDIERCOUNT` | ships; soldiers on land and on board, with `ALL` without scouts and mules |
+| `SOLDIERCNT_FROM` | the player's soldiers on land in the area |
+| `CONTAINS` of an area | units, or goods on ships and in packs, of the human players there |
+| `TOUCHED_BY_SOLDIERS_FROM` | the same as `TOUCHED_BY_SOLDIER_FROM` (B) |
+| `FREEZE_CITY` | the computer player builds nothing more in this city (B) |
+| `MINIMAP_ALERT` | a notice; the place itself is not marked on the small map yet |
+| `SHOWMESSAGE` | the same as `SHOWTEXT` (B) |
+| `PLAYVIDEO` | accepted, but nothing is played yet |
 | `BEAMDOWN` | nothing is carried over from mission 1 yet, so the human player gets what mission 1 asks for at its end, on a large warship |
 
 In lockstep, two arrangements are possible:
