@@ -8040,6 +8040,9 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                         ui_state.overlay = anno::ui::InGameOverlay::None;
                         ui_state.save_name_focused = false;
                         ui_state.save_overwrite_pending.clear();
+                    } else if (ui_state.story_open()) {
+                        ui_state.mission_texts.erase(ui_state.mission_texts.begin());
+                        ui_state.mission_scroll = 0;
                     } else if (touch_demolish) {
                         touch_demolish.reset(); // the mark only; the tool stays
                     } else if (armed_build_type || demolish_armed) {
@@ -8261,6 +8264,12 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                             (ui_state.overlay == anno::ui::InGameOverlay::ChroniclePanel)
                                 ? anno::ui::InGameOverlay::None
                                 : anno::ui::InGameOverlay::ChroniclePanel;
+                    } else if (k == SDLK_J && !ev.key.repeat) {
+                        ui_state.overlay =
+                            (ui_state.overlay == anno::ui::InGameOverlay::MissionPanel)
+                                ? anno::ui::InGameOverlay::None
+                                : anno::ui::InGameOverlay::MissionPanel;
+                        ui_state.mission_scroll = 0;
                     } else if (k == SDLK_F11 && !ev.key.repeat) {
                         if (he_hud.ok && he_hud.tabs) {
                             he_hud.construction_open = false;
@@ -8377,6 +8386,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                             disarm_tools();
                             ui_state.build_drawer_open = false;
                             ui_state.match_result_dismissed = false;
+                            ui_state.mission_texts.clear();
                             sync_scene_renderer(true);
                             ui_state.push_toast(
                                 anno::ui::is_german() ? "Schnellspielstand geladen!"
@@ -8531,7 +8541,8 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
         // 2. Pump Simulation, Multiplayer Networking, LAN Discovery, Incremental ScenePicture & Audio
         driver.set_menu_paused(!driver.is_multiplayer() &&
                                ui_state.screen == anno::ui::AppScreen::InGame &&
-                               ui_state.overlay == anno::ui::InGameOverlay::InGameMenu);
+                               (ui_state.overlay == anno::ui::InGameOverlay::InGameMenu ||
+                                ui_state.story_open()));
         std::string notice;
         driver.prepare_endless(ui_state.screen == anno::ui::AppScreen::SingleplayerSetup
                                    ? &ui_state.endless_params
@@ -8569,7 +8580,22 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
             ui_state.push_toast(notice, now_ms, false, 5000, gsec);
         }
         bool played_notice_sfx = false;
-        for (const auto& sn : driver.drain_sim_notices()) {
+        const auto sim_notices = driver.drain_sim_notices();
+        for (auto& event : driver.drain_mission_events()) {
+            if (event.camera) {
+                center_camera_on_tile(event.camera->x, event.camera->y);
+            } else if (!event.story.empty()) {
+                ui_state.mission_texts.push_back(std::move(event.story));
+                ui_state.overlay = anno::ui::InGameOverlay::None; // the text shows at once
+                ui_state.save_name_focused = false;
+                ui_state.save_overwrite_pending.clear();
+                ui_state.mission_scroll = 0;
+            } else if (ui_state.mission_texts.empty()) {
+                ui_state.overlay = anno::ui::InGameOverlay::MissionPanel;
+                ui_state.mission_scroll = 0;
+            }
+        }
+        for (const auto& sn : sim_notices) {
             ui_state.push_toast(sn.text, now_ms, sn.is_error, 5000, gsec);
             if (sn.code == 0x5111u && sn.focus_figure) {
                 last_recruited_unit = sn.focus_figure;
@@ -8668,6 +8694,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                     disarm_tools();
                     ui_state.build_drawer_open = false;
                     ui_state.match_result_dismissed = false;
+                    ui_state.mission_texts.clear();
                     prev_own_city_init = false;
                     prev_own_city_count = 0;
                     he_hud.reset_for_new_world();
@@ -9300,8 +9327,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
             !in_game_he || ui_state.overlay != anno::ui::InGameOverlay::None ||
             ui_state.in_game_chat_open || mp_hud.active ||
             !ui_state.toasts.empty() ||
-            ((game_hud.local_player_victorious || game_hud.local_player_defeated) &&
-             !ui_state.match_result_dismissed);
+            ui_state.story_open() || ui_state.result_open(game_hud);
 
         // HUD at its own unscaled size, stretched on GPU (he_hud.gpu_stretch), until a frame draws
         // floating UI / build outlines onto a copy (ensure_overlay_copied takes he_hud.full()).
@@ -9611,6 +9637,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
             disarm_tools();
             ui_state.build_drawer_open = false;
             ui_state.match_result_dismissed = false;
+            ui_state.mission_texts.clear();
             prev_own_city_init = false;
             prev_own_city_count = 0;
         };

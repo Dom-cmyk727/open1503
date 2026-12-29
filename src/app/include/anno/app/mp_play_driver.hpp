@@ -21,6 +21,7 @@
 #include <thread>
 #include <vector>
 
+#include <anno/app/mission_text.hpp>
 #include <anno/app/balance_rows.hpp>
 #include <anno/app/building_delta.hpp>
 #include <anno/app/figure_layer.hpp>
@@ -382,6 +383,12 @@ class GameSessionDriver {
     };
     [[nodiscard]] std::vector<SimNoticeItem> drain_sim_notices();
     [[nodiscard]] std::vector<sim::CombatVfxEvent> drain_combat_vfx();
+    /// What the scenario's script wants shown; filled by drain_sim_notices.
+    struct MissionEvent {
+        std::string story;                 ///< a story text, else empty
+        std::optional<sim::TileXY> camera; ///< the camera goes there; neither: the quest log opens
+    };
+    [[nodiscard]] std::vector<MissionEvent> drain_mission_events();
 
     /// Populates read-only UI view structs for `anno::ui::render_and_handle_ui`.
     [[nodiscard]] ui::GameHudView
@@ -650,6 +657,9 @@ class GameSessionDriver {
     std::string sim_fault_;
     std::vector<SimNoticeItem> pending_driver_notices_;
     std::vector<sim::CombatVfxEvent> pending_combat_vfx_;
+    std::vector<MissionEvent> pending_mission_events_;
+    std::vector<MissionTextEntry> quest_log_; ///< of the scenario being played
+    void load_quest_log_texts();
     std::uint64_t last_naval_toast_tick_ = 0;
     std::chrono::steady_clock::time_point last_naval_toast_wall_{};
     std::chrono::steady_clock::time_point last_unlock_toast_wall_{};

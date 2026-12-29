@@ -2465,3 +2465,55 @@ TEST_CASE("ui: 4-stage wildlife density bar defaults to Faithful, editable outsi
     }
     set_active_language(UiLanguage::English);
 }
+
+TEST_CASE("ui: mission goals, story texts one after another, then the result") {
+    anno::assets::Rgba target;
+    target.width = 1280;
+    target.height = 720;
+    target.pixels.assign(static_cast<std::size_t>(target.width) * target.height * 4, 0);
+    UiState st;
+    st.screen = AppScreen::InGame;
+    st.use_he_hud = true;
+    GameHudView game;
+    MpHudView mp;
+    std::string longer;
+    for (int i = 0; i < 400; ++i) {
+        longer += "word ";
+    }
+    game.mission_lines = {{"The task", MissionLine::Mark::Text},
+                          {"Build a city", MissionLine::Mark::Open},
+                          {longer, MissionLine::Mark::Done}};
+    st.overlay = InGameOverlay::MissionPanel;
+    auto r = render_and_handle_ui(target, st, game, mp, {}, 100);
+    CHECK(r.captures_mouse);
+    UiInput wheel;
+    wheel.mouse_x = 640;
+    wheel.mouse_y = 360;
+    wheel.wheel_y = -3;
+    (void)render_and_handle_ui(target, st, game, mp, wheel, 200);
+    CHECK(st.mission_scroll == 3);
+    UiInput close;
+    close.mouse_clicked = true;
+    close.mouse_x = 640 + 320 - 60; // the panel is 640 x 440 in the middle
+    close.mouse_y = 360 + 220 - 28;
+    (void)render_and_handle_ui(target, st, game, mp, close, 300);
+    CHECK(st.overlay == InGameOverlay::None);
+
+    st.mission_scroll = 0;
+    st.mission_texts = {"First", "Second"};
+    game.mission_over = game.local_player_victorious = true;
+    UiInput ok;
+    ok.mouse_clicked = true;
+    ok.mouse_x = 640;
+    ok.mouse_y = 360 + 70 - 30; // one line of text: 140 high
+    for (const std::size_t left : {std::size_t{1}, std::size_t{0}}) {
+        CHECK(st.story_open());
+        CHECK_FALSE(st.result_open(game));
+        r = render_and_handle_ui(target, st, game, mp, ok, 400);
+        CHECK(r.captures_mouse);
+        REQUIRE(st.mission_texts.size() == left);
+    }
+    CHECK(st.result_open(game));
+    r = render_and_handle_ui(target, st, game, mp, {}, 500);
+    CHECK(r.captures_mouse);
+}

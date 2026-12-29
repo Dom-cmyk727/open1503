@@ -2032,7 +2032,18 @@ void render_ingame_menu(UiCanvas& c, UiState& st, const GameHudView& game, const
                 c.draw_text(bx + btn_w + 8, y + 7, tr("Host only"), theme::kInkMuted);
             }
             y += 42;
-            if (c.button(Rect{bx, y, btn_w, 34}, "Return to Main Menu", in, true,
+            int menu_x = bx, menu_w = btn_w;
+            if (!game.mission_lines.empty()) { // beside it: a small screen has no room for a row
+                menu_w = (btn_w - 8) / 2;
+                menu_x = bx + menu_w + 8;
+                if (c.button(Rect{bx, y, menu_w, 34}, "Mission Goals (J)", in, true,
+                             theme::kAccentBlue)) {
+                    st.overlay = InGameOverlay::MissionPanel;
+                    st.mission_scroll = 0;
+                }
+            }
+            if (c.button(Rect{menu_x, y, menu_w, 34},
+                         menu_x == bx ? "Return to Main Menu" : "Main Menu", in, true,
                          theme::kAccentAmber)) {
                 out.actions.push_back(ActReturnToMainMenu{});
             }
@@ -4891,6 +4902,104 @@ void render_chronicle_panel(UiCanvas& c, UiState& st, const UiInput& in) {
     }
 }
 
+/// The text in lines that fit `width`; a line break in it stays.
+std::vector<std::string> wrap_text(std::string_view text, int width) {
+    std::vector<std::string> out;
+    std::string line;
+    std::size_t at = 0;
+    while (at <= text.size()) {
+        const auto end = std::min(text.find_first_of(" \n", at), text.size());
+        const std::string word(text.substr(at, end - at));
+        const std::string longer = line.empty() ? word : line + " " + word;
+        if (!line.empty() && UiCanvas::measure_text(longer) > width) {
+            out.push_back(std::move(line));
+            line = word;
+        } else {
+            line = longer;
+        }
+        if (end == text.size() || text[end] == '\n') {
+            out.push_back(std::move(line));
+            line.clear();
+        }
+        at = end + 1;
+    }
+    return out;
+}
+
+/// The quest log: the task's texts and its goals, each with a box that is ticked when reached.
+void render_mission_panel(UiCanvas& c, UiState& st, const GameHudView& game, const UiInput& in) {
+    const int w = std::min(c.width() - 24, 640), h = std::min(c.height() - 24, 440);
+    const Rect p = draggable_panel(c, st, in, {(c.width() - w) / 2, (c.height() - h) / 2, w, h});
+    c.draw_parchment_panel(p, "MISSION GOALS");
+    const Rect area{p.x + 18, p.y + 46, p.w - 36, p.h - 102};
+    c.fill_rect(area, theme::kParchmentDeep);
+    c.stroke_rect(area, theme::kTimberLight, 1);
+    constexpr int kLineH = 20, kBox = 14, kIndent = 30, kBarRoom = 40;
+    struct Line {
+        std::string text;
+        MissionLine::Mark mark = MissionLine::Mark::Text;
+        bool first = false;
+    };
+    std::vector<Line> lines;
+    for (const auto& m : game.mission_lines) {
+        const int indent = m.mark == MissionLine::Mark::Text ? 0 : kIndent;
+        bool first = true;
+        for (auto& t : wrap_text(m.text, area.w - kBarRoom - indent)) {
+            lines.push_back({std::move(t), m.mark, first});
+            first = false;
+        }
+        lines.push_back({});
+    }
+    const Rect rows{area.x + 4, area.y + 6, area.w - 8, area.h - 12};
+    (void)list_scroll(c, in, rows, kLineH, static_cast<int>(lines.size()), st.mission_scroll,
+                      st.mission_grab);
+    if (lines.empty()) {
+        c.draw_text_centered(area, "This game has no mission goals.", theme::kInkMuted);
+    }
+    int y = rows.y;
+    for (std::size_t i = static_cast<std::size_t>(st.mission_scroll);
+         i < lines.size() && y + kLineH <= rows.bottom(); ++i, y += kLineH) {
+        const auto& l = lines[i];
+        const bool done = l.mark == MissionLine::Mark::Done;
+        const int x = rows.x + 6 + (l.mark == MissionLine::Mark::Text ? 0 : kIndent);
+        if (l.first && l.mark != MissionLine::Mark::Text) {
+            const Rect box{rows.x + 10, y + 1, kBox, kBox};
+            c.stroke_rect(box, theme::kInk, 1);
+            if (done) {
+                c.fill_rect(Rect{box.x + 3, box.y + 3, box.w - 6, box.h - 6}, theme::kAccentGreen);
+            }
+        }
+        c.draw_text(x, y, l.text, done ? theme::kInkMuted : theme::kInk);
+    }
+    if (c.button(Rect{p.right() - 116, p.bottom() - 42, 98, 28}, "Close (J)", in)) {
+        st.overlay = InGameOverlay::None;
+    }
+}
+
+/// A story text of the scenario; the next one follows when it is closed.
+void render_story_text(UiCanvas& c, UiState& st, const UiInput& in) {
+    const int w = std::min(c.width() - 24, 560);
+    constexpr int kLineH = 20;
+    const auto lines = wrap_text(st.mission_texts.front(), w - 60);
+    const int room = std::max(1, (c.height() - 24 - 120) / kLineH);
+    const int shown = std::min(static_cast<int>(lines.size()), room);
+    const int h = 120 + shown * kLineH;
+    const Rect p{(c.width() - w) / 2, (c.height() - h) / 2, w, h};
+    c.draw_parchment_panel(p, "MESSAGE");
+    const Rect rows{p.x + 26, p.y + 54, p.w - 48, shown * kLineH};
+    (void)list_scroll(c, in, rows, kLineH, static_cast<int>(lines.size()), st.mission_scroll,
+                      st.mission_grab);
+    for (int i = 0; i < shown; ++i) {
+        c.draw_text(rows.x, rows.y + i * kLineH,
+                    lines[static_cast<std::size_t>(st.mission_scroll + i)], theme::kInk);
+    }
+    if (c.button(Rect{p.x + (p.w - 140) / 2, p.bottom() - 46, 140, 32}, "OK", in, true,
+                 theme::kAccentGreen)) {
+        st.mission_texts.erase(st.mission_texts.begin());
+        st.mission_scroll = 0;
+    }
+}
+
 void render_statistics_panel(UiCanvas& c, UiState& st, const GameHudView& game, const UiInput& in,
                              UiRenderResult& out, const UiIconProvider* icons) {
     const int W = c.width();
@@ -6010,7 +6119,8 @@ void render_ingame_hud(UiCanvas& c, UiState& st, const GameHudView& game, const 
                              overlay_before == InGameOverlay::DiplomacyPanel ||
                              overlay_before == InGameOverlay::StatisticsPanel ||
                              overlay_before == InGameOverlay::ResearchPanel ||
-                             overlay_before == InGameOverlay::ChroniclePanel);
+                             overlay_before == InGameOverlay::ChroniclePanel ||
+                             overlay_before == InGameOverlay::MissionPanel);
     if (!st.use_he_hud) {
         // Legacy OPEN1503 Enhanced HUD Toolbar (retained for anno_ui_tests)
         const UiInput idle{};
@@ -6224,6 +6334,8 @@ void render_ingame_hud(UiCanvas& c, UiState& st, const GameHudView& game, const 
         render_research_panel(c, st, game, in, out);
     } else if (st.overlay == InGameOverlay::ChroniclePanel) {
         render_chronicle_panel(c, st, in);
+    } else if (st.overlay == InGameOverlay::MissionPanel) {
+        render_mission_panel(c, st, game, in);
     } else if (st.overlay == InGameOverlay::DiplomacyPanel) {
         render_diplomacy_panel(c, st, game, in, out);
     } else if (st.overlay == InGameOverlay::StatisticsPanel) {
@@ -6233,19 +6345,25 @@ void render_ingame_hud(UiCanvas& c, UiState& st, const GameHudView& game, const 
     }
 
     // K4: Victory / Defeat / Bankruptcy End-of-Match Modal Overlay (f_09h23m45s)
-    const bool show_match_result =
-        (game.local_player_defeated || game.local_player_victorious) &&
-        !st.match_result_dismissed && st.overlay == InGameOverlay::None;
+    const bool show_match_result = st.result_open(game);
+    const bool show_story = st.story_open();
+    if (show_story) {
+        render_story_text(c, st, in);
+    }
     if (show_match_result) {
         const Rect mr{(c.width() - 520) / 2, (c.height() - 230) / 2, 520, 230};
         const std::string title =
-            game.local_player_victorious
+            game.mission_over
+                ? (game.local_player_victorious ? "MISSION ACCOMPLISHED" : "MISSION FAILED")
+            : game.local_player_victorious
                 ? "VICTORY  -  EMPIRE TRIUMPHANT!"
                 : (game.local_player_bankrupt ? "BANKRUPTCY  -  TREASURY INSOLVENT"
                                               : "DEFEAT  -  COLONY LOST");
         c.draw_parchment_panel(mr, title);
         const std::string body_msg =
-            game.local_player_victorious
+            game.mission_over ? (game.local_player_victorious ? "You have reached all goals."
+                                                              : "You have lost this mission.")
+            : game.local_player_victorious
                 ? "All rival governors have fallen. Your empire rules the archipelago!"
                 : (game.local_player_bankrupt
                        ? "Your coffers fell below -3000g past the grace period and creditors seized your colonies."
@@ -6277,7 +6395,7 @@ void render_ingame_hud(UiCanvas& c, UiState& st, const GameHudView& game, const 
     }
 
     // Determine input capture accurately so clicks on the map pass straight through!
-    if (modal_open || show_match_result) {
+    if (modal_open || show_match_result || show_story) {
         out.captures_mouse = true;
         out.captures_keyboard = true;
     } else {
@@ -6355,8 +6473,7 @@ UiRenderResult render_and_handle_ui(assets::Rgba& target, UiState& state, const 
     // result, the notification stack is the only part of the window we touch.
     const bool toasts_only = state.screen == AppScreen::InGame && state.use_he_hud &&
                              state.overlay == InGameOverlay::None && !mp.active &&
-                             (state.match_result_dismissed ||
-                              (!game.local_player_victorious && !game.local_player_defeated));
+                             !state.story_open() && !state.result_open(game);
     if (state.dragging_panel != state.overlay || input.mouse_clicked) {
         state.dragging_panel = InGameOverlay::None;
     }

@@ -1189,6 +1189,7 @@ void GameSessionDriver::check_scene_dirty() {
 
 void GameSessionDriver::reset_world_caches() {
     picture_.reset();
+    pending_mission_events_.clear();
     prev_island_buildings_.clear();
     seen_building_rev_.clear();
     seen_owner_writes_.clear();
@@ -1315,6 +1316,7 @@ GameSessionDriver::start_endless(const sim::EndlessGenParams& params, bool with_
     }
     scenario_links_.clear();
     scenario_path_.clear();
+    quest_log_.clear();
     sp_paused_ = false;
     sp_menu_paused_ = false;
     sp_speed_ = 100;
@@ -1417,6 +1419,10 @@ GameSessionDriver::start_scenario(const std::filesystem::path& scenario_file, bo
     map_origin_ = pl.fixed_map ? MapOrigin::Endless : MapOrigin::Scenario;
     map_name_ = pl.name;
     scenario_path_ = scenario_file;
+    load_quest_log_texts();
+    if (!quest_log_.empty()) {
+        pending_mission_events_.push_back({}); // begin with the goals
+    }
     placed_islands_ = std::move(pl.placed);
     scenario_links_ = std::move(pl.links);
     sp_paused_ = false;
@@ -1618,6 +1624,7 @@ GameSessionDriver::load_save_file(const std::filesystem::path& save_path, bool w
     placed_islands_ = std::move(staged_placed);
     scenario_links_ = std::move(staged_links);
     world_.emplace(std::move(loaded_w).value());
+    load_quest_log_texts();
     (void)world_->repair_legacy_native_coastal_posts();
     reset_world_caches();
     sandbox_mode_ = false;
@@ -1749,6 +1756,7 @@ GameSessionDriver::prepare_jip_metadata_from_lobby(const net::LobbyConfig& cfg,
     }
     scenario_links_.clear();
     scenario_path_.clear();
+    quest_log_.clear();
     seat_to_player_.clear();
     sp_paused_ = false;
     sp_menu_paused_ = false;
@@ -6122,6 +6130,17 @@ std::vector<sim::CombatVfxEvent> GameSessionDriver::drain_combat_vfx() {
     return out;
 }
 
+std::vector<GameSessionDriver::MissionEvent> GameSessionDriver::drain_mission_events() {
+    return std::exchange(pending_mission_events_, {});
+}
+
+void GameSessionDriver::load_quest_log_texts() {
+    quest_log_.clear();
+    if (world_ && world_->script().program && !scenario_path_.empty()) {
+        quest_log_ = load_quest_log(scenario_path_, world_->script().program->quest_keys);
+    }
+}
+
 std::vector<GameSessionDriver::SimNoticeItem> GameSessionDriver::drain_sim_notices() {
     std::vector<SimNoticeItem> out;
     if (!pending_driver_notices_.empty()) {
@@ -6133,6 +6152,26 @@ std::vector<GameSessionDriver::SimNoticeItem> GameSessionDriver::drain_sim_notic
     for (const auto& ev : world_->drain_events()) {
         if (ev.kind == sim::SimEventKind::CombatVfx && ev.combat_vfx.has_value()) {
             pending_combat_vfx_.push_back(*ev.combat_vfx);
+            continue;
+        }
+        if (ev.kind == sim::SimEventKind::ScriptText && ev.wave.has_value()) {
+            if (auto text = load_story_text(scenario_path_, ev.wave->asset); !text.empty()) {
+                pending_mission_events_.push_back({std::move(text), {}});
+            }
+            continue;
+        }
+        if (ev.kind == sim::SimEventKind::ScriptQuestLog) {
+            pending_mission_events_.push_back({});
+            continue;
+        }
+        if (ev.kind == sim::SimEventKind::ScriptCamera) {
+            // At the start the view is on the player's ship; do not leave it for a spot close by.
+            constexpr std::int32_t kSamePlaceTiles = 48;
+            if (ev.tick != 0 ||
+                std::max(std::abs(ev.x - initial_camera_tile_.x),
+                         std::abs(ev.y - initial_camera_tile_.y)) > kSamePlaceTiles) {
+                pending_mission_events_.push_back({{}, sim::TileXY{ev.x, ev.y}});
+            }
             continue;
         }
         if (ev.player.valid() && ev.player != local_player_) {
@@ -8684,6 +8723,27 @@ ui::GameHudView GameSessionDriver::build_game_hud_view(
     }
     if (!v.local_player_defeated && rival_count > 0 && alive_rivals == 0) {
         v.local_player_victorious = true;
+    }
+    const auto& mission = w.mission();
+    for (const auto& e : quest_log_) {
+        bool shown = !e.hidden;
+        for (const auto& q : mission.quests) {
+            if (q.player == local_player_.v && !e.key.empty() && q.key == e.key) {
+                shown = q.shown != 0;
+            }
+        }
+        const auto mark = static_cast<ui::MissionLine::Mark>(e.mark);
+        if (shown && std::none_of(v.mission_lines.begin(), v.mission_lines.end(),
+                                  [&](const auto& l) { return l.text == e.text; })) {
+            v.mission_lines.push_back({e.text, mark});
+        }
+    }
+    if (const auto* end = mission.outcome(local_player_.v); end != nullptr) {
+        v.mission_over = true;
+        v.local_player_victorious = end->won != 0;
+        v.local_player_defeated = end->won == 0;
+    } else if (!quest_log_.empty()) {
+        v.local_player_victorious = false; // the script decides when the mission is won
     }
 
     if (build_stats) {

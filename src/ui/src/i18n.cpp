@@ -51,6 +51,17 @@ const std::unordered_map<std::string_view, std::string_view>& german_table() {
         {"Enhanced Water + Lockstep MP", "Verbessertes Wasser + Lockstep-MP"},
         {"Click or press Esc to skip", "Klicken oder Esc dr\xC3\xBC""cken zum \xC3\x9C""berspringen"},
 
+        // --- Missions ---
+        {"MISSION GOALS", "MISSIONSZIELE"},
+        {"Mission Goals (J)", "Missionsziele (J)"},
+        {"This game has no mission goals.", "Dieses Spiel hat keine Missionsziele."},
+        {"Close (J)", "Schließen (J)"},
+        {"MESSAGE", "NACHRICHT"},
+        {"MISSION ACCOMPLISHED", "MISSION ERFÜLLT"},
+        {"MISSION FAILED", "MISSION GESCHEITERT"},
+        {"You have reached all goals.", "Ihr habt alle Ziele erreicht."},
+        {"You have lost this mission.", "Ihr habt diese Mission verloren."},
+
         // --- Singleplayer Endless Setup ---
         {"NEW ENDLESS GAME SETUP", "NEUES ENDLOSSPIEL EINRICHTEN"},
         {"Banner Colour (Required):", "Wappenfarbe (Pflicht):"},
@@ -214,6 +225,7 @@ const std::unordered_map<std::string_view, std::string_view>& german_table() {
         {"Pause (P)", "Pause (P)"},
         {"Paused", "Pausiert"},
         {"Return to Main Menu", "Zurück zum Hauptmenü"},
+        {"Main Menu", "Hauptmenü"},
         {"Save Slot Name:", "Spielstand-Name:"},
         {"Save Now", "Speichern"},
         {"Confirm Overwrite", "Überschreiben"},

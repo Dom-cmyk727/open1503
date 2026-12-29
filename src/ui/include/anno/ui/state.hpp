@@ -43,6 +43,7 @@ enum class InGameOverlay : std::uint8_t {
     TradeRoutePanel = 6,
     ResearchPanel = 7,
     ChroniclePanel = 8,
+    MissionPanel = 9,
 };
 
 enum class InGameMenuTab : std::uint8_t {
@@ -596,6 +597,13 @@ struct LandUnitHudInfo {
     std::string status_text;
 };
 
+/// A line of the quest log, in the order of the game's own text file.
+struct MissionLine {
+    enum class Mark : std::uint8_t { Text, Open, Done };
+    std::string text;
+    Mark mark = Mark::Text;
+};
+
 struct GameHudView {
     std::string edition_label = "Anno 1503 - History Edition";
     std::string map_name;
@@ -640,6 +648,8 @@ struct GameHudView {
     bool local_player_defeated = false;
     bool local_player_bankrupt = false;
     bool local_player_victorious = false;
+    std::vector<MissionLine> mission_lines; ///< empty without a quest log
+    bool mission_over = false; ///< the scenario's script declared the victory or defeat
     bool at_war_any = false;
 
     // Bottom status bar & interactive construction / minimap state
@@ -793,7 +803,7 @@ struct UiState {
         int x = 0, y = 0;
     };
     std::array<std::optional<PanelPosition>,
-               static_cast<std::size_t>(InGameOverlay::ChroniclePanel) + 1> panel_positions{};
+               static_cast<std::size_t>(InGameOverlay::MissionPanel) + 1> panel_positions{};
     /// Normalized [0, 1] position of the Kontor panel across available screen travel; persisted
     /// locally in user_profile.cfg on drag end and re-clamped across resizes and DPI changes.
     std::optional<std::pair<float, float>> kontor_norm_pos;
@@ -885,6 +895,18 @@ struct UiState {
     int chronicle_scroll = 0;
     std::deque<EventLogEntry> event_log;
     bool match_result_dismissed = false;
+    std::vector<std::string> mission_texts; ///< story texts still to be read, the first is open
+    int mission_scroll = 0;
+    std::optional<ListGrab> mission_grab;
+    /// The first story text is on the screen (panels cover it).
+    [[nodiscard]] bool story_open() const {
+        return !mission_texts.empty() && overlay == InGameOverlay::None;
+    }
+    /// The result of the match is on the screen, after the last story text.
+    [[nodiscard]] bool result_open(const GameHudView& game) const {
+        return (game.local_player_victorious || game.local_player_defeated) &&
+               !match_result_dismissed && mission_texts.empty() && overlay == InGameOverlay::None;
+    }
 
     // Detailed In-Game Statistics Menu state (F2 / Tab)
     std::uint8_t stats_tab = 0; // 0=Goods & Forecast, 1=Finances, 2=Population, 3=Chains, 4=Fleet

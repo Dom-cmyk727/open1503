@@ -36,6 +36,7 @@ add_library(anno_app_core
   src/info_preview.cpp
   src/legal_workload.cpp
   src/minimap.cpp
+  src/mission_text.cpp
   src/mp_play_driver.cpp
   src/ragdoll.cpp
   src/sim_pool.cpp
@@ -128,7 +129,7 @@ if(ANNO_BUILD_VIEWER)
 endif()
 
 if(ANNO_BUILD_TESTS)
-  add_executable(anno_app_tests tests/main.cpp tests/app_test.cpp tests/play_test.cpp
+  add_executable(anno_app_tests tests/main.cpp tests/app_test.cpp tests/play_test.cpp tests/mission_text_test.cpp
     tests/building_delta_test.cpp tests/building_mailbox_test.cpp tests/commands_file_test.cpp
     tests/burning_building_test.cpp tests/fallen_test.cpp tests/ragdoll_test.cpp
     tests/golondrina_test.cpp
