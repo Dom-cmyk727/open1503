@@ -20,6 +20,7 @@ enum class GameEdition {
 struct ScenarioEntry {
     std::string category; // e.g. "0010SingleEndlos", "0500MultiEndlos", "0200Single", "0700Multi"
     std::string name;     // stem
+    std::string title;    // the name the map gives itself (UTF-8), empty if it has none
     std::filesystem::path path;
     bool multiplayer = false;
     bool endless = false;

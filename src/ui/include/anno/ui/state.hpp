@@ -845,6 +845,7 @@ struct UiState {
     /// Beside each scenario why it does not start, "" if it does; empty until that is known.
     std::vector<std::string> scenario_errors;
     int scenario_scroll = 0;
+    int scenario_tab = -1; // which kind of scenario the list shows; -1 = the first there is
     std::optional<ListGrab> scenario_grab; // the list of scenarios is being dragged
     int scenario_selected = 0;
     std::vector<std::string> campaign_won; // names of the missions

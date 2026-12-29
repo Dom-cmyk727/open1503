@@ -6273,8 +6273,8 @@ std::vector<GameSessionDriver::SimNoticeItem> GameSessionDriver::drain_sim_notic
         }
         if (ev.kind == sim::SimEventKind::ScriptAlert) {
             SimNoticeItem item;
-            item.text = ui::is_german() ? "Auf der Karte ist etwas geschehen."
-                                        : "Something happened on the map.";
+            item.text = ui::is_german() ? "Achten Sie auf die blinkende Marke auf der Minikarte."
+                                        : "Look at the blinking mark on the minimap.";
             item.focus_tile = sim::TileXY{ev.x, ev.y};
             out.push_back(std::move(item));
             continue;
@@ -6460,11 +6460,13 @@ std::vector<GameSessionDriver::SimNoticeItem> GameSessionDriver::drain_sim_notic
                                        : (de ? "Seegefecht! Schiffe unter Beschuss!"
                                              : "Naval cannon engagement!"),
                                    false, code16, pirate ? 1u : 0u});
+                    out.back().focus_tile = sim::TileXY{ev.x, ev.y};
                 }
             } else if (ev.code == 0x514Bu) {
                 out.push_back({de ? "Eines Ihrer Schiffe wurde versenkt!"
                                   : "One of your ships was sunk in naval combat!",
                                true, code16});
+                out.back().focus_tile = sim::TileXY{ev.x, ev.y};
             } else if (ev.code == 0x514Cu) {
                 std::string cname;
                 if (const auto* isl = world_->island_at(ev.x, ev.y)) {
@@ -6485,10 +6487,12 @@ std::vector<GameSessionDriver::SimNoticeItem> GameSessionDriver::drain_sim_notic
                               : ("A coastal building in " + cname +
                                  " was destroyed by naval bombardment!"));
                 out.push_back({std::move(msg), true, code16});
+                out.back().focus_tile = sim::TileXY{ev.x, ev.y};
             } else if (ev.code == 0x514Du) {
                 out.push_back({de ? "Eines Ihrer Geb\xC3\xA4ude wurde von feindlichen Truppen zerst\xC3\xB6rt!"
                                   : "One of your buildings was destroyed by enemy troops!",
                                true, code16});
+                out.back().focus_tile = sim::TileXY{ev.x, ev.y};
             } else if (ev.code == 0x514Eu) {
                 out.push_back({de ? "\xC3\x9C" "bernommen! Die Geb\xC3\xA4ude im Einzugsbereich geh\xC3\xB6ren jetzt Ihnen."
                                   : "Taken over! The buildings in the service area are yours now.",
@@ -6497,6 +6501,7 @@ std::vector<GameSessionDriver::SimNoticeItem> GameSessionDriver::drain_sim_notic
                 out.push_back({de ? "Ein Teil Ihrer Stadt wurde vom Feind \xC3\xBC" "bernommen!"
                                   : "An enemy has taken over part of your city!",
                                true, code16});
+                out.back().focus_tile = sim::TileXY{ev.x, ev.y};
             } else if (ev.code == 0xF1AFu) {
                 std::uint64_t ckey = 0;
                 std::string cname;
@@ -6635,6 +6640,7 @@ std::vector<GameSessionDriver::SimNoticeItem> GameSessionDriver::drain_sim_notic
                             : (de ? ("Feuer in " + cname + "! Ein Brand breitet sich aus!")
                                   : ("Fire in " + cname + "! A fire is destroying your houses!"));
                     out.push_back({std::move(msg), true, code16});
+                    out.back().focus_tile = sim::TileXY{ev.x, ev.y};
                 }
             } else if (ev.code == 0xDEADu) {
                 out.push_back({de ? "Eine gegnerische Partei wurde besiegt!"

@@ -1228,6 +1228,8 @@ void Scheduler::merge(World& w, Effects& fx, std::uint64_t tick, std::uint32_t t
                 nev.tick = tick;
                 nev.player = sf->owner;
                 nev.code = 0x514Bu;
+                nev.x = sf->pos.x >> 8;
+                nev.y = sf->pos.y >> 8;
                 SimEvent sev;
                 sev.kind = SimEventKind::CombatVfx;
                 sev.tick = tick;

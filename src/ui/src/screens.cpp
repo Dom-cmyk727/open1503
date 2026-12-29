@@ -793,6 +793,23 @@ bool is_mission(const formats::ScenarioEntry& s) {
            s.name.compare(0, 1, "S") == 0 && s.name[3] == '_' && s.name[6] == '_';
 }
 
+/// The tabs of the list of scenarios.
+constexpr std::array<const char*, 5> kScenarioTabs = {"Campaign", "Scenarios", "Endless Maps",
+                                                      "Tutorial", "Multiplayer"};
+int scenario_tab_of(const formats::ScenarioEntry& s) {
+    return is_mission(s)                                        ? 0
+           : s.multiplayer                                      ? 4
+           : s.category.find("Tutorial") != std::string::npos ? 3
+           : s.endless                                          ? 2
+                                                                : 1;
+}
+/// "3.  Helter-Skelter": the name the map gives itself, else its file's.
+std::string scenario_label(const formats::ScenarioEntry& s) {
+    const auto& name = s.title.empty() ? s.name : s.title;
+    return is_mission(s) ? std::to_string((s.name[4] - '0') * 10 + s.name[5] - '0') + ".  " + name
+                         : name;
+}
+
 } // namespace
 
 std::optional<std::size_t> UiState::next_mission(std::string_view after) const {
@@ -824,15 +841,63 @@ void render_scenario_browser(UiCanvas& c, UiState& st, const GameHudView& game, 
     const Rect p{cx - 350, std::max(24, cy - 270), 700, 540};
     c.draw_parchment_panel(p, "SCENARIOS & HISTORY EDITION MAPS");
 
-    const bool campaign = std::any_of(st.scenarios.begin(), st.scenarios.end(), is_mission);
-    const Rect list_box{p.x + 24, p.y + 52, p.w - 48, campaign ? 336 : 376};
+    // One tab for each kind there is.
+    std::array<int, kScenarioTabs.size()> counts{};
+    for (const auto& s : st.scenarios) {
+        ++counts[static_cast<std::size_t>(scenario_tab_of(s))];
+    }
+    const auto tabs = std::count_if(counts.begin(), counts.end(), [](int n) { return n > 0; });
+    const auto next = st.next_mission();
+    const auto open_tab = [&](int tab) {
+        st.scenario_tab = tab;
+        st.scenario_grab.reset();
+        const auto first = std::find_if(st.scenarios.begin(), st.scenarios.end(), [&](const auto& s) {
+            return scenario_tab_of(s) == tab;
+        });
+        st.scenario_selected = tab == 0 && next ? static_cast<int>(*next)
+                                                : static_cast<int>(first - st.scenarios.begin());
+        // The next mission stands in view (list_scroll keeps this within the list).
+        const auto above = std::count_if(st.scenarios.begin(),
+                                         st.scenarios.begin() + st.scenario_selected,
+                                         [&](const auto& s) { return scenario_tab_of(s) == tab; });
+        st.scenario_scroll = std::max(0, static_cast<int>(above) - 4);
+    };
+    if (tabs > 0 && (st.scenario_tab < 0 || counts[static_cast<std::size_t>(st.scenario_tab)] == 0)) {
+        open_tab(static_cast<int>(
+            std::find_if(counts.begin(), counts.end(), [](int n) { return n > 0; }) -
+            counts.begin()));
+    }
+    const int tabs_h = tabs > 1 ? 34 : 0;
+    if (tabs > 1) {
+        const int tab_w = (p.w - 48) / static_cast<int>(tabs);
+        int tx = p.x + 24;
+        for (int tab = 0; tab < static_cast<int>(counts.size()); ++tab) {
+            const auto t = static_cast<std::size_t>(tab);
+            if (counts[t] == 0) {
+                continue;
+            }
+            if (c.button(Rect{tx, p.y + 50, tab_w - 4, 30}, kScenarioTabs[t], in, true,
+                         tab == st.scenario_tab ? theme::kAccentBlue : theme::kButtonNorm)) {
+                open_tab(tab);
+            }
+            tx += tab_w;
+        }
+    }
+    std::vector<int> shown; // the entries of the tab
+    for (std::size_t i = 0; i < st.scenarios.size(); ++i) {
+        if (scenario_tab_of(st.scenarios[i]) == st.scenario_tab) {
+            shown.push_back(static_cast<int>(i));
+        }
+    }
+    const bool campaign = st.scenario_tab == 0 && !shown.empty();
+    const Rect list_box{p.x + 24, p.y + 52 + tabs_h, p.w - 48, (campaign ? 336 : 376) - tabs_h};
     c.fill_rect(list_box, theme::kParchmentDeep);
     c.stroke_rect(list_box, theme::kTimberLight, 1);
 
     const int visible_rows = list_box.h / 28;
     const Rect rows{list_box.x + 2, list_box.y + 2, list_box.w - 4, visible_rows * 28};
     const auto held = st.scenario_grab;
-    const int bar_w = list_scroll(c, in, rows, 28, static_cast<int>(st.scenarios.size()),
+    const int bar_w = list_scroll(c, in, rows, 28, static_cast<int>(shown.size()),
                                   st.scenario_scroll, st.scenario_grab);
     // A row is chosen when the finger leaves it without having scrolled, so that dragging the list
     // chooses nothing. A tap within one frame, or in a list that fits, counts at once.
@@ -850,9 +915,8 @@ void render_scenario_browser(UiCanvas& c, UiState& st, const GameHudView& game, 
     const auto start = [&](std::size_t idx) {
         out.actions.push_back(start_scenario(st, idx));
     };
-    const auto next = st.next_mission();
     if (campaign) {
-        const auto label = next ? std::string(tr("Continue campaign")) + ":  " + st.scenarios[*next].name
+        const auto label = next ? std::string(tr("Continue campaign")) + ":  " + scenario_label(st.scenarios[*next])
                                 : std::string(tr("Campaign completed"));
         if (c.button(Rect{p.x + 24, list_box.bottom() + 6, p.w - 48, 32}, label, in,
                      next && starts(static_cast<int>(*next)), theme::kAccentGreen)) {
@@ -864,10 +928,10 @@ void render_scenario_browser(UiCanvas& c, UiState& st, const GameHudView& game, 
         c.draw_text_centered(list_box, "No .sze scenarios found in game directory.", theme::kInkMuted);
     } else {
         for (int i = 0; i < visible_rows; ++i) {
-            const int idx = st.scenario_scroll + i;
-            if (idx >= static_cast<int>(st.scenarios.size())) {
+            if (st.scenario_scroll + i >= static_cast<int>(shown.size())) {
                 break;
             }
+            const int idx = shown[static_cast<std::size_t>(st.scenario_scroll + i)];
             const auto& sc = st.scenarios[static_cast<std::size_t>(idx)];
             const Rect row{rows.x, rows.y + i * 28, rows.w - bar_w, 26};
             if (tapped_y && row.contains(held ? row.x : in.mouse_x, *tapped_y)) {
@@ -880,10 +944,7 @@ void render_scenario_browser(UiCanvas& c, UiState& st, const GameHudView& game, 
             } else if (hov) {
                 c.fill_rect(row, Color{198, 178, 138, 255});
             }
-            std::string label = "[" + sc.category + "]  " + sc.name;
-            if (sc.multiplayer) {
-                label += "  (MP)";
-            }
+            const std::string label = scenario_label(sc);
             const Color ink = !starts(idx) ? (sel ? theme::kParchmentDark : theme::kInkMuted)
                                            : (sel ? theme::kGoldBright : theme::kInk);
             c.draw_text(row.x + 10, row.y + 6, label, ink, 1, sel);

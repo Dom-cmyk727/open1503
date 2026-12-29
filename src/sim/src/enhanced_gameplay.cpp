@@ -3717,6 +3717,8 @@ void enhanced_figure_tick(void* /*ctx*/, const TickContext& tc, SerialWorld& sw,
             ev.tick = tc.tick;
             ev.player = fig.owner;
             ev.code = 0x514Bu;
+            ev.x = tile_of_q8(fig.pos.x);
+            ev.y = tile_of_q8(fig.pos.y);
             sw.fx.ui.push_back(ev);
             SimEvent sev;
             sev.kind = SimEventKind::CombatVfx;
@@ -3746,6 +3748,8 @@ void enhanced_figure_tick(void* /*ctx*/, const TickContext& tc, SerialWorld& sw,
             cev.tick = tc.tick;
             cev.player = fig.owner;
             cev.code = 0x514Au;
+            cev.x = tile_of_q8(fig.pos.x);
+            cev.y = tile_of_q8(fig.pos.y);
             cev.order_id = pirate_attacker ? 1u : 0u;
             sw.fx.ui.push_back(cev);
         }

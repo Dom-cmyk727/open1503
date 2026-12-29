@@ -2577,6 +2577,7 @@ TEST_CASE("The campaign goes on with the next mission, and any mission can be ch
         st.scenarios[i].category = i == 0 ? "0010SingleEndlos" : "0100Kampagne01";
         st.scenarios[i].name = i == 0 ? "first" : "S01_0" + std::to_string(i) + "_01";
         st.scenarios[i].path = st.scenarios[i].name + ".sze";
+        st.scenarios[i].endless = i == 0;
     }
     CHECK(st.next_mission() == 1u);
     st.campaign_won = {"S01_01_01", "S01_03_01"};
@@ -2599,8 +2600,16 @@ TEST_CASE("The campaign goes on with the next mission, and any mission can be ch
         return started;
     };
     CHECK(click(640, 142 + 336 + 20) == "S01_02_01.sze"); // continue
-    CHECK(click(500, 144 + 28 * 3 + 13).empty());
+    CHECK(st.scenario_tab == 0);
+    CHECK(st.scenario_selected == 2); // the next mission
+    CHECK(click(500, 144 + 34 + 28 * 2 + 13).empty());
     CHECK(st.scenario_selected == 3); // won already, still free to choose
+    (void)click(800, 90 + 65); // the second tab
+    CHECK(st.scenario_tab == 2);
+    CHECK(st.scenario_selected == 0);
+    CHECK(click(890, 90 + 540 - 34) == "first.sze");
+    (void)click(400, 90 + 65);
+    (void)click(500, 144 + 34 + 28 * 2 + 13);
     CHECK(click(890, 90 + 540 - 34) == "S01_03_01.sze");
     st.campaign_won = {"S01_01_01", "S01_02_01", "S01_03_01"};
     CHECK_FALSE(st.next_mission());

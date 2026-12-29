@@ -1462,6 +1462,39 @@ struct HeHudShell {
         std::uint64_t expires_ms = 0;
     };
     std::vector<AlertIcon> alert_icons;
+    /// Places blinking on the minimap: where the mission points to, a fire, an attack.
+    struct MapAlert {
+        anno::app::MapFigure place;
+        std::uint32_t rgb = 0;
+        std::uint64_t expires_ms = 0;
+    };
+    std::vector<MapAlert> map_alerts;
+    bool map_alerts_lit = false;
+
+    void push_map_alert(int tx, int ty, bool danger, std::uint64_t now_ms) {
+        constexpr std::size_t kMost = 8;
+        std::erase_if(map_alerts, [&](const auto& a) {
+            return static_cast<int>(a.place.x) == tx && static_cast<int>(a.place.y) == ty;
+        });
+        if (map_alerts.size() >= kMost) {
+            map_alerts.erase(map_alerts.begin());
+        }
+        MapAlert alert;
+        alert.place.x = tx + 0.5;
+        alert.place.y = ty + 0.5;
+        alert.rgb = danger ? 0xFF3020u : 0xFFE640u;
+        alert.expires_ms = now_ms + 15000u;
+        map_alerts.push_back(alert);
+        dirty = true;
+    }
+    void blink_map_alerts(std::uint64_t now_ms) {
+        const bool lit = now_ms / 400u % 2u == 0u;
+        const auto gone = std::erase_if(map_alerts, [&](const auto& a) { return now_ms >= a.expires_ms; });
+        if (gone != 0 || (!map_alerts.empty() && lit != map_alerts_lit)) {
+            dirty = true;
+        }
+        map_alerts_lit = lit;
+    }
     std::vector<std::uint64_t> seen_ore_keys;
     bool ores_seeded = false;
     bool last_alert_armed_offset = false;
@@ -1673,6 +1706,7 @@ struct HeHudShell {
         menu_state = {};
         fertility_row = {};
         alert_icons.clear();
+        map_alerts.clear();
         seen_ore_keys.clear();
         ores_seeded = false;
         last_alert_armed_offset = false;
@@ -2055,6 +2089,24 @@ struct HeHudShell {
             minimap_overlay.marks.reserve(minimap_overlay.marks.size() + raw_marks.size());
             for (const auto& rm : raw_marks) {
                 minimap_overlay.marks.push_back({rm.x, rm.y, rm.rgb});
+            }
+            if (map_alerts_lit) {
+                for (const auto& alert : map_alerts) {
+                    auto place = alert.place;
+                    place.owner = owner_rule.viewer;
+                    place.list = 1u;
+                    for (const auto& at : anno::app::minimap_markers(minimap_cfg, rect, win, {place},
+                                                                     minimap_world.w, minimap_world.h,
+                                                                     owner_rule.viewer, cam_turn)) {
+                        for (int dy = -3; dy <= 3; ++dy) {
+                            for (int dx = -3; dx <= 3; ++dx) {
+                                const bool edge = std::max(std::abs(dx), std::abs(dy)) == 3;
+                                minimap_overlay.marks.push_back(
+                                    {at.x + dx, at.y + dy, edge ? 0x000000u : alert.rgb});
+                            }
+                        }
+                    }
+                }
             }
             mm_ptr = &minimap_overlay;
         }
@@ -8803,6 +8855,10 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                 audio.play_deposit_discovered_sound(okind);
                 continue;
             }
+            const bool deployed = sn.code == 0x5111u; // a new unit: the message says where
+            if (sn.focus_tile && he_hud.ok && !deployed) {
+                he_hud.push_map_alert(sn.focus_tile->x, sn.focus_tile->y, sn.code != 0u, now_ms);
+            }
             if (played_notice_sfx) {
                 continue;
             }
@@ -8849,6 +8905,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
         }
         // Prune expired bottom-left discovery alert icons and detect automatic Kontor/Market ore claims.
         if (he_hud.ok && driver.has_world()) {
+            he_hud.blink_map_alerts(now_ms);
             const std::size_t prev_alerts = he_hud.alert_icons.size();
             std::erase_if(he_hud.alert_icons, [&](const auto& a) { return now_ms >= a.expires_ms; });
             if (he_hud.alert_icons.size() != prev_alerts) {

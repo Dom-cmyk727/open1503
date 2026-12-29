@@ -726,6 +726,8 @@ TEST_CASE("play: the check of the scenarios agrees with starting them") {
     std::vector<fs::path> files;
     for (const auto& s : source.value().list_scenarios()) {
         files.push_back(s.path);
+        CAPTURE(s.name);
+        CHECK_FALSE(s.title.empty()); // every map of the game names itself
     }
     std::atomic<bool> stop{false};
     const auto errors = anno::app::scenario_start_errors(*dir, files, stop);
