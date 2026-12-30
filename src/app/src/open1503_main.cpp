@@ -14607,7 +14607,13 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                     suppressed_anim_tiles.emplace_back(v.x, v.y);
                 }
                 const auto placed = anno::app::place_status_icons(views, *scene);
-                auto icons = status_icons->units(placed, now_ms);
+                // By touch at least 54 dp high on the screen, at any zoom that leaves room for it.
+                const float icon_scale =
+                    use_gpu && touch_used
+                        ? anno::app::status_icon_scale(status_icons->height(), zoom_now,
+                                                       zoom_levels.tile_w(0), 54.0f * per_dp)
+                        : 1.0f;
+                auto icons = status_icons->units(placed, now_ms, icon_scale);
                 sprites.insert(sprites.end(), std::make_move_iterator(icons.begin()),
                                std::make_move_iterator(icons.end()));
             }

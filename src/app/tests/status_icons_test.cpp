@@ -219,7 +219,20 @@ TEST_CASE("status icons: frame (ms / 40) mod 16 and the units of a layer") {
         REQUIRE(units[0].frames[g]);
         CHECK(units[0].frames[g]->image->pixels[0] == 16 + 13); // MissingInput, frame 13
         CHECK(units[0].frames[g]->frame.anchor_y == static_cast<int>(10 + g) + a.raise[g]);
+        CHECK(units[0].scale == 1.0F);
     }
+
+    // Enlarged, an icon still stands on the building: only its own part of the anchor grows.
+    const auto large = layer->units(placed, 13 * 40 + 5, 2.0F);
+    REQUIRE(large.size() == 1);
+    CHECK(large[0].scale == 2.0F);
+    for (std::size_t g = 0; g < render::kGroups; ++g) {
+        CHECK(large[0].frames[g]->frame.anchor_y == 2 * static_cast<int>(10 + g) + a.raise[g]);
+    }
+    CHECK(app::status_icon_scale(50, 64.0, 64.0, 75.0F) == doctest::Approx(1.5F));
+    CHECK(app::status_icon_scale(50, 128.0, 64.0, 75.0F) == 1.0F); // large enough already
+    CHECK(app::status_icon_scale(50, 16.0, 64.0, 75.0F) == 2.0F);  // far away
+    CHECK(app::status_icon_scale(0, 64.0, 64.0, 75.0F) == 1.0F);
 }
 
 TEST_CASE("status icons: the layer's frames are the original's (game files)") {
@@ -232,6 +245,7 @@ TEST_CASE("status icons: the layer's frames are the original's (game files)") {
     REQUIRE_MESSAGE(loaded.ok(), (loaded.ok() ? std::string() : loaded.error()));
     const auto& layer = *loaded.value();
     CHECK(layer.sets() == 4);
+    CHECK(layer.height() == 52);
     struct Expect {
         app::StatusIcon icon;
         std::size_t frame;

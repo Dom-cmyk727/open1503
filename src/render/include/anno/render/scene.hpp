@@ -297,7 +297,7 @@ struct UnitSprite {
     /// Lies flat on the ground, which has this HEIGHT under it: drawn before the other units.
     std::optional<float> lies_on = std::nullopt;
     /// For live units, on the GPU: how opaque the pictures are, and how many times their size they
-    /// are drawn (at most 1; their anchors then count in drawn pixels).
+    /// are drawn (their anchors then count in drawn pixels).
     float opacity = 1.0F, scale = 1.0F;
 
     /// Scene screen point of the frame anchor at `group`.
