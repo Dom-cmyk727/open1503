@@ -581,6 +581,11 @@ collect_shipyard_water_highlights(const anno::render::Scene* scene, int vx, int 
     return out;
 }
 
+/// How many times larger the explanations of the interface are written (1; by touch, a readable size).
+int g_hint_scale = 1;
+/// The same for the hints and ore labels over the map.
+int g_map_hint_scale = 1;
+
 // Check badge visibility before materializing the full window-sized CPU overlay.
 std::optional<std::pair<int, int>>
 ore_badge_position(const anno::assets::Rgba& dst, const anno::app::PointerFrame& pf,
@@ -595,15 +600,15 @@ ore_badge_position(const anno::assets::Rgba& dst, const anno::app::PointerFrame&
                                                    static_cast<float>(ore.y) + 0.5f)
                                .value_or(0.0f)
                          : 0.0;
-    const int cy = static_cast<int>(std::lround((sy - z * lift_per_h - pf.map.y0) * scale)) - 22;
+    const int cy = static_cast<int>(std::lround((sy - z * lift_per_h - pf.map.y0) * scale)) - 22 * g_map_hint_scale;
     const int right_bound =
         (minimap_curl_left_px > 0 && cy < minimap_curl_bottom_px)
             ? minimap_curl_left_px
             : (map_right_px > 0 ? map_right_px : static_cast<int>(dst.width));
-    if (cx < 58 || cx > right_bound - 62) {
+    if (cx < 58 * g_map_hint_scale || cx > right_bound - 62 * g_map_hint_scale) {
         return std::nullopt;
     }
-    if (cy < 32 || cy >= static_cast<int>(dst.height) - 44) {
+    if (cy < 32 * g_map_hint_scale || cy >= static_cast<int>(dst.height) - 44) {
         return std::nullopt;
     }
     return std::pair{cx, cy};
@@ -616,7 +621,7 @@ struct OreBadge {
 };
 const OreBadge& ore_badge(const anno::app::GameSessionDriver::OreMarker& ore,
                           anno::app::UiTexCache* tex_cache) {
-    static std::map<std::tuple<int, bool, bool>, OreBadge> cache;
+    static std::map<std::tuple<int, bool, bool, int>, OreBadge> cache;
     const bool de = anno::ui::is_german();
     std::uint8_t br = 228, bg = 144, bb = 72; // 0 Iron (warm rust-orange)
     const char* label = de ? "Eisen" : "Iron";
@@ -642,20 +647,22 @@ const OreBadge& ore_badge(const anno::app::GameSessionDriver::OreMarker& ore,
     const anno::assets::Rgba* icon =
         tex_cache != nullptr ? tex_cache->decode("toolgfx/fenster.tex", icon_tex) : nullptr;
     const auto [slot, made] = cache.try_emplace(
-        {std::clamp<int>(ore.kind, 0, 5), de, icon != nullptr && icon->width > 0});
+        {std::clamp<int>(ore.kind, 0, 5), de, icon != nullptr && icon->width > 0, g_map_hint_scale});
     if (!made) {
         return slot->second;
     }
-    constexpr int kIconSz = 22;
+    // The frame is drawn at its own size and enlarged; icon and name are drawn at the final size.
+    const int hs = g_map_hint_scale;
+    constexpr int kFrameIcon = 22;
     const int label_w = anno::ui::UiCanvas::measure_text(label, 1);
-    const int half_w = std::max(24, (icon != nullptr ? (kIconSz + 6 + label_w) : (label_w + 14)) / 2 + 6);
+    const int half_w = std::max(24, (icon != nullptr ? (kFrameIcon + 6 + label_w) : (label_w + 14)) / 2 + 6);
     constexpr int kHalfH = 14;
     const int bw = half_w * 2 + 4;
     const int bh = kHalfH * 2 + 16;
     const int lcx = half_w + 2;
     const int lcy = kHalfH + 2;
-    slot->second.anchor_x = lcx;
-    slot->second.anchor_y = lcy;
+    slot->second.anchor_x = lcx * hs + hs / 2;
+    slot->second.anchor_y = lcy * hs + hs / 2;
     anno::assets::Rgba& badge = slot->second.image;
     badge.width = static_cast<std::uint16_t>(bw);
     badge.height = static_cast<std::uint16_t>(bh);
@@ -699,9 +706,26 @@ const OreBadge& ore_badge(const anno::app::GameSessionDriver::OreMarker& ore,
             }
         }
     }
+    if (hs > 1) {
+        anno::assets::Rgba large;
+        large.width = static_cast<std::uint16_t>(bw * hs);
+        large.height = static_cast<std::uint16_t>(bh * hs);
+        large.pixels.resize(static_cast<std::size_t>(large.width) * large.height * 4u);
+        for (std::size_t y = 0; y < large.height; ++y) {
+            for (std::size_t x = 0; x < large.width; ++x) {
+                const std::size_t from = (y / static_cast<std::size_t>(hs) * badge.width +
+                                          x / static_cast<std::size_t>(hs)) * 4u;
+                std::copy_n(badge.pixels.begin() + static_cast<std::ptrdiff_t>(from), 4,
+                            large.pixels.begin() +
+                                static_cast<std::ptrdiff_t>((y * large.width + x) * 4u));
+            }
+        }
+        badge = std::move(large);
+    }
+    const int kIconSz = kFrameIcon * hs;
     // Blit crisp area-filtered downsampled ore icon (cached per icon_tex, U-04: replaces nearest
     // 50x50 -> 22x22 sampling that distorted rock salt crystal 687 into a face-like artifact).
-    int ltx = lcx - label_w / 2;
+    int ltx = (lcx - label_w / 2) * hs;
     if (icon != nullptr && icon->width > 0 && icon->height > 0) {
         static std::unordered_map<std::uint64_t, anno::assets::Rgba> s_ore_icon_cache;
         const std::uint64_t ckey =
@@ -711,9 +735,9 @@ const OreBadge& ore_badge(const anno::app::GameSessionDriver::OreMarker& ore,
         auto [cit, inserted] = s_ore_icon_cache.try_emplace(ckey);
         if (inserted) {
             anno::assets::Rgba& scaled = cit->second;
-            scaled.width = kIconSz;
-            scaled.height = kIconSz;
-            scaled.pixels.assign(static_cast<std::size_t>(kIconSz) * kIconSz * 4u, 0u);
+            scaled.width = static_cast<std::uint16_t>(kIconSz);
+            scaled.height = static_cast<std::uint16_t>(kIconSz);
+            scaled.pixels.assign(static_cast<std::size_t>(kIconSz) * static_cast<std::size_t>(kIconSz) * 4u, 0u);
             const double sx_scale = static_cast<double>(icon->width) / static_cast<double>(kIconSz);
             const double sy_scale = static_cast<double>(icon->height) / static_cast<double>(kIconSz);
             for (int py = 0; py < kIconSz; ++py) {
@@ -739,7 +763,7 @@ const OreBadge& ore_badge(const anno::app::GameSessionDriver::OreMarker& ore,
                         }
                     }
                     const std::size_t dof =
-                        (static_cast<std::size_t>(py) * kIconSz + static_cast<std::size_t>(px)) * 4u;
+                        (static_cast<std::size_t>(py) * static_cast<std::size_t>(kIconSz) + static_cast<std::size_t>(px)) * 4u;
                     if (a_sum > 0.0 && w_sum > 0.0) {
                         scaled.pixels[dof + 0] = static_cast<std::uint8_t>(
                             std::clamp(std::lround(r_sum / a_sum), 0L, 255L));
@@ -754,20 +778,20 @@ const OreBadge& ore_badge(const anno::app::GameSessionDriver::OreMarker& ore,
             }
         }
         const anno::assets::Rgba& filtered = cit->second;
-        const int ix0 = lcx - half_w + 5;
-        const int iy0 = lcy - kIconSz / 2;
+        const int ix0 = (lcx - half_w + 5) * hs;
+        const int iy0 = (lcy - kFrameIcon / 2) * hs;
         for (int py = 0; py < kIconSz; ++py) {
             const int dy_p = iy0 + py;
-            if (dy_p < 0 || dy_p >= bh) continue;
+            if (dy_p < 0 || dy_p >= badge.height) continue;
             for (int px = 0; px < kIconSz; ++px) {
                 const int dx_p = ix0 + px;
-                if (dx_p < 0 || dx_p >= bw) continue;
+                if (dx_p < 0 || dx_p >= badge.width) continue;
                 const std::size_t so =
-                    (static_cast<std::size_t>(py) * kIconSz + static_cast<std::size_t>(px)) * 4u;
+                    (static_cast<std::size_t>(py) * static_cast<std::size_t>(kIconSz) + static_cast<std::size_t>(px)) * 4u;
                 const std::uint8_t sa = filtered.pixels[so + 3];
                 if (sa <= 16u) continue;
                 const std::size_t doff =
-                    (static_cast<std::size_t>(dy_p) * static_cast<std::size_t>(bw) +
+                    (static_cast<std::size_t>(dy_p) * static_cast<std::size_t>(badge.width) +
                      static_cast<std::size_t>(dx_p)) * 4u;
                 const unsigned a = sa;
                 const unsigned inv = 255u - a;
@@ -780,12 +804,13 @@ const OreBadge& ore_badge(const anno::app::GameSessionDriver::OreMarker& ore,
                 badge.pixels[doff + 3] = std::max(badge.pixels[doff + 3], sa);
             }
         }
-        ltx = ix0 + kIconSz + 4;
+        ltx = ix0 + kIconSz + 4 * hs;
     }
-    const int lty = lcy - 6;
-    if (ltx >= 0 && lty >= 0 && ltx + label_w <= bw && lty + 14 <= bh) {
+    const int lty = (lcy - 6) * hs;
+    if (ltx >= 0 && lty >= 0 && ltx + label_w * hs <= badge.width &&
+        lty + 14 * hs <= badge.height) {
         anno::ui::UiCanvas oc(badge);
-        oc.draw_text(ltx, lty, label, anno::ui::Color{br, bg, bb, 255}, 1, false);
+        oc.draw_text(ltx, lty, label, anno::ui::Color{br, bg, bb, 255}, hs, false);
     }
     return slot->second;
 }
@@ -825,16 +850,28 @@ constexpr float kMaxUiScale = 2.0f;
 /// What other apps leave to the game's sound (anno::app::AudioFocus), set by GameActivity.
 std::atomic<int> g_audio_focus{static_cast<int>(anno::app::AudioFocus::Full)};
 
-/// How many times larger the hints over the map are written (1; by touch, a readable size).
-int g_hint_scale = 1;
-
-/// g_hint_scale, or less when `text` with its margins would be wider than the window.
+/// g_map_hint_scale, or less when `text` with its margins would be wider than the window.
 int hint_scale_for(std::string_view text, int win_w) {
-    int s = g_hint_scale;
+    int s = g_map_hint_scale;
     while (s > 1 && anno::ui::UiCanvas::measure_text(text, s) + 18 * s > win_w) {
         --s;
     }
     return s;
+}
+
+/// The red box beside the pointer that says why nothing can be built there.
+void draw_refusal_hint(anno::assets::Rgba& dst, std::string_view text, int mouse_x, int mouse_y) {
+    const int win_w = static_cast<int>(dst.width);
+    const int win_h = static_cast<int>(dst.height);
+    const int hs = hint_scale_for(text, win_w);
+    const int w = anno::ui::UiCanvas::measure_text(text, hs) + 16 * hs;
+    const int h = 22 * hs;
+    const anno::ui::Rect box{std::clamp(mouse_x + 16, 8, std::max(8, win_w - w - 8)),
+                             std::clamp(mouse_y - 12 - h, 8, std::max(8, win_h - h - 10)), w, h};
+    anno::ui::UiCanvas canvas(dst);
+    canvas.fill_rect(box, anno::ui::Color{76, 22, 18, 236});
+    canvas.stroke_rect(box, anno::ui::Color{235, 96, 84, 255}, 1);
+    canvas.draw_text_centered(box, text, {255, 224, 214, 255}, hs, true);
 }
 
 // 1:1 Anno 1503 History Edition 54x12 px segmented productivity bar directly above farm/plantation
@@ -7654,6 +7691,9 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
         // The letters are 8 pixels high: about 12 dp of them read well at arm's length.
         g_hint_scale =
             touch_used ? std::clamp(static_cast<int>(std::lround(1.5f * per_dp)), 1, 4) : 1;
+        // Over the map about 9 dp, to cover less of it.
+        g_map_hint_scale =
+            touch_used ? std::clamp(static_cast<int>(std::lround(1.15f * per_dp)), 1, 4) : 1;
         if (finger_row && he_hud.ok) {
             using anno::app::TouchTool;
             std::vector<TouchTool> tools;
@@ -12560,16 +12600,16 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                             for (int tries = 0; tries < 5; ++tries) {
                                 bool collides = false;
                                 for (const auto& prev : placed_ore_badges) {
-                                    if (std::abs(pos->first - prev.first) < 104 &&
-                                        std::abs(pos->second - prev.second) < 28) {
+                                    if (std::abs(pos->first - prev.first) < 104 * g_map_hint_scale &&
+                                        std::abs(pos->second - prev.second) < 28 * g_map_hint_scale) {
                                         collides = true;
                                         break;
                                     }
                                 }
-                                if (!collides || pos->second <= 48) {
+                                if (!collides || pos->second <= 48 * g_map_hint_scale) {
                                     break;
                                 }
-                                pos->second -= 28;
+                                pos->second -= 28 * g_map_hint_scale;
                             }
                             placed_ore_badges.push_back(*pos);
                             anno::app::UiTexCache* tex =
@@ -13271,16 +13311,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                     }
                                     if (rej_txt != nullptr) {
                                         ensure_overlay_copied();
-                                        anno::ui::UiCanvas rc(ui_overlay);
-                                        const int rw = rc.measure_text(rej_txt, 1) + 16;
-                                        const anno::ui::Rect rbox{
-                                            std::clamp(mouse_x + 16, 8, std::max(8, win_w - rw - 8)),
-                                            std::clamp(mouse_y - 34, 8, std::max(8, win_h - 32)),
-                                            rw, 22};
-                                        rc.fill_rect(rbox, anno::ui::Color{76, 22, 18, 236});
-                                        rc.stroke_rect(rbox, anno::ui::Color{235, 96, 84, 255}, 1);
-                                        rc.draw_text_centered(rbox, rej_txt, {255, 224, 214, 255},
-                                                              1, true);
+                                        draw_refusal_hint(ui_overlay, rej_txt, mouse_x, mouse_y);
                                     }
                                 } else {
                                         const std::size_t draw_n =
@@ -13528,16 +13559,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                     }
                                     if (rej_txt != nullptr) {
                                         ensure_overlay_copied();
-                                        anno::ui::UiCanvas rc(ui_overlay);
-                                        const int rw = rc.measure_text(rej_txt, 1) + 16;
-                                        const anno::ui::Rect rbox{
-                                            std::clamp(mouse_x + 16, 8, std::max(8, win_w - rw - 8)),
-                                            std::clamp(mouse_y - 34, 8, std::max(8, win_h - 32)),
-                                            rw, 22};
-                                        rc.fill_rect(rbox, anno::ui::Color{76, 22, 18, 236});
-                                        rc.stroke_rect(rbox, anno::ui::Color{235, 96, 84, 255}, 1);
-                                        rc.draw_text_centered(rbox, rej_txt, {255, 224, 214, 255},
-                                                              1, true);
+                                        draw_refusal_hint(ui_overlay, rej_txt, mouse_x, mouse_y);
                                     }
                                 } else if (gs == anno::app::GhostState::Valid ||
                                            gs == anno::app::GhostState::Unaffordable) {
@@ -13591,20 +13613,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                                                 : "Insufficient materials")
                                                         : ((de_u ? "Fehlt: " : "Need: ") + miss);
                                                 ensure_overlay_copied();
-                                                anno::ui::UiCanvas rc(ui_overlay);
-                                                const int rw = rc.measure_text(umsg, 1) + 16;
-                                                const anno::ui::Rect rbox{
-                                                    std::clamp(mouse_x + 16, 8,
-                                                               std::max(8, win_w - rw - 8)),
-                                                    std::clamp(mouse_y - 34, 8,
-                                                               std::max(8, win_h - 32)),
-                                                    rw, 22};
-                                                rc.fill_rect(rbox, anno::ui::Color{76, 22, 18, 236});
-                                                rc.stroke_rect(rbox,
-                                                               anno::ui::Color{235, 96, 84, 255}, 1);
-                                                rc.draw_text_centered(rbox, umsg,
-                                                                      {255, 224, 214, 255}, 1,
-                                                                      true);
+                                                draw_refusal_hint(ui_overlay, umsg, mouse_x, mouse_y);
                                             }
                                         }
                                     } else {
@@ -14334,8 +14343,9 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                             }
                             ensure_overlay_copied();
                             anno::ui::UiCanvas tc(ui_overlay);
-                            const int tw = anno::ui::UiCanvas::measure_text(line, 1) + 18;
-                            const int th = 24;
+                            const int ts = hint_scale_for(line, win_w);
+                            const int tw = anno::ui::UiCanvas::measure_text(line, ts) + 18 * ts;
+                            const int th = 24 * ts;
                             const int tx = std::clamp(mouse_x + 14, 8, std::max(8, win_w - tw - 8));
                             const int ty = std::clamp(mouse_y - th - 10, 8, std::max(8, win_h - th - 8));
                             tc.fill_rect({tx, ty, tw, th},
@@ -14345,8 +14355,8 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                            at_war ? anno::ui::theme::kAccentRed
                                                   : anno::ui::theme::kGoldBorder,
                                            1);
-                            tc.draw_text(tx + 9, ty + 5, line, anno::ui::theme::kGoldBright, 1,
-                                         true);
+                            tc.draw_text(tx + 9 * ts, ty + 5 * ts, line,
+                                         anno::ui::theme::kGoldBright, ts, true);
                         }
                     }
                 }
