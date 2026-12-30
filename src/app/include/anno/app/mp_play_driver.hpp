@@ -236,6 +236,7 @@ class GameSessionDriver {
         sim::Reject verdict = sim::Reject::None;
         std::size_t valid_count = 0;
         std::size_t affordable_count = 0;
+        std::size_t paid_road_count = 0;
         bool is_road = false;
         bool snapped_in_place_upgrade = false;
         bool dry_soil = false;
@@ -363,6 +364,9 @@ class GameSessionDriver {
     resolve_warehouse_dock(sim::BuildingId warehouse,
                            std::optional<sim::FigureId> ship = std::nullopt) const;
     void toggle_auto_freight(sim::FigureId ship);
+    /// Smart Auto-Fill: inspects goods actually produced on the colony island, loads 50t of each,
+    /// and unloads 50t at the player's main island (first Kontor / capital city).
+    std::string smart_auto_fill_route(sim::FigureId ship);
 
     struct OreMarker {
         std::int32_t x = 0;

@@ -6,6 +6,7 @@
 #include <bit>
 #include <bitset>
 
+#include <anno/sim/enhanced_gameplay.hpp>
 #include <anno/sim/hunting.hpp>
 
 namespace anno::sim::ai_detail {
@@ -629,6 +630,12 @@ void build_kontor_land(CityCensus& cc, const TickContext& tc) {
         if (idx == kNoSlot) {
             return false;
         }
+        if (cc.city != nullptr) {
+            const std::uint32_t o = isl.tiles.owner(idx);
+            if (o != tc.cfg.neutral_owner && o != cc.city->number.v) {
+                return false; // never flood through another city's territory on shared islands
+            }
+        }
         if (is_bridge_or_road_tile(wx, wy, idx)) {
             return true;
         }
@@ -1014,6 +1021,25 @@ std::optional<PlacementWire> find_best_placement(const CityCensus& cc, const Tic
         };
         std::optional<PlacementWire> fallback_quarry;
         for (const Cand& c : cands) {
+            // Keep Whalers clear of the Kontor berth and spaced from other Whalers so ships and
+            // whaling boats don't pile up on identical dock tiles.
+            if (zone == PlaceZone::Coast && bt.cls == RuntimeClass::Whaler) {
+                if (cc.kontor != nullptr &&
+                    std::max(std::abs(c.x - cc.kontor->x), std::abs(c.y - cc.kontor->y)) < 5) {
+                    continue;
+                }
+                bool near_whaler = false;
+                for (const Building* pb : cc.prod_buildings) {
+                    if (pb->type.v == kTypeWhaler &&
+                        std::max(std::abs(c.x - pb->x), std::abs(c.y - pb->y)) < 5) {
+                        near_whaler = true;
+                        break;
+                    }
+                }
+                if (near_whaler) {
+                    continue;
+                }
+            }
             for (std::uint8_t rot = 0; rot < 4u; ++rot) {
                 const auto [qfw, qfh] = footprint(bt, rot);
                 if (site_valid_for_build(isl, city, tc, bt, c.x, c.y, rot) &&
@@ -1044,91 +1070,100 @@ std::optional<PlacementWire> find_best_placement(const CityCensus& cc, const Tic
         const std::uint32_t lx0 = (lx0_raw & 1u) ? (lx0_raw + 1u) : lx0_raw;
         const std::uint32_t ly0 = (ly0_raw & 1u) ? (ly0_raw + 1u) : ly0_raw;
         const auto rows = static_cast<std::int32_t>(ly1 > ly0 ? ((ly1 - ly0 + 1u) / 2u) : 0u);
-        return best_over_rows<std::int64_t>(tc, rows, 0, [&](std::int32_t row0, std::int32_t row1,
-                                               std::optional<PlacementWire>& best,
-                                               std::int64_t& best_score) {
-        for (std::int32_t row = row0; row < row1; ++row) {
-            const auto ly = ly0 + static_cast<std::uint32_t>(2 * row);
-            if (ly + 4u >= r.h) continue;
-            for (std::uint32_t lx = lx0; lx < lx1 && lx + 4u < r.w; lx += 2u) {
-                const std::int32_t wx = r.x0 + static_cast<std::int32_t>(lx);
-                const std::int32_t wy = r.y0 + static_cast<std::int32_t>(ly);
-                const Slot idx = isl.tile_index(wx, wy);
-                if (idx == kNoSlot || isl.tiles.owner(idx) != city.number.v) {
-                    continue;
-                }
-                // Keep >= 15 tiles away from existing markets/Kontor so we actually gain territory
-                bool too_close = false;
-                for (const Building* m : cc.markets) {
-                    if (std::max(std::abs(wx - m->x), std::abs(wy - m->y)) < 15) {
-                        too_close = true;
-                        break;
+        auto scan_expand = [&](std::int32_t min_dist) {
+            return best_over_rows<std::int64_t>(tc, rows, 0, [&](std::int32_t row0, std::int32_t row1,
+                                                   std::optional<PlacementWire>& best,
+                                                   std::int64_t& best_score) {
+            for (std::int32_t row = row0; row < row1; ++row) {
+                const auto ly = ly0 + static_cast<std::uint32_t>(2 * row);
+                if (ly + 4u >= r.h) continue;
+                for (std::uint32_t lx = lx0; lx < lx1 && lx + 4u < r.w; lx += 2u) {
+                    const std::int32_t wx = r.x0 + static_cast<std::int32_t>(lx);
+                    const std::int32_t wy = r.y0 + static_cast<std::int32_t>(ly);
+                    const Slot idx = isl.tile_index(wx, wy);
+                    if (idx == kNoSlot || isl.tiles.owner(idx) != city.number.v) {
+                        continue;
                     }
-                }
-                if (too_close || !site_valid_for_build(isl, city, tc, bt, wx, wy, 0)) {
-                    continue;
-                }
-                if (tc.ai_improved && !footprint_reaches_kontor(cc, tc, wx, wy, bt.width, bt.height)) {
-                    continue;
-                }
-                // Sample neutral land & mountain slopes within radius 22 (stride 4 for speed)
-                std::int64_t gained = 0;
-                for (std::int32_t dy = -20; dy <= 20; dy += 4) {
-                    for (std::int32_t dx = -20; dx <= 20; dx += 4) {
-                        const Slot sidx = isl.tile_index(wx + dx, wy + dy);
-                        if (sidx == kNoSlot || isl.tiles.owner(sidx) != tc.cfg.neutral_owner) {
-                            continue;
+                    // Keep >= min_dist tiles away from existing markets/Kontor so we gain territory
+                    bool too_close = false;
+                    for (const Building* m : cc.markets) {
+                        if (std::max(std::abs(wx - m->x), std::abs(wy - m->y)) < min_dist) {
+                            too_close = true;
+                            break;
                         }
-                        if (isl.tiles.walk_code(sidx) == 2u) {
-                            gained += 10;
-                        }
-                        if (vgrid.ok()) {
-                            if (const auto vh = vgrid.at(wx + dx, wy + dy);
-                                vh.has_value() && *vh >= 64u) {
-                                gained += (cc.is_capital && cc.quarries == 0u && cc.stonemasons == 0u)
-                                              ? 120
-                                              : 35;
+                    }
+                    if (too_close || !site_valid_for_build(isl, city, tc, bt, wx, wy, 0)) {
+                        continue;
+                    }
+                    if (tc.ai_improved &&
+                        !footprint_reaches_kontor(cc, tc, wx, wy, bt.width, bt.height)) {
+                        continue;
+                    }
+                    // Sample neutral land & mountain slopes within radius 22 (stride 4 for speed)
+                    std::int64_t gained = 0;
+                    for (std::int32_t dy = -20; dy <= 20; dy += 4) {
+                        for (std::int32_t dx = -20; dx <= 20; dx += 4) {
+                            const Slot sidx = isl.tile_index(wx + dx, wy + dy);
+                            if (sidx == kNoSlot || isl.tiles.owner(sidx) != tc.cfg.neutral_owner) {
+                                continue;
+                            }
+                            if (isl.tiles.walk_code(sidx) == 2u) {
+                                gained += 10;
+                            }
+                            if (vgrid.ok()) {
+                                if (const auto vh = vgrid.at(wx + dx, wy + dy);
+                                    vh.has_value() && *vh >= 64u) {
+                                    gained +=
+                                        (cc.is_capital && cc.quarries == 0u && cc.stonemasons == 0u)
+                                            ? 120
+                                            : 35;
+                                }
                             }
                         }
                     }
-                }
-                // Strong bonus for claiming near an unowned ore deposit, plus a smooth directional
-                // gradient so stepping-stone colony markets walk straight toward distant mountains.
-                for (const OreObject& ore : isl.ore_objects) {
-                    if (tc.ai_improved &&
-                        !std::binary_search(ore.discovered.begin(), ore.discovered.end(), owner)) {
-                        continue;
-                    }
-                    const Slot oidx = isl.tile_index(ore.x, ore.y);
-                    if (oidx == kNoSlot || isl.tiles.owner(oidx) != tc.cfg.neutral_owner) {
-                        continue;
-                    }
-                    const std::int32_t od = std::max(std::abs(ore.x - wx), std::abs(ore.y - wy));
-                    if (od <= 24) {
-                        gained += 450;
-                    }
-                    if (tc.ai_improved) {
-                        const std::int64_t grad =
-                            kAiMarketOreGradBase - std::int64_t{od} * kAiMarketOreGradSlope;
-                        if (grad > 0) {
-                            gained += grad;
+                    // Strong bonus for claiming near an unowned ore deposit, plus a smooth directional
+                    // gradient so stepping-stone colony markets walk straight toward distant mountains.
+                    for (const OreObject& ore : isl.ore_objects) {
+                        if (tc.ai_improved &&
+                            !std::binary_search(ore.discovered.begin(), ore.discovered.end(), owner)) {
+                            continue;
+                        }
+                        const Slot oidx = isl.tile_index(ore.x, ore.y);
+                        if (oidx == kNoSlot || isl.tiles.owner(oidx) != tc.cfg.neutral_owner) {
+                            continue;
+                        }
+                        const std::int32_t od = std::max(std::abs(ore.x - wx), std::abs(ore.y - wy));
+                        if (od <= 24) {
+                            gained += 450;
+                        }
+                        if (tc.ai_improved) {
+                            const std::int64_t grad =
+                                kAiMarketOreGradBase - std::int64_t{od} * kAiMarketOreGradSlope;
+                            if (grad > 0) {
+                                gained += grad;
+                            }
                         }
                     }
-                }
-                // In improved mode, once the plaza market exists, encourage Market #3+ to claim
-                // dedicated industrial/meadow land well away from the residential civic center.
-                if (use_plan && cc.markets.size() >= kAiHouseHalfOffset &&
-                    std::max(std::abs(wx - cc.town_plan.civic_center.x),
-                             std::abs(wy - cc.town_plan.civic_center.y)) >= kAiFarmMinCivicDist) {
-                    gained += kAiProdMarketAwayBonus;
-                }
-                if (gained > best_score) {
-                    best_score = gained;
-                    best = PlacementWire{bt.id, wx, wy, 0};
+                    // In improved mode, once the plaza market exists, encourage Market #3+ to claim
+                    // dedicated industrial/meadow land well away from the residential civic center.
+                    if (use_plan && cc.markets.size() >= kAiHouseHalfOffset &&
+                        std::max(std::abs(wx - cc.town_plan.civic_center.x),
+                                 std::abs(wy - cc.town_plan.civic_center.y)) >= kAiFarmMinCivicDist) {
+                        gained += kAiProdMarketAwayBonus;
+                    }
+                    if (gained > best_score) {
+                        best_score = gained;
+                        best = PlacementWire{bt.id, wx, wy, 0};
+                    }
                 }
             }
+            });
+        };
+        if (auto first = scan_expand(15)) {
+            return first;
         }
-        });
+        // On cramped/shared islands where >= 15-tile spacing leaves no legal site, relax to 10.
+        return tc.ai_improved ? scan_expand(10) : std::nullopt;
     }
 
     // HouseGrid: in improved mode (Phase B), lay double-row 8x8 back-to-back housing blocks
@@ -1407,6 +1442,9 @@ std::optional<PlacementWire> find_best_placement(const CityCensus& cc, const Tic
     if (zone == PlaceZone::Farm || zone == PlaceZone::Workshop) {
         reaches = &cached_dirt_reaches(cc, tc);
         if (reaches->empty()) {
+            if (tc.ai_improved && !cc.markets.empty()) {
+                return std::nullopt; // don't place unreachable producers when markets exist
+            }
             reaches = nullptr; // no market to join: keep the unchecked placement
         }
     }
@@ -1685,6 +1723,15 @@ std::optional<PlacementWire> find_best_placement(const CityCensus& cc, const Tic
                                 sc += kAiProdSideBonus;
                             }
                         }
+                        // Avoid placing noisy workshops (Smith, etc.) right inside a Hunting
+                        // Lodge's woods where they clear fauna habitat.
+                        for (const Building* pb : cc.prod_buildings) {
+                            if ((pb->type.v == kTypeHunter || pb->type.v == kTypeFurTrapper) &&
+                                std::max(std::abs(pb->x - wx), std::abs(pb->y - wy)) <= 6) {
+                                sc -= 1200;
+                                break;
+                            }
+                        }
                     }
                 } else if (zone == PlaceZone::Farm) {
                     if (use_plan) {
@@ -1716,13 +1763,35 @@ std::optional<PlacementWire> find_best_placement(const CityCensus& cc, const Tic
                     // lush GRAS meadows for Sheep/Cattle/Small Farms, clear soil for plantations).
                     if (bt.id.v == kTypeForester || bt.id.v == kTypeHunter ||
                         bt.id.v == kTypeFurTrapper) {
-                        const auto trees = count_forest_near(isl, tc.types, wx + 1, wy + 1, 5);
-                        if (tc.ai_improved &&
-                            (bt.id.v == kTypeHunter || bt.id.v == kTypeFurTrapper) &&
-                            trees < kAiHunterMinTrees) {
+                        const bool is_hunter_lodge =
+                            bt.id.v == kTypeHunter || bt.id.v == kTypeFurTrapper;
+                        const auto trees = count_forest_near(
+                            isl, tc.types, wx + 1, wy + 1, 5, city.number.v, tc.cfg.neutral_owner,
+                            is_hunter_lodge ? std::optional<TileRect>{TileRect{wx, wy, fw, fh}}
+                                            : std::nullopt);
+                        if (tc.ai_improved && is_hunter_lodge && trees < kAiHunterMinTrees) {
                             continue;
                         }
-                        sc += static_cast<std::int64_t>(trees) * 28;
+                        sc += static_cast<std::int64_t>(trees) * (is_hunter_lodge ? 60 : 28);
+                        if (tc.ai_improved && is_hunter_lodge) {
+                            for (const Building* pb : cc.prod_buildings) {
+                                const BuildingType* pbt = tc.types.find(pb->type);
+                                const std::int32_t pd =
+                                    std::max(std::abs(pb->x - wx), std::abs(pb->y - wy));
+                                if (pbt != nullptr && pbt->cls == RuntimeClass::Workshop &&
+                                    pd < 6) {
+                                    sc -= 1200;
+                                }
+                            }
+                            for (const Building* hb : cc.houses) {
+                                const std::int32_t hd =
+                                    std::max(std::abs(hb->x - wx), std::abs(hb->y - wy));
+                                if (hd < 6) {
+                                    sc -= 800;
+                                    break;
+                                }
+                            }
+                        }
                         if (tc.ai_improved) {
                             for (const Building* pb : cc.prod_buildings) {
                                 const std::int32_t pd =
@@ -1742,8 +1811,8 @@ std::optional<PlacementWire> find_best_placement(const CityCensus& cc, const Tic
                         }
                     } else if (bt.id.v == kTypeSheepFarm || bt.id.v == kTypeCattleFarm ||
                                bt.id.v == kTypeSmallFarm) {
-                        const std::uint32_t grass =
-                            count_grass_near(isl, tc.types, wx + 1, wy + 1, 5);
+                        const std::uint32_t grass = count_grass_near(
+                            isl, tc.types, wx + 1, wy + 1, 5, city.number.v, tc.cfg.neutral_owner);
                         // SmallFarm (809) grows Potatoes -> Alcohol on open soil as well as grazing
                         // Grass -> Food: never hard-reject bare soil for SmallFarm in improved mode!
                         const bool pure_grazer =
@@ -1814,15 +1883,20 @@ std::optional<PlacementWire> find_best_placement(const CityCensus& cc, const Tic
                         continue;
                     }
                 }
-                const SiteScore score{covered, sc};
-                if (score > best_score) {
-                    // Only route-check contenders. Trees under the proposed lodge, isolated
-                    // trees and woods across water cannot support a hunting trip.
-                    if (tc.ai_improved &&
-                        (bt.cls == RuntimeClass::Hunter || bt.cls == RuntimeClass::FurTrapper) &&
-                        !has_hunting_ground(isl, tc, wx, wy, &bt, rot)) {
+                std::int64_t final_sc = sc;
+                if (tc.ai_improved &&
+                    (bt.cls == RuntimeClass::Hunter || bt.cls == RuntimeClass::FurTrapper)) {
+                    const int hpct = hunting_site_percent(isl, tc.types, tc.cfg, wx, wy, &bt, rot);
+                    if (hpct <= 0) {
                         continue;
                     }
+                    final_sc += static_cast<std::int64_t>(hpct) * 30;
+                    if (hpct < 40) {
+                        final_sc -= 1500;
+                    }
+                }
+                const SiteScore score{covered, final_sc};
+                if (score > best_score) {
                     best_score = score;
                     best = PlacementWire{bt.id, wx, wy, rot};
                 }
@@ -1949,8 +2023,10 @@ bool try_connect_city_roads(const CityCensus& cc, const TickContext& tc, const S
         return false;
     }
     const BuildingType* rbt = tc.types.find(TypeId{road_tid});
+    const std::int64_t road_gold_res =
+        (tc.ai_improved && road_tid == kTypeDirtRoad) ? 0 : 200;
     if (rbt == nullptr || !can_ai_build_type(tc, sw, pl, *rbt) ||
-        !can_afford_type(pl, *cc.city, *rbt, 200)) {
+        !can_afford_type(pl, *cc.city, *rbt, road_gold_res)) {
         return false;
     }
     const Island& isl = *cc.island;
@@ -2463,7 +2539,9 @@ bool try_build_one(const CityCensus& cc, const TickContext& tc, const SerialWorl
 
 namespace anno::sim {
 
-AiTownPlan ai_compute_town_plan(const Island& isl, const TypeRegistry& types, TileXY anchor) {
+AiTownPlan ai_compute_town_plan(const Island& isl, const TypeRegistry& types, TileXY anchor,
+                                std::optional<std::uint32_t> city_owner,
+                                std::uint32_t neutral_owner) {
     using namespace ai_detail;
     AiTownPlan plan;
     plan.civic_center = anchor;
@@ -2531,6 +2609,15 @@ AiTownPlan ai_compute_town_plan(const Island& isl, const TypeRegistry& types, Ti
     const std::size_t stride = static_cast<std::size_t>(bw) + 1u;
     std::vector<std::int32_t> pref(stride * (static_cast<std::size_t>(bh) + 1u), 0);
     auto flat_terrain = [&](std::int32_t wx, std::int32_t wy) -> bool {
+        if (city_owner) {
+            const Slot oidx = isl.tile_index(wx, wy);
+            if (oidx != kNoSlot) {
+                const std::uint32_t o = isl.tiles.owner(oidx);
+                if (o != neutral_owner && o != *city_owner) {
+                    return false;
+                }
+            }
+        }
         const auto h00 = vg.at(wx, wy);
         const auto h10 = vg.at(wx + 1, wy);
         const auto h01 = vg.at(wx, wy + 1);

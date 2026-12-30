@@ -423,9 +423,14 @@ bool tile_is_road(const Island& isl, const TypeRegistry& types, std::int32_t wx,
 bool footprint_touches_road(const Island& isl, const TypeRegistry& types, std::int32_t x,
                             std::int32_t y, std::uint32_t fw, std::uint32_t fh);
 std::uint32_t count_forest_near(const Island& isl, const TypeRegistry& types, std::int32_t cx,
-                                std::int32_t cy, std::int32_t rad);
+                                std::int32_t cy, std::int32_t rad,
+                                std::optional<std::uint32_t> city_owner = std::nullopt,
+                                std::uint32_t neutral_owner = 0u,
+                                std::optional<TileRect> excl_fp = std::nullopt);
 std::uint32_t count_grass_near(const Island& isl, const TypeRegistry& types, std::int32_t cx,
-                               std::int32_t cy, std::int32_t rad);
+                               std::int32_t cy, std::int32_t rad,
+                               std::optional<std::uint32_t> city_owner = std::nullopt,
+                               std::uint32_t neutral_owner = 0u);
 
 // ai_census.cpp
 std::uint32_t crop_tile_for_farm(std::uint32_t farm_type);

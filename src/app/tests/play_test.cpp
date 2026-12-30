@@ -3079,8 +3079,256 @@ TEST_CASE("playtest 1954 real-HE: crop auto-plant cap, upgrade hover snap, ocean
         const auto [planted, pmsg] = driver.auto_plant_fields_for(*grain_id);
         INFO(pmsg);
         CHECK(planted <= 20u);
-        const auto [planted2, pmsg2] = driver.auto_plant_fields_for(*grain_id);
-        INFO(pmsg2);
-        CHECK(planted2 == 0u);
+        const auto plan2 = driver.plan_auto_plant_fields(*grain_id);
+        if (!plan2.placements.empty()) {
+            INFO(plan2.tooltip);
+            CHECK(plan2.tooltip.find("Expand") != std::string::npos);
+            const auto [planted2, pmsg2] = driver.auto_plant_fields_for(*grain_id);
+            INFO(pmsg2);
+            CHECK(planted2 > 0u);
+        }
+        const auto [planted3, pmsg3] = driver.auto_plant_fields_for(*grain_id);
+        INFO(pmsg3);
+        CHECK(planted3 == 0u);
+    }
+}
+
+TEST_CASE("playtest 2026-12-30 app fixes: Forester 38x38 rect, Hemp name, Smart Auto-Fill, Workshop grace") {
+    // 1. Forester auto-plant button rect is exact 38x38 square; crop farm stays 40x68 sheaf rect.
+    const auto fr = anno::app::auto_plant_btn_rect(true);
+    CHECK(fr.w == 38);
+    CHECK(fr.h == 38);
+    const auto cr = anno::app::auto_plant_btn_rect(false);
+    CHECK(cr.w == 40);
+    CHECK(cr.h == 68);
+
+    const auto dir = anno::test::game_dir();
+    if (!dir) {
+        return;
+    }
+    // 2. Workshop early MissingInput grace on a synthetic 2-island real-HE world:
+    //    Ropemaker (1013) next to newly placed Hemp Plantation (814) suppresses premature '!'
+    //    during the 60s (30,000-tick) crop-growth grace window.
+    {
+        auto loaded = anno::sim_load::load_original_registry(
+            *dir, anno::sim_load::FigureEntries::Required);
+        REQUIRE_MESSAGE(loaded.types, loaded.error);
+        const auto types = loaded.types;
+        const anno::sim::SimConfig cfg;
+
+        anno::sim::ScenarioSpec spec = anno::sim::synthetic::empty_scenario(9230);
+        spec.settings.world_width = 96u;
+        spec.settings.world_height = 96u;
+        anno::sim::ScenarioSpec::PlayerSpec p1;
+        p1.id = anno::sim::PlayerId{1};
+        p1.kind = 8u;
+        p1.volk = 1u;
+        p1.money = 100000;
+        p1.flags = 0xFFFFFFFFu;
+        spec.players.push_back(p1);
+
+        constexpr std::uint32_t W = 32u, H = 32u;
+        anno::sim::ScenarioSpec::IslandSpec isl;
+        isl.slot = anno::sim::IslandId{0};
+        isl.x0 = 16;
+        isl.y0 = 16;
+        isl.w = W;
+        isl.h = H;
+        isl.climate = 2u;
+        isl.players_present = {anno::sim::PlayerId{1}};
+        std::vector<std::uint8_t> heights(W * H, 48u);
+        for (int ly = 0; ly < static_cast<int>(H); ++ly) {
+            for (int lx = 26; lx < static_cast<int>(W); ++lx) {
+                heights[static_cast<std::size_t>(ly) * W + static_cast<std::size_t>(lx)] = 8u;
+            }
+        }
+        isl.terrain = anno::sim::make_terrain(std::move(heights),
+                                              std::vector<std::uint16_t>(W * H, 0u),
+                                              std::vector<std::uint8_t>(W * H, 10u));
+        isl.owner_runs = {{1u, W * H}};
+
+        anno::sim::ScenarioSpec::CitySpec c0;
+        c0.no = anno::sim::CityNo{1};
+        c0.owner = anno::sim::PlayerId{1};
+        c0.capacity = 100u * anno::sim::kTon;
+        c0.stock = std::vector<std::uint32_t>(cfg.warehouse_goods, 0u);
+        c0.buildings.push_back({anno::sim::TypeId{1302u}, 40, 28, 0, 48});
+        c0.buildings.push_back({anno::sim::TypeId{814u}, 22, 22, 0, 48});  // Hemp Plantation
+        c0.buildings.push_back({anno::sim::TypeId{1013u}, 30, 22, 0, 48}); // Ropemaker
+        isl.cities.push_back(std::move(c0));
+        spec.islands.push_back(std::move(isl));
+
+        anno::sim::Rules rules = anno::sim::enhanced_mode_rules();
+        rules.house_updates = false;
+        rules.free_build_cheat = true;
+        auto wres = anno::sim::World::create(spec, types, cfg, rules,
+                                             anno::sim::enhanced_seams(cfg),
+                                             anno::sim::serial_executor(),
+                                             anno::sim::enhanced_mode_extensions());
+        REQUIRE_MESSAGE(wres.ok(), wres.error());
+        anno::sim::World w = std::move(wres).value();
+        anno::sim::BuildingId rope_id{};
+        const auto* city0 = w.islands()[0]->city(anno::sim::CityNo{1});
+        REQUIRE(city0 != nullptr);
+        for (const auto& bl : city0->index.lists) {
+            for (const auto& bsl : bl.slots) {
+                if (bsl && bsl->type.v == 1013u) {
+                    rope_id = bsl->id;
+                    break;
+                }
+            }
+        }
+        REQUIRE(rope_id.valid());
+        w.advance(6000u); // 12 game seconds after build
+        const auto icons = anno::app::collect_status_icons(w, anno::sim::PlayerId{1});
+        bool rope_has_missing_input = false;
+        for (const auto& iv : icons) {
+            if (iv.id == rope_id && iv.icon == anno::app::StatusIcon::MissingInput) {
+                rope_has_missing_input = true;
+            }
+        }
+        CHECK_FALSE(rope_has_missing_input);
+    }
+
+    // 3. Hemp display name ("FLACHSBAUM" -> "Hemp") & Smart Auto-Fill on real endless 2-island
+    //    session (detects colony finished output Cloth 33, excludes local input Wool 21, loads 50t
+    //    at Colony and unloads 50t at Main Island).
+    {
+        anno::app::GameSessionDriver driver(*dir);
+        anno::sim::EndlessGenParams ep;
+        ep.seed = 1503;
+        ep.player_count = 2;
+        ep.human_count = 1;
+        ep.map_size = anno::sim::GenMapSize::Small;
+        ep.island_size = anno::sim::GenIslandSize::Medium;
+        ep.island_density = anno::sim::GenIslandDensity::Many;
+        ep.enhanced_rules = true;
+        ep.starting_gold = 80000;
+        REQUIRE(driver.start_endless(ep, /*with_scene=*/false).ok());
+        auto* w = driver.world_mut();
+        REQUIRE(w != nullptr);
+        anno::sim::sandbox_grant_resources(*w, driver.local_player(), 100000, 100u, true);
+
+        if (const auto hemp_gid = w->types().goods_by_name("FLACHSBAUM")) {
+            CHECK(driver.good_name(*hemp_gid) == "Hemp");
+        }
+
+        anno::sim::FigureId ship_id{};
+        for (const auto& sl : w->figures().list.slots) {
+            if (sl && sl->nav && sl->owner == driver.local_player()) {
+                ship_id = sl->id;
+                break;
+            }
+        }
+        REQUIRE(ship_id.valid());
+
+        // Found 2 own settlements on 2 distinct islands.
+        std::vector<anno::sim::CityRef> founded;
+        for (const auto& isl_opt : w->islands()) {
+            if (!isl_opt || !isl_opt->terrain || founded.size() >= 2u) continue;
+            const auto ir = isl_opt->rect();
+            std::optional<anno::sim::TileXY> site;
+            for (int y = ir.y0 + 3; y < ir.y0 + static_cast<int>(ir.h) - 6 && !site; y += 4) {
+                for (int x = ir.x0 + 3; x < ir.x0 + static_cast<int>(ir.w) - 6 && !site; x += 4) {
+                    const auto ti = isl_opt->tile_index(x, y);
+                    if (ti != anno::sim::kNoSlot && isl_opt->terrain->height[ti] >= 20u &&
+                        isl_opt->terrain->height[ti] <= 48u) {
+                        const auto snapped = driver.snap_ship_move_target({x, y});
+                        if (std::abs(snapped.x - x) <= 7 && std::abs(snapped.y - y) <= 7) {
+                            site = snapped;
+                        }
+                    }
+                }
+            }
+            if (!site) continue;
+            driver.submit_command(
+                anno::sim::MoveCmd{ship_id, site->x * 256 + 128, site->y * 256 + 128});
+            for (int s = 0; s < 300; ++s) {
+                w->advance(1000);
+                const auto* sf = anno::sim::find_figure(w->figures(), ship_id);
+                if (sf != nullptr && sf->nav && !sf->nav->order.has_value()) break;
+            }
+            bool got = false;
+            for (int y = ir.y0 + 1; y < ir.y0 + static_cast<int>(ir.h) - 5 && !got; ++y) {
+                for (int x = ir.x0 + 1; x < ir.x0 + static_cast<int>(ir.w) - 5 && !got; ++x) {
+                    const auto fp = driver.evaluate_found_preview(ship_id, {x, y}, 0);
+                    if (!fp.valid) continue;
+                    anno::sim::FoundCmd fc;
+                    fc.ship = ship_id;
+                    fc.click_x = fp.click_tile.x;
+                    fc.click_y = fp.click_tile.y;
+                    fc.placement = fp.placement;
+                    driver.submit_command(fc);
+                    for (const auto& c_opt : isl_opt->cities) {
+                        if (c_opt && c_opt->owner == driver.local_player()) {
+                            founded.push_back({isl_opt->index, c_opt->number});
+                            got = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        REQUIRE(founded.size() == 2u);
+        anno::sim::sandbox_grant_resources(*w, driver.local_player(), 100000, 100u, true);
+
+        // Place 1 Pioneer House (501) on City 0 so City 0 is unmistakably Main Island, and
+        // place Sheep Farm (808 -> Wool 21) + Weaver (1001 -> Cloth 33, consumes Wool 21) on City 1!
+        auto place_first = [&](anno::sim::CityRef cr, anno::sim::TypeId tid) -> bool {
+            const auto& isl = *w->islands()[cr.island.v];
+            const auto ir = isl.rect();
+            for (int y = ir.y0 + 1; y < ir.y0 + static_cast<int>(ir.h) - 5; ++y) {
+                for (int x = ir.x0 + 1; x < ir.x0 + static_cast<int>(ir.w) - 5; ++x) {
+                    const auto bp = driver.evaluate_build_preview(tid, {x, y}, {x, y}, 0u);
+                    if (bp.verdict == anno::sim::Reject::None && !bp.records.empty()) {
+                        driver.submit_command(anno::sim::BuildCmd{cr, bp.records});
+                        return true;
+                    }
+                }
+            }
+            return false;
+        };
+        REQUIRE(place_first(founded[0], anno::sim::TypeId{501u}));
+        REQUIRE(place_first(founded[1], anno::sim::TypeId{808u}));
+        REQUIRE(place_first(founded[1], anno::sim::TypeId{1001u}));
+
+        const std::string sf_msg = driver.smart_auto_fill_route(ship_id);
+        INFO(sf_msg);
+        CHECK(sf_msg.rfind("Auto-", 0) == 0);
+        const auto* sf_fig = anno::sim::find_figure(w->figures(), ship_id);
+        REQUIRE(sf_fig != nullptr);
+        REQUIRE(sf_fig->freight.has_value());
+        REQUIRE(sf_fig->freight->stops.size() == 2u);
+        auto find_kontor = [&](anno::sim::CityRef cr) -> anno::sim::BuildingId {
+            const auto* ct = w->islands()[cr.island.v]->city(cr.city);
+            if (!ct) return {};
+            for (const auto& bl : ct->index.lists) {
+                for (const auto& bsl : bl.slots) {
+                    if (bsl && bsl->type.v == 1302u) return bsl->id;
+                }
+            }
+            return {};
+        };
+        const auto main_wh = find_kontor(founded[0]);
+        const auto col_wh = find_kontor(founded[1]);
+        REQUIRE(main_wh.valid());
+        REQUIRE(col_wh.valid());
+        CHECK(sf_fig->freight->stops[0].warehouse == col_wh);
+        CHECK(sf_fig->freight->stops[1].warehouse == main_wh);
+        REQUIRE(!sf_fig->freight->stops[0].actions.empty());
+        bool has_cloth = false;
+        bool has_raw_wool = false;
+        for (const auto& act : sf_fig->freight->stops[0].actions) {
+            CHECK(act.direction == anno::sim::FreightDirection::LoadTarget);
+            CHECK(act.tons == 50u);
+            if (act.goods == 33u) has_cloth = true;
+            if (act.goods == 21u) has_raw_wool = true;
+        }
+        CHECK(has_cloth);
+        CHECK_FALSE(has_raw_wool);
+        for (const auto& act : sf_fig->freight->stops[1].actions) {
+            CHECK(act.direction == anno::sim::FreightDirection::UnloadAmount);
+            CHECK(act.tons == 50u);
+        }
     }
 }

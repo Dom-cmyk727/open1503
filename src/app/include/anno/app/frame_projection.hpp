@@ -4,6 +4,8 @@
 // pointer is over is what is on screen, at any zoom, density and window size.
 #pragma once
 
+#include <functional>
+
 #include <anno/app/dev_tool.hpp>
 #include <anno/app/opening_ui.hpp>
 #include <anno/app/ship_layer.hpp>
@@ -47,6 +49,12 @@ class FrameProjection final : public ScreenProjection {
 [[nodiscard]] std::optional<sim::TileXY> pick_object_pixel(const PointerFrame& frame,
                                                            double px, double py,
                                                            std::uint64_t time_ms);
+
+/// Frontmost nontransparent pixel matching `accept(tile)` (e.g. an actual building tile),
+/// ignoring foreground crops/trees/foliage that would otherwise steal upper-wall/roof clicks.
+[[nodiscard]] std::optional<sim::TileXY>
+pick_object_pixel_filtered(const PointerFrame& frame, double px, double py, std::uint64_t time_ms,
+                           const std::function<bool(sim::TileXY)>& accept);
 
 /// The pixel (drawable) at which a world point on the sea surface is drawn in `frame`: the forward
 /// rule of the pick at sea level (the inverse of FrameProjection::pick's sea point). Tests and the

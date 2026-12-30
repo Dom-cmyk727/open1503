@@ -446,6 +446,29 @@ std::optional<TileXY> find_kontor_water_dock(const Island& island, const City& c
                     score -= kAiDockOccupiedPenalty;
                 }
             }
+            // Prefer open Kontor frontage over water tiles directly nose-first against an
+            // adjacent Whaler or Shipyard pier.
+            for (const auto& list : city.index.lists) {
+                for (const auto& bsl : list.slots) {
+                    if (!bsl || bsl->id == wh.id) {
+                        continue;
+                    }
+                    const BuildingType* bbt = tc.types.find(bsl->type);
+                    if (bbt == nullptr || (bbt->cls != RuntimeClass::Whaler &&
+                                           bbt->id.v != kTypeSmallShipyard &&
+                                           bbt->id.v != kTypeLargeShipyard)) {
+                        continue;
+                    }
+                    const auto [bfw, bfh] = footprint(*bbt, bsl->rotation);
+                    const std::int32_t nx =
+                        std::clamp(wx, bsl->x, bsl->x + static_cast<std::int32_t>(bfw) - 1);
+                    const std::int32_t ny =
+                        std::clamp(wy, bsl->y, bsl->y + static_cast<std::int32_t>(bfh) - 1);
+                    if (std::max(std::abs(wx - nx), std::abs(wy - ny)) <= 2) {
+                        score -= 1500;
+                    }
+                }
+            }
             if (use_prefer) {
                 const std::int64_t dx = wx - (prefer_near.x >> 8);
                 const std::int64_t dy = wy - (prefer_near.y >> 8);
@@ -642,13 +665,30 @@ bool footprint_touches_road(const Island& isl, const TypeRegistry& types, std::i
 /// Counts how many owned tiles around `(x, y)` inside `rad` have `BAUM` trees (for Foresters) or
 /// open flat soil (for plantations).
 std::uint32_t count_forest_near(const Island& isl, const TypeRegistry& types, std::int32_t cx,
-                                std::int32_t cy, std::int32_t rad) {
+                                std::int32_t cy, std::int32_t rad,
+                                std::optional<std::uint32_t> city_owner,
+                                std::uint32_t neutral_owner,
+                                std::optional<TileRect> excl_fp) {
     std::uint32_t trees = 0;
     for (std::int32_t dy = -rad; dy <= rad; ++dy) {
         for (std::int32_t dx = -rad; dx <= rad; ++dx) {
-            const Slot idx = isl.tile_index(cx + dx, cy + dy);
+            const std::int32_t wx = cx + dx;
+            const std::int32_t wy = cy + dy;
+            if (excl_fp && wx >= excl_fp->x0 &&
+                wx < excl_fp->x0 + static_cast<std::int32_t>(excl_fp->w) &&
+                wy >= excl_fp->y0 &&
+                wy < excl_fp->y0 + static_cast<std::int32_t>(excl_fp->h)) {
+                continue;
+            }
+            const Slot idx = isl.tile_index(wx, wy);
             if (idx == kNoSlot) {
                 continue;
+            }
+            if (city_owner) {
+                const std::uint32_t o = isl.tiles.owner(idx);
+                if (o != *city_owner && o != neutral_owner) {
+                    continue;
+                }
             }
             const std::uint32_t obj = isl.tiles.object(idx);
             if (obj == 0u) {
@@ -666,13 +706,21 @@ std::uint32_t count_forest_near(const Island& isl, const TypeRegistry& types, st
 /// Counts tiles around `(cx, cy)` inside `rad` that yield `GRAS` (natural or regrowing meadow
 /// tiles for Sheep Farms, Cattle Farms, and Small Farms — avoids placing pastures inside forests!).
 std::uint32_t count_grass_near(const Island& isl, const TypeRegistry& types, std::int32_t cx,
-                               std::int32_t cy, std::int32_t rad) {
+                               std::int32_t cy, std::int32_t rad,
+                               std::optional<std::uint32_t> city_owner,
+                               std::uint32_t neutral_owner) {
     std::uint32_t grass = 0;
     for (std::int32_t dy = -rad; dy <= rad; ++dy) {
         for (std::int32_t dx = -rad; dx <= rad; ++dx) {
             const Slot idx = isl.tile_index(cx + dx, cy + dy);
             if (idx == kNoSlot) {
                 continue;
+            }
+            if (city_owner) {
+                const std::uint32_t o = isl.tiles.owner(idx);
+                if (o != *city_owner && o != neutral_owner) {
+                    continue;
+                }
             }
             const std::uint32_t obj = isl.tiles.object(idx);
             if (obj == 0u) {

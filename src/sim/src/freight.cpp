@@ -542,6 +542,35 @@ void FreightRoutes::rebuild_indexes(World& w) {
         index.scanned = limit;
     }
 }
+void FreightRoutes::rebind_warehouse(World& w, BuildingId old_wh, BuildingId new_wh) {
+    if (!old_wh.valid() || !new_wh.valid() || old_wh == new_wh) {
+        return;
+    }
+    for (auto& slot : w.figures_.list.slots) {
+        if (!slot || !slot->freight.has_value()) {
+            continue;
+        }
+        for (FreightStop& st : slot->freight->stops) {
+            if (st.warehouse == old_wh) {
+                st.warehouse = new_wh;
+            }
+        }
+    }
+    auto& entries = w.extensions_.freight_receipts.entries;
+    bool touched = false;
+    for (FreightReceipt& rec : entries) {
+        if (rec.warehouse == old_wh) {
+            rec.warehouse = new_wh;
+            touched = true;
+        }
+    }
+    if (touched) {
+        std::sort(entries.begin(), entries.end(),
+                  [](const FreightReceipt& a, const FreightReceipt& b) {
+                      return a.key() < b.key();
+                  });
+    }
+}
 bool FreightRoutes::matches_navigation(const Figure& ship, const SimEvent& event) {
     if (!ship.freight.has_value())
         return false;
@@ -645,6 +674,19 @@ void FreightRoutes::visit(World& w, const TickContext& ctx, Figure& ship, Effect
             if (const auto reason = target(w, ship, stop, false); reason != Reject::None) {
                 fail(reason);
                 return;
+            }
+            if (w.rules_.forestry_claim_hygiene &&
+                target(w, ship, stop, true) == Reject::None) {
+                // Enhanced Mode: already docked within cargo range of this stop — begin handling
+                // cargo directly instead of detouring away and back to the same pier.
+                r.expected_order_id = 0;
+                r.order_generation = 0;
+                r.credit_ticks = 0;
+                r.last_tick = now;
+                r.phase = stop.actions.empty() ? FreightPhase::CompleteStop : FreightPhase::Wait;
+                r.wait_remaining = r.phase == FreightPhase::Wait ? type->load_ticks : 0;
+                observe(w, ship, FreightSignal::Arrived, &fx, nullptr);
+                continue;
             }
             const auto moved = ShipOrders::move(w, {ship.owner, MoveCmd{}},
                                                 {ship.id, stop.dock_x_q8, stop.dock_y_q8}, nullptr);

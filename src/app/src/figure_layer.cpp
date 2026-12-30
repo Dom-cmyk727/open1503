@@ -288,21 +288,19 @@ std::uint32_t marine_kind_for_climate(std::uint8_t climate, std::uint32_t slot) 
         default: return 1203u;
         }
     case 2: // Nord
-    case 3: // Praerie
         switch (slot % 5u) {
-        case 0u: return 1202u; // Whale
+        case 0u: return 1202u; // Whale (northern waters only)
         case 1u: return 1200u; // Dolphin
         case 2u: return 511u;
         case 3u: return 1204u;
         default: return 1205u;
         }
-    default: // Jungle / Steppe / Desert (warm seas)
-        switch (slot % 5u) {
+    default: // Prairie / Jungle / Steppe / Desert (warm seas — no whales)
+        switch (slot % 4u) {
         case 0u: return 1200u; // Dolphin
         case 1u: return 1203u; // Shark / tropical fish
         case 2u: return 1205u;
-        case 3u: return 1207u;
-        default: return 1202u; // Whale
+        default: return 1207u;
         }
     }
 }

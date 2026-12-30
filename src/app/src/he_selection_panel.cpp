@@ -1069,6 +1069,14 @@ void draw_ship_panel(assets::Rgba& canvas, int dx, UiTexCache& cache, const ui::
                     return fp.second;
                 }
             }
+            const sim::IslandId iid = sim::island_of(wh);
+            if (iid.valid()) {
+                for (const auto& oc : hud.own_cities) {
+                    if (oc.ref.island == iid) {
+                        return oc.name + " (!)";
+                    }
+                }
+            }
             return "Stop " + std::to_string(idx + 1);
         };
         if (sh.route_stops.empty()) {
@@ -1090,6 +1098,46 @@ void draw_ship_panel(assets::Rgba& canvas, int dx, UiTexCache& cache, const ui::
                  806 + dx, 476);
         blit_tex(canvas, cache, kFenster, kTexRouteSet, 924 + dx, 485);
         draw_ui_text_rgba(canvas, cache, trs("Click icon to edit"), 806 + dx, 540, true, 206, kMuted);
+        // Compact route summary card below the action buttons so Tab 7 isn't blank stone.
+        {
+            const bool de_r = ui::is_german();
+            fill_rect_rgba(canvas, 806 + dx, 566, 204, 108, 36, 28, 20, 185);
+            fill_rect_rgba(canvas, 806 + dx, 566, 204, 1, 148, 122, 74, 210);
+            fill_rect_rgba(canvas, 806 + dx, 673, 204, 1, 148, 122, 74, 210);
+            std::string status_s =
+                !sh.has_freight_route
+                    ? (de_r ? "Status: Inaktiv" : "Status: No Route")
+                    : (sh.freight_failed
+                           ? (de_r ? "Status: Gestoppt (!)" : "Status: Failed (!)")
+                           : (sh.freight_suspended
+                                  ? (de_r ? "Status: Pausiert" : "Status: Paused")
+                                  : (de_r ? "Status: Aktiv" : "Status: Running")));
+            draw_ui_text_rgba(canvas, cache, status_s, 812 + dx, 574, false, 192,
+                              sh.freight_failed
+                                  ? kRed
+                                  : (sh.has_freight_route && !sh.freight_suspended ? kGreen : kGold));
+            if (sh.has_freight_route) {
+                draw_ui_text_rgba(
+                    canvas, cache,
+                    (de_r ? "Zyklen: " : "Cycles: ") + std::to_string(sh.freight_cycles),
+                    812 + dx, 598, false, 192, kWhite);
+                const std::size_t si =
+                    sh.route_stops.empty()
+                        ? 0u
+                        : std::min<std::size_t>(sh.freight_stop_index, sh.route_stops.size() - 1u);
+                if (si < sh.route_stops.size() && !sh.route_stops[si].actions.empty()) {
+                    const auto& a0 = sh.route_stops[si].actions[0];
+                    const std::string gnm = warehouse_good_name(nullptr, a0.goods);
+                    const std::string ord =
+                        std::string(a0.direction == sim::FreightDirection::LoadTarget ? "L:" : "U:") +
+                        std::to_string(a0.tons) + "t " + gnm;
+                    draw_ui_text_rgba(canvas, cache, ord, 812 + dx, 622, false, 192, kGold);
+                }
+            }
+            draw_ui_text_rgba(canvas, cache,
+                              de_r ? "Taste [T]: Routen-Editor" : "Press [T]: Route Editor",
+                              812 + dx, 648, false, 192, kMuted);
+        }
     } else {
         // Tabs 4 / 6 (Sell ship / Buy ship)
         blit_tex(canvas, cache, kFenster, kTexShipMainBk, 779 + dx, 301);
@@ -1451,7 +1499,7 @@ void draw_city_panel(assets::Rgba& canvas, int dx, UiTexCache& cache, const ui::
                 draft_valid && st.trade_draft.picking_good
                     ? (de ? "Ware unten w\xC3\xA4hlen" : "Pick a good below")
                     : (de ? "Slot w\xC3\xA4hlen f\xC3\xBCr Auftrag" : "Click a slot to add order"),
-                bx + 36, by + 76, 186, 26, kMuted);
+                bx + 44, by + 154, 178, 22, kMuted);
         }
 
         if (draft_valid && st.trade_draft.picking_good) {
@@ -1760,21 +1808,26 @@ void draw_building_panel(assets::Rgba& canvas, int dx, int ui_h, UiTexCache& cac
     // Use alpha-masked sprite dimming (!enabled) so the button never draws an opaque dark box
     // over the stone sidebar background.
     if (bi.is_own && bi.can_auto_plant_fields) {
-        const int sx = kAutoPlantBtnX + dx;
-        const int sy = kAutoPlantBtnY;
-        const int sw = kAutoPlantBtnW;
-        const int sh = kAutoPlantBtnH;
+        const auto br_ref = auto_plant_btn_rect(bi.auto_plant_is_forester);
+        const int sx = br_ref.x + dx;
+        const int sy = br_ref.y;
+        const int sw = br_ref.w;
+        const int sh = br_ref.h;
         const bool enabled = (bi.auto_plant_count > 0u) && !bi.auto_plant_pending;
         const int press_dy = (sel_state.sheaf_pressed && enabled) ? 1 : 0;
         if (bi.auto_plant_is_forester) {
-            blit_tex_scaled(canvas, cache, kFenster, kTexSlotEmpty, sx + 1, sy + press_dy + 15, 38,
-                            38, !enabled);
-            if (const auto wood_tid = goods_icon_tex_id(42u)) {
-                blit_tex_scaled(canvas, cache, kFenster, *wood_tid, sx + 6, sy + press_dy + 20, 28,
-                                28, !enabled);
+            blit_tex_scaled(canvas, cache, kFenster, kTexSlotEmpty, sx, sy + press_dy, sw, sh,
+                            !enabled);
+            if (anlagen != nullptr && enabled) {
+                // Draw authentic living green tree (105) instead of cut timber logs (42).
+                draw_ui_building_preview_rgba(canvas, cache, *anlagen, sim::TypeId{105u}, 0u,
+                                              sx + 4, sy + press_dy + 4, sw - 8, sh - 8);
+            } else if (const auto wood_tid = goods_icon_tex_id(42u)) {
+                blit_tex_scaled(canvas, cache, kFenster, *wood_tid, sx + 5, sy + press_dy + 5,
+                                sw - 10, sh - 10, !enabled);
             }
-            blit_tex_scaled(canvas, cache, kFenster, kTexWarenRahmen, sx + 1, sy + press_dy + 15,
-                            38, 38, !enabled);
+            blit_tex_scaled(canvas, cache, kFenster, kTexWarenRahmen, sx, sy + press_dy, sw, sh,
+                            !enabled);
         } else {
             blit_tex_scaled(canvas, cache, kFenster, kTexAutoPlantFields, sx, sy + press_dy, sw, sh,
                             !enabled);
@@ -3468,8 +3521,9 @@ HePanelAction click_he_selection_panel(const ui::GameHudView& game_hud, HeSelect
 
     if (mode == ActivePanelMode::Building && game_hud.selected_building) {
         const auto& bi = *game_hud.selected_building;
+        const auto ap_r = auto_plant_btn_rect(bi.auto_plant_is_forester);
         if (bi.is_own && bi.can_auto_plant_fields &&
-            in_rect(rx, ry, kAutoPlantBtnX, kAutoPlantBtnY, kAutoPlantBtnW, kAutoPlantBtnH)) {
+            in_rect(rx, ry, ap_r.x, ap_r.y, ap_r.w, ap_r.h)) {
             out.kind = HePanelActionKind::AutoPlantFields;
             out.building_id = bi.id;
             return out;
@@ -4008,8 +4062,9 @@ hover_he_selection_panel(const ui::GameHudView& game_hud, const HeSelectionState
         if (!bi.is_own) {
             return std::nullopt;
         }
+        const auto ap_r = auto_plant_btn_rect(bi.auto_plant_is_forester);
         if (bi.is_own && bi.can_auto_plant_fields &&
-            in_rect(rx, ry, kAutoPlantBtnX, kAutoPlantBtnY, kAutoPlantBtnW, kAutoPlantBtnH)) {
+            in_rect(rx, ry, ap_r.x, ap_r.y, ap_r.w, ap_r.h)) {
             if (!bi.auto_plant_tooltip.empty()) {
                 return bi.auto_plant_tooltip;
             }
@@ -4447,6 +4502,13 @@ void draw_he_sidebar_view(assets::Rgba& canvas, int ui_w, int ui_h, const HudLay
                          989 + dx, ry + (on ? 5 : 7));
             }
             draw_he_volume_slider(canvas, cache, 825 + dx, 655, ui_state.audio.speech);
+        }
+        // Redraw the 5 left vertical OPTION_TABS on top of OPTION_BACKGROUND_LIST / save-list
+        // plates (matching data/ui/hud.txt Z-order and draw_kontor_panel) so list backgrounds
+        // never occlude the left sub-tab strip.
+        for (int k = 0; k < 5; ++k) {
+            const int tid = 1476 + 2 * k + (k == subtab ? 1 : 0);
+            blit_tex(canvas, cache, kFenster, tid, 762 + dx, 303 + 46 * k);
         }
         draw_panel_bottom_separator(canvas, dx, ui_h);
     }

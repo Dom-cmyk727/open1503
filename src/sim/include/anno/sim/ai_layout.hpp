@@ -68,7 +68,9 @@ struct AiTownPlan {
 /// (`VertexGrid` heights >= 32, flat 4-corner tiles) and `anchor` (Kontor tile). Never inspects
 /// buildings, roads, trees, or tile ownership so the plan never drifts as the city grows.
 [[nodiscard]] AiTownPlan ai_compute_town_plan(const Island& isl, const TypeRegistry& types,
-                                              TileXY anchor);
+                                              TileXY anchor,
+                                              std::optional<std::uint32_t> city_owner = std::nullopt,
+                                              std::uint32_t neutral_owner = 0u);
 
 /// Returns the best rotation (0..3) for a house starting at `base_house` (e.g. Pioneer 501) in a
 /// 2x2 double-row block (8x8 footprint, period 9x9) so that 100% of variants across its entire

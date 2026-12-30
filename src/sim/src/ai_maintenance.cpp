@@ -112,10 +112,12 @@ bool farmed(const CityCensus& cc, const TickContext& tc, GoodsId crop, std::int3
     });
 }
 
-/// Whether the road tile (x, y) touches no other road and no building: a piece left over.
+/// Whether the road tile (x, y) is an unused orphan or dead-end leaf (touches no building and
+/// at most one adjacent road tile), so demolished/abandoned stubs peel back cleanly.
 bool road_alone(const Island& isl, const TypeRegistry& types, std::int32_t x, std::int32_t y) {
     /// The four sides of a tile.
     constexpr std::array kSides{TileXY{0, -1}, TileXY{1, 0}, TileXY{0, 1}, TileXY{-1, 0}};
+    int road_nbrs = 0;
     for (const TileXY& d : kSides) {
         const Slot idx = isl.tile_index(x + d.x, y + d.y);
         if (idx == kNoSlot) {
@@ -127,11 +129,11 @@ bool road_alone(const Island& isl, const TypeRegistry& types, std::int32_t x, st
         if (const std::uint32_t obj = isl.tiles.object(idx); obj != 0u) {
             const BuildingType* t = types.find(TypeId{obj});
             if (t != nullptr && is_land_road(*t)) {
-                return false;
+                ++road_nbrs;
             }
         }
     }
-    return true;
+    return road_nbrs <= 1;
 }
 
 } // namespace

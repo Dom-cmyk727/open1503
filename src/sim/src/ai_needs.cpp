@@ -416,8 +416,11 @@ bool resource_available_on(const Island& isl, const TickContext& tc, const Build
         return island_has_mountain(isl);
     }
     if (bt.cls == RuntimeClass::Whaler) {
-        // shortcut: sim wildlife objects (O-12, island.hpp) are not ported yet; verify coast
-        // geometry now and bind to whale entities once O-12 spawns whales.
+        // Whalers operate only on cold/northern islands (Polar=0, Tundra=1, Nord=2), matching
+        // Anno 1503 climate rules (never on Prairie/Jungle/Steppe/Desert islands).
+        if (isl.climate > 2u) {
+            return false;
+        }
         if (isl.terrain == nullptr || isl.terrain->height.empty()) {
             return true;
         }
@@ -436,6 +439,9 @@ bool resource_available_on(const Island& isl, const TickContext& tc, const Build
         return false;
     }
     if (bt.cls == RuntimeClass::FurTrapper) {
+        if (isl.climate > 2u) {
+            return false;
+        }
         if (isl.terrain == nullptr || isl.terrain->height.empty()) {
             return true;
         }
@@ -1096,6 +1102,15 @@ bool run_need_services(const CityCensus& cc, const TickContext& tc, const Serial
         if (unique_monument && existing >= 1u && cc.houses.size() < kAiMonumentSingleMaxHouses) {
             continue;
         }
+        // Defer expensive monuments (Church, University, Bathhouse, Theatre) while a small town
+        // still lacks basic Wood or Food capacity so civic upkeep never starves core farms.
+        if (tc.ai_improved && bt->cost_gold >= kAiMonumentGoldThreshold &&
+            cc.houses.size() < 28u &&
+            (cc.foresters == 0u ||
+             (cc.stock_tons(kGoodsFood) < 6u &&
+              city_supply(cc, tc, kGoodsFood).available_88 == 0u))) {
+            continue;
+        }
         const UncoveredResult unc = find_uncovered_houses_for_type(
             cc, tc, providers[0].v, providers.size() > 1u ? providers[1].v : 0u, reach);
         const std::uint32_t second_min =
@@ -1272,6 +1287,10 @@ bool run_need_chains(const CityCensus& cc, const TickContext& tc, const SerialWo
             const BuildingType* bt = tc.types.find(link.type);
             if (bt == nullptr) {
                 break;
+            }
+            // Cap Whalers to at most 2 per city so coastal docks never stack idle whaling boats.
+            if (bt->cls == RuntimeClass::Whaler && cc.whalers >= 2u) {
+                continue;
             }
             if (eff_bricks_res > 0u) {
                 std::uint32_t brick_cost = 0u;
@@ -1542,6 +1561,10 @@ bool visit_colony_projects(const CityCensus& cc, const TickContext& tc, const Se
             const BuildingType* bt = tc.types.find(link.type);
             if (bt == nullptr) {
                 break;
+            }
+            // Cap Whalers to at most 2 per city so coastal docks never stack idle whaling boats.
+            if (bt->cls == RuntimeClass::Whaler && cc.whalers >= 2u) {
+                continue;
             }
             if (consider(*bt, capped - s.buildings, chain.front().type)) {
                 return true;

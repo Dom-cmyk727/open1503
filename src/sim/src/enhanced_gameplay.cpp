@@ -7404,9 +7404,20 @@ struct EnhancedCommands {
                 return res;
             }
             const Figure& u = *w.figures_.list.slots[uit->second];
-            if (u.owner != cmd.issuer || u.nav.has_value() || u.parent.valid() ||
-                u.expiry_stamp.has_value() ||
-                (u.job != kJobScoutPatrol && u.job != kJobSoldierPatrol)) {
+            const bool land_dismissible =
+                !u.nav.has_value() && !u.parent.valid() &&
+                (u.job == kJobScoutPatrol || u.job == kJobSoldierPatrol);
+            bool ship_dismissible = false;
+            if (u.nav.has_value() && !u.parent.valid() && !u.freight.has_value()) {
+                const bool empty_holds = std::all_of(
+                    u.holds.begin(), u.holds.end(),
+                    [](const ShipHold& h) { return h.amount_88 == 0u; });
+                const auto cit = w.figures_.children.find(u.id);
+                const bool no_crew = (cit == w.figures_.children.end() || cit->second.empty());
+                ship_dismissible = empty_holds && no_crew;
+            }
+            if (u.owner != cmd.issuer || u.expiry_stamp.has_value() ||
+                (!land_dismissible && !ship_dismissible)) {
                 res.status = Reject::BadValue;
                 return res;
             }

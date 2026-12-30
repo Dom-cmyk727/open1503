@@ -2320,7 +2320,7 @@ fn sprite_fs(in: SpriteOut) -> @location(0) vec4<f32> {
         if (flags & 128u) != 0u {
             return vec4<f32>(mix(c.rgb, vec3<f32>(1.0, 0.20, 0.16), 0.52), c.a * 0.65);
         }
-        let ghost_a = select(0.72, 0.90, (flags & 64u) != 0u);
+        let ghost_a = select(0.72, 0.90, (flags & 32u) != 0u);
         return vec4<f32>(c.rgb, c.a * ghost_a);
     }
     return vec4<f32>(c.rgb, c.a * in.opacity);

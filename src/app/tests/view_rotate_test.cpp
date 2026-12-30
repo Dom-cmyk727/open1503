@@ -5227,16 +5227,20 @@ TEST_CASE("package 1A: N_256x256_0015_5B forester at (125,173) plants 82 sapling
         CHECK(icons_miss[0].icon == StatusIcon::MissingInput);
     }
 
-    // Sheaf button hit-test at edges (kAutoPlantBtnX/Y/W/H) and hover tooltip.
+    // Forester auto-plant button hit-test at exact 38x38 edges and hover tooltip.
     {
         auto hud = driver.build_game_hud_view(std::nullopt, 0, 60.0, true, true, fb->id);
         REQUIRE(hud.selected_building.has_value());
+        CHECK(hud.selected_building->auto_plant_is_forester);
         HeSelectionState st;
-        const double x0 = static_cast<double>(kAutoPlantBtnX);
-        const double y0 = static_cast<double>(kAutoPlantBtnY);
-        const double x1 = static_cast<double>(kAutoPlantBtnX + kAutoPlantBtnW - 1);
-        const double y1 = static_cast<double>(kAutoPlantBtnY + kAutoPlantBtnH - 1);
-        const double ym = static_cast<double>(kAutoPlantBtnY + kAutoPlantBtnH / 2);
+        const auto br = auto_plant_btn_rect(hud.selected_building->auto_plant_is_forester);
+        CHECK(br.w == 38);
+        CHECK(br.h == 38);
+        const double x0 = static_cast<double>(br.x);
+        const double y0 = static_cast<double>(br.y);
+        const double x1 = static_cast<double>(br.x + br.w - 1);
+        const double y1 = static_cast<double>(br.y + br.h - 1);
+        const double ym = static_cast<double>(br.y + br.h / 2);
         CHECK(click_he_selection_panel(hud, st, false, false, x0, y0).kind ==
               HePanelActionKind::AutoPlantFields);
         CHECK(click_he_selection_panel(hud, st, false, false, x1, y1).kind ==

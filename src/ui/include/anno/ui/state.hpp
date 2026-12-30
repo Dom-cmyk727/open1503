@@ -755,6 +755,9 @@ struct ActJumpToCity {
 struct ActToggleAutoFreight {
     sim::FigureId ship;
 };
+struct ActSmartAutoFillRoute {
+    sim::FigureId ship;
+};
 struct ActRotateCamera {
     int delta = 1;
 };
@@ -769,7 +772,8 @@ using UiAction =
                  ActLobbyStart, ActSendChat, ActSetPause, ActSetSpeed, ActApplyGraphics,
                  ActApplyAudio, ActSimCommand, ActArmFounding, ActArmBuild, ActCancelTool,
                  ActToggleDemolish, ActMinimapPan, ActZoomStep, ActJumpToShip, ActJumpToCity,
-                 ActToggleAutoFreight, ActRotateCamera, ActReturnToMainMenu, ActQuit>;
+                 ActToggleAutoFreight, ActSmartAutoFillRoute, ActRotateCamera,
+                 ActReturnToMainMenu, ActQuit>;
 
 /// Mutable interactive UI state owned by the application shell.
 struct UiState {

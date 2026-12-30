@@ -1833,11 +1833,32 @@ bool run_ai_fleet_and_colonies(const TickContext& tc, const SerialWorld& sw,
             const bool warship_austerity =
                 ai_debt_step(pl.money) != AiDebtStep::None ||
                 (bleeding && pl.money < kAiAusteritySwitchGold);
+            bool at_war_rival_f = false;
+            for (const Relation& r : pl.relations) {
+                if (r.war != 0) {
+                    const Player* op = sw.players().find(r.other);
+                    if (op != nullptr && op->state == PlayerState::Alive &&
+                        is_human_or_ai_kind(op->kind)) {
+                        at_war_rival_f = true;
+                        break;
+                    }
+                }
+            }
+            const bool one_city_peace = cities.size() <= 1u && !at_war_rival_f;
+            const std::uint32_t eff_spare =
+                one_city_peace ? std::min<std::uint32_t>(pw.spare_traders, 1u) : pw.spare_traders;
+            const std::uint32_t eff_warships =
+                warship_austerity
+                    ? 0u
+                    : (one_city_peace
+                           ? (capital.tier < 2u ? 0u
+                                                : std::min<std::uint32_t>(pw.want_warships, 1u))
+                           : pw.want_warships);
             const AiFleetTarget target =
                 ai_fleet_target(static_cast<std::uint32_t>(cities.size()),
                                 std::max(freight_ships, needed_routes),
-                                warship_austerity ? 0u : pw.want_warships, trader_austerity,
-                                pw.spare_traders, trader_limit(cities, tc), kAiMaxGuardShips);
+                                eff_warships, trader_austerity,
+                                eff_spare, trader_limit(cities, tc), kAiMaxGuardShips);
             want_traders = target.traders;
             want_warships = target.warships;
         }

@@ -110,7 +110,7 @@ std::string good_display_name(const sim::TypeRegistry& reg, sim::GoodsId g) {
         {"NAHRUNG", "Food"},        {"FLEISCH", "Meat"},         {"FISCH", "Fish"},
         {"EISFISCH", "Ice Fish"},   {"GETREIDE", "Grain"},       {"KORN", "Grain"},
         {"MEHL", "Flour"},          {"BROT", "Bread"},           {"KARTOFFEL", "Potatoes"},
-        {"FLACHSBAUM", "Flax"},     {"FLACHS", "Flax"},          {"WEINTRAUBEN", "Grapes"},
+        {"FLACHSBAUM", "Hemp"},     {"FLACHS", "Flax"},          {"WEINTRAUBEN", "Grapes"},
         {"WEIN", "Wine"},           {"HOPFENBAUM", "Hops"},      {"HOPFEN", "Hops"},
         {"ALKOHOL", "Alcohol"},     {"TABAK", "Raw Tobacco"},    {"TABAKBAUM", "Tobacco"},
         {"TABAKWAREN", "Tobacco"},  {"GEWUERZ", "Spices"},       {"GEWUERZE", "Spices"},
@@ -3085,6 +3085,27 @@ GameSessionDriver::BuildPreviewResult GameSessionDriver::evaluate_build_preview(
         }
         res.commit_records.assign(raw_records.begin(),
                                   raw_records.begin() + static_cast<std::ptrdiff_t>(afford_drag));
+        // Count only tiles in commit_records that actually incur road cost (skip existing
+        // same-family roads that reshape for free, and never count reshaped neighbor pieces).
+        res.paid_road_count = 0;
+        if (isl != nullptr) {
+            const sim::BuildingType* want_rbt = w.types().find(type);
+            const std::uint32_t want_pt = want_rbt != nullptr ? want_rbt->prodtype : 0u;
+            for (const auto& cr : res.commit_records) {
+                const auto ti = isl->tile_index(cr.x, cr.y);
+                if (ti != sim::kNoSlot) {
+                    const std::uint32_t oid = isl->tiles.object(ti);
+                    const sim::BuildingType* obt =
+                        oid != 0u ? w.types().find(sim::TypeId{oid}) : nullptr;
+                    if (obt != nullptr && want_pt != 0u && obt->prodtype == want_pt) {
+                        continue;
+                    }
+                }
+                ++res.paid_road_count;
+            }
+        } else {
+            res.paid_road_count = res.commit_records.size();
+        }
         // Shape only the valid prefix so ghosts never leak mismatched junctions past a refused tile
         // AND keep full reshaped neighbours in the visual preview!
         if (valid_drag > 0) {
@@ -4066,6 +4087,7 @@ GameSessionDriver::FieldRectPreviewResult GameSessionDriver::evaluate_field_rect
         }
     }
     const sim::CropInfo want_ci = w.types().crop_info(type);
+    const auto vgrid_field = (isl != nullptr) ? sim::VertexGrid::of(*isl) : sim::VertexGrid{};
     auto is_existing_same_crop_or_tree = [&](std::int32_t tx, std::int32_t ty) -> bool {
         if (isl == nullptr) {
             return false;
@@ -4138,11 +4160,11 @@ GameSessionDriver::FieldRectPreviewResult GameSessionDriver::evaluate_field_rect
             continue;
         }
         // Reject steep riverbank slopes dipping into river channels (corners < 32 or >16 slope).
-        if (const auto vg = sim::VertexGrid::of(*isl); vg.ok()) {
-            const auto v00 = vg.at(t.x, t.y);
-            const auto v10 = vg.at(t.x + 1, t.y);
-            const auto v01 = vg.at(t.x, t.y + 1);
-            const auto v11 = vg.at(t.x + 1, t.y + 1);
+        if (vgrid_field.ok()) {
+            const auto v00 = vgrid_field.at(t.x, t.y);
+            const auto v10 = vgrid_field.at(t.x + 1, t.y);
+            const auto v01 = vgrid_field.at(t.x, t.y + 1);
+            const auto v11 = vgrid_field.at(t.x + 1, t.y + 1);
             if (v00 && v10 && v01 && v11) {
                 const unsigned lo = std::min({*v00, *v10, *v01, *v11});
                 const unsigned hi = std::max({*v00, *v10, *v01, *v11});
@@ -4616,6 +4638,12 @@ GameSessionDriver::plan_auto_plant_fields(sim::BuildingId building_id) const {
         if (da != dc) {
             return da < dc;
         }
+        // Balanced angular tie-break around building center (eliminates NW/N/W skew on partial rings)
+        const double aa = std::atan2(static_cast<double>(day), static_cast<double>(dax));
+        const double ac = std::atan2(static_cast<double>(dcy), static_cast<double>(dcx));
+        if (std::abs(aa - ac) > 1e-6) {
+            return aa < ac;
+        }
         return std::tie(a.y, a.x) < std::tie(c.y, c.x);
     });
 
@@ -4678,9 +4706,10 @@ GameSessionDriver::plan_auto_plant_fields(sim::BuildingId building_id) const {
     std::int64_t rem_gold = player->money;
     std::vector<std::uint32_t> rem_stock = city->stock.stock;
 
-    // Cap crop plantations (Hops, Grain, Tobacco, Spices, Wine, Flax, Sugar, Indigo, Silk, etc.)
-    // to the optimal field count for 100% continuous harvest instead of carpeting 48+ tiles and
-    // clear-cutting surrounding forests. Foresters & Small Farms keep full radius coverage.
+    // First press plants up to the optimal field count (16 for r<=4, 20 for r>=5) on open meadow
+    // without clear-cutting surrounding forests. If the farm already meets the optimal count and
+    // more fertile tiles remain inside its displayed radius, a second press expands cleanly into
+    // the remaining radius instead of disabling the button with a misleading "already planted" msg.
     const std::size_t crop_field_cap =
         (!plan.is_forester && !plan.is_small_farm) ? (r >= 5 ? 20u : 16u) : 0u;
     std::size_t existing_same_crops = 0u;
@@ -4702,12 +4731,12 @@ GameSessionDriver::plan_auto_plant_fields(sim::BuildingId building_id) const {
             }
         }
     }
+    const bool expanding_past_optimal =
+        (crop_field_cap > 0u && existing_same_crops >= crop_field_cap);
 
     for (const auto& t : candidates) {
-        if (crop_field_cap > 0u && existing_same_crops + plan.placements.size() >= crop_field_cap) {
-            if (plan.preserved_same_or_tree < existing_same_crops) {
-                plan.preserved_same_or_tree = existing_same_crops;
-            }
+        if (crop_field_cap > 0u && !expanding_past_optimal &&
+            existing_same_crops + plan.placements.size() >= crop_field_cap) {
             break;
         }
         const auto ti = isl->tile_index(t.x, t.y);
@@ -4923,10 +4952,18 @@ GameSessionDriver::plan_auto_plant_fields(sim::BuildingId building_id) const {
                       (n == 1u ? " tile (" : " tiles (") + cost_s + ")");
         } else {
             const std::string cname = good_display_name(w.types(), want_crop_good);
-            plan.tooltip = de ? (cname + " anpflanzen [F]: " + std::to_string(n) + " Felder (" +
-                                 cost_s + ")")
-                              : ("Plant " + cname + " [F]: " + std::to_string(n) + " tiles (" +
-                                 cost_s + ")");
+            if (expanding_past_optimal) {
+                plan.tooltip =
+                    de ? (cname + " erweitern [F]: +" + std::to_string(n) + " Felder (" + cost_s +
+                          ", Optimalzahl " + std::to_string(crop_field_cap) + " erreicht)")
+                       : ("Expand " + cname + " [F]: +" + std::to_string(n) + " tiles (" + cost_s +
+                          ", optimal " + std::to_string(crop_field_cap) + " reached)");
+            } else {
+                plan.tooltip = de ? (cname + " anpflanzen [F]: " + std::to_string(n) +
+                                     " Felder (" + cost_s + ")")
+                                  : ("Plant " + cname + " [F]: " + std::to_string(n) +
+                                     " tiles (" + cost_s + ")");
+            }
         }
     }
     return plan;
@@ -5849,6 +5886,7 @@ GameSessionDriver::resolve_warehouse_dock(sim::BuildingId warehouse,
     probe.owner = city->owner;
 
     // Collect dock tiles claimed by other ships AND live ship positions so stamps never collide.
+    std::optional<sim::TileXY> self_tile;
     std::vector<sim::TileXY> used_docks;
     std::vector<sim::TileXY> parked_ships;
     for (const auto& fslot : w.figures().list.slots) {
@@ -5856,6 +5894,7 @@ GameSessionDriver::resolve_warehouse_dock(sim::BuildingId warehouse,
             continue;
         }
         if (ship && fslot->id == *ship) {
+            self_tile = sim::TileXY{fslot->pos.x >> 8, fslot->pos.y >> 8};
             continue;
         }
         parked_ships.push_back(sim::TileXY{fslot->pos.x >> 8, fslot->pos.y >> 8});
@@ -5986,29 +6025,35 @@ GameSessionDriver::resolve_warehouse_dock(sim::BuildingId warehouse,
                 }
             }
             score += sea_reach * 18;
-            // Separate ships' docks by >= 3 tiles (K5 stamp radius = 2) so simultaneous arrivals
-            // do not push each other outside dock range.
+            // Separate ships' docks by >= 3 tiles (hull spans ~3 tiles visually) so arriving
+            // vessels never clip through docked ships or push each other outside cargo range.
             for (const auto& ud : used_docks) {
                 const int sep = std::max(std::abs(ud.x - tx), std::abs(ud.y - ty));
                 if (sep == 0) {
                     score -= 4000;
                 } else if (sep == 1) {
-                    score -= 2500;
+                    score -= 3000;
                 } else if (sep == 2) {
-                    score -= 1500;
+                    score -= 2000;
                 } else if (sep == 3) {
-                    score -= 300;
+                    score -= 1000;
                 }
             }
             for (const auto& ps : parked_ships) {
                 const int sep = std::max(std::abs(ps.x - tx), std::abs(ps.y - ty));
                 if (sep == 0) {
-                    score -= 800;
+                    score -= 4000;
                 } else if (sep == 1) {
-                    score -= 350;
+                    score -= 3000;
                 } else if (sep == 2) {
-                    score -= 150;
+                    score -= 1800;
+                } else if (sep == 3) {
+                    score -= 600;
                 }
+            }
+            // Prefer the ship's current berth if it is already docked cleanly in cargo range.
+            if (self_tile && self_tile->x == tx && self_tile->y == ty) {
+                score += 600;
             }
             candidates.push_back({sim::TileXY{tx, ty}, score});
         }
@@ -6205,6 +6250,281 @@ void GameSessionDriver::toggle_auto_freight(sim::FigureId ship) {
     submit_command(ac);
 }
 
+std::string GameSessionDriver::smart_auto_fill_route(sim::FigureId ship) {
+    const bool de = ui::is_german();
+    if (!world_) {
+        return de ? "Keine aktive Welt." : "No active world.";
+    }
+    const sim::World& w = *world_;
+    const sim::Figure* sf = sim::find_figure(w.figures(), ship);
+    if (sf == nullptr || sf->owner != local_player_ || !sf->nav.has_value()) {
+        return de ? "Eigenes Schiff auswaehlen." : "Select one of your own ships.";
+    }
+    const auto& wh_prodtypes = w.rules().cargo.warehouse_prodtypes;
+    struct KontorInfo {
+        sim::BuildingId wh;
+        sim::CityRef ref;
+        const sim::Island* island = nullptr;
+        const sim::City* city = nullptr;
+        std::string name;
+        std::int32_t wx = 0;
+        std::int32_t wy = 0;
+        std::uint64_t pop = 0;
+        std::uint32_t stage_mask = 0;
+        std::size_t bld_count = 0;
+    };
+    std::vector<KontorInfo> kontors;
+    for (const auto& isl : w.islands()) {
+        if (!isl.has_value()) {
+            continue;
+        }
+        for (std::size_t ci = 0; ci < isl->cities.size(); ++ci) {
+            const auto& city_opt = isl->cities[ci];
+            if (!city_opt.has_value() || city_opt->owner != local_player_) {
+                continue;
+            }
+            const sim::City& city = *city_opt;
+            sim::BuildingId wh;
+            std::int32_t kx = 0, ky = 0;
+            std::size_t blds = 0;
+            for (const auto& list : city.index.lists) {
+                for (const auto& bs : list.slots) {
+                    if (!bs.has_value()) {
+                        continue;
+                    }
+                    ++blds;
+                    if (!wh.valid()) {
+                        const auto* bbt = w.types().find(bs->type);
+                        if (bbt != nullptr &&
+                            std::binary_search(wh_prodtypes.begin(), wh_prodtypes.end(),
+                                               bbt->prodtype)) {
+                            wh = bs->id;
+                            kx = bs->x;
+                            ky = bs->y;
+                        }
+                    }
+                }
+            }
+            if (wh.valid()) {
+                const sim::CityRef cref{isl->index, city.number};
+                const std::uint64_t pop = static_cast<std::uint64_t>(
+                    std::max<std::int64_t>(0, w.city_population(cref).value_or(0)));
+                kontors.push_back({wh, cref, &*isl, &city, city_display_name(*isl, city, ci), kx,
+                                   ky, pop, city.stage_mask, blds});
+            }
+        }
+    }
+    if (kontors.size() < 2u) {
+        return de ? "Mindestens 2 eigene Kontore fuer Smart Auto-Fill noetig."
+                  : "Need at least 2 own Kontors for Smart Auto-Fill.";
+    }
+
+    // Identify the player's Main Island: highest residential population (tie-broken by stage_mask,
+    // total buildings, then first island/Kontor), matching the home city needing colony deliveries.
+    std::size_t main_idx = 0u;
+    for (std::size_t i = 1; i < kontors.size(); ++i) {
+        const auto& a = kontors[main_idx];
+        const auto& b = kontors[i];
+        const bool better =
+            (b.pop != a.pop)
+                ? (b.pop > a.pop)
+                : ((b.stage_mask != a.stage_mask) ? (b.stage_mask > a.stage_mask)
+                                                  : (b.bld_count > a.bld_count));
+        if (better) {
+            main_idx = i;
+        }
+    }
+
+    // Detect goods actually produced by active buildings on a colony island, filtering out
+    // locally consumed raw intermediates (e.g., Raw Tobacco consumed by a Tobacconist on site).
+    auto island_produced_exports = [&](const KontorInfo& ki) -> std::vector<sim::GoodsId> {
+        std::vector<sim::GoodsId> produced;
+        std::vector<sim::GoodsId> local_inputs;
+        auto push_unique = [](std::vector<sim::GoodsId>& v, sim::GoodsId g) {
+            if (g != 0u && std::find(v.begin(), v.end(), g) == v.end()) {
+                v.push_back(g);
+            }
+        };
+        for (const auto& list : ki.city->index.lists) {
+            for (const auto& bs : list.slots) {
+                if (!bs.has_value()) {
+                    continue;
+                }
+                const auto* bt = w.types().find(bs->type);
+                if (bt == nullptr) {
+                    continue;
+                }
+                if (const auto* ws = std::get_if<sim::Workshop>(&bs->payload)) {
+                    if (!ws->switched_on) continue;
+                    for (const sim::GoodsId og : bt->output_goods) push_unique(produced, og);
+                    for (const sim::GoodsId ig : bt->input_goods) push_unique(local_inputs, ig);
+                } else if (const auto* ww = std::get_if<sim::WeaponsWorkshop>(&bs->payload)) {
+                    for (std::size_t li = 0;
+                         li < ww->line_on.size() && li < bt->output_goods.size(); ++li) {
+                        if (ww->line_on[li]) push_unique(produced, bt->output_goods[li]);
+                    }
+                    for (const sim::GoodsId ig : bt->input_goods) push_unique(local_inputs, ig);
+                } else if (const auto* fm = std::get_if<sim::Farm>(&bs->payload)) {
+                    if (!fm->switched_on) continue;
+                    for (const sim::GoodsId og : bt->output_goods) push_unique(produced, og);
+                } else if (const auto* sf = std::get_if<sim::SmallFarm>(&bs->payload)) {
+                    for (std::size_t li = 0;
+                         li < sf->line_on.size() && li < bt->output_goods.size(); ++li) {
+                        if (sf->line_on[li]) push_unique(produced, bt->output_goods[li]);
+                    }
+                } else if (const auto* mn = std::get_if<sim::Mine>(&bs->payload)) {
+                    if (!mn->switched_on || !mn->deposit.has_value()) continue;
+                    for (const sim::GoodsId og : bt->output_goods) push_unique(produced, og);
+                } else if (bt->cls == sim::RuntimeClass::Whaler) {
+                    const auto* inr = std::get_if<sim::Inert>(&bs->payload);
+                    if (inr != nullptr && !inr->financial_active.value_or(true)) continue;
+                    push_unique(produced, !bt->output_goods.empty() ? bt->output_goods[0] : 22u);
+                } else if (bt->cls == sim::RuntimeClass::Hunter) {
+                    const auto* inr = std::get_if<sim::Inert>(&bs->payload);
+                    if (inr != nullptr && inr->suspended) continue;
+                    const auto hp = w.extension_rules().hunting.products(bs->id);
+                    if (hp.food) push_unique(produced, 26u);
+                    if (hp.hides) push_unique(produced, 18u);
+                } else if (bt->cls == sim::RuntimeClass::Quarry) {
+                    const sim::GoodsId qg =
+                        (!bt->output_goods.empty() &&
+                         (bt->output_goods[0] == 6u || bt->output_goods[0] == 44u))
+                            ? 44u
+                            : 43u;
+                    push_unique(produced, qg);
+                }
+            }
+        }
+        std::vector<sim::GoodsId> exports;
+        for (const sim::GoodsId g : produced) {
+            if (std::find(local_inputs.begin(), local_inputs.end(), g) != local_inputs.end()) {
+                continue;
+            }
+            exports.push_back(g);
+        }
+        // If the colony produces real specialty/crafted goods, skip pure local Wood (42) so
+        // ships don't waste a hold on lumber used for colony upkeep unless Wood is the only output.
+        const bool has_non_wood = std::any_of(exports.begin(), exports.end(),
+                                              [](sim::GoodsId g) { return g != 42u; });
+        if (has_non_wood) {
+            std::erase(exports, sim::GoodsId{42u});
+        }
+        if (exports.size() > 8u) {
+            exports.resize(8u);
+        }
+        return exports;
+    };
+
+    // Pick colony island: prefer a non-main Kontor the ship is currently docked/near (<= 14 tiles),
+    // else pick a non-main colony with produced exports not already loaded by another running ship.
+    const std::int32_t sx = sf->pos.x >> 8;
+    const std::int32_t sy = sf->pos.y >> 8;
+    std::optional<std::size_t> colony_idx;
+    std::vector<sim::GoodsId> chosen_goods;
+
+    for (std::size_t i = 0; i < kontors.size(); ++i) {
+        if (i == main_idx) continue;
+        const std::int64_t dx = sx - kontors[i].wx;
+        const std::int64_t dy = sy - kontors[i].wy;
+        if (dx * dx + dy * dy <= 14 * 14) {
+            colony_idx = i;
+            chosen_goods = island_produced_exports(kontors[i]);
+            break;
+        }
+    }
+    auto warehouse_served_by_other = [&](sim::BuildingId wh) -> bool {
+        for (const auto& fsl : w.figures().list.slots) {
+            if (!fsl || fsl->id == ship || fsl->owner != local_player_ ||
+                !fsl->freight.has_value()) {
+                continue;
+            }
+            if (fsl->freight->status != sim::FreightStatus::Running) continue;
+            for (const auto& stp : fsl->freight->stops) {
+                if (stp.warehouse == wh) {
+                    for (const auto& act : stp.actions) {
+                        if (act.direction == sim::FreightDirection::LoadTarget) return true;
+                    }
+                }
+            }
+        }
+        return false;
+    };
+    if (!colony_idx) {
+        std::optional<std::size_t> fallback_with_prod;
+        std::vector<sim::GoodsId> fallback_goods;
+        for (std::size_t i = 0; i < kontors.size(); ++i) {
+            if (i == main_idx) continue;
+            auto ex = island_produced_exports(kontors[i]);
+            if (ex.empty()) continue;
+            if (!fallback_with_prod) {
+                fallback_with_prod = i;
+                fallback_goods = ex;
+            }
+            if (!warehouse_served_by_other(kontors[i].wh)) {
+                colony_idx = i;
+                chosen_goods = std::move(ex);
+                break;
+            }
+        }
+        if (!colony_idx && fallback_with_prod) {
+            colony_idx = *fallback_with_prod;
+            chosen_goods = std::move(fallback_goods);
+        }
+    }
+    if (!colony_idx) {
+        colony_idx = (main_idx == 0u) ? 1u : 0u;
+    }
+
+    // Fallback when colony has no active producers yet: pick stored surplus goods (>= 5t).
+    if (chosen_goods.empty()) {
+        const auto& cstock = kontors[*colony_idx].city->stock.stock;
+        const auto& mstock = kontors[main_idx].city->stock.stock;
+        for (sim::GoodsId gid = 1u; gid < cstock.size(); ++gid) {
+            const std::uint32_t ct = cstock[gid] / sim::kTon;
+            const std::uint32_t mt = gid < mstock.size() ? (mstock[gid] / sim::kTon) : 0u;
+            if (ct >= 5u && ct > mt) {
+                chosen_goods.push_back(gid);
+                if (chosen_goods.size() >= 4u) break;
+            }
+        }
+        if (chosen_goods.empty()) {
+            return de ? ("Keine produzierten Waren auf " + kontors[*colony_idx].name +
+                         " gefunden — zuerst Farmen/Betriebe bauen.")
+                      : ("No produced goods found on " + kontors[*colony_idx].name +
+                         " — build farms or workshops there first.");
+        }
+    }
+
+    sim::AssignFreightRouteCmd ac;
+    ac.ship = ship;
+    sim::FreightStop s_col;
+    s_col.warehouse = kontors[*colony_idx].wh;
+    if (const auto dc = resolve_warehouse_dock(s_col.warehouse, ship)) {
+        s_col.dock_x_q8 = dc->x * 256 + 128;
+        s_col.dock_y_q8 = dc->y * 256 + 128;
+    }
+    sim::FreightStop s_main;
+    s_main.warehouse = kontors[main_idx].wh;
+    if (const auto dm = resolve_warehouse_dock(s_main.warehouse, ship)) {
+        s_main.dock_x_q8 = dm->x * 256 + 128;
+        s_main.dock_y_q8 = dm->y * 256 + 128;
+    }
+    std::string goods_list;
+    for (std::size_t i = 0; i < chosen_goods.size(); ++i) {
+        const sim::GoodsId gid = chosen_goods[i];
+        s_col.actions.push_back(sim::FreightAction{sim::FreightDirection::LoadTarget, gid, 50u});
+        s_main.actions.push_back(
+            sim::FreightAction{sim::FreightDirection::UnloadAmount, gid, 50u});
+        if (i > 0) goods_list += ", ";
+        goods_list += good_display_name(w.types(), gid);
+    }
+    ac.stops.push_back(std::move(s_col));
+    ac.stops.push_back(std::move(s_main));
+    submit_command(ac);
+    return (de ? "Auto-Route: " : "Auto-filled route: ") + kontors[*colony_idx].name + " -> " +
+           kontors[main_idx].name + " (50t " + goods_list + ")";
+}
+
 std::vector<sim::CombatVfxEvent> GameSessionDriver::drain_combat_vfx() {
     std::vector<sim::CombatVfxEvent> out;
     out.swap(pending_combat_vfx_);
@@ -6308,9 +6628,19 @@ std::vector<GameSessionDriver::SimNoticeItem> GameSessionDriver::drain_sim_notic
             out.push_back({std::move(msg), true, 0});
         } else if (ev.kind == sim::SimEventKind::Freight) {
             if (ev.code == static_cast<std::uint32_t>(sim::FreightSignal::Failed)) {
-                out.push_back({de ? "Handelsroute gestoppt (Hafen blockiert) — Routen (T) prüfen!"
-                                  : "A trade route stopped (dock blocked or unreachable) — check Trade Routes (T)!",
-                               true, code16});
+                const auto rej =
+                    ev.freight.has_value() ? ev.freight->reason : sim::Reject::None;
+                if (rej == sim::Reject::NoBuildingAtTile || rej == sim::Reject::UnknownCity) {
+                    out.push_back(
+                        {de ? "Handelsroute gestoppt (Kontor fehlt) — in Handelsrouten (T) neu verbinden!"
+                            : "Trade route stopped (port Kontor missing) — click Resume or Next Port in Trade Routes (T)!",
+                         true, code16});
+                } else {
+                    out.push_back(
+                        {de ? "Handelsroute gestoppt (Hafen blockiert) — Routen (T) pr\xC3\xBC""fen!"
+                            : "A trade route stopped (dock blocked or unreachable) — check Trade Routes (T)!",
+                         true, code16});
+                }
             }
         } else if (ev.kind == sim::SimEventKind::Notice) {
             const auto ore_tile = (ev.x != 0 || ev.y != 0)

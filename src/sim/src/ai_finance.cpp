@@ -702,6 +702,46 @@ void run_ai_debt(const TickContext& tc, const SerialWorld& sw, const Player& pl,
             }
         }
         if (!at_war_rival) {
+            // Also scuttle excess idle peacetime ships (keeping at least 1 trader) so a bleeding
+            // 1-city AI doesn't sink to bankruptcy paying upkeep for 4 idle ships parked offshore.
+            std::uint32_t live_traders = 0u;
+            for (const Slot si : sw.figures().non_wildlife_slots) {
+                const auto& sl = sw.figures().list.slots[si];
+                if (sl.has_value() && !sl->expiry_stamp.has_value() && sl->nav.has_value() &&
+                    sl->owner == pl.index && !is_warship_kind(sl->kind)) {
+                    ++live_traders;
+                }
+            }
+            for (const Slot si : sw.figures().non_wildlife_slots) {
+                if (!room()) {
+                    break;
+                }
+                const auto& sl = sw.figures().list.slots[si];
+                if (!sl.has_value() || sl->expiry_stamp.has_value() || !sl->nav.has_value() ||
+                    sl->owner != pl.index || sl->parent.valid() || sl->freight.has_value() ||
+                    sl->nav->order.has_value()) {
+                    continue;
+                }
+                const bool is_ws = is_warship_kind(sl->kind);
+                if (!is_ws && live_traders <= std::max<std::uint32_t>(1u, static_cast<std::uint32_t>(cities.size()))) {
+                    continue;
+                }
+                const bool empty_holds = std::all_of(
+                    sl->holds.begin(), sl->holds.end(),
+                    [](const ShipHold& h) { return h.amount_88 == 0u; });
+                const auto cit = sw.figures().children.find(sl->id);
+                const bool no_crew = (cit == sw.figures().children.end() || cit->second.empty());
+                if (!empty_holds || !no_crew) {
+                    continue;
+                }
+                out.push_back(Command{pl.index, make_dismiss_unit_cmd({sl->id})});
+                emit_trace(trace, tc.tick, pl.index, cities[0].ref, "debt_scuttle_ship", sl->kind,
+                           0, 0, is_ws ? "idle_warship" : "excess_trader");
+                if (!is_ws && live_traders > 0u) {
+                    --live_traders;
+                }
+                ++actions;
+            }
             for (const CityCensus& cc : cities) {
                 if (cc.city == nullptr || !room()) {
                     continue;
