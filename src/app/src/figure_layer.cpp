@@ -42,6 +42,7 @@ constexpr std::uint32_t kVfxWaterStreamFigId = 0xFFF4u;
 constexpr std::uint32_t kVfxWaterSprayFigId = 0xFFF3u;
 constexpr std::uint32_t kJetDirections = 16u; // of the pieces of a water jet, over half a turn
 constexpr std::uint32_t kVfxWaterSteamFigId = 0xFFF1u;
+constexpr std::uint32_t kShipFlagFigId = 0xFFE8u;
 // The sheet of tools/fire_showcase/capture.py game: supports the current 60 FPS sheet (tiles 56,
 // 28, 14, 7 px wide drawn 1.5x with bilinear filtering) and the legacy 20 FPS sheet (84, 42, 20, 10).
 constexpr int kFireColumns = 10;
@@ -128,10 +129,10 @@ render::UnitFrame make_wake_foam_frame(std::size_t group, std::uint32_t phase) {
             if (r2 >= 1.0) {
                 continue;
             }
-            // Organic frothy whitewater ripples & foam crest fading smoothly at edges
+            // Soft, feathery whitewater foam fading smoothly to zero at edges (no harsh ovals)
             const double edge = 1.0 - r2;
-            const double ripple = 0.62 + 0.38 * std::sin(nx * 5.0 + ph) * std::cos(ny * 4.5 - ph * 0.7);
-            const double a = std::clamp(edge * edge * ripple * 1.55, 0.0, 0.82);
+            const double ripple = 0.65 + 0.35 * std::sin(nx * 5.0 + ph) * std::cos(ny * 4.5 - ph * 0.7);
+            const double a = std::clamp(edge * edge * edge * ripple * 1.15, 0.0, 0.46);
             const std::uint8_t alpha = static_cast<std::uint8_t>(std::lround(a * 255.0));
             if (alpha < 10u) {
                 continue;
@@ -287,21 +288,19 @@ std::uint32_t marine_kind_for_climate(std::uint8_t climate, std::uint32_t slot) 
         default: return 1203u;
         }
     case 2: // Nord
-    case 3: // Praerie
         switch (slot % 5u) {
-        case 0u: return 1202u; // Whale
+        case 0u: return 1202u; // Whale (northern waters only)
         case 1u: return 1200u; // Dolphin
         case 2u: return 511u;
         case 3u: return 1204u;
         default: return 1205u;
         }
-    default: // Jungle / Steppe / Desert (warm seas)
-        switch (slot % 5u) {
+    default: // Prairie / Jungle / Steppe / Desert (warm seas — no whales)
+        switch (slot % 4u) {
         case 0u: return 1200u; // Dolphin
         case 1u: return 1203u; // Shark / tropical fish
         case 2u: return 1205u;
-        case 3u: return 1207u;
-        default: return 1202u; // Whale
+        default: return 1207u;
         }
     }
 }
@@ -1832,6 +1831,103 @@ render::UnitSprite FigureLayer::make_hp_bar_sprite(float x, float y, float frac,
     bar.z = ground_z;
     bar.decorative = true;
     return bar;
+}
+
+const render::UnitSprite& FigureLayer::ship_flag_sprite(std::uint8_t colour, bool is_pirate,
+                                                        bool is_free_trader, std::uint32_t phase) {
+    const std::uint32_t ph = phase & 3u;
+    const std::uint32_t style = is_pirate ? 2u : (is_free_trader ? 1u : 0u);
+    const std::uint32_t col_idx =
+        static_cast<std::uint32_t>(colour) %
+        static_cast<std::uint32_t>(kExtPlayerPalette.size());
+    const std::uint32_t key = (style << 12u) | (col_idx << 4u) | ph;
+    if (const auto it = ship_flags_.find(key); it != ship_flags_.end()) {
+        return it->second;
+    }
+    const auto base_rgb = is_pirate
+                              ? std::array<std::uint8_t, 3>{28u, 26u, 30u}
+                              : (is_free_trader ? std::array<std::uint8_t, 3>{184u, 38u, 42u}
+                                                : kExtPlayerPalette[col_idx]);
+    const std::array<std::uint8_t, 3> stripe_rgb =
+        is_pirate ? std::array<std::uint8_t, 3>{236u, 232u, 220u}
+                  : (is_free_trader ? std::array<std::uint8_t, 3>{244u, 206u, 78u}
+                                    : std::array<std::uint8_t, 3>{244u, 244u, 246u});
+    render::UnitSprite sp;
+    constexpr double kTwoPi = 6.283185307179586;
+    const double wave_ph = static_cast<double>(ph) * (kTwoPi / 4.0);
+    for (std::size_t g = 0; g < render::kGroups; ++g) {
+        const int w = (g == 0) ? 24 : (g == 1 ? 14 : 9);
+        const int h = (g == 0) ? 13 : (g == 1 ? 8 : 5);
+        auto img = std::make_shared<render::Rgba>();
+        img->width = static_cast<std::uint16_t>(w);
+        img->height = static_cast<std::uint16_t>(h);
+        img->pixels.assign(static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 4u, 0u);
+        auto put = [&](int px, int py, std::uint8_t r, std::uint8_t gr, std::uint8_t b,
+                       std::uint8_t a) {
+            if (px < 0 || py < 0 || px >= w || py >= h) {
+                return;
+            }
+            const std::size_t off =
+                (static_cast<std::size_t>(py) * static_cast<std::size_t>(w) +
+                 static_cast<std::size_t>(px)) *
+                4u;
+            img->pixels[off + 0] = r;
+            img->pixels[off + 1] = gr;
+            img->pixels[off + 2] = b;
+            img->pixels[off + 3] = a;
+        };
+        const double mid_y = static_cast<double>(h - 1) * 0.5;
+        for (int px = 0; px < w; ++px) {
+            const double u = static_cast<double>(px) / std::max(1, w - 1);
+            // Tiny wooden mast finial + collar on hoist col 0
+            if (px == 0) {
+                for (int py = 1; py < h - 1; ++py) {
+                    put(px, py, 92u, 64u, 36u, 255u);
+                }
+                put(px, 0, 224u, 192u, 88u, 255u);
+                continue;
+            }
+            // Flowing swallowtail taper + sinusoidal wind ripple along the pennant
+            const double wave = std::sin(u * 5.2 - wave_ph) * (g == 0 ? 1.35 : 0.75) * u;
+            const double half_h =
+                std::max(1.0, (static_cast<double>(h) * 0.44) * (1.0 - 0.42 * u));
+            const double shade = 0.88 + 0.16 * std::cos(u * 5.2 - wave_ph);
+            const int y0 = std::max(0, static_cast<int>(std::floor(mid_y + wave - half_h)));
+            const int y1 = std::min(h - 1, static_cast<int>(std::ceil(mid_y + wave + half_h)));
+            for (int py = y0; py <= y1; ++py) {
+                // Swallowtail notch at the fly tip
+                if (u > 0.78 && std::abs(static_cast<double>(py) - (mid_y + wave)) <
+                                    (u - 0.78) * static_cast<double>(h) * 1.15) {
+                    continue;
+                }
+                const bool edge = (py == y0 || py == y1 || px == w - 1);
+                const bool center_band =
+                    is_pirate
+                        ? (u > 0.22 && u < 0.52 &&
+                           std::abs(static_cast<double>(py) - (mid_y + wave)) <=
+                               (g == 0 ? 1.5 : 0.8))
+                        : (std::abs(static_cast<double>(py) - (mid_y + wave)) <=
+                           half_h * 0.34);
+                const auto& c = center_band ? stripe_rgb : base_rgb;
+                const double s = edge ? shade * 0.62 : shade;
+                put(px, py,
+                    static_cast<std::uint8_t>(std::clamp(std::lround(c[0] * s), 0l, 255l)),
+                    static_cast<std::uint8_t>(std::clamp(std::lround(c[1] * s), 0l, 255l)),
+                    static_cast<std::uint8_t>(std::clamp(std::lround(c[2] * s), 0l, 255l)), 255u);
+            }
+        }
+        formats::figuren::Frame frame;
+        frame.width = img->width;
+        frame.height = img->height;
+        frame.anchor_x = 1;
+        frame.anchor_y = static_cast<std::int16_t>(h);
+        sp.frames.push_back(render::UnitFrame{
+            frame, img,
+            render::UnitFrameId{true, kShipFlagFigId, static_cast<std::uint32_t>(g), key}});
+        sp.shadows.emplace_back();
+    }
+    auto [it, _] = ship_flags_.emplace(key, std::move(sp));
+    return it->second;
 }
 
 void FigureLayer::invalidate_island(std::size_t island_idx) {
@@ -4292,7 +4388,9 @@ FigureLayer::build_sprites(const std::vector<LiveFigureSnapshot>& figs,
             ring.x = x;
             ring.y = y;
             ring.z = ground_z;
-            ring.depth_test = false;
+            // Ship rings sit on the flat sea waterline underneath the hull/sails; land rings stay
+            // un-depth-tested so sloped terrain never clips them.
+            ring.depth_test = f.is_ship;
             ring.decorative = true;
             out.push_back(std::move(ring));
         }
@@ -4321,40 +4419,46 @@ FigureLayer::build_sprites(const std::vector<LiveFigureSnapshot>& figs,
             struct WakeTap {
                 float along;
                 float across;
+                float opacity;
                 std::uint32_t phase_ms;
             };
-            static constexpr std::array<WakeTap, 8> kWakeTaps = {{
-                {0.85f, 0.22f, 0u},
-                {0.85f, -0.22f, 160u},
-                {0.10f, 0.42f, 280u},
-                {0.10f, -0.42f, 420u},
-                {-0.65f, 0.58f, 560u},
-                {-0.65f, -0.58f, 700u},
-                {-1.35f, 0.82f, 840u},
-                {-1.35f, -0.82f, 980u},
+            // Enhanced Water renders continuous GPU Kelvin V-wakes; keep only delicate bow-cheek
+            // whitewater spray tucked right against the cutwater (zero detached puddles!).
+            static constexpr std::array<WakeTap, 2> kEnhancedBowSpray = {{
+                {0.68f, 0.16f, 0.24f, 0u},
+                {0.68f, -0.16f, 0.24f, 180u},
+            }};
+            // Original Water fallback: tightly overlapping, smoothly fading bow-to-stern foam.
+            static constexpr std::array<WakeTap, 10> kWakeTaps = {{
+                {0.72f, 0.16f, 0.42f, 0u},    {0.72f, -0.16f, 0.42f, 140u},
+                {0.30f, 0.26f, 0.34f, 260u},  {0.30f, -0.26f, 0.34f, 400u},
+                {-0.15f, 0.36f, 0.24f, 520u}, {-0.15f, -0.36f, 0.24f, 660u},
+                {-0.60f, 0.46f, 0.15f, 780u}, {-0.60f, -0.46f, 0.15f, 920u},
+                {-1.05f, 0.56f, 0.09f, 1040u}, {-1.05f, -0.56f, 0.09f, 1180u},
             }};
             // The fast caravel's stern gallery overhangs the waterline. Carry a finer,
             // longer trail aft so the foam clears the gallery at oblique headings.
             static constexpr std::array<WakeTap, 14> kCaravelWake = {{
-                {1.15f, 0.32f, 0u},    {1.15f, -0.32f, 160u},
-                {0.35f, 0.51f, 280u},  {0.35f, -0.51f, 420u},
-                {-0.55f, 0.59f, 560u}, {-0.55f, -0.59f, 700u},
-                {-1.85f, 0.69f, 840u}, {-1.85f, -0.69f, 980u},
-                {-2.25f, 0.77f, 1120u}, {-2.25f, -0.77f, 1260u},
-                {-2.65f, 0.85f, 1400u}, {-2.65f, -0.85f, 1540u},
-                {-3.05f, 0.93f, 1680u}, {-3.05f, -0.93f, 1820u},
+                {1.15f, 0.32f, 0.42f, 0u},     {1.15f, -0.32f, 0.42f, 160u},
+                {0.35f, 0.51f, 0.36f, 280u},   {0.35f, -0.51f, 0.36f, 420u},
+                {-0.55f, 0.59f, 0.30f, 560u},  {-0.55f, -0.59f, 0.30f, 700u},
+                {-1.85f, 0.69f, 0.22f, 840u},  {-1.85f, -0.69f, 0.22f, 980u},
+                {-2.25f, 0.77f, 0.18f, 1120u}, {-2.25f, -0.77f, 0.18f, 1260u},
+                {-2.65f, 0.85f, 0.14f, 1400u}, {-2.65f, -0.85f, 0.14f, 1540u},
+                {-3.05f, 0.93f, 0.11f, 1680u}, {-3.05f, -0.93f, 0.11f, 1820u},
             }};
             const bool caravel = f.kind == sim::kGolondrinaKind;
-            const auto taps = caravel ? std::span<const WakeTap>{kCaravelWake}
-                                      : std::span<const WakeTap>{kWakeTaps};
+            const auto taps =
+                enhanced_water_wakes
+                    ? std::span<const WakeTap>{kEnhancedBowSpray}
+                    : (caravel ? std::span<const WakeTap>{kCaravelWake}
+                               : std::span<const WakeTap>{kWakeTaps});
             for (const auto& tap : taps) {
                 const std::uint32_t step_w =
                     static_cast<std::uint32_t>((now_ms + f.id.v * 97u + tap.phase_ms) / 140u) %
                     static_cast<std::uint32_t>(wake_foams_.size());
                 render::UnitSprite wsp = wake_foams_[step_w];
-                if (caravel) {
-                    wsp.opacity = std::clamp(0.95f + 0.26f * tap.along, 0.12f, 0.45f);
-                }
+                wsp.opacity = tap.opacity;
                 wsp.x = x + fwd_x * tap.along + side_x * tap.across;
                 wsp.y = y + fwd_y * tap.along + side_y * tap.across;
                 wsp.z = std::nullopt;
@@ -4421,6 +4525,36 @@ FigureLayer::build_sprites(const std::vector<LiveFigureSnapshot>& figs,
             above[g] = sp.frames[g] ? sp.frames[g]->frame.anchor_y : 0;
         }
         out.push_back(std::move(sp));
+        // Player-color masthead pennant on all living ships (matching Kontor flag colors so
+        // ships never sail with bare wooden masts).
+        if (f.is_ship && f.action != FigureAction::Die && !use_min_proxy) {
+            bool is_pirate = (f.kind == 1507u || f.kind == 1508u);
+            bool is_free_trader = false;
+            if (world != nullptr) {
+                if (const auto* pl = world->players().find(f.owner)) {
+                    if (pl->kind == 15u) is_pirate = true;
+                    if (pl->kind == 16u) is_free_trader = true;
+                }
+            }
+            const std::uint32_t flag_phase =
+                static_cast<std::uint32_t>((now_ms + f.id.v * 131u) / 170u) & 3u;
+            render::UnitSprite fl =
+                ship_flag_sprite(f.colour, is_pirate, is_free_trader, flag_phase);
+            fl.x = x;
+            fl.y = y;
+            fl.z = std::nullopt;
+            fl.depth_test = true;
+            fl.decorative = true;
+            for (std::size_t g = 0; g < render::kGroups && g < fl.frames.size(); ++g) {
+                if (fl.frames[g]) {
+                    const int min_mast = (g == 0) ? 72 : (g == 1 ? 38 : 20);
+                    const int mast_top = std::max(above[g], min_mast);
+                    fl.frames[g]->frame.anchor_y =
+                        static_cast<std::int16_t>(mast_top + (g == 0 ? 4 : 2));
+                }
+            }
+            out.push_back(std::move(fl));
+        }
         // Anno 1503 Market Cart (220 = Marktler\Wagen) is paired with its human pusher (221 = Marktler\Träger)
         // walking right behind it along the opposite heading vector.
         if (f.kind == 220u) {
@@ -4458,10 +4592,11 @@ FigureLayer::build_sprites(const std::vector<LiveFigureSnapshot>& figs,
             auto bar = make_hp_bar_sprite(
                 x, y, static_cast<float>(f.hp) / static_cast<float>(f.max_hp), std::nullopt, false);
             for (std::size_t g = 0; g < render::kGroups && g < bar.frames.size(); ++g) {
-                // Never across the sails of a tall ship.
+                // Sit cleanly above the masthead flag, never across the sails or pennant.
                 auto& fr = bar.frames[g]->frame;
+                const int flag_clear = (g == 0) ? 10 : (g == 1 ? 6 : 4);
                 fr.anchor_y = static_cast<std::int16_t>(
-                    std::max<int>(fr.anchor_y, above[g] + fr.height + 1));
+                    std::max<int>(fr.anchor_y, above[g] + fr.height + flag_clear));
             }
             out.push_back(std::move(bar));
         } else if (is_combat_or_scout && f.max_hp > 0 && (f.hp < f.max_hp || is_sel)) {

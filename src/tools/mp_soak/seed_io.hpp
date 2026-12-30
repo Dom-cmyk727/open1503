@@ -31,6 +31,7 @@ namespace seed_detail {
 inline constexpr std::uint32_t kAppMagic = 0x53333531u;    // "153S"
 inline constexpr std::uint32_t kLegacyMagic = 0x3335314Fu; // "O153", old soak only
 inline constexpr std::uint32_t kVersion = 1u;
+inline constexpr std::uint32_t kMaxVersion = 2u;
 inline constexpr std::size_t kMaxEntries = 512;
 inline constexpr std::size_t kMaxName = 256;
 inline constexpr std::size_t kMaxPath = 512;
@@ -43,7 +44,8 @@ inline bool is_sim_frame(std::span<const std::uint8_t> bytes) {
 
 inline bool valid_placement(const app::PlacedIsland& pi, std::string_view file) {
     // load_placed_scene requires unsigned 16-bit island coordinates.
-    return pi.x >= 0 && pi.x <= 65535 && pi.y >= 0 && pi.y <= 65535 && !file.empty() &&
+    return pi.x >= 0 && pi.x <= 65535 && pi.y >= 0 && pi.y <= 65535 &&
+           (!file.empty() || !pi.inline_bytes.empty()) &&
            file.size() <= kMaxPath && file.find('\0') == std::string_view::npos;
 }
 } // namespace seed_detail
@@ -63,8 +65,8 @@ load_seed_blob(const std::filesystem::path& path) {
     const auto magic = r.u32();
     const auto version = r.u32();
     if (!r.ok() || (magic != seed_detail::kAppMagic && magic != seed_detail::kLegacyMagic) ||
-        version != seed_detail::kVersion) {
-        return std::string("expected raw A3SV or version 1 of 153S or legacy O153");
+        version < seed_detail::kVersion || version > seed_detail::kMaxVersion) {
+        return std::string("expected raw A3SV or version 1-2 of 153S or legacy O153");
     }
     // Legacy O153 also used origin 1 for generated maps. Render from the placement table.
     const auto origin = r.u8();
@@ -87,6 +89,20 @@ load_seed_blob(const std::filesystem::path& path) {
         pi.x = r.i32();
         pi.y = r.i32();
         const auto file = r.str(seed_detail::kMaxPath);
+        if (version >= 2u) {
+            const auto comp = r.bytes(16u * 1024u * 1024u);
+            if (!r.ok()) {
+                return "corrupt inline island payload at index " + std::to_string(i);
+            }
+            if (!comp.empty()) {
+                auto dec = net::decompress_bytes(comp, 32u * 1024u * 1024u);
+                if (!dec) {
+                    return "failed to decompress inline island at index " + std::to_string(i) +
+                           ": " + dec.error();
+                }
+                pi.inline_bytes = std::move(dec).value();
+            }
+        }
         if (!r.ok() || !seed_detail::valid_placement(pi, file)) {
             return "invalid seed island placement at index " + std::to_string(i);
         }
@@ -105,10 +121,11 @@ load_seed_blob(const std::filesystem::path& path) {
         }
     }
     const auto length = r.u32();
-    if (!r.ok() || r.remaining() != length) {
+    if (!r.ok() || r.remaining() < length) {
         return std::string("seed sim payload length does not match file");
     }
-    const auto payload = std::span<const std::uint8_t>(*raw).last(length);
+    const auto payload =
+        std::span<const std::uint8_t>(*raw).subspan(raw->size() - r.remaining(), length);
     if (!seed_detail::is_sim_frame(payload)) {
         return std::string("expected A3SV sim payload in seed");
     }

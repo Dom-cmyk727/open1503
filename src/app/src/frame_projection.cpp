@@ -25,6 +25,12 @@ std::optional<PickedPoint> FrameProjection::pick(double px, double py) const {
 
 std::optional<sim::TileXY> pick_object_pixel(const PointerFrame& frame, double px, double py,
                                             std::uint64_t time_ms) {
+    return pick_object_pixel_filtered(frame, px, py, time_ms, {});
+}
+
+std::optional<sim::TileXY>
+pick_object_pixel_filtered(const PointerFrame& frame, double px, double py, std::uint64_t time_ms,
+                           const std::function<bool(sim::TileXY)>& accept) {
     if (!(px >= 0.0 && py >= 0.0 && px < frame.drawable_w && py < frame.drawable_h) ||
         !frame.scene || frame.group >= render::kGroups) {
         return std::nullopt;
@@ -49,6 +55,11 @@ std::optional<sim::TileXY> pick_object_pixel(const PointerFrame& frame, double p
         const auto& island = scene.islands[p.index];
         const int lx = sx - p.offset.first, ly = sy - p.offset.second;
         for (const auto& item : scene.island_lists(p.index).other) {
+            const sim::TileXY tile{static_cast<int>(island.x) + item.first.x,
+                                   static_cast<int>(island.y) + item.first.y};
+            if (accept && !accept(tile)) {
+                continue;
+            }
             draws.clear();
             render::place_prepared(
                 std::span<const render::Prepared>{&item, 1}, scene.anlagen, frame.group,
@@ -81,8 +92,7 @@ std::optional<sim::TileXY> pick_object_pixel(const PointerFrame& frame, double p
                         continue;
                     }
                 }
-                hit = sim::TileXY{static_cast<int>(island.x) + item.first.x,
-                                  static_cast<int>(island.y) + item.first.y};
+                hit = tile;
             }
         }
     }

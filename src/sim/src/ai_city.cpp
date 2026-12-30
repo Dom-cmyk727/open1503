@@ -1174,8 +1174,16 @@ bool run_city_build_waterfall(const TickContext& tc, const SerialWorld& sw, cons
         return true;
     }
 
-    // P7: Shipyard & Military Facilities (governed by KAMPFTYP)
-    if ((cc.tier >= 1u || house_cnt >= 14u) && cc.shipyards < 1u &&
+    // P7: Shipyard & Military Facilities (governed by KAMPFTYP).
+    // In improved mode, wait until a 1-city economy has a real production base & cash cushion
+    // (or already owns a 2nd city) before sinking materials & upkeep into a Shipyard + fleet.
+    const bool shipyard_ready =
+        tc.ai_improved
+            ? (all_cities.size() >= kAiSupplyRouteStops ||
+               (cc.tier >= 1u && house_cnt >= 20u && cc.prod_buildings.size() >= 8u &&
+                pl.money >= 3000))
+            : (cc.tier >= 1u || house_cnt >= 14u);
+    if (shipyard_ready && cc.shipyards < 1u &&
         try_build_one(cc, tc, sw, pl, kTypeSmallShipyard, harbour, PlaceZone::Coast,
                       tc.ai_improved ? gold_res : 500, 0u, 0u, "p7_shipyard", out, trace)) {
         return true;

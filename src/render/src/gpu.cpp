@@ -809,6 +809,7 @@ struct GpuFrame::Impl {
     TextureView patch_obj_depth_v;
     BindGroup patch_depth_bind;
     bool patch_has_obj_depth = false;
+    bool direct_prev_had_patch = false;
     /// Ground and sea with blending, for the draws of chunks fading in.
     RenderPipeline ground_fade_pipe, sea_fade_pipe;
     /// The original water's own programs (GpuLimits::original_programs; else empty).
@@ -9082,6 +9083,11 @@ GpuStats GpuFrame::render(FrameRenderer& frames, const Scene& scene, Rect view, 
         }
     };
     if (direct_mode) {
+        const bool cur_has_patch = (patch != nullptr && m.patch_has_obj_depth && m.patch_depth_bind);
+        if (m.direct_prev_had_patch || cur_has_patch) {
+            direct_need_obj_redraw = true;
+        }
+        m.direct_prev_had_patch = cur_has_patch;
         if (direct_need_obj_redraw) {
             const WGPUBindGroup direct_terrain_bg =
                 m.frame_bind_cached(nullptr, m.terrain_v.get());

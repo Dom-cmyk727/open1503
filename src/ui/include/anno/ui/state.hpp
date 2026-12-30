@@ -775,6 +775,9 @@ struct ActJumpToCity {
 struct ActToggleAutoFreight {
     sim::FigureId ship;
 };
+struct ActSmartAutoFillRoute {
+    sim::FigureId ship;
+};
 struct ActRotateCamera {
     int delta = 1;
 };
@@ -789,7 +792,8 @@ using UiAction =
                  ActLobbyStart, ActSendChat, ActSetPause, ActSetSpeed, ActApplyGraphics,
                  ActApplyAudio, ActSimCommand, ActArmFounding, ActArmBuild, ActCancelTool,
                  ActToggleDemolish, ActMinimapPan, ActZoomStep, ActJumpToShip, ActJumpToCity,
-                 ActToggleAutoFreight, ActRotateCamera, ActReturnToMainMenu, ActQuit>;
+                 ActToggleAutoFreight, ActSmartAutoFillRoute, ActRotateCamera,
+                 ActReturnToMainMenu, ActQuit>;
 
 /// A list being dragged: where it was taken, how far it was scrolled then, and whether by its bar.
 struct ListGrab {

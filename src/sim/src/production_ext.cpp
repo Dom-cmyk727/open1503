@@ -338,6 +338,12 @@ void tick_whaler_boat(const TickContext& tc, SerialWorld& sw, Figure& fig) {
     }
     tr.wait = 0u;
 
+    if (tc.rules.forestry_claim_hygiene && isl->climate > 2u) {
+        fig.cargo_88 = 0u;
+        pause(WhalerStatus::NoWater, 5000u);
+        return;
+    }
+
     const std::int32_t world_w = static_cast<std::int32_t>(tc.settings.world_width);
     const std::int32_t world_h = static_cast<std::int32_t>(tc.settings.world_height);
     std::vector<const Island*> isls;

@@ -26,6 +26,20 @@ inline constexpr int kAutoPlantBtnY = 450;
 inline constexpr int kAutoPlantBtnW = 40;
 inline constexpr int kAutoPlantBtnH = 68;
 
+struct AutoPlantBtnRect {
+    int x = kAutoPlantBtnX;
+    int y = kAutoPlantBtnY;
+    int w = kAutoPlantBtnW;
+    int h = kAutoPlantBtnH;
+};
+
+[[nodiscard]] inline constexpr AutoPlantBtnRect auto_plant_btn_rect(bool is_forester) noexcept {
+    if (is_forester) {
+        return {kAutoPlantBtnX + 1, kAutoPlantBtnY + 15, 38, 38};
+    }
+    return {kAutoPlantBtnX, kAutoPlantBtnY, kAutoPlantBtnW, kAutoPlantBtnH};
+}
+
 struct HeSelectionState {
     int ship_subtab = 0;                 // 0..7 (VIEWINFOSCHIFFTAB_ADD)
     int city_subtab = 0;                 // 0..7 (VIEWINFOSTADTTAB)

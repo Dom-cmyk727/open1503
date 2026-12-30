@@ -561,15 +561,21 @@ TEST_CASE("ui: 4h-6h gaps - multi-stop trade route editor, research tree, shipya
 
     MpHudView mp;
 
-    // 1. H1: Trade Route Editor drafts 2 stops and emits AssignFreightRouteCmd on Apply
+    // 1. H1: Trade Route Editor drafts 2 clean empty stops (no hardcoded 15t Spices) and emits
+    // AssignFreightRouteCmd after adding a cargo order + clicking Apply.
     st.overlay = InGameOverlay::TradeRoutePanel;
     auto r = render_and_handle_ui(target, st, game, mp, {}, 4000);
     CHECK(r.any_drawn);
     CHECK(st.route_draft_stops.size() == 2u);
-    // Panel is centered on 1280x720 (use_he_hud=false): px=370, py=66, pw=540, ph=588.
-    // Apply button sits at x = 370 + 14 = 384 (w=210), y = 66 + 588 - 36 = 618 (h=26).
+    CHECK(st.route_draft_stops[0].actions.empty());
+    CHECK(st.route_draft_stops[1].actions.empty());
+    // Add one Load order to Stop 1 so Apply & Start Route is enabled.
+    st.route_draft_stops[0].actions.push_back(
+        {anno::sim::FreightDirection::LoadTarget, 30u, 50u});
+    // Panel is centered on 1280x720 (use_he_hud=false): px=320, py=66, pw=640, ph=588.
+    // Apply button sits at x = 320 + 14 = 334 (w=206), y = 66 + 588 - 36 = 618 (h=26).
     UiInput apply_click;
-    apply_click.mouse_x = 489;
+    apply_click.mouse_x = 334 + 100;
     apply_click.mouse_y = 631;
     apply_click.mouse_clicked = true;
     r = render_and_handle_ui(target, st, game, mp, apply_click, 4050);
@@ -591,7 +597,7 @@ TEST_CASE("ui: 4h-6h gaps - multi-stop trade route editor, research tree, shipya
     sh.holds = {ShipHoldRow{0u, 42u, "Wood", 10u}, ShipHoldRow{1u, 41u, "Tools", 15u}};
     game.selected_ship = sh;
     UiInput unload_click;
-    unload_click.mouse_x = 384 + 218 + 66;
+    unload_click.mouse_x = 334 + 216 + 70;
     unload_click.mouse_y = 631;
     unload_click.mouse_clicked = true;
     r = render_and_handle_ui(target, st, game, mp, unload_click, 4080);
@@ -604,6 +610,58 @@ TEST_CASE("ui: 4h-6h gaps - multi-stop trade route editor, research tree, shipya
         }
     }
     CHECK(unload_cmds == 2);
+
+    // 1c. Smart Auto-Fill emits ActSmartAutoFillRoute, and Resume Route auto-rebinds an upgraded
+    // Kontor BuildingId on the same island instead of failing with NoBuildingAtTile.
+    {
+        UiInput af_click;
+        af_click.mouse_x = 334 + 284 + 60;
+        af_click.mouse_y = 66 + 42 + 20 + 12;
+        af_click.mouse_clicked = true;
+        const auto afr = render_and_handle_ui(target, st, game, mp, af_click, 4090);
+        bool got_af = false;
+        for (const auto& act : afr.actions) {
+            if (const auto* af = std::get_if<ActSmartAutoFillRoute>(&act)) {
+                got_af = (af->ship.v == 7u);
+            }
+        }
+        CHECK(got_af);
+
+        // Simulate a failed route whose Stop 1 references an old Kontor serial on Island 1 while
+        // Island 1 now has Kontor BuildingId{101}.
+        st.route_draft_ship.reset();
+        sh.has_freight_route = true;
+        sh.freight_failed = true;
+        sh.freight_reject_reason = "Port missing";
+        anno::sim::FreightStop dead0;
+        dead0.warehouse = anno::sim::BuildingId{(std::uint64_t{1} << 32) | 99u};
+        dead0.actions.push_back({anno::sim::FreightDirection::LoadTarget, 30u, 50u});
+        anno::sim::FreightStop live1;
+        live1.warehouse = anno::sim::BuildingId{202};
+        live1.actions.push_back({anno::sim::FreightDirection::UnloadAmount, 30u, 50u});
+        sh.route_stops = {dead0, live1};
+        game.selected_ship = sh;
+        UiInput res_btn;
+        res_btn.mouse_x = 334 + 60;
+        res_btn.mouse_y = 66 + 42 + 20 + 12;
+        res_btn.mouse_clicked = true;
+        const auto rr = render_and_handle_ui(target, st, game, mp, res_btn, 4095);
+        bool got_rebind = false;
+        for (const auto& act : rr.actions) {
+            if (const auto* sc = std::get_if<ActSimCommand>(&act)) {
+                if (const auto* ar = std::get_if<anno::sim::AssignFreightRouteCmd>(&sc->body)) {
+                    got_rebind = (ar->stops.size() == 2u &&
+                                  ar->stops[0].warehouse == anno::sim::BuildingId{101});
+                }
+            }
+        }
+        CHECK(got_rebind);
+        sh.has_freight_route = false;
+        sh.freight_failed = false;
+        sh.freight_reject_reason.clear();
+        sh.route_stops.clear();
+        game.selected_ship = sh;
+    }
 
     // 2. H2: Research Tree Panel renders branching decision tree & emits kWireResearch on node click
     st.overlay = InGameOverlay::ResearchPanel;
@@ -667,7 +725,7 @@ TEST_CASE("ui: 4h-6h gaps - multi-stop trade route editor, research tree, shipya
         sh.route_stops = {st0, st1};
         game.selected_ship = sh;
         UiInput rot_apply_click;
-        rot_apply_click.mouse_x = 384 + 105;
+        rot_apply_click.mouse_x = 334 + 100;
         rot_apply_click.mouse_y = 631;
         rot_apply_click.mouse_clicked = true;
         const auto ar = render_and_handle_ui(target, st, game, mp, rot_apply_click, 4140);
@@ -2662,8 +2720,8 @@ TEST_CASE("The trade route window: ports both ways, goods to choose from, every 
     };
     (void)click(5, 700);
     REQUIRE(st.route_draft_stops.size() == 2);
-    // The panel is at (370, 66), 540 x 588; the goods row at y 164, the stops from y 196 on.
-    const int x = 384, goods_y = 66 + 42 + 20 + 30 + 6 + 13, list_y = goods_y - 13 + 32;
+    // The panel is at (320, 66), 640 x 588; the goods row at y 164, the stops from y 196 on.
+    const int x = 334, goods_y = 66 + 42 + 20 + 30 + 6 + 13, list_y = goods_y - 13 + 32;
     CHECK(st.route_draft_stops[0].warehouse.v == 101);
     (void)click(x + 28 + 10, list_y + 16);
     CHECK(st.route_draft_stops[0].warehouse.v == 103); // back from the first to the last
@@ -2672,18 +2730,18 @@ TEST_CASE("The trade route window: ports both ways, goods to choose from, every 
 
     (void)click(x + 100, goods_y);
     CHECK(st.route_good_open);
-    (void)click(x + 128 + 20, goods_y + 32); // the second good, tobacco
+    (void)click(x + 153 + 20, goods_y + 32); // the second good, tobacco
     CHECK_FALSE(st.route_good_open);
     CHECK(st.route_tons == 10);
     (void)click(x + 480, goods_y);
     (void)click(x + 340, goods_y);
     CHECK(st.route_tons == 19);
     (void)click(x + 300, list_y + 16);
-    REQUIRE(st.route_draft_stops[0].actions.size() == 2);
-    CHECK(st.route_draft_stops[0].actions[1].goods == 30);
-    CHECK(st.route_draft_stops[0].actions[1].tons == 19);
+    REQUIRE(st.route_draft_stops[0].actions.size() == 1);
+    CHECK(st.route_draft_stops[0].actions[0].goods == 30);
+    CHECK(st.route_draft_stops[0].actions[0].tons == 19);
     (void)click(x + 20, list_y + 45); // a click on an order removes it
-    CHECK(st.route_draft_stops[0].actions.size() == 1);
+    CHECK(st.route_draft_stops[0].actions.empty());
 
     (void)click(x + 270, list_y + 16); // "v": the first stop becomes the second
     CHECK(st.route_draft_stops[1].warehouse.v == 101);
@@ -2691,7 +2749,7 @@ TEST_CASE("The trade route window: ports both ways, goods to choose from, every 
     CHECK(st.route_draft_stops[0].warehouse.v == 101);
 
     for (int i = 0; i < 6; ++i)
-        (void)click(x + 450, 66 + 42 + 20 + 12);
+        (void)click(x + 460, 66 + 42 + 20 + 12);
     REQUIRE(st.route_draft_stops.size() == 8);
     CHECK(st.route_scroll == 4); // the new stop is shown
     (void)click(x + 300, list_y + 3 * 98 + 16);

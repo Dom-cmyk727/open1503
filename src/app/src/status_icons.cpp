@@ -853,6 +853,53 @@ std::vector<StatusIconView> collect_status_icons(const sim::World& world, sim::P
                                     }
                                     suppress_early =
                                         active_line || workers_busy || has_planted_field;
+                                } else if (const auto* ws = std::get_if<sim::Workshop>(&b->payload)) {
+                                    // Don't flash MissingInput while a carrier is out fetching
+                                    // input, or just 10s after construction when an active/growing
+                                    // same-city farm/plantation is cultivating the needed input.
+                                    if (ws->carriers_out > 0u) {
+                                        suppress_early = true;
+                                    } else if (!t->input_goods.empty()) {
+                                        bool active_supplier = false;
+                                        for (const auto& slist : city->index.lists) {
+                                            for (const auto& sslot : slist.slots) {
+                                                if (!sslot || sslot->id == b->id) continue;
+                                                const sim::BuildingType* sbt =
+                                                    world.types().find(sslot->type);
+                                                if (sbt == nullptr) continue;
+                                                bool produces_need = false;
+                                                for (const sim::GoodsId og : sbt->output_goods) {
+                                                    if (std::find(t->input_goods.begin(),
+                                                                  t->input_goods.end(),
+                                                                  og) != t->input_goods.end()) {
+                                                        produces_need = true;
+                                                        break;
+                                                    }
+                                                }
+                                                if (!produces_need) continue;
+                                                if (const auto* fm =
+                                                        std::get_if<sim::Farm>(&sslot->payload)) {
+                                                    if (fm->switched_on) {
+                                                        active_supplier = true;
+                                                        break;
+                                                    }
+                                                } else if (const auto* sfm =
+                                                               std::get_if<sim::SmallFarm>(
+                                                                   &sslot->payload)) {
+                                                    if (std::any_of(sfm->line_on.begin(),
+                                                                    sfm->line_on.end(),
+                                                                    [](bool on) { return on; })) {
+                                                        active_supplier = true;
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                            if (active_supplier) break;
+                                        }
+                                        if (active_supplier) {
+                                            early_ticks = 30000u; // 60s grace while crops grow
+                                        }
+                                    }
                                 }
                                 if (!suppress_early && elapsed >= early_ticks) {
                                     icon = StatusIcon::MissingInput;

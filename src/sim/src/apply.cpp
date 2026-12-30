@@ -664,6 +664,12 @@ Checked check_record(const CheckEnv& env, const Island& is, const City& city, co
             out.status = Reject::Occupied;
             return out;
         }
+        // Enhanced Mode: Whalers require cold/northern waters (Polar/Tundra/Nord, climate <= 2).
+        if (env.rules.forestry_claim_hygiene && type->cls == RuntimeClass::Whaler &&
+            is.climate > 2u) {
+            out.status = Reject::TerrainRefused;
+            return out;
+        }
         // Enhanced Mode: one Kontor per player per island (prevents accidental duplicate Kontors
         // placed right next to an existing Kontor; additional coastal depots use Markets).
         if (env.rules.forestry_claim_hygiene && type->prodtype == 35u &&
@@ -1136,6 +1142,11 @@ RecordResult place(Env& env, Island& is, City& city, Player& owner, const Checke
     }
     Building& b = *city.index.lists[key.value().list].slots[key.value().slot];
     r.building = b.id;
+    // In-place Kontor/warehouse upgrades replace the BuildingId; rebind active freight stops and
+    // receipts so trade routes visiting this port stay intact across 1302 -> 1304 -> 1306 upgrades.
+    if (c.replace_building.valid() && c.type->prodtype == 35u) {
+        FreightRoutes::rebind_warehouse(env.w, c.replace_building, b.id);
+    }
     // Streams 135 and 137: a mine placed by a command runs the attach lookup once, like the
     // original's attach ( calls, which stores the best ore object, or
     // none, in the mine and whose return value is discarded). The best ore in reach is bound,

@@ -110,7 +110,8 @@ std::vector<std::uint8_t> build_territory_tile_map(const TerritoryView& tv,
                                                    const sim::World* world,
                                                    std::uint32_t local_player, int world_w,
                                                    int world_h, std::uint8_t cam_rot,
-                                                   std::uint32_t& out_w, std::uint32_t& out_h) {
+                                                   std::uint32_t& out_w, std::uint32_t& out_h,
+                                                   bool include_open_sea) {
     const bool odd = (cam_rot & 1u) != 0u;
     const int vw = odd ? world_h : world_w;
     const int vh = odd ? world_w : world_h;
@@ -164,14 +165,20 @@ std::vector<std::uint8_t> build_territory_tile_map(const TerritoryView& tv,
                 }
                 const std::uint32_t ow = ti.owner[idx];
                 if (ow != tv.neutral_owner && ow < own_city.size() && own_city[ow]) {
+                    if (!include_open_sea && ti.land && idx < ti.land->size() &&
+                        (*ti.land)[idx] == 0u) {
+                        continue;
+                    }
                     mark_world(ti.x0 + static_cast<int>(lx), ti.y0 + static_cast<int>(ly));
                 }
             }
         }
     }
 
-    // 2. Neutral/open-sea tiles inside any own Kontor/Market disc.
-    if (world != nullptr) {
+    // 2. Neutral/open-sea tiles inside any own Kontor/Market disc ONLY when placing or viewing
+    //    coastal/harbor structures (prevents projecting a giant bright circle into open sea while
+    //    placing inland buildings or roads).
+    if (include_open_sea && world != nullptr) {
         for (const auto& isl_opt : world->islands()) {
             if (!isl_opt.has_value()) {
                 continue;

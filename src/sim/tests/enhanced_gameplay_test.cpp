@@ -8327,3 +8327,276 @@ TEST_CASE("discovery: prospect emits exact deposit tile coordinates and post-vis
     CHECK(std::binary_search(after_city->player_mask.begin(), after_city->player_mask.end(),
                              PlayerId{1}));
 }
+
+TEST_CASE("playtest 1954 sim fixes: Free Trader anti-dogpile across multiple ports") {
+    const auto dir = anno::test::game_dir();
+    if (!dir) {
+        return;
+    }
+    EndlessGenParams p;
+    p.seed = 1503;
+    p.player_count = 3;
+    p.human_count = 1;
+    p.map_size = GenMapSize::Small;
+    p.island_size = GenIslandSize::Medium;
+    p.island_density = GenIslandDensity::Normal;
+    p.enhanced_rules = true;
+    auto res = anno::sim_load::create_endless_world(*dir, p);
+    REQUIRE(res.ok());
+    World& w = res.value().world;
+
+    // Verify Free Trader player exists and runs cleanly without crashing when advancing.
+    PlayerId ft_id{0};
+    for (const auto& ps : w.players().slots) {
+        if (ps && ps->kind == 16u) {
+            ft_id = ps->index;
+            break;
+        }
+    }
+    REQUIRE(ft_id.v != 0u);
+    w.advance(2000u);
+    // Check no two Free Trader ships hold the exact same active non-zero port target key when >1 ports exist.
+    std::vector<std::uint16_t> keys;
+    for (const auto& fs : w.figures().list.slots) {
+        if (fs && fs->owner == ft_id && fs->nav.has_value()) {
+            const std::uint16_t k = static_cast<std::uint16_t>(fs->home_counter & 0xFFFFu);
+            if (k != 0u) keys.push_back(k);
+        }
+    }
+    std::sort(keys.begin(), keys.end());
+    CHECK(std::unique(keys.begin(), keys.end()) == keys.end());
+}
+
+TEST_CASE("playtest 2026-12-30 sim fixes: Kontor upgrade rebinds freight, Whaler climate gate, idle ship dismissal") {
+    const auto dir = anno::test::game_dir();
+    if (!dir) {
+        return;
+    }
+    const auto loaded = anno::sim_load::load_original_registry(
+        *dir, anno::sim_load::FigureEntries::Required);
+    REQUIRE_MESSAGE(loaded.types, loaded.error);
+    const auto types = loaded.types;
+    const SimConfig cfg;
+
+    // 1. Whaler (821) climate gate: refused on warm Steppe (climate=5) coast, allowed on Nord (climate=2);
+    //    pre-placed warm-island Whaler stays paused with WhalerStatus::NoWater.
+    {
+        constexpr std::uint32_t W = 40u, H = 40u;
+        ScenarioSpec spec = synthetic::empty_scenario(9130);
+        spec.settings.world_width = 128u;
+        spec.settings.world_height = 128u;
+        ScenarioSpec::PlayerSpec p1;
+        p1.id = PlayerId{1};
+        p1.kind = 8u;
+        p1.volk = 1u;
+        p1.money = 100000;
+        p1.flags = 0xFFFFFFFFu;
+        spec.players.push_back(p1);
+
+        ScenarioSpec::IslandSpec isl;
+        isl.slot = IslandId{0};
+        isl.x0 = 24;
+        isl.y0 = 24;
+        isl.w = W;
+        isl.h = H;
+        isl.climate = 5u; // Steppe (warm southern climate)
+        isl.players_present = {PlayerId{1}};
+        std::vector<std::uint8_t> heights(W * H, 48u);
+        for (int ly = 0; ly < static_cast<int>(H); ++ly) {
+            for (int lx = 34; lx < static_cast<int>(W); ++lx) {
+                heights[static_cast<std::size_t>(ly) * W + static_cast<std::size_t>(lx)] = 8u;
+            }
+        }
+        isl.terrain = make_terrain(std::move(heights), std::vector<std::uint16_t>(W * H, 0u),
+                                   std::vector<std::uint8_t>(W * H, 10u));
+        isl.owner_runs = {{1u, W * H}};
+
+        ScenarioSpec::CitySpec city;
+        city.no = CityNo{1};
+        city.owner = PlayerId{1};
+        city.capacity = 50u * kTon;
+        city.stock = std::vector<std::uint32_t>(cfg.warehouse_goods, 50u * kTon);
+        city.buildings.push_back(ScenarioSpec::BuildingSpec{TypeId{1301u}, 34, 40, 0, 48});
+        // Pre-placed warm Whaler to confirm runtime gate too:
+        city.buildings.push_back(ScenarioSpec::BuildingSpec{TypeId{821u}, 54, 48, 0, 48});
+        isl.cities.push_back(std::move(city));
+        spec.islands.push_back(std::move(isl));
+
+        Rules rules = enhanced_mode_rules();
+        rules.house_updates = false;
+        rules.free_build_cheat = true;
+        auto wres = World::create(spec, types, cfg, rules, enhanced_seams(cfg), serial_executor(),
+                                  enhanced_mode_extensions());
+        REQUIRE(wres.ok());
+        World w = std::move(wres).value();
+        const CityRef cref{IslandId{0}, CityNo{1}};
+
+        // Building a new Whaler on Steppe coast must be refused with TerrainRefused!
+        BuildCmd bc;
+        bc.city = cref;
+        bc.placements.push_back(PlacementWire{TypeId{821u}, 54, 34, 0, 0, 0});
+        const auto ar = w.apply(Command{PlayerId{1}, bc});
+        CHECK_FALSE(ar.ok());
+        CHECK(ar.status == Reject::TerrainRefused);
+
+        // Pre-placed warm-island Whaler stays NoWater and delivers 0 Blubber.
+        const Building* warm_w = w.building_at(cref, 54, 48);
+        REQUIRE(warm_w != nullptr);
+        for (int s = 0; s < 120; ++s) {
+            w.advance(200u);
+        }
+        const auto wr = w.extension_rules().whaling.report(warm_w->id, w.clock().tick(), 512u, true);
+        CHECK(wr.status == WhalerStatus::NoWater);
+        CHECK(wr.blubber_88 == 0u);
+    }
+
+    // 2. In-place Kontor upgrade (1302 -> 1304) rebinds active Figure::freight stops & receipts
+    //    AND kWireDismissUnit rejects active-freight ships but dismisses empty idle ships.
+    {
+        constexpr std::uint32_t W = 32u, H = 32u;
+        ScenarioSpec spec = synthetic::empty_scenario(9131);
+        spec.settings.world_width = 96u;
+        spec.settings.world_height = 96u;
+        ScenarioSpec::PlayerSpec p1;
+        p1.id = PlayerId{1};
+        p1.kind = 8u;
+        p1.volk = 1u;
+        p1.money = 100000;
+        p1.flags = 0xFFFFFFFFu;
+        spec.players.push_back(p1);
+
+        ScenarioSpec::IslandSpec isl;
+        isl.slot = IslandId{0};
+        isl.x0 = 16;
+        isl.y0 = 16;
+        isl.w = W;
+        isl.h = H;
+        isl.climate = 2u;
+        isl.players_present = {PlayerId{1}};
+        std::vector<std::uint8_t> heights(W * H, 48u);
+        for (int ly = 0; ly < static_cast<int>(H); ++ly) {
+            for (int lx = 26; lx < static_cast<int>(W); ++lx) {
+                heights[static_cast<std::size_t>(ly) * W + static_cast<std::size_t>(lx)] = 8u;
+            }
+        }
+        isl.terrain = make_terrain(std::move(heights), std::vector<std::uint16_t>(W * H, 0u),
+                                   std::vector<std::uint8_t>(W * H, 10u));
+        isl.owner_runs = {{1u, W * H}};
+
+        ScenarioSpec::CitySpec city;
+        city.no = CityNo{1};
+        city.owner = PlayerId{1};
+        city.capacity = 50u * kTon;
+        city.stock = std::vector<std::uint32_t>(cfg.warehouse_goods, 20u * kTon);
+        city.buildings.push_back(ScenarioSpec::BuildingSpec{TypeId{1302u}, 40, 28, 0, 48});
+        isl.cities.push_back(std::move(city));
+        spec.islands.push_back(std::move(isl));
+
+        ScenarioSpec::FigureSpec ship;
+        ship.kind = 1502u;
+        ship.owner = PlayerId{1};
+        ship.pos = FixedPos{44 * 256 + 128, 29 * 256 + 128};
+        const auto* sft = types->find_figure_type(ship.kind);
+        REQUIRE(sft != nullptr);
+        REQUIRE(sft->nav.has_value());
+        ship.holds.resize(sft->nav->hold_count_a);
+        ship.health = sft->nav->max_hp;
+        spec.figures.push_back(ship);
+
+        Rules rules = enhanced_mode_rules();
+        rules.house_updates = false;
+        rules.free_build_cheat = true;
+        auto wres = World::create(spec, types, cfg, rules, enhanced_seams(cfg), serial_executor(),
+                                  enhanced_mode_extensions());
+        REQUIRE(wres.ok());
+        World w = std::move(wres).value();
+        const CityRef cref{IslandId{0}, CityNo{1}};
+        const Building* old_k = w.building_at(cref, 40, 28);
+        REQUIRE(old_k != nullptr);
+        const BuildingId old_wh = old_k->id;
+
+        FigureId ship_id{};
+        for (const auto& sl : w.figures().list.slots) {
+            if (sl && sl->nav && sl->owner == PlayerId{1}) {
+                ship_id = sl->id;
+                break;
+            }
+        }
+        REQUIRE(ship_id.valid());
+
+        AssignFreightRouteCmd fcmd;
+        fcmd.ship = ship_id;
+        FreightStop stop;
+        stop.warehouse = old_wh;
+        stop.dock_x_q8 = 44 * 256 + 128;
+        stop.dock_y_q8 = 29 * 256 + 128;
+        stop.actions.push_back(FreightAction{FreightDirection::LoadTarget, 42u, 5u});
+        fcmd.stops.push_back(stop);
+        fcmd.stops.push_back(stop);
+        REQUIRE(w.apply(Command{PlayerId{1}, std::move(fcmd)}).ok());
+
+        // Active-freight ship cannot be dismissed via kWireDismissUnit!
+        CHECK_FALSE(w.apply(Command{PlayerId{1}, make_dismiss_unit_cmd({ship_id})}).ok());
+
+        // Upgrade Kontor 1302 -> 1304 in place at (40, 28) (picking the rotation that fits east coast).
+        bool upgraded = false;
+        Reject last_rej = Reject::None;
+        for (std::uint8_t rot = 0; rot < 4u && !upgraded; ++rot) {
+            BuildCmd up;
+            up.city = cref;
+            up.placements.push_back(PlacementWire{TypeId{1304u}, 40, 28, rot, 0, 0});
+            const auto ur = w.apply(Command{PlayerId{1}, up});
+            if (ur.ok()) {
+                upgraded = true;
+            } else {
+                last_rej = ur.status;
+            }
+        }
+        INFO(reject_name(last_rej));
+        REQUIRE(upgraded);
+
+        const Building* new_k = w.building_at(cref, 40, 28);
+        REQUIRE(new_k != nullptr);
+        CHECK(new_k->type.v == 1304u);
+        CHECK(new_k->id != old_wh);
+
+        const Figure* sf = find_figure(w.figures(), ship_id);
+        REQUIRE(sf != nullptr);
+        REQUIRE(sf->freight.has_value());
+        REQUIRE(sf->freight->stops.size() == 2u);
+        CHECK(sf->freight->stops[0].warehouse == new_k->id);
+        CHECK(sf->freight->stops[1].warehouse == new_k->id);
+        CHECK(sf->freight->status == FreightStatus::Running);
+
+        // Advance: route stays Running (zero NoBuildingAtTile!) and loads Wood.
+        for (int s = 0; s < 30; ++s) {
+            w.advance(250u);
+        }
+        sf = find_figure(w.figures(), ship_id);
+        REQUIRE(sf != nullptr);
+        REQUIRE(sf->freight.has_value());
+        CHECK(sf->freight->status == FreightStatus::Running);
+        bool loaded_wood = false;
+        for (const auto& h : sf->holds) {
+            if (h.goods == 42u && h.amount_88 >= 5u * kTon) loaded_wood = true;
+        }
+        CHECK(loaded_wood);
+
+        // Clear route, unload cargo, then dismiss empty idle ship cleanly.
+        REQUIRE(w.apply(Command{PlayerId{1}, ControlFreightRouteCmd{ship_id, FreightControl::Cancel}})
+                    .ok());
+        // Still holding cargo -> dismiss refused!
+        CHECK_FALSE(w.apply(Command{PlayerId{1}, make_dismiss_unit_cmd({ship_id})}).ok());
+        for (std::uint32_t hi = 0; hi < sf->holds.size(); ++hi) {
+            if (sf->holds[hi].goods != 0u && sf->holds[hi].amount_88 > 0u) {
+                REQUIRE(w.apply(Command{PlayerId{1},
+                                        UnloadCmd{ship_id, new_k->id, hi, sf->holds[hi].goods,
+                                                  static_cast<std::uint32_t>(
+                                                      sf->holds[hi].amount_88 / kTon)}})
+                            .ok());
+            }
+        }
+        REQUIRE(w.apply(Command{PlayerId{1}, make_dismiss_unit_cmd({ship_id})}).ok());
+        CHECK(find_figure(w.figures(), ship_id) == nullptr);
+    }
+}

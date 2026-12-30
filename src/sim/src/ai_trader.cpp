@@ -230,20 +230,20 @@ void run_free_trader_ai(const TickContext& tc, const SerialWorld& sw, const Worl
 
         const PortDock* best_port = nullptr;
         std::int64_t best_score = -1;
-        for (int pass = 0; pass < 2 && best_port == nullptr; ++pass) {
-            const bool relax = (pass == 1);
+        // Pass 0: honor both human-priority and anti-dogpile (other_targets).
+        // Pass 1: relax human-priority ONLY while keeping anti-dogpile enforced so two Free
+        //         Traders never dogpile the same Kontor back-to-back when other ports exist.
+        // Pass 2: final fallback if every port in the world is already targeted.
+        for (int pass = 0; pass < 3 && best_port == nullptr; ++pass) {
+            const bool enforce_human = (pass == 0);
+            const bool enforce_spread = (pass < 2);
             for (std::size_t pi = 0; pi < ports.size(); ++pi) {
                 const PortDock& pd = ports[pi];
-                if (!relax) {
-                    if (force_human && !pd.is_human) {
-                        continue;
-                    }
-                    if (ports.size() > 1u && pd.key == prev_key) {
-                        // Still allow if score beats others, just check anti-dogpile first
-                    }
-                    if (other_targets(pd.key)) {
-                        continue;
-                    }
+                if (enforce_human && force_human && !pd.is_human) {
+                    continue;
+                }
+                if (enforce_spread && other_targets(pd.key)) {
+                    continue;
                 }
                 std::int64_t score = 10; // baseline visit score
                 if (pd.cptr != nullptr && pd.owner_pl != nullptr) {

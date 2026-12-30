@@ -332,7 +332,19 @@ CityCensus build_city_census(const TickContext& tc, const Island& isl, const Cit
             cc.kontor != nullptr
                 ? TileXY{cc.kontor->x, cc.kontor->y}
                 : (!cc.markets.empty() ? TileXY{cc.markets[0]->x, cc.markets[0]->y} : cc.hub);
-        if (cache != nullptr && cache->town_plan.valid &&
+        const bool plaza_hits_rival = [&]() {
+            if (cache == nullptr || !cache->town_plan.valid || isl.cities.size() < 2u) {
+                return false;
+            }
+            const Slot cidx =
+                isl.tile_index(cache->town_plan.civic_x, cache->town_plan.civic_y);
+            if (cidx == kNoSlot) {
+                return false;
+            }
+            const std::uint32_t o = isl.tiles.owner(cidx);
+            return o != tc.cfg.neutral_owner && o != city.number.v;
+        }();
+        if (cache != nullptr && cache->town_plan.valid && !plaza_hits_rival &&
             cache->town_plan.terrain == isl.terrain && cache->town_plan.anchor_x == anchor.x &&
             cache->town_plan.anchor_y == anchor.y) {
             cc.town_plan.civic_center = TileXY{cache->town_plan.civic_x, cache->town_plan.civic_y};
@@ -344,7 +356,8 @@ CityCensus build_city_census(const TickContext& tc, const Island& isl, const Cit
             cc.town_plan.south_y0 = cache->town_plan.south_y0;
             cc.town_plan.south_y1 = cache->town_plan.south_y1;
         } else {
-            cc.town_plan = ai_compute_town_plan(isl, tc.types, anchor);
+            cc.town_plan = ai_compute_town_plan(isl, tc.types, anchor, city.number.v,
+                                                tc.cfg.neutral_owner);
             if (cache != nullptr) {
                 cache->town_plan.terrain = isl.terrain;
                 cache->town_plan.anchor_x = anchor.x;

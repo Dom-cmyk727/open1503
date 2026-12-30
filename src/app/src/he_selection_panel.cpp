@@ -609,8 +609,8 @@ std::string warehouse_good_name(const ui::CityHudInfo* city, sim::GoodsId gid) {
         {42, "Wood", "Holz"},              {43, "Bricks", "Ziegel"},
         {44, "Marble", "Marmor"},          {46, "Swords", "Schwerter"},
         {47, "Bows", "B\xC3\xB6gen"},      {48, "Crossbows", "Armbr\xC3\xBCste"},
-        {49, "Axes", "\xC3\x84xte"},       {50, "Lances", "Lanzen"},
-        {51, "Muskets", "Musketen"},       {52, "Armor", "R\xC3\xBCstungen"},
+        {49, "Muskets", "Musketen"},       {50, "Armor", "R\xC3\xBCstungen"},
+        {51, "Lances", "Lanzen"},          {52, "Axes", "\xC3\x84xte"},
         {53, "Cannons", "Kanonen"},
     };
     for (const auto& p : kNames) {
@@ -1069,6 +1069,14 @@ void draw_ship_panel(assets::Rgba& canvas, int dx, UiTexCache& cache, const ui::
                     return fp.second;
                 }
             }
+            const sim::IslandId iid = sim::island_of(wh);
+            if (iid.valid()) {
+                for (const auto& oc : hud.own_cities) {
+                    if (oc.ref.island == iid) {
+                        return oc.name + " (!)";
+                    }
+                }
+            }
             return "Stop " + std::to_string(idx + 1);
         };
         if (sh.route_stops.empty()) {
@@ -1090,6 +1098,46 @@ void draw_ship_panel(assets::Rgba& canvas, int dx, UiTexCache& cache, const ui::
                  806 + dx, 476);
         blit_tex(canvas, cache, kFenster, kTexRouteSet, 924 + dx, 485);
         draw_ui_text_rgba(canvas, cache, trs("Click icon to edit"), 806 + dx, 540, true, 206, kMuted);
+        // Compact route summary card below the action buttons so Tab 7 isn't blank stone.
+        {
+            const bool de_r = ui::is_german();
+            fill_rect_rgba(canvas, 806 + dx, 566, 204, 108, 36, 28, 20, 185);
+            fill_rect_rgba(canvas, 806 + dx, 566, 204, 1, 148, 122, 74, 210);
+            fill_rect_rgba(canvas, 806 + dx, 673, 204, 1, 148, 122, 74, 210);
+            std::string status_s =
+                !sh.has_freight_route
+                    ? (de_r ? "Status: Inaktiv" : "Status: No Route")
+                    : (sh.freight_failed
+                           ? (de_r ? "Status: Gestoppt (!)" : "Status: Failed (!)")
+                           : (sh.freight_suspended
+                                  ? (de_r ? "Status: Pausiert" : "Status: Paused")
+                                  : (de_r ? "Status: Aktiv" : "Status: Running")));
+            draw_ui_text_rgba(canvas, cache, status_s, 812 + dx, 574, false, 192,
+                              sh.freight_failed
+                                  ? kRed
+                                  : (sh.has_freight_route && !sh.freight_suspended ? kGreen : kGold));
+            if (sh.has_freight_route) {
+                draw_ui_text_rgba(
+                    canvas, cache,
+                    (de_r ? "Zyklen: " : "Cycles: ") + std::to_string(sh.freight_cycles),
+                    812 + dx, 598, false, 192, kWhite);
+                const std::size_t si =
+                    sh.route_stops.empty()
+                        ? 0u
+                        : std::min<std::size_t>(sh.freight_stop_index, sh.route_stops.size() - 1u);
+                if (si < sh.route_stops.size() && !sh.route_stops[si].actions.empty()) {
+                    const auto& a0 = sh.route_stops[si].actions[0];
+                    const std::string gnm = warehouse_good_name(nullptr, a0.goods);
+                    const std::string ord =
+                        std::string(a0.direction == sim::FreightDirection::LoadTarget ? "L:" : "U:") +
+                        std::to_string(a0.tons) + "t " + gnm;
+                    draw_ui_text_rgba(canvas, cache, ord, 812 + dx, 622, false, 192, kGold);
+                }
+            }
+            draw_ui_text_rgba(canvas, cache,
+                              de_r ? "Taste [T]: Routen-Editor" : "Press [T]: Route Editor",
+                              812 + dx, 648, false, 192, kMuted);
+        }
     } else {
         // Tabs 4 / 6 (Sell ship / Buy ship)
         blit_tex(canvas, cache, kFenster, kTexShipMainBk, 779 + dx, 301);
@@ -1272,11 +1320,12 @@ void draw_city_panel(assets::Rgba& canvas, int dx, UiTexCache& cache, const ui::
                 city->military_cost;
             const std::array<std::int64_t, 8> vals = {
                 city->population,      city->sales,          city->civil_cost,
-                city->trade_purchases, city->trade_sales,    city->military_cost,
+                city->trade_purchases > 0 ? -city->trade_purchases : city->trade_purchases,
+                city->trade_sales,     city->military_cost,
                 bal,                   city->knowledge};
             static constexpr std::array<int, 8> kRowY = {319, 349, 379, 409, 439, 469, 530, 629};
             for (std::size_t r = 0; r < 8; ++r) {
-                const auto col = (r == 6 && vals[r] < 0) ? kRed : kWhite;
+                const auto col = ((r == 3 || r == 6) && vals[r] < 0) ? kRed : kWhite;
                 draw_ui_text_rgba(canvas, cache, std::to_string(vals[r]), 812 + dx, kRowY[r] - 2,
                                   false, 194, col, true);
             }
@@ -1463,7 +1512,7 @@ void draw_city_panel(assets::Rgba& canvas, int dx, UiTexCache& cache, const ui::
                 draft_valid && st.trade_draft.picking_good
                     ? (de ? "Ware unten w\xC3\xA4hlen" : "Pick a good below")
                     : (de ? "Slot w\xC3\xA4hlen f\xC3\xBCr Auftrag" : "Click a slot to add order"),
-                bx + 36, by + 76, 186, 26, kMuted);
+                bx + 44, by + 154, 178, 22, kMuted);
         }
 
         if (draft_valid && st.trade_draft.picking_good) {
@@ -1772,21 +1821,26 @@ void draw_building_panel(assets::Rgba& canvas, int dx, int ui_h, UiTexCache& cac
     // Use alpha-masked sprite dimming (!enabled) so the button never draws an opaque dark box
     // over the stone sidebar background.
     if (bi.is_own && bi.can_auto_plant_fields) {
-        const int sx = kAutoPlantBtnX + dx;
-        const int sy = kAutoPlantBtnY;
-        const int sw = kAutoPlantBtnW;
-        const int sh = kAutoPlantBtnH;
+        const auto br_ref = auto_plant_btn_rect(bi.auto_plant_is_forester);
+        const int sx = br_ref.x + dx;
+        const int sy = br_ref.y;
+        const int sw = br_ref.w;
+        const int sh = br_ref.h;
         const bool enabled = (bi.auto_plant_count > 0u) && !bi.auto_plant_pending;
         const int press_dy = (sel_state.sheaf_pressed && enabled) ? 1 : 0;
         if (bi.auto_plant_is_forester) {
-            blit_tex_scaled(canvas, cache, kFenster, kTexSlotEmpty, sx + 1, sy + press_dy + 15, 38,
-                            38, !enabled);
-            if (const auto wood_tid = goods_icon_tex_id(42u)) {
-                blit_tex_scaled(canvas, cache, kFenster, *wood_tid, sx + 6, sy + press_dy + 20, 28,
-                                28, !enabled);
+            blit_tex_scaled(canvas, cache, kFenster, kTexSlotEmpty, sx, sy + press_dy, sw, sh,
+                            !enabled);
+            if (anlagen != nullptr && enabled) {
+                // Draw authentic living green tree (105) instead of cut timber logs (42).
+                draw_ui_building_preview_rgba(canvas, cache, *anlagen, sim::TypeId{105u}, 0u,
+                                              sx + 4, sy + press_dy + 4, sw - 8, sh - 8);
+            } else if (const auto wood_tid = goods_icon_tex_id(42u)) {
+                blit_tex_scaled(canvas, cache, kFenster, *wood_tid, sx + 5, sy + press_dy + 5,
+                                sw - 10, sh - 10, !enabled);
             }
-            blit_tex_scaled(canvas, cache, kFenster, kTexWarenRahmen, sx + 1, sy + press_dy + 15,
-                            38, 38, !enabled);
+            blit_tex_scaled(canvas, cache, kFenster, kTexWarenRahmen, sx, sy + press_dy, sw, sh,
+                            !enabled);
         } else {
             blit_tex_scaled(canvas, cache, kFenster, kTexAutoPlantFields, sx, sy + press_dy, sw, sh,
                             !enabled);
@@ -3490,8 +3544,9 @@ HePanelAction click_he_selection_panel(const ui::GameHudView& game_hud, HeSelect
 
     if (mode == ActivePanelMode::Building && game_hud.selected_building) {
         const auto& bi = *game_hud.selected_building;
+        const auto ap_r = auto_plant_btn_rect(bi.auto_plant_is_forester);
         if (bi.is_own && bi.can_auto_plant_fields &&
-            in_rect(rx, ry, kAutoPlantBtnX, kAutoPlantBtnY, kAutoPlantBtnW, kAutoPlantBtnH)) {
+            in_rect(rx, ry, ap_r.x, ap_r.y, ap_r.w, ap_r.h)) {
             out.kind = HePanelActionKind::AutoPlantFields;
             out.building_id = bi.id;
             return out;
@@ -3828,18 +3883,18 @@ hover_he_selection_panel(const ui::GameHudView& game_hud, const HeSelectionState
                 "Total settlement population",
                 "Market stall sales income (gold/min)",
                 "Civil building upkeep expense (gold/min)",
-                "Trade purchases outflow (gold/min)",
-                "Trade sales revenue (gold/min)",
-                "Military upkeep expense (gold/min) - NOT troop count",
+                "Trade purchases outflow (7-min rolling avg, gold/min)",
+                "Trade sales revenue (7-min rolling avg, gold/min)",
+                "Settlement military building upkeep (gold/min) - NOT troop count",
                 "Net settlement balance (gold/min)",
                 "Research Knowledge points - NOT unit count"};
             static constexpr const char* kRowDe[8] = {
                 "Gesamtbev\xC3\xB6lkerung dieser Siedlung",
                 "Einnahmen durch Marktverk\xC3\xA4ufe (Gold/Min)",
                 "Unterhalt ziviler Geb\xC3\xA4ude (Gold/Min)",
-                "Ausgaben f\xC3\xBCr Wareneinkauf (Gold/Min)",
-                "Einnahmen aus Warenverkauf (Gold/Min)",
-                "Milit\xC3\xA4rkosten (Gold/Min) - NICHT Truppenanzahl",
+                "Ausgaben f\xC3\xBCr Wareneinkauf (7-Min-Schnitt, Gold/Min)",
+                "Einnahmen aus Warenverkauf (7-Min-Schnitt, Gold/Min)",
+                "Milit\xC3\xA4rgeb\xC3\xA4ude-Unterhalt (Gold/Min) - NICHT Truppenanzahl",
                 "Netto-Bilanz dieser Siedlung (Gold/Min)",
                 "Forschungspunkte (Wissen) - NICHT Truppenanzahl"};
             for (std::size_t r = 0; r < 8; ++r) {
@@ -4030,8 +4085,9 @@ hover_he_selection_panel(const ui::GameHudView& game_hud, const HeSelectionState
         if (!bi.is_own) {
             return std::nullopt;
         }
+        const auto ap_r = auto_plant_btn_rect(bi.auto_plant_is_forester);
         if (bi.is_own && bi.can_auto_plant_fields &&
-            in_rect(rx, ry, kAutoPlantBtnX, kAutoPlantBtnY, kAutoPlantBtnW, kAutoPlantBtnH)) {
+            in_rect(rx, ry, ap_r.x, ap_r.y, ap_r.w, ap_r.h)) {
             if (!bi.auto_plant_tooltip.empty()) {
                 return bi.auto_plant_tooltip;
             }
@@ -4230,7 +4286,13 @@ void draw_he_sidebar_view(assets::Rgba& canvas, int ui_w, int ui_h, const HudLay
     }
 
     auto draw_banner_title = [&](const std::string& title) {
-        draw_ui_text_rgba(canvas, cache, title, 783 + dx, 261, true, 241, kWhite);
+        blit_tex(canvas, cache, kFenster, kTexPlankeGross, 783 + dx, 252);
+        if (view_name == "player") {
+            blit_tex(canvas, cache, kFenster, 1407, 982 + dx, 249);
+            draw_ui_text_rgba(canvas, cache, title, 788 + dx, 261, true, 192, kWhite);
+        } else {
+            draw_ui_text_rgba(canvas, cache, title, 783 + dx, 261, true, 241, kWhite);
+        }
     };
 
     if (view_name == "player") {
@@ -4463,6 +4525,13 @@ void draw_he_sidebar_view(assets::Rgba& canvas, int ui_w, int ui_h, const HudLay
                          989 + dx, ry + (on ? 5 : 7));
             }
             draw_he_volume_slider(canvas, cache, 825 + dx, 655, ui_state.audio.speech);
+        }
+        // Redraw the 5 left vertical OPTION_TABS on top of OPTION_BACKGROUND_LIST / save-list
+        // plates (matching data/ui/hud.txt Z-order and draw_kontor_panel) so list backgrounds
+        // never occlude the left sub-tab strip.
+        for (int k = 0; k < 5; ++k) {
+            const int tid = 1476 + 2 * k + (k == subtab ? 1 : 0);
+            blit_tex(canvas, cache, kFenster, tid, 762 + dx, 303 + 46 * k);
         }
         draw_panel_bottom_separator(canvas, dx, ui_h);
     }
@@ -4700,6 +4769,30 @@ std::optional<std::string> hover_he_sidebar_view(const std::string& view_name, i
         return std::nullopt;
     }
     const bool de = ui::is_german();
+    if (view_name == "player" && subtab == 0) {
+        static constexpr std::array<int, 7> kPRowY = {319, 349, 379, 409, 439, 469, 530};
+        static constexpr const char* kPRowEn[7] = {
+            "Total empire population across all own settlements",
+            "Total market stall sales income (gold/min)",
+            "Total civil building upkeep expense (gold/min)",
+            "Empire trade purchases outflow (7-min rolling avg, gold/min)",
+            "Empire trade sales revenue (7-min rolling avg, gold/min)",
+            "Total military, ship & unit upkeep expense (gold/min)",
+            "Net empire balance (gold/min)"};
+        static constexpr const char* kPRowDe[7] = {
+            "Gesamtbev\xC3\xB6lkerung aller eigenen Siedlungen",
+            "Gesamteinnahmen durch Marktverk\xC3\xA4ufe (Gold/Min)",
+            "Unterhalt aller zivilen Geb\xC3\xA4ude (Gold/Min)",
+            "Ausgaben f\xC3\xBCr Wareneinkauf (7-Min-Schnitt, Gold/Min)",
+            "Einnahmen aus Warenverkauf (7-Min-Schnitt, Gold/Min)",
+            "Unterhalt f\xC3\xBCr Milit\xC3\xA4r, Schiffe & Truppen (Gold/Min)",
+            "Netto-Bilanz deines Reichs (Gold/Min)"};
+        for (std::size_t r = 0; r < 7; ++r) {
+            if (in_rect(rx, ry, 782, kPRowY[r] - 6, 234, 26)) {
+                return std::string(de ? kPRowDe[r] : kPRowEn[r]);
+            }
+        }
+    }
     if (view_name == "options") {
         if (subtab == 0) {
             if (in_rect(rx, ry, 793, 348, 94, 82)) {

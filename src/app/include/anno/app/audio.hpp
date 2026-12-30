@@ -81,8 +81,9 @@ struct SettlementListener {
     float norm_tile_px = 84.0F;
 
     float zoom_attenuation() const {
-        // Full ambience close-up (>= 68px), smoothly fading out as the camera zooms to island view.
-        return std::clamp((norm_tile_px - 18.0F) / 50.0F, 0.0F, 1.0F);
+        // Full ambience close-up (>= 68px), fading to silent by zoom group 2 (<= 30px)
+        // so village voice barks and woodchopping stay muted in island overview.
+        return std::clamp((norm_tile_px - 30.0F) / 38.0F, 0.0F, 1.0F);
     }
 
     float gain_with_reach(double dx, double dy, double custom_reach) const {

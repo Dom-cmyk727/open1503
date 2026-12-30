@@ -27,6 +27,7 @@ struct FreightRoutes {
     static void rebuild_indexes(World&);
     static bool matches_navigation(const Figure&, const SimEvent&);
     static void manual_takeover(World&, FigureId, const InAdvance* = nullptr);
+    static void rebind_warehouse(World&, BuildingId old_wh, BuildingId new_wh);
 
   private:
     static void observe(World&, const Figure&, FreightSignal, Effects*, const InAdvance*,

@@ -339,6 +339,37 @@ void ShipMover::visit(World& w, const TickContext& ctx, Figure& ship, Effects& f
     // The derived coast index follows every object change since the last visit (a command or
     // island growth), so a plan reads the authoritative state and not the history of a cache.
     w.route_cache_.sync_once(w, ctx.tick);
+    // Enhanced Mode: if another stationary ship parked on our destination berth while we were in
+    // transit, trigger a single final-approach replan so we glide to an adjacent free berth rather
+    // than clipping straight through the docked ship.
+    if (w.rules_.forestry_claim_hygiene && m.order.has_value() && m.order->routed &&
+        !m.nodes.empty() && m.nodes.size() <= 8u && ((ctx.tick + ship.id.v) & 31u) == 0u) {
+        const std::int32_t sx = ship.pos.x >> 8;
+        const std::int32_t sy = ship.pos.y >> 8;
+        const std::int32_t tx = m.order->target_x_q8 >> 8;
+        const std::int32_t ty = m.order->target_y_q8 >> 8;
+        const std::int32_t dist = std::max(std::abs(sx - tx), std::abs(sy - ty));
+        if (dist >= 2 && dist <= 6) {
+            bool berth_blocked = false;
+            for (const Slot si : w.figures_.non_wildlife_slots) {
+                const auto& other = w.figures_.list.slots[si];
+                if (!other || other->id == ship.id || other->expiry_stamp.has_value() ||
+                    !other->nav.has_value() || other->nav->order.has_value()) {
+                    continue;
+                }
+                const std::int32_t ox = other->pos.x >> 8;
+                const std::int32_t oy = other->pos.y >> 8;
+                if (std::max(std::abs(ox - tx), std::abs(oy - ty)) <= 2) {
+                    berth_blocked = true;
+                    break;
+                }
+            }
+            if (berth_blocked) {
+                m.order->routed = false;
+                m.nodes.clear();
+            }
+        }
+    }
     WorldPlanner planner(w, w.route_cache_, w.rules_.nav, facts, plans_started);
     const FixedPos before = ship.pos;
     nav_step(ship, env, planner, static_cast<std::uint16_t>(ctx.t), events);
