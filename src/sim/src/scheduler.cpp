@@ -1271,7 +1271,8 @@ void Scheduler::merge(World& w, Effects& fx, std::uint64_t tick, std::uint32_t t
                 const bool is_scenario_fortress_capture =
                     w.extensions_.scenario_script.extended != 0u && ce.attacker.valid() &&
                     ce.attacker != def_owner &&
-                    (is_fortress_building(*tbt) || tb.type.v == 1382u || tb.type.v == 1383u) &&
+                    (is_fortress_building(*tbt) || tb.type.v == 1380u || tb.type.v == 1382u ||
+                     tb.type.v == 1383u || tb.type.v == 1386u) &&
                     (cur_hp <= ce.amount || (cur_hp - ce.amount) <= tbt->max_hp / 4u);
                 if (is_scenario_fortress_capture) {
                     w.extensions_.fires.extinguish(ce.target_building);

@@ -1382,16 +1382,31 @@ struct Host final : ScriptHost {
                         vec.insert(it, id);
                     }
                 };
-                if (const auto* fo = lookup_fig_obj(prog, call.args[0].text)) {
-                    if (Figure* f = find_script_figure_mut(fo->raw_id)) {
-                        f->owner = *target;
-                        if (ext && ext->figures) {
-                            for (auto& slot : ext->figures->list.slots) {
-                                if (slot && slot->parent == f->id) {
-                                    slot->owner = *target;
-                                }
+                auto assign_figure_tree = [&](Figure& root, PlayerId new_owner) {
+                    root.owner = new_owner;
+                    if (!ext || !ext->figures) {
+                        return;
+                    }
+                    std::vector<FigureId> stack{root.id};
+                    while (!stack.empty()) {
+                        const FigureId pid = stack.back();
+                        stack.pop_back();
+                        const auto cit = ext->figures->children.find(pid);
+                        if (cit == ext->figures->children.end()) {
+                            continue;
+                        }
+                        for (const FigureId cid : cit->second) {
+                            if (Figure* cf = find_figure(*ext->figures, cid)) {
+                                cf->owner = new_owner;
+                                stack.push_back(cid);
                             }
                         }
+                    }
+                };
+                if (const auto* fo = lookup_fig_obj(prog, call.args[0].text)) {
+                    if (Figure* f = find_script_figure_mut(fo->raw_id);
+                        f != nullptr && !f->parent.valid()) {
+                        assign_figure_tree(*f, *target);
                     }
                 } else if (const auto* co = lookup_city_obj(prog, call.args[0].text)) {
                     if (ext && ext->islands && co->island.v < ext->islands->size() &&
@@ -1428,7 +1443,8 @@ struct Host final : ScriptHost {
                 if (from && to) {
                     const bool ships = (act == "ASSIGN_ALL_SHIPS");
                     for (auto& slot : ext->figures->list.slots) {
-                        if (!slot || slot->expiry_stamp || slot->owner != *from)
+                        if (!slot || slot->expiry_stamp || slot->owner != *from ||
+                            slot->parent.valid())
                             continue;
                         const auto* ft = types.find_figure_type(slot->kind);
                         if (!ft)
@@ -1438,6 +1454,21 @@ struct Host final : ScriptHost {
                         const bool is_sold = ft->bewohntype >= 97u && ft->bewohntype <= 112u;
                         if ((ships && is_ship) || (!ships && is_sold)) {
                             slot->owner = *to;
+                            std::vector<FigureId> stack{slot->id};
+                            while (!stack.empty()) {
+                                const FigureId pid = stack.back();
+                                stack.pop_back();
+                                const auto cit = ext->figures->children.find(pid);
+                                if (cit == ext->figures->children.end()) {
+                                    continue;
+                                }
+                                for (const FigureId cid : cit->second) {
+                                    if (Figure* cf = find_figure(*ext->figures, cid)) {
+                                        cf->owner = *to;
+                                        stack.push_back(cid);
+                                    }
+                                }
+                            }
                         }
                     }
                 }

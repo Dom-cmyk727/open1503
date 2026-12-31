@@ -306,6 +306,8 @@ std::vector<ui::CityGoodRow> build_city_goods_rows(const sim::World& w, const si
         }
     }
 
+    const sim::Player* city_own = w.players().find(city.owner);
+    const bool is_native_city = (city_own != nullptr && city_own->kind == 14u);
     std::vector<ui::CityGoodRow> rows;
     rows.reserve(ordered.size());
     for (const sim::GoodsId gid : ordered) {
@@ -320,7 +322,11 @@ std::vector<ui::CityGoodRow> build_city_goods_rows(const sim::World& w, const si
                 if (te.goods == gid) {
                     gr.buy_slot = si;
                     gr.buy_target = te.amount_88 / sim::kTon;
-                    gr.buy_price = te.price;
+                    if (is_native_city && gr.buy_target == 0u) {
+                        gr.buy_target = std::max<std::uint32_t>(
+                            1u, static_cast<std::uint32_t>(city.stock.capacity / sim::kTon));
+                    }
+                    gr.buy_price = (is_native_city && te.price == 0u) ? gr.price : te.price;
                     break;
                 }
             }
@@ -331,7 +337,7 @@ std::vector<ui::CityGoodRow> build_city_goods_rows(const sim::World& w, const si
                 if (te.goods == gid) {
                     gr.sell_slot = si;
                     gr.sell_above = te.amount_88 / sim::kTon;
-                    gr.sell_price = te.price;
+                    gr.sell_price = (is_native_city && te.price == 0u) ? gr.price : te.price;
                     break;
                 }
             }
@@ -339,6 +345,28 @@ std::vector<ui::CityGoodRow> build_city_goods_rows(const sim::World& w, const si
         rows.push_back(std::move(gr));
     }
     return rows;
+}
+
+bool is_inland_native_market(const sim::World& w, const sim::City& city,
+                             const sim::BuildingType* bt) {
+    if (bt == nullptr || bt->prodtype != 34u) {
+        return false;
+    }
+    const sim::Player* pl = w.players().find(city.owner);
+    if (pl == nullptr || pl->kind != 14u) {
+        return false;
+    }
+    for (const auto& l : city.index.lists) {
+        for (const auto& s : l.slots) {
+            if (s.has_value()) {
+                const auto* sbt = w.types().find(s->type);
+                if (sbt != nullptr && sbt->prodtype == 35u) {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
 }
 
 std::string runtime_class_label(const sim::BuildingType& bt) {
@@ -6038,11 +6066,21 @@ GameSessionDriver::resolve_warehouse_dock(sim::BuildingId warehouse,
         int score = 0;
     };
     std::vector<DockCandidate> candidates;
-    for (int ty = by - rad; ty <= by + fh - 1 + rad; ++ty) {
-        if (ty < 1 || ty >= wh - 1) {
-            continue;
-        }
-        for (int tx = bx - rad; tx <= bx + fw - 1 + rad; ++tx) {
+    const bool native_inland = is_inland_native_market(w, *city, bt);
+    const int scan_x0 =
+        native_inland ? std::max(1, isl.tiles.x0() - 6) : std::max(1, bx - rad);
+    const int scan_x1 =
+        native_inland
+            ? std::min(ww - 2, isl.tiles.x0() + static_cast<int>(isl.tiles.width()) + 5)
+            : std::min(ww - 2, bx + fw - 1 + rad);
+    const int scan_y0 =
+        native_inland ? std::max(1, isl.tiles.y0() - 6) : std::max(1, by - rad);
+    const int scan_y1 =
+        native_inland
+            ? std::min(wh - 2, isl.tiles.y0() + static_cast<int>(isl.tiles.height()) + 5)
+            : std::min(wh - 2, by + fh - 1 + rad);
+    for (int ty = scan_y0; ty <= scan_y1; ++ty) {
+        for (int tx = scan_x0; tx <= scan_x1; ++tx) {
             if (!in_cargo_range(tx, ty)) {
                 continue;
             }
@@ -6074,9 +6112,10 @@ GameSessionDriver::resolve_warehouse_dock(sim::BuildingId warehouse,
             const int dy = (ty < by) ? (by - ty) : (ty >= by + fh ? ty - (by + fh - 1) : 0);
             const int cheb = std::max(dx, dy);
             int score = 0;
-            // Stay well inside ShipCargo range (cheb 2..3) with in-range neighbors so density
-            // stamps nudging a ship by 1 tile at arrival never trigger Reject::OutOfRange.
-            if (cheb == 2) {
+            if (native_inland) {
+                // Prefer the open-water shore tile closest to the inland Native Market.
+                score += std::max(0, 1200 - (dx + dy) * 20);
+            } else if (cheb == 2) {
                 score += 1200;
             } else if (cheb == 3) {
                 score += 1120;
@@ -7623,7 +7662,8 @@ ui::GameHudView GameSessionDriver::build_game_hud_view(
                         const sim::BuildingType* bt = w.types().find(bs->type);
                         const bool is_wh = (bt != nullptr && bt->prodtype == 35u) ||
                                            bs->type.v == 1302u || bs->type.v == 1304u ||
-                                           bs->type.v == 1306u;
+                                           bs->type.v == 1306u ||
+                                           is_inland_native_market(w, *city, bt);
                         if (is_wh) {
                             const std::string pnm = player_display_name(*cpl);
                             const std::string cname =
@@ -7747,6 +7787,7 @@ ui::GameHudView GameSessionDriver::build_game_hud_view(
                 ui_u.tile_x = uf.pos.x / 256;
                 ui_u.tile_y = uf.pos.y / 256;
                 switch (uf.kind) {
+                case 251u: ui_u.name = ui::is_german() ? "Prinzessin" : "Princess"; break;
                 case 700u: ui_u.name = "Pikeman"; break;
                 case 701u: ui_u.name = "Archer"; break;
                 case 702u: ui_u.name = "Lancer"; break;
@@ -7763,6 +7804,8 @@ ui::GameHudView GameSessionDriver::build_game_hud_view(
                 case 716u: ui_u.name = "Medic"; break;
                 case 717u: ui_u.name = "Scout"; break;
                 case 718u: ui_u.name = "Pack Mule"; break;
+                case 817u: ui_u.name = ui::is_german() ? "Spion" : "Spy"; break;
+                case 818u: ui_u.name = ui::is_german() ? "K\xC3\xB6nig" : "King"; break;
                 default: ui_u.name = "Unit"; break;
                 }
                 const sim::Figure* mule_ptr = nullptr;
@@ -8698,10 +8741,13 @@ ui::GameHudView GameSessionDriver::build_game_hud_view(
                     std::to_string(claimed) + " / " + std::to_string(total_ent);
             } else if (std::holds_alternative<sim::Market>(b->payload)) {
                 bi.is_market_or_kontor = true;
+                const bool is_native_mkt =
+                    (building_city != nullptr) && is_inland_native_market(w, *building_city, bt);
                 const bool is_kontor_wh =
                     (bt != nullptr && bt->prodtype == 35u) || b->type.v == 1302u ||
                     b->type.v == 1304u || b->type.v == 1306u ||
-                    (bt != nullptr && bt->cls == sim::RuntimeClass::MarketCombi);
+                    (bt != nullptr && bt->cls == sim::RuntimeClass::MarketCombi) ||
+                    is_native_mkt;
                 if (!bi.is_own && is_kontor_wh && building_city != nullptr) {
                     const sim::Player* loc_pl = w.players().find(local_player_);
                     const sim::Player* own_pl = w.players().find(building_city->owner);
@@ -8721,8 +8767,8 @@ ui::GameHudView GameSessionDriver::build_game_hud_view(
                             !building_city->name.empty() ? building_city->name : bi.owner_name;
                         bi.foreign_trade_goods = build_city_goods_rows(
                             w, *building_city, b_isl != nullptr ? b_isl->climate : 2u);
-                        // Check if local player already has an own ship in trade range (<=12 tiles)
-                        int best_d2 = 145;
+                        // Check if local player already has an own ship in trade range
+                        int best_d2 = is_native_mkt ? 1000000 : 145;
                         for (const auto& fslot : w.figures().list.slots) {
                             if (!fslot.has_value() || fslot->owner != local_player_ ||
                                 !fslot->nav.has_value() || fslot->expiry_stamp.has_value()) {
@@ -8731,7 +8777,12 @@ ui::GameHudView GameSessionDriver::build_game_hud_view(
                             const int sdx = (fslot->pos.x >> 8) - b->x;
                             const int sdy = (fslot->pos.y >> 8) - b->y;
                             const int sd2 = sdx * sdx + sdy * sdy;
-                            if (sd2 <= 144 && sd2 < best_d2) {
+                            const bool in_rng =
+                                is_native_mkt
+                                    ? (sim::ShipCargo::destination(w, *fslot, b->id, true).status ==
+                                       sim::Reject::None)
+                                    : (sd2 <= 144);
+                            if (in_rng && sd2 < best_d2) {
                                 best_d2 = sd2;
                                 bi.nearby_own_ship = fslot->id;
                                 const auto* cname =
@@ -8968,12 +9019,15 @@ ui::GameHudView GameSessionDriver::build_game_hud_view(
                         cr.max_hp = uif->max_hp;
                     }
                     cr.hp = cf.hp > 0u ? std::min(cf.hp, cr.max_hp) : cr.max_hp;
-                    if (cf.kind == 717u) cr.name = "Scout (Click or [G] to land)";
+                    if (cf.kind == 251u) cr.name = ui::is_german() ? "Prinzessin" : "Princess";
+                    else if (cf.kind == 717u) cr.name = "Scout (Click or [G] to land)";
                     else if (cf.kind == 718u) cr.name = "Pack Mule";
                     else if (cf.kind == 701u) cr.name = "Archer";
                     else if (cf.kind == 702u) cr.name = "Pikeman";
                     else if (cf.kind == 703u) cr.name = "Swordsman";
                     else if (cf.kind == 705u) cr.name = "Musketeer";
+                    else if (cf.kind == 817u) cr.name = ui::is_german() ? "Spion" : "Spy";
+                    else if (cf.kind == 818u) cr.name = ui::is_german() ? "K\xC3\xB6nig" : "King";
                     else cr.name = "Unit #" + std::to_string(cf.kind);
                     sh.crew_units.push_back(std::move(cr));
                 }
@@ -9090,14 +9144,21 @@ ui::GameHudView GameSessionDriver::build_game_hud_view(
                             const int dx = bs->x - stx;
                             const int dy = bs->y - sty;
                             const int d2 = dx * dx + dy * dy;
-                            if (d2 <= 144) {
+                            const sim::BuildingType* bt = w.types().find(bs->type);
+                            const bool is_native_mkt =
+                                !is_own_city && is_inland_native_market(w, *city, bt);
+                            const bool in_trade_rng =
+                                is_native_mkt
+                                    ? (sim::ShipCargo::destination(w, *slot, bs->id, true).status ==
+                                       sim::Reject::None)
+                                    : (d2 <= 144);
+                            if (in_trade_rng) {
                                 if (is_own_city && (bs->type.v == 1020u || bs->type.v == 1021u)) {
                                     sh.nearby_shipyard = true;
                                 }
-                                const sim::BuildingType* bt = w.types().find(bs->type);
                                 const bool is_wh = (bt != nullptr && bt->prodtype == 35u) ||
                                                    bs->type.v == 1302u || bs->type.v == 1304u ||
-                                                   bs->type.v == 1306u;
+                                                   bs->type.v == 1306u || is_native_mkt;
                                 // Prefer own Kontor if both own and foreign Kontors are within range.
                                 const bool better =
                                     !sh.nearby_kontor.has_value() ||
