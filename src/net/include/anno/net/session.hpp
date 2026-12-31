@@ -31,7 +31,7 @@ inline constexpr std::size_t kMaxTurnBundleBytes = 480u * 1024u;
 
 // Bump when deterministic gameplay changes, even if packet and save formats stay compatible.
 // The game driver checks this on join (including JIP) and in the Turn-0 rules digest.
-inline constexpr std::uint64_t kGameplayRevision = 0x1503A01Au; // upstream's 0x1503E010 at a3cb8eb, the doorsteps of hunters, GameplayRules, WorldChoices
+inline constexpr std::uint64_t kGameplayRevision = 0x1503A01Bu; // upstream's 0x1503E010 at ec7fdd1, the doorsteps of hunters, GameplayRules, WorldChoices
 
 /// Edition-neutral simulation identity checked during handshake (ADR 0005 / ADR 0006).
 struct ContentIdentity {

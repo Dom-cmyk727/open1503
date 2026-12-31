@@ -120,7 +120,8 @@ enum class WalkCellMode : std::uint8_t {
     ResidentEnhanced = 1,
     ResidentStrict = 2,
     FisherSea = 3,
-    FisherSeaEnhanced = 4
+    FisherSeaEnhanced = 4,
+    LandEnhanced = 5
 };
 class WalkCells {
   public:

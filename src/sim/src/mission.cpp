@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <utility>
 
+#include <anno/sim/apply.hpp>
 #include <anno/sim/enhanced_gameplay.hpp>
 #include <anno/sim/building.hpp>
 #include <anno/sim/figure.hpp>
@@ -461,7 +462,62 @@ void MissionOps::keep_offers(World& w) {
     }
 }
 
+void MissionOps::take_over(World& w, const ScenarioScriptState& before,
+                           std::vector<SimEvent>& events) {
+    const auto& now = w.extensions_.scenario_script;
+    auto& mission = w.extensions_.mission;
+    const auto emit = [&](SimEventKind kind, std::int32_t x = 0, std::int32_t y = 0,
+                          std::uint32_t code = 0) {
+        SimEvent e;
+        e.kind = kind;
+        e.tick = w.clock_.tick();
+        e.x = x;
+        e.y = y;
+        e.code = code;
+        events.push_back(std::move(e));
+    };
+    if (now.quests != before.quests)
+        for (const auto& q : now.quests)
+            if (!q.key.empty())
+                mission.show_quest(q.player.v, q.key, q.visible != 0u);
+    if (now.tributes != before.tributes)
+        for (const auto& t : now.tributes)
+            if (std::find(before.tributes.begin(), before.tributes.end(), t) ==
+                before.tributes.end())
+                mission.demand({t.demander.v, t.payer.v, t.gold, t.good1, t.tons1, t.good2, t.tons2,
+                                t.paid});
+    if (now.goto_seq != before.goto_seq)
+        emit(SimEventKind::ScriptCamera, now.goto_x, now.goto_y, now.goto_zoom);
+    if (now.alert_seq != before.alert_seq)
+        emit(SimEventKind::ScriptAlert, now.alert_x, now.alert_y);
+    if (now.quest_draw_seq != before.quest_draw_seq)
+        emit(SimEventKind::ScriptQuestLog);
+}
+
 bool MissionOps::run_script(World& w, std::uint32_t arg, std::vector<SimEvent>& events) {
+    if (w.extensions_.scenario_script.extended != 0u) {
+        auto& state = w.extensions_.scenario_script;
+        // The player pays a tribute through the mission state.
+        for (auto& t : state.tributes)
+            if (t.paid == 0u && w.extensions_.mission.paid_tribute(t.payer, t.demander))
+                t.paid = 1u;
+        const auto before = state;
+        std::vector<Command> commands;
+        std::vector<std::pair<PlayerId, bool>> outcomes;
+        ScriptWorldContext world{&w.figures_, &w.islands_, &state, &w.extensions_.ai_profiles,
+                                 &w.extensions_.fires, &w.config_, &w.rules_, &w.ids_, &commands,
+                                 &outcomes};
+        if (!advance_script(w.script_, w.players_, w.timers_, *w.types_, arg, &w.figures_,
+                            &w.settings_, &events, w.clock_.tick(), w.islands_, nullptr, &world))
+            return false;
+        for (const auto& command : commands)
+            static_cast<void>(Commands::apply(w, command, nullptr));
+        for (const auto& [player, won] : outcomes)
+            w.extensions_.mission.finish(player.v, won);
+        if (!(state == before))
+            take_over(w, before, events);
+        return true;
+    }
     ScriptMission mission{w.extensions_.mission, w.extensions_.ai_profiles, w.config_,
                           w.rules_.forestry_claim_hygiene, {}, {}};
     if (w.script_.program && w.script_.state.context == ScriptContext::Pending &&

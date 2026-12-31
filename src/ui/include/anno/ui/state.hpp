@@ -119,6 +119,7 @@ struct ResearchItemInfo {
     bool can_research = false;
     bool in_progress = false;
     int progress_pct = 0;
+    std::uint8_t queue_pos = 0; // 0 = not queued, 1+ = 1-based position in player's queue
     bool researched = false;
     std::uint8_t pre2 = 0;
     std::string blocker_reason;
@@ -363,6 +364,11 @@ struct BuildingHudInfo {
     int active_research_pct = 0;
     std::uint32_t city_capacity_tons = 50;
     bool is_market_or_kontor = false;
+    bool is_trade_partner_kontor = false;
+    std::string foreign_city_name;
+    std::vector<CityGoodRow> foreign_trade_goods;
+    std::optional<sim::FigureId> nearby_own_ship;
+    std::string nearby_own_ship_name;
     bool deny_build_materials = false;
     bool deny_tools = false;
     bool deny_wood = false;
@@ -730,6 +736,11 @@ struct ActLobbyName {
 struct ActSetPlayerName {
     std::string name;
 };
+struct ActBrowseGameDir {};
+struct ActSetGameDir {
+    std::string path;
+    bool confirmed = true;
+};
 struct ActCopyClipboard {
     std::string text;
 };
@@ -788,7 +799,7 @@ using UiAction =
     std::variant<ActStartEndless, ActStartScenario, ActLoadSave, ActSaveGame, ActQuickSave,
                  ActQuickLoad, ActHostMp, ActJoinMp, ActRefreshLan, ActLeaveMp, ActLobbyReady,
                  ActLobbyColour, ActLobbySeatKind, ActLobbyConfig, ActLobbyName, ActSetPlayerName,
-                 ActCopyClipboard, ActPasteIp,
+                 ActBrowseGameDir, ActSetGameDir, ActCopyClipboard, ActPasteIp,
                  ActLobbyStart, ActSendChat, ActSetPause, ActSetSpeed, ActApplyGraphics,
                  ActApplyAudio, ActSimCommand, ActArmFounding, ActArmBuild, ActCancelTool,
                  ActToggleDemolish, ActMinimapPan, ActZoomStep, ActJumpToShip, ActJumpToCity,
@@ -879,6 +890,20 @@ struct UiState {
     bool main_name_focused = false;
     bool startup_name_prompt = false;
     bool startup_name_focused = false;
+    // First-start & Main-Menu Anno 1503 (HE / GOG) game folder selector
+    struct DetectedGameDir {
+        std::string path;
+        std::string label;
+    };
+    bool game_source_prompt = false;
+    bool game_source_choice = true; ///< the menu offers to choose the game folder
+    bool game_source_first_start = false;
+    bool game_source_path_focused = false;
+    bool game_source_draft_valid = false;
+    std::string game_source_path_draft;
+    std::string game_source_current_path;
+    std::string game_source_status_msg;
+    std::vector<DetectedGameDir> detected_game_dirs;
     std::string mp_lobby_name_draft;
     bool mp_lobby_name_focused = false;
     bool mp_colour_picker_open = false;

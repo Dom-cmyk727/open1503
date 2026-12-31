@@ -72,6 +72,7 @@ class GameSessionDriver {
     GameSessionDriver& operator=(const GameSessionDriver&) = delete;
 
     [[nodiscard]] const std::filesystem::path& game_dir() const { return game_dir_; }
+    [[nodiscard]] bool set_game_dir(std::filesystem::path new_dir);
     [[nodiscard]] const std::filesystem::path& saves_dir() const { return saves_dir_; }
     /// The campaign missions won so far.
     [[nodiscard]] const std::vector<std::string>& campaign_won() const { return campaign_won_; }

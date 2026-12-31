@@ -635,6 +635,16 @@ const std::unordered_map<std::string_view, std::string_view>& german_table() {
          "Hafen / Küste"},
         {"Structure",
          "Bauwerk"},
+        {"Anno 1503 Game Folder (HE / GOG)", "Anno 1503 Spielpfad (HE / GOG)"},
+        {"ANNO 1503 GAME FOLDER (HE / GOG)", "ANNO 1503 SPIELPFAD (HE / GOG)"},
+        {"Select your Anno 1503 History Edition (Steam/Ubisoft) or GOG folder:",
+         "Anno 1503 History Edition (Steam/Ubisoft) oder GOG-Ordner w\xC3\xA4hlen:"},
+        {"Auto-detected installations:", "Automatisch erkannte Installationen:"},
+        {"Game directory path:", "Spielverzeichnis:"},
+        {"Browse...", "Durchsuchen..."},
+        {"Confirm & Load", "Best\xC3\xA4tigen & Laden"},
+        {"Continue Later", "Sp\xC3\xA4ter w\xC3\xA4hlen"},
+        {"Break Pact", "K\xC3\xBCndigen"},
     };
     return kMap;
 }

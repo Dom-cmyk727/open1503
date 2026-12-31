@@ -16,6 +16,7 @@
 #include <anno/sim/house_tick.hpp>
 #include <anno/sim/island_tick.hpp>
 #include <anno/sim/production.hpp>
+#include <anno/sim/scenario_script_state.hpp>
 #include <anno/sim/scheduler.hpp>
 #include <anno/sim/site_checks.hpp>
 #include <anno/sim/tick.hpp>
@@ -149,6 +150,11 @@ void building_scheduler(const TickContext& ctx, Island& island, City& city, Effe
 }
 
 void city_tick(const TickContext& ctx, Island& island, City& city, Effects& fx) {
+    if (ctx.scenario_script != nullptr &&
+        ctx.scenario_script->is_city_frozen(CityRef{island.index, city.number})) {
+        city.tick_stamp = static_cast<std::uint16_t>(ctx.t);
+        return;
+    }
     building_scheduler(ctx, island, city, fx);
     // MAP-POP-LIVE-1 L4 (population-live.md section 6.1): the stage pass follows the building
     // ticks of the city update; a fault of a House tick stops the rest.

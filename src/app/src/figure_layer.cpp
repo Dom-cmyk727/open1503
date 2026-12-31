@@ -675,6 +675,9 @@ FigureLayer::snapshot_world(const sim::World& world,
     };
     const std::uint16_t world_t = static_cast<std::uint16_t>(world.clock().tick());
     auto emit_figure = [&](const sim::Figure& f, bool force_keep) {
+        if ((f.state_word & 0x2000u) != 0u) {
+            return; // BigBrother SET_UNIT_VISIBLE(obj, FALSE) hidden scenario actor
+        }
         if (!include_wildlife && f.job == kJobWildlife && !force_keep) {
             return;
         }
@@ -1846,18 +1849,21 @@ const render::UnitSprite& FigureLayer::ship_flag_sprite(std::uint8_t colour, boo
     }
     const auto base_rgb = is_pirate
                               ? std::array<std::uint8_t, 3>{28u, 26u, 30u}
-                              : (is_free_trader ? std::array<std::uint8_t, 3>{184u, 38u, 42u}
+                              : (is_free_trader ? std::array<std::uint8_t, 3>{184u, 34u, 38u}
                                                 : kExtPlayerPalette[col_idx]);
-    const std::array<std::uint8_t, 3> stripe_rgb =
-        is_pirate ? std::array<std::uint8_t, 3>{236u, 232u, 220u}
-                  : (is_free_trader ? std::array<std::uint8_t, 3>{244u, 206u, 78u}
-                                    : std::array<std::uint8_t, 3>{244u, 244u, 246u});
+    const std::array<std::uint8_t, 3> cross_rgb =
+        is_pirate ? std::array<std::uint8_t, 3>{238u, 234u, 224u}
+                  : (is_free_trader ? std::array<std::uint8_t, 3>{246u, 208u, 76u}
+                                    : std::array<std::uint8_t, 3>{246u, 246u, 248u});
+    const std::array<std::uint8_t, 3> trim_rgb =
+        is_pirate ? std::array<std::uint8_t, 3>{206u, 200u, 186u}
+                  : std::array<std::uint8_t, 3>{238u, 204u, 82u};
     render::UnitSprite sp;
     constexpr double kTwoPi = 6.283185307179586;
     const double wave_ph = static_cast<double>(ph) * (kTwoPi / 4.0);
     for (std::size_t g = 0; g < render::kGroups; ++g) {
         const int w = (g == 0) ? 24 : (g == 1 ? 14 : 9);
-        const int h = (g == 0) ? 13 : (g == 1 ? 8 : 5);
+        const int h = (g == 0) ? 14 : (g == 1 ? 9 : 6);
         auto img = std::make_shared<render::Rgba>();
         img->width = static_cast<std::uint16_t>(w);
         img->height = static_cast<std::uint16_t>(h);
@@ -1876,39 +1882,43 @@ const render::UnitSprite& FigureLayer::ship_flag_sprite(std::uint8_t colour, boo
             img->pixels[off + 2] = b;
             img->pixels[off + 3] = a;
         };
-        const double mid_y = static_cast<double>(h - 1) * 0.5;
+        const double mid_y = static_cast<double>(h - 1) * 0.48;
         for (int px = 0; px < w; ++px) {
             const double u = static_cast<double>(px) / std::max(1, w - 1);
-            // Tiny wooden mast finial + collar on hoist col 0
+            // Wooden mast extension + gold finial seamlessly seated onto the ship's real mast tip
             if (px == 0) {
-                for (int py = 1; py < h - 1; ++py) {
-                    put(px, py, 92u, 64u, 36u, 255u);
+                for (int py = 1; py < h; ++py) {
+                    put(px, py, 96u, 68u, 38u, 255u);
                 }
-                put(px, 0, 224u, 192u, 88u, 255u);
+                put(px, 0, 232u, 198u, 88u, 255u);
                 continue;
             }
-            // Flowing swallowtail taper + sinusoidal wind ripple along the pennant
-            const double wave = std::sin(u * 5.2 - wave_ph) * (g == 0 ? 1.35 : 0.75) * u;
+            // Rectangular waving heraldic player flag matching the authentic Anno 1503 Kontor
+            // flag (Nordic cross in white + golden accent on player's exact banner colour).
+            const double wave = std::sin(u * 4.8 - wave_ph) * (g == 0 ? 1.25 : 0.70) * u;
             const double half_h =
-                std::max(1.0, (static_cast<double>(h) * 0.44) * (1.0 - 0.42 * u));
-            const double shade = 0.88 + 0.16 * std::cos(u * 5.2 - wave_ph);
+                std::max(1.2, (static_cast<double>(h) * 0.40) * (1.0 - 0.10 * u));
+            const double shade = 0.88 + 0.15 * std::cos(u * 4.8 - wave_ph);
             const int y0 = std::max(0, static_cast<int>(std::floor(mid_y + wave - half_h)));
             const int y1 = std::min(h - 1, static_cast<int>(std::ceil(mid_y + wave + half_h)));
             for (int py = y0; py <= y1; ++py) {
-                // Swallowtail notch at the fly tip
-                if (u > 0.78 && std::abs(static_cast<double>(py) - (mid_y + wave)) <
-                                    (u - 0.78) * static_cast<double>(h) * 1.15) {
-                    continue;
-                }
                 const bool edge = (py == y0 || py == y1 || px == w - 1);
-                const bool center_band =
-                    is_pirate
-                        ? (u > 0.22 && u < 0.52 &&
-                           std::abs(static_cast<double>(py) - (mid_y + wave)) <=
-                               (g == 0 ? 1.5 : 0.8))
-                        : (std::abs(static_cast<double>(py) - (mid_y + wave)) <=
-                           half_h * 0.34);
-                const auto& c = center_band ? stripe_rgb : base_rgb;
+                const double dy = std::abs(static_cast<double>(py) - (mid_y + wave));
+                const double v_cross_u = 0.34;
+                const bool h_bar = dy <= (g == 0 ? 1.55 : (g == 1 ? 0.95 : 0.65));
+                const bool v_bar = std::abs(u - v_cross_u) <= (g == 0 ? 0.085 : 0.11);
+                const bool h_trim = dy <= (g == 0 ? 0.55 : 0.35);
+                const bool v_trim = std::abs(u - v_cross_u) <= (g == 0 ? 0.032 : 0.045);
+                std::array<std::uint8_t, 3> c = base_rgb;
+                if (is_pirate) {
+                    const bool skull =
+                        (u > 0.24 && u < 0.58 && dy <= (g == 0 ? 2.2 : 1.1));
+                    if (skull) c = cross_rgb;
+                } else if (h_trim || v_trim) {
+                    c = trim_rgb;
+                } else if (h_bar || v_bar) {
+                    c = cross_rgb;
+                }
                 const double s = edge ? shade * 0.62 : shade;
                 put(px, py,
                     static_cast<std::uint8_t>(std::clamp(std::lround(c[0] * s), 0l, 255l)),
@@ -1919,7 +1929,7 @@ const render::UnitSprite& FigureLayer::ship_flag_sprite(std::uint8_t colour, boo
         formats::figuren::Frame frame;
         frame.width = img->width;
         frame.height = img->height;
-        frame.anchor_x = 1;
+        frame.anchor_x = 0;
         frame.anchor_y = static_cast<std::int16_t>(h);
         sp.frames.push_back(render::UnitFrame{
             frame, img,
@@ -4404,9 +4414,9 @@ FigureLayer::build_sprites(const std::vector<LiveFigureSnapshot>& figs,
             if (const auto wit = ship_wakes_.find(f.id.v); wit != ship_wakes_.end()) {
                 const auto& tr = wit->second;
                 const float spd2 = tr.vx * tr.vx + tr.vy * tr.vy;
-                return (spd2 > 0.0025f || tr.stalled_s < 0.25) && tr.stalled_s < 0.30;
+                return spd2 > 0.02f && tr.stalled_s < 0.14;
             }
-            return true;
+            return false;
         }();
         if (ship_moving_now && !wake_foams_.empty()) {
             constexpr double kPi = 3.14159265358979323846;
@@ -4521,12 +4531,59 @@ FigureLayer::build_sprites(const std::vector<LiveFigureSnapshot>& figs,
             sea_fight_.dress(sp, f, draw_dir16, draw_action == FigureAction::Walk, fallen_view);
         }
         std::array<int, render::kGroups> above{}; // pixels from the figure's place to its top
+        std::array<std::pair<std::int16_t, std::int16_t>, render::kGroups> mast_tips{};
+        std::array<bool, render::kGroups> mast_tip_ok{};
         for (std::size_t g = 0; g < render::kGroups && g < sp.frames.size(); ++g) {
             above[g] = sp.frames[g] ? sp.frames[g]->frame.anchor_y : 0;
+            if (f.is_ship && sp.frames[g] && sp.frames[g]->image && !use_min_proxy) {
+                const auto& uf = *sp.frames[g];
+                const std::uint64_t fkey =
+                    (static_cast<std::uint64_t>(uf.id.figure) << 36) ^
+                    (static_cast<std::uint64_t>(g) << 32) ^
+                    static_cast<std::uint64_t>(uf.id.index);
+                if (const auto mit = mast_tips_.find(fkey); mit != mast_tips_.end()) {
+                    mast_tips[g] = mit->second;
+                    mast_tip_ok[g] = true;
+                } else if (uf.image->width > 0u && uf.image->height > 0u) {
+                    const int sw = static_cast<int>(uf.image->width);
+                    const int sh = static_cast<int>(uf.image->height);
+                    int top_y = -1;
+                    for (int py = 0; py < sh && top_y < 0; ++py) {
+                        for (int px = 0; px < sw; ++px) {
+                            if (uf.image->pixels[(static_cast<std::size_t>(py) * sw + px) * 4u + 3u] >=
+                                128u) {
+                                top_y = py;
+                                break;
+                            }
+                        }
+                    }
+                    if (top_y >= 0) {
+                        // Measure the topmost opaque mast tip cluster (rows top_y .. top_y+3).
+                        const int band = (g == 0) ? 4 : (g == 1 ? 3 : 2);
+                        int sum_x = 0;
+                        int cnt_x = 0;
+                        for (int py = top_y; py < std::min(sh, top_y + band); ++py) {
+                            for (int px = 0; px < sw; ++px) {
+                                if (uf.image->pixels[(static_cast<std::size_t>(py) * sw + px) * 4u +
+                                                     3u] >= 128u) {
+                                    sum_x += px;
+                                    ++cnt_x;
+                                }
+                            }
+                        }
+                        const int mast_px = cnt_x > 0 ? (sum_x / cnt_x) : uf.frame.anchor_x;
+                        const auto dx_orig = static_cast<std::int16_t>(mast_px - uf.frame.anchor_x);
+                        const auto dy_above = static_cast<std::int16_t>(uf.frame.anchor_y - top_y);
+                        mast_tips[g] = {dx_orig, dy_above};
+                        mast_tips_.emplace(fkey, mast_tips[g]);
+                        mast_tip_ok[g] = true;
+                    }
+                }
+            }
         }
         out.push_back(std::move(sp));
-        // Player-color masthead pennant on all living ships (matching Kontor flag colors so
-        // ships never sail with bare wooden masts).
+        // Authentic player-banner masthead flag seated directly onto the ship's real mainmast tip
+        // (matching the Kontor Nordic-cross player flag across all 16 facings & 3 zoom levels).
         if (f.is_ship && f.action != FigureAction::Die && !use_min_proxy) {
             bool is_pirate = (f.kind == 1507u || f.kind == 1508u);
             bool is_free_trader = false;
@@ -4547,10 +4604,20 @@ FigureLayer::build_sprites(const std::vector<LiveFigureSnapshot>& figs,
             fl.decorative = true;
             for (std::size_t g = 0; g < render::kGroups && g < fl.frames.size(); ++g) {
                 if (fl.frames[g]) {
-                    const int min_mast = (g == 0) ? 72 : (g == 1 ? 38 : 20);
-                    const int mast_top = std::max(above[g], min_mast);
-                    fl.frames[g]->frame.anchor_y =
-                        static_cast<std::int16_t>(mast_top + (g == 0 ? 4 : 2));
+                    const int fh = static_cast<int>(fl.frames[g]->frame.height);
+                    if (mast_tip_ok[g]) {
+                        // Seat hoist col 0 right on the detected masthead pixel (overlapping by 2px
+                        // so the flag collar sits flush ON the mast with zero air gap!).
+                        fl.frames[g]->frame.anchor_x =
+                            static_cast<std::int16_t>(-mast_tips[g].first);
+                        fl.frames[g]->frame.anchor_y =
+                            static_cast<std::int16_t>(mast_tips[g].second + std::max(1, fh - 3));
+                    } else {
+                        const int min_mast = (g == 0) ? 72 : (g == 1 ? 38 : 20);
+                        const int mast_top = std::max(above[g], min_mast);
+                        fl.frames[g]->frame.anchor_y =
+                            static_cast<std::int16_t>(mast_top + std::max(1, fh - 3));
+                    }
                 }
             }
             out.push_back(std::move(fl));
@@ -4717,14 +4784,17 @@ FigureLayer::compute_wakes(const std::vector<LiveFigureSnapshot>& figs, double d
         // over one figure update and let the existing waves disperse.
         float emit_vx = tr.vx;
         float emit_vy = tr.vy;
-        if (f.action == FigureAction::Idle) {
+        if (f.action == FigureAction::Idle || tr.stalled_s >= 0.15) {
             tr.draw_x = raw_x;
             tr.draw_y = raw_y;
-            const float age = static_cast<float>(std::clamp(tr.stale_s / 0.12, 0.0, 1.0));
-            const float coast = 1.0f - age * age;
-            emit_vx *= coast;
-            emit_vy *= coast;
-            if (coast == 0.0f) {
+            constexpr double kFadeS = 0.125;
+            if (f.action == FigureAction::Idle && tr.stale_s < kFadeS && tr.stalled_s < kFadeS) {
+                const float fade = static_cast<float>(1.0 - tr.stale_s / kFadeS);
+                emit_vx *= fade;
+                emit_vy *= fade;
+            } else {
+                emit_vx = 0.0f;
+                emit_vy = 0.0f;
                 tr.vx = 0.0f;
                 tr.vy = 0.0f;
             }

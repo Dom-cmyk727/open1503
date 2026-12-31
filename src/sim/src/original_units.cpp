@@ -126,7 +126,7 @@ class Decoder {
                     return path + ": " + unit.error();
                 }
                 const auto& u = unit.value();
-                if (u.reserved != 0) {
+                if (u.reserved != 0 && !limits_.extended) {
                     return path + ": unsupported unit activation flags";
                 }
                 auto x = coordinate(u.x_bits, settings_.world_width);
@@ -135,14 +135,14 @@ class Decoder {
                     return path + ": " + (!x ? x.error() : y.error());
                 }
                 const bool ship = record.name == "SCHIFF";
-                if (u.attr > (ship ? 15 : 7)) {
+                if (u.attr > (ship ? 15 : 7) && !limits_.extended) {
                     return path + ": unsupported facing";
                 }
                 FigureSpec f;
                 f.kind = u.figure;
                 f.owner = PlayerId{player.index}; // Prefix owner is deliberately never read.
                 f.pos = {x.value().q8, y.value().q8};
-                f.dir16 = static_cast<std::uint8_t>(ship ? u.attr : u.attr * 2U);
+                f.dir16 = static_cast<std::uint8_t>(ship ? (u.attr & 15U) : (u.attr & 7U) * 2U);
                 if (ship) {
                     f.nav_position_q32 = std::array{x.value().q32, y.value().q32};
                 }
@@ -182,11 +182,18 @@ class Decoder {
         const auto expected = [&](std::uint32_t c) {
             return role == Role::Ship ? c == 113U : donkey ? c == 53U : c >= 97U && c <= 112U;
         };
-        if (type == nullptr || !expected(type->bewohntype) || facts == nullptr ||
-            ((role == Role::Ship) != type->nav.has_value())) {
+        const bool strict_ok = type != nullptr && expected(type->bewohntype) &&
+                               facts != nullptr && ((role == Role::Ship) == type->nav.has_value());
+        const bool extended_ok =
+            limits_.extended && type != nullptr && ((role == Role::Ship) == type->nav.has_value()) &&
+            (role != Role::Ship || facts != nullptr);
+        if (!strict_ok && !extended_ok) {
             return path + ": unsupported actor kind/class/import facts " + std::to_string(f.kind) +
                    " at offset " + std::to_string(offset);
         }
+        const std::uint32_t max_hp_fallback =
+            facts != nullptr ? facts->max_hp : (role == Role::Ship ? type->nav->max_hp : 100U);
+        const std::uint32_t cargo_slots_eff = facts != nullptr ? facts->cargo_slots : 0U;
         if (out_.figures.size() >= limits_.max_actors || !raw_ids_.insert(raw).second) {
             return path + ": actor budget exceeded or duplicate raw unit ID " + std::to_string(raw);
         }
@@ -204,7 +211,11 @@ class Decoder {
         for (const auto& record : records) {
             if (record.name == "HEAD") {
                 if (head || record.payload.size() != 16) {
-                    return path + ".HEAD: duplicate or unsupported record length";
+                    if (limits_.extended && !head && record.payload.size() >= 10) {
+                        // Accept shorter extended HEAD safely.
+                    } else {
+                        return path + ".HEAD: duplicate or unsupported record length";
+                    }
                 }
                 head = true;
                 auto& figure = out_.figures[index];
@@ -218,9 +229,14 @@ class Decoder {
                     }
                     const auto hp = p[9] == 0 ? maximum : std::uint64_t{maximum} * p[9] / 128;
                     if (hp > maximum) {
-                        return path + ".HEAD: imported ship health exceeds navigation domain";
+                        if (limits_.extended) {
+                            figure.health = maximum;
+                        } else {
+                            return path + ".HEAD: imported ship health exceeds navigation domain";
+                        }
+                    } else {
+                        figure.health = static_cast<std::uint32_t>(hp);
                     }
-                    figure.health = static_cast<std::uint32_t>(hp);
                     figure.cannons = std::min<std::uint32_t>(p[8], facts->other_crew);
                     figure.state_word =
                         (figure.state_word & ~0x100U) | (std::uint32_t{p[10] & 1U} << 8);
@@ -231,20 +247,27 @@ class Decoder {
                 } else {
                     // Generic HEAD: signed i16, not a ship's ratio byte.
                     const auto raw_hp = formats::u16_le(p, 8);
-                    const auto hp = raw_hp == 0 || raw_hp >= 0x8000U ? facts->max_hp : raw_hp;
-                    figure.hp = std::min(hp, facts->max_hp);
+                    const auto hp = raw_hp == 0 || raw_hp >= 0x8000U ? max_hp_fallback : raw_hp;
+                    figure.hp = std::min(hp, max_hp_fallback);
                 }
                 warning(path + ".HEAD", record,
                         "unit HEAD projection: morale/account/cached cell fields are unmodelled; "
                         "ship avoidance stance remains deferred, not presentation-only");
             } else if (record.name == "WAREN") {
-                if (waren || std::uint64_t{facts->cargo_slots} * 8 != record.payload.size()) {
+                if (waren || (!limits_.extended &&
+                              std::uint64_t{cargo_slots_eff} * 8 != record.payload.size())) {
                     return path + ".WAREN: duplicate or unsupported hold record length";
                 }
                 waren = true;
                 auto& holds = out_.figures[index].holds;
-                holds.reserve(facts->cargo_slots);
-                for (std::uint32_t h = 0; h < facts->cargo_slots; ++h) {
+                const std::uint32_t n_slots =
+                    limits_.extended
+                        ? std::min<std::uint32_t>(
+                              cargo_slots_eff,
+                              static_cast<std::uint32_t>(record.payload.size() / 8u))
+                        : cargo_slots_eff;
+                holds.reserve(cargo_slots_eff);
+                for (std::uint32_t h = 0; h < n_slots; ++h) {
                     const auto pos = std::size_t{h} * 8;
                     const auto file_goods = record.payload[pos];
                     const auto tons = formats::u16_le(record.payload, pos + 2);
@@ -254,18 +277,22 @@ class Decoder {
                     }
                     const auto mapped = goods_.find(file_goods);
                     if (mapped == goods_.end() || !mapped->second || *mapped->second == 0) {
-                        if (tons != 0) {
+                        if (tons != 0 && !limits_.extended) {
                             return path + ".WAREN: nonempty unknown/unmapped goods " +
                                    std::to_string(file_goods);
                         }
                         holds.push_back({0, 0});
                         warning(path + ".WAREN", record,
-                                "empty unknown cargo mapping retains an empty hold");
+                                tons == 0 ? "empty unknown cargo mapping retains an empty hold"
+                                          : "unknown cargo mapping retains an empty hold");
                         continue;
                     }
                     holds.push_back(
                         {*mapped->second,
                          std::min<std::uint64_t>(std::uint64_t{tons} * 256, type->capacity_88)});
+                }
+                while (holds.size() < cargo_slots_eff) {
+                    holds.push_back({0, 0});
                 }
             } else if (record.name == "PRIVAT") {
                 if (privat) {
@@ -283,12 +310,29 @@ class Decoder {
                             "unit order " + std::to_string(record.payload[0]) +
                                 " is not carried over; the unit stays where it is");
                 }
+            } else if (limits_.extended) {
+                warning(path + "." + std::string(record.name), record,
+                        "extended scenario import: skipped unsupported unit subrecord");
             } else {
                 return path + "." + std::string(record.name) + ": unsupported unit record/state";
             }
         }
-        if (!head || (!waren && facts->cargo_slots != 0)) {
-            return path + ": missing required HEAD/WAREN";
+        if (!head || (!waren && cargo_slots_eff != 0)) {
+            if (limits_.extended) {
+                auto& figure = out_.figures[index];
+                if (!head) {
+                    if (role == Role::Ship) {
+                        figure.health = type->nav->max_hp;
+                    } else {
+                        figure.hp = max_hp_fallback;
+                    }
+                }
+                if (!waren && cargo_slots_eff != 0) {
+                    figure.holds.assign(cargo_slots_eff, {0, 0});
+                }
+            } else {
+                return path + ": missing required HEAD/WAREN";
+            }
         }
         return {};
     }
@@ -358,7 +402,7 @@ class Decoder {
         bool crew = false, donkey = false, private_head = false;
         const auto* carrier = types_.unit_import_facts(out_.figures[index].kind);
         const bool takes_crew = role == Role::Ship || ((role == Role::Land || role == Role::Crew) &&
-                                                       carrier->crew_slots != 0);
+                                                       carrier != nullptr && carrier->crew_slots != 0);
         for (const auto& child : records.value()) {
             const auto where = path + ".PRIVAT." + std::string(child.name);
             if (takes_crew && child.name == "CREW") {
@@ -445,7 +489,8 @@ class Decoder {
                 warning(where, child,
                         "unprojected unit name/trade filter; no automatic trade path");
             } else if (role == Role::Ship && child.name == "HEAD") {
-                if (private_head || child.payload.empty() || (child.payload[0] & 1U) != 0) {
+                if (private_head || child.payload.empty() ||
+                    (!limits_.extended && (child.payload[0] & 1U) != 0)) {
                     return where + ": duplicate or unsupported automatic route state";
                 }
                 private_head = true;
@@ -457,6 +502,9 @@ class Decoder {
                 }
             } else if (role == Role::Land && child.name == "SBT" && child.payload.size() == 16) {
                 warning(where, child, "siege tower state is not known");
+            } else if (limits_.extended) {
+                warning(where, child,
+                        "extended scenario import: skipped unsupported private record");
             } else {
                 return where + ": unsupported required unit private record/state";
             }

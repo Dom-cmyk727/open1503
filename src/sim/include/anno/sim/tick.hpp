@@ -43,6 +43,7 @@ namespace anno::sim {
 class WildlifeIndex; // wildlife_index.hpp
 class WorldTileSource; // route_world.hpp
 struct TransportStats; // transport.hpp (T29, measurement only; not sim state)
+struct ScenarioScriptState; // scenario_script_state.hpp
 
 // Opaque declarations of the typed population faults (house_transition.hpp, resident.hpp,
 // house_kernel.hpp), so the effect buffer can carry them without including those modules.
@@ -260,6 +261,8 @@ struct TickContext {
     GameplayRules gameplay;
     /// Header tag 9: the script's orders to the computer players; null in contexts without a world.
     const struct MissionState* mission = nullptr;
+    /// Script tag 1: extended BigBrother scenario state (FREEZE_CITY, COMPCAPS_SUSPEND, etc.).
+    const ScenarioScriptState* scenario_script = nullptr;
     /// The figure phase only (it is filled while it is read); null elsewhere and in contexts that
     /// have no world behind them. Changes no answer (wildlife_index.hpp).
     WildlifeIndex* wildlife_index = nullptr;

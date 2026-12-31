@@ -6,6 +6,8 @@
 // Target acquisition: 41-tile scan radius, war-only (never Venetians), cargo gold value strictly
 // above TYP threshold (empty/starting ships are never targeted), 60s pursuit abort, white-flag
 // peaceful plunder within 11 tiles.
+#include <anno/sim/scenario_script_state.hpp>
+
 #include "ai_internal.hpp"
 
 namespace anno::sim::ai_detail {
@@ -245,6 +247,11 @@ void run_pirate_ai(const TickContext& tc, const SerialWorld& sw, const WorldTile
 
         // C. Target Acquisition (HE 0): 41-tile radius, war enemies only (never
         //    Venetians), cargo gold strictly > min_cargo_gold[TYP].
+        const bool attack_all =
+            tc.scenario_script != nullptr &&
+            std::find(tc.scenario_script->pirate_attack_all.begin(),
+                      tc.scenario_script->pirate_attack_all.end(),
+                      pl.index) != tc.scenario_script->pirate_attack_all.end();
         const Figure* prey = nullptr;
         std::int32_t best_dist = 1024;
         for (const auto& [tsl, tptr] : live_ships) {
@@ -257,7 +264,7 @@ void run_pirate_ai(const TickContext& tc, const SerialWorld& sw, const WorldTile
             if (op == nullptr || op->kind == 15u || op->kind == 16u) {
                 continue; // Never attack pirates or Venetians
             }
-            if (!players_at_war(sw.players(), pl.index, tslot.owner)) {
+            if (!attack_all && !players_at_war(sw.players(), pl.index, tslot.owner)) {
                 continue;
             }
             const std::int32_t tx = tslot.pos.x >> kAiFixedPosTileShift;
@@ -266,7 +273,7 @@ void run_pirate_ai(const TickContext& tc, const SerialWorld& sw, const WorldTile
             if (dist > kPirateScanRadius || dist >= best_dist) {
                 continue;
             }
-            if (ship_cargo_gold(tc.types, tslot) <= min_cargo) {
+            if (!attack_all && ship_cargo_gold(tc.types, tslot) <= min_cargo) {
                 continue; // Strict > required: empty/low-cargo ships are NEVER targeted!
             }
             best_dist = dist;

@@ -37,10 +37,14 @@ create_world(const fs::path& game_dir, const sim::EndlessGenParams& params,
         return reg.error.empty() ? std::string("failed to load original registry") : reg.error;
     }
     std::vector<std::string> city_names;
-    if (!params.multiplayer) {
-        if (auto cn = load_city_names(game_dir); cn.ok()) {
-            city_names = std::move(cn).value();
-        }
+    if (params.multiplayer) {
+        // Locale-independent canonical Anno 1503 city names keep mixed DE/EN/GOG/HE lockstep
+        // hashes bit-identical while giving every MP settlement an authentic city name.
+        city_names = default_canonical_city_names();
+    } else if (auto cn = load_city_names(game_dir); cn.ok() && !cn.value().empty()) {
+        city_names = std::move(cn).value();
+    } else {
+        city_names = default_canonical_city_names();
     }
 
     sim::SimConfig cfg;

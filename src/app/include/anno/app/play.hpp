@@ -92,6 +92,9 @@ struct FixedPlayOptions {
     bool enhanced_seams = false;
     /// Bitmask of lobby seat indices (0..31) occupied by human players in an AuthoredScenario MP match.
     std::uint32_t mp_human_seat_mask = 0;
+    /// A scenario the mission commands or the unit import refuse starts with the extended import and
+    /// script engine instead (ScenarioScriptState).
+    bool extended_scenario = false;
 };
 
 /// Registry, `load_scenario_with_links`, `World::create`. The link list names

@@ -5528,7 +5528,9 @@ struct GpuFrame::Impl {
             const std::uint32_t ghost_bits =
                 (!is_shadow && d.ghost_mode == 1u)
                     ? 2U
-                    : ((!is_shadow && d.ghost_mode == 2u) ? (2U | 128U) : 0U);
+                    : ((!is_shadow && d.ghost_mode == 2u)
+                           ? (2U | 128U)
+                           : ((!is_shadow && d.ghost_mode == 3u) ? (2U | 0x20000U) : 0U));
             const std::uint32_t flags =
                 (is_shadow ? 1U : 0U) | ghost_bits | (obj_depth_test ? (1U << 2) : 0U) |
                 (is_flat ? 16U : 0U) | (is_draped ? 32U : 0U) |

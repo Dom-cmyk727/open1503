@@ -495,7 +495,7 @@ std::optional<SourceChoice> choose_source(const SerialWorld& world, const TypeRe
                                           const BuildingType& home_type, CityRef city,
                                           std::uint32_t capacity_88, std::uint32_t layer,
                                           TransportStats* stats, const WildlifeState* wildlife,
-                                          bool any_side_road_access) {
+                                          bool any_side_road_access, bool enhanced_rivers) {
     const Island* island = world.island(city.island);
     const City* c = world.city(city);
     if (island == nullptr || c == nullptr) {
@@ -617,7 +617,8 @@ std::optional<SourceChoice> choose_source(const SerialWorld& world, const TypeRe
             }
         }
     }
-    WalkCells cells(*island, types, *tables, area.square(), 4, area);
+    WalkCells cells(*island, types, *tables, area.square(), 4, area,
+                    enhanced_rivers ? WalkCellMode::LandEnhanced : WalkCellMode::Land);
     // The best score starts at 0 for every search.
     std::int64_t best_score = 0;
     std::optional<std::size_t> best;
@@ -795,7 +796,8 @@ std::optional<std::vector<TileXY>> path_home(const Island& island, const TypeReg
                                              const Building& home, const BuildingType& home_type,
                                              FixedPos from, std::uint32_t layer, WalkPoint* end,
                                              bool fisher, bool resident_enhanced,
-                                             bool fisher_enhanced, bool any_side_road_access) {
+                                             bool fisher_enhanced, bool any_side_road_access,
+                                             bool enhanced_rivers) {
     const SearchArea area = search_area(home, home_type, resident_enhanced);
     const auto& tables = types.walk_tables();
     if (!tables) {
@@ -844,7 +846,7 @@ std::optional<std::vector<TileXY>> path_home(const Island& island, const TypeReg
         return run(WalkCellMode::FisherSea, goals);
     }
     if (!resident_enhanced) {
-        return run(WalkCellMode::Land, goals);
+        return run(enhanced_rivers ? WalkCellMode::LandEnhanced : WalkCellMode::Land, goals);
     }
     // Citizens walk naturally along yard seams between houses (matching original Anno 1503) while
     // MarketStall and enterable service buildings block through-transit in WalkCells::chunk().
@@ -877,6 +879,9 @@ std::vector<TileXY> smooth_offroad_zigzags(const Island& island, const TypeRegis
             }
         }
         const std::uint32_t oid = island.tiles.object(ti);
+        if ((island.tiles.walk_mask(ti) & 0x1ffu) != 0u) {
+            return false;
+        }
         if (oid == 0u) {
             return true;
         }
@@ -1132,7 +1137,8 @@ void start_home(Job& j) {
     const auto path =
         island != nullptr
             ? path_home(*island, j.ctx.types, *j.home, *j.home_type, j.fig.pos, j.layer, &end,
-                        false, false, false, j.ctx.any_side_road_access)
+                        false, false, false, j.ctx.any_side_road_access,
+                        j.ctx.rules.forestry_claim_hygiene)
             : std::nullopt;
     if (!path) {
         tr.step = TransportStep::Done; // figure slot +0xcc found no path
@@ -1161,7 +1167,8 @@ void start_source(Job& j) {
     const std::uint32_t capacity = j.ft != nullptr ? j.ft->capacity_88 : 0;
     const auto choice = choose_source(j.world, j.ctx.types, j.fig.job, *j.home, *j.home_type,
                                       *j.home_city, capacity, j.layer, j.ctx.transport_stats,
-                                      j.ctx.wildlife, j.ctx.any_side_road_access);
+                                      j.ctx.wildlife, j.ctx.any_side_road_access,
+                                      j.ctx.rules.forestry_claim_hygiene);
     const Building* target = choice ? j.world.find_building(choice->building) : nullptr;
     const BuildingType* target_type = target != nullptr ? j.ctx.types.find(target->type) : nullptr;
     if (target == nullptr || target_type == nullptr) {

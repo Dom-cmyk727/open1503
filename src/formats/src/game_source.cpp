@@ -84,6 +84,24 @@ bool is_dir(const fs::path& p) {
     return fs::is_directory(p, ec);
 }
 
+std::string read_small_text(const fs::path& p) {
+    std::error_code ec;
+    std::string text;
+    if (!fs::is_regular_file(p, ec)) {
+        return text;
+    }
+    if (std::ifstream f(p, std::ios::binary); f) {
+        char buf[4096];
+        while (f.read(buf, sizeof buf) || f.gcount() > 0) {
+            text.append(buf, static_cast<std::size_t>(f.gcount()));
+            if (text.size() > 1024u * 1024u) {
+                break;
+            }
+        }
+    }
+    return text;
+}
+
 // Resolves a '/'-separated relative path beneath `base` case-insensitively on case-sensitive
 // filesystems (Linux), taking the fast exact-path route first with zero directory scans when the
 // exact case matches or on case-insensitive filesystems.
@@ -321,41 +339,108 @@ Result<GameSource, std::string> GameSource::open(const fs::path& dir, std::strin
            path_utf8(dir);
 }
 
-std::optional<fs::path> GameSource::detect_default_game_dir() {
-    auto check_env = [](const char* name) -> std::optional<fs::path> {
+std::vector<fs::path> GameSource::detect_all_game_dirs() {
+    std::vector<fs::path> candidates;
+    auto push_if_dir = [&](const fs::path& p) {
+        if (!p.empty() && is_dir(p)) {
+            candidates.push_back(p);
+        }
+    };
+    auto check_env = [&](const char* name) {
         if (const char* v = std::getenv(name); v != nullptr && *v != '\0') {
-            fs::path p(v);
-            if (open(p).ok()) {
-                return p;
+            push_if_dir(fs::path(v));
+        }
+    };
+    check_env("OPEN1503_GAME_DIR");
+    check_env("ANNO1503_GAME_DIR");
+
+#ifdef _WIN32
+    auto add_steam_root = [&](const fs::path& steam_root) {
+        if (!is_dir(steam_root)) {
+            return;
+        }
+        const fs::path common = steam_root / "steamapps" / "common";
+        push_if_dir(common / "Anno 1503 - History Edition");
+        for (const fs::path& lib :
+             steam_library_paths(read_small_text(steam_root / "steamapps" / "libraryfolders.vdf"))) {
+            const fs::path lc = lib / "steamapps" / "common";
+            push_if_dir(lc / "Anno 1503 - History Edition");
+            if (is_dir(lc)) {
+                std::error_code ec;
+                for (fs::directory_iterator it(lc, ec), end; !ec && it != end; it.increment(ec)) {
+                    if (it->is_directory(ec) &&
+                        ascii_lower(path_utf8(it->path().filename())).starts_with("anno 1503")) {
+                        candidates.push_back(it->path());
+                    }
+                }
             }
         }
-        return std::nullopt;
     };
-    if (auto p = check_env("OPEN1503_GAME_DIR")) {
-        return p;
+    add_steam_root("C:/Program Files (x86)/Steam");
+    add_steam_root("C:/Program Files/Steam");
+    for (char drv = 'C'; drv <= 'Z'; ++drv) {
+        const std::string root = std::string(1, drv) + ":/";
+        std::error_code ec;
+        if (!fs::is_directory(root, ec) || ec) {
+            continue;
+        }
+        if (drv != 'C') {
+            add_steam_root(fs::path(root + "Steam"));
+            add_steam_root(fs::path(root + "Program Files (x86)/Steam"));
+        }
+        push_if_dir(fs::path(root + "SteamLibrary/steamapps/common/Anno 1503 - History Edition"));
+        push_if_dir(fs::path(
+            root + "Program Files (x86)/Ubisoft/Ubisoft Game Launcher/games/Anno 1503 - History Edition"));
+        push_if_dir(fs::path(
+            root + "Program Files/Ubisoft/Ubisoft Game Launcher/games/Anno 1503 - History Edition"));
+        push_if_dir(fs::path(
+            root + "Ubisoft/Ubisoft Game Launcher/games/Anno 1503 - History Edition"));
+        push_if_dir(fs::path(root + "Games/Anno 1503 - History Edition"));
+        push_if_dir(fs::path(root + "GOG Games/ANNO 1503"));
+        push_if_dir(fs::path(root + "GOG Games/Anno 1503"));
+        push_if_dir(fs::path(root + "GOG Games/Anno 1503 - History Edition"));
+        push_if_dir(fs::path(root + "Program Files (x86)/GOG Galaxy/Games/ANNO 1503"));
+        push_if_dir(fs::path(root + "Program Files (x86)/GOG Galaxy/Games/Anno 1503"));
+        push_if_dir(fs::path(root + "anno1503/game/app"));
     }
-    if (auto p = check_env("ANNO1503_GAME_DIR")) {
-        return p;
-    }
-    static constexpr std::array<const char*, 5> kCandidates = {
-        "C:/Program Files (x86)/Steam/steamapps/common/Anno 1503 - History Edition",
-        "D:/SteamLibrary/steamapps/common/Anno 1503 - History Edition",
-        "E:/SteamLibrary/steamapps/common/Anno 1503 - History Edition",
-        "C:/GOG Games/ANNO 1503",
-        "game/app",
-    };
-#ifndef _WIN32
+    push_if_dir("game/app");
+#else
     if (const char* home = std::getenv("HOME"); home != nullptr && *home != '\0') {
-        if (auto p = first_game_dir(unix_game_dir_candidates(fs::path(home)))) {
-            return p;
+        auto unix_cands = unix_game_dir_candidates(fs::path(home));
+        candidates.insert(candidates.end(), unix_cands.begin(), unix_cands.end());
+    }
+    push_if_dir("game/app");
+#endif
+
+    std::vector<fs::path> he_dirs;
+    std::vector<fs::path> gog_dirs;
+    std::vector<std::string> seen;
+    for (const fs::path& p : candidates) {
+        const auto opened = open(p);
+        if (!opened) {
+            continue;
+        }
+        std::error_code ec;
+        const fs::path canon = fs::weakly_canonical(p, ec);
+        const std::string key = ascii_lower(path_utf8(ec ? p : canon));
+        if (std::find(seen.begin(), seen.end(), key) != seen.end()) {
+            continue;
+        }
+        seen.push_back(key);
+        if (opened.value().is_history_edition()) {
+            he_dirs.push_back(p);
+        } else {
+            gog_dirs.push_back(p);
         }
     }
-#endif
-    for (const char* c : kCandidates) {
-        fs::path p(c);
-        if (open(p).ok()) {
-            return p;
-        }
+    he_dirs.insert(he_dirs.end(), gog_dirs.begin(), gog_dirs.end());
+    return he_dirs;
+}
+
+std::optional<fs::path> GameSource::detect_default_game_dir() {
+    auto all = detect_all_game_dirs();
+    if (!all.empty()) {
+        return all.front();
     }
     return std::nullopt;
 }
@@ -537,11 +622,26 @@ std::vector<ScenarioEntry> GameSource::list_scenarios() const {
             out.push_back(std::move(entry));
         }
     }
-    std::sort(out.begin(), out.end(), [](const ScenarioEntry& a, const ScenarioEntry& b) {
+    auto cat_rank = [](const std::string& cat) -> int {
+        const std::string low = ascii_lower(cat);
+        if (low.find("kampagne") != std::string::npos) return 0;
+        if (low == "0200single") return 1;
+        if (low == "0201singleaddon") return 2;
+        if (low.find("tutorial") != std::string::npos) return 3;
+        if (low.find("singleendlos") != std::string::npos) return 4;
+        if (low.find("multi") != std::string::npos) return 5;
+        return 6;
+    };
+    std::sort(out.begin(), out.end(), [&](const ScenarioEntry& a, const ScenarioEntry& b) {
+        const int ra = cat_rank(a.category);
+        const int rb = cat_rank(b.category);
+        if (ra != rb) {
+            return ra < rb;
+        }
         if (a.category != b.category) {
             return a.category < b.category;
         }
-        return a.name < b.name;
+        return ascii_lower(a.name) < ascii_lower(b.name);
     });
     return out;
 }

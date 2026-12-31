@@ -562,7 +562,8 @@ formats::Result<World, std::string> World::create(const ScenarioSpec& spec,
 
     if (spec.script_context == ScriptContext::Pending) {
         auto script = prepare_script(spec.script_source, *w.types_, w.players_, w.config_,
-                                     spec.script_limits, spec.script_asset_namespace);
+                                     spec.script_limits, spec.script_asset_namespace,
+                                     w.extensions_.scenario_script.extended != 0u);
         if (!script)
             return script.error();
         w.script_ = std::move(script).value();
@@ -622,6 +623,11 @@ formats::Result<World, std::string> World::create(const ScenarioSpec& spec,
                 const std::uint32_t max_c = (uif != nullptr) ? uif->other_crew : fs.cannons;
                 f.cargo_88 = std::min<std::uint32_t>(fs.cannons, max_c);
             }
+        } else if (w.extensions_.scenario_script.extended != 0u && ft != nullptr &&
+                   ft->bewohntype >= 97u && ft->bewohntype <= 112u && !f.parent.valid()) {
+            // Extended scenario import: activate starting scouts & military units so players
+            // and scenario scripts can select, move, embark, and fight with them immediately.
+            f.job = (ft->bewohntype == 97u || f.kind == 717u) ? 0x3Cu : 0x3Bu;
         }
         const Slot slot =
             fs.registry_slot ? add_figure_at(w.figures_, std::move(f), *fs.registry_slot, w.config_)

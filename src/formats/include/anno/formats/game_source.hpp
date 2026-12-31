@@ -60,8 +60,12 @@ struct GameSource {
     [[nodiscard]] static Result<GameSource, std::string>
     open(const std::filesystem::path& dir, std::string language = {});
 
+    /// Auto-detects all valid installed Anno 1503 directories (History Edition first, then GOG),
+    /// checking env vars, Steam libraryfolders.vdf, Ubisoft Connect, GOG, and local folders.
+    [[nodiscard]] static std::vector<std::filesystem::path> detect_all_game_dirs();
+
     /// Auto-detects an installed Anno 1503 directory: OPEN1503_GAME_DIR and ANNO1503_GAME_DIR
-    /// first, then the usual install folders (Steam HE paths on Windows,
+    /// first, then the usual install folders (Steam/Ubisoft/GOG paths on Windows,
     /// unix_game_dir_candidates() elsewhere), then a local game/app.
     [[nodiscard]] static std::optional<std::filesystem::path> detect_default_game_dir();
 

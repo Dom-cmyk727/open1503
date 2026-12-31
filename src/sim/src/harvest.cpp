@@ -282,7 +282,7 @@ struct HarvestBody {
                                 : std::nullopt;
         const WalkCellMode wmode =
             fisher ? (hygiene ? WalkCellMode::FisherSeaEnhanced : WalkCellMode::FisherSea)
-                   : WalkCellMode::Land;
+                   : (hygiene ? WalkCellMode::LandEnhanced : WalkCellMode::Land);
         WalkCells cells(*island, ctx.types, *tables, sq, 4,
                         fisher ? std::nullopt : std::optional<SearchArea>{area}, wmode,
                         kFisherWaterThreshold, home_rect);

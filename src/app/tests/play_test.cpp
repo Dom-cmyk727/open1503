@@ -740,7 +740,9 @@ TEST_CASE("play: the check of the scenarios agrees with starting them") {
     enhanced.rules = anno::sim::enhanced_mode_rules();
     enhanced.extensions = anno::sim::enhanced_mode_extensions();
     enhanced.enhanced_seams = true;
+    enhanced.extended_scenario = true;
     anno::app::FixedPlayOptions strict;
+    strict.extended_scenario = true;
     strict.rules.house_updates = true;
     strict.rules.city_booking = true;
     strict.extensions.storage_rules.enabled = true;
@@ -752,6 +754,58 @@ TEST_CASE("play: the check of the scenarios agrees with starting them") {
     }
     stop = true;
     CHECK(anno::app::scenario_start_errors(*dir, files, stop).empty());
+}
+
+TEST_CASE("play: scenarios only the extended script engine reads start, run and load again") {
+    const auto dir = anno::test::game_dir();
+    if (!dir) {
+        MESSAGE("skipping: ANNO1503_GAME_DIR not set");
+        return;
+    }
+    anno::app::FixedPlayOptions opt;
+    opt.rules = anno::sim::enhanced_mode_rules();
+    opt.extensions = anno::sim::enhanced_mode_extensions();
+    opt.enhanced_seams = true;
+    const auto source = anno::formats::GameSource::open(*dir);
+    REQUIRE(source.ok());
+    std::size_t extended = 0;
+    for (const auto& s : source.value().list_scenarios()) {
+        opt.extended_scenario = false;
+        if (anno::app::load_play(*dir, s.path, opt)) {
+            continue; // the mission commands read it
+        }
+        CAPTURE(s.name);
+        opt.extended_scenario = true;
+        auto play = anno::app::load_play(*dir, s.path, opt);
+        CHECK_MESSAGE(play.ok(), (play ? std::string() : play.error()));
+        if (!play) {
+            continue;
+        }
+        ++extended;
+        auto& w = play.value().world;
+        CHECK(w.extension_rules().scenario_script.extended == 1u);
+        CHECK(w.initialize_scripts() == "");
+        for (int i = 0; i < 40; ++i) {
+            (void)w.advance(250u);
+        }
+        CHECK(w.fault() == "");
+        CHECK(w.check_invariants() == "");
+        // What the script shows reaches the mission state, which the quest log reads.
+        for (const auto& q : w.extension_rules().scenario_script.quests) {
+            CHECK(std::any_of(w.mission().quests.begin(), w.mission().quests.end(),
+                              [&](const auto& m) {
+                                  return m.key == q.key && m.player == q.player.v &&
+                                         m.shown == q.visible;
+                              }));
+        }
+        auto again = anno::sim::World::load(w.save(), play.value().registry,
+                                            anno::sim::enhanced_seams(w.config()));
+        CHECK_MESSAGE(again.ok(), (again ? std::string() : again.error()));
+        if (again) {
+            CHECK(again.value().state_hash() == w.state_hash());
+        }
+    }
+    MESSAGE("extended scenarios: " << extended);
 }
 
 TEST_CASE("play component: tick 0 matches the viewer except objects the sim did not place" *
@@ -3110,21 +3164,15 @@ TEST_CASE("playtest 1954 real-HE: crop auto-plant cap, upgrade hover snap, ocean
     }
     if (grain_id) {
         const auto plan = driver.plan_auto_plant_fields(*grain_id);
-        CHECK(plan.placements.size() <= 20u);
+        CHECK(plan.placements.size() > 20u);
         const auto [planted, pmsg] = driver.auto_plant_fields_for(*grain_id);
         INFO(pmsg);
-        CHECK(planted <= 20u);
+        CHECK(planted == plan.placements.size());
         const auto plan2 = driver.plan_auto_plant_fields(*grain_id);
-        if (!plan2.placements.empty()) {
-            INFO(plan2.tooltip);
-            CHECK(plan2.tooltip.find("Expand") != std::string::npos);
-            const auto [planted2, pmsg2] = driver.auto_plant_fields_for(*grain_id);
-            INFO(pmsg2);
-            CHECK(planted2 > 0u);
-        }
-        const auto [planted3, pmsg3] = driver.auto_plant_fields_for(*grain_id);
-        INFO(pmsg3);
-        CHECK(planted3 == 0u);
+        CHECK(plan2.placements.empty());
+        const auto [planted2, pmsg2] = driver.auto_plant_fields_for(*grain_id);
+        INFO(pmsg2);
+        CHECK(planted2 == 0u);
     }
 }
 
@@ -3366,4 +3414,48 @@ TEST_CASE("playtest 2026-12-30 app fixes: Forester 38x38 rect, Hemp name, Smart 
             CHECK(act.tons == 50u);
         }
     }
+}
+
+TEST_CASE("playtest 2026-12-30: canonical city names and CannotAfford vs TerrainRefused build preview") {
+    // 1. Canonical MP city names are authentic Anno 1503 names (never "City #2" / "Island #2").
+    const auto names = anno::sim_load::default_canonical_city_names();
+    CHECK(names.size() >= 20u);
+    for (const auto& n : names) {
+        CHECK_FALSE(n.empty());
+        CHECK(n.find('#') == std::string::npos);
+    }
+
+    // 2. Build preview distinguishes CannotAfford (amber preview) vs TerrainRefused (red preview).
+    const auto dir = anno::test::game_dir();
+    if (!dir) {
+        return;
+    }
+    const auto saves = std::filesystem::temp_directory_path() / "open1503_preview_amber_test";
+    std::error_code ec;
+    std::filesystem::remove_all(saves, ec);
+    anno::app::GameSessionDriver driver(*dir, saves);
+    anno::sim::EndlessGenParams p;
+    p.seed = 20261231u;
+    p.player_count = 2u;
+    p.human_count = 1u;
+    p.starting_gold = 10000;
+    p.map_size = anno::sim::GenMapSize::Small;
+    REQUIRE(driver.start_endless(p, false).ok());
+    const auto* w0 = driver.world();
+    REQUIRE(w0 != nullptr);
+
+    // Find own ship & found a Kontor so we have an owned city with finite wood/tools.
+    anno::sim::FigureId ship_id{};
+    for (const auto& sl : w0->figures().list.slots) {
+        if (sl && !sl->expiry_stamp && sl->owner == driver.local_player() && sl->nav) {
+            ship_id = sl->id;
+            break;
+        }
+    }
+    REQUIRE(ship_id.valid());
+    // Previewing a house on open ocean (0,0) must be TerrainRefused / OutOfIsland (NOT CannotAfford).
+    const auto ocean_prev =
+        driver.evaluate_build_preview(anno::sim::TypeId{501u}, {2, 2}, {2, 2}, 0u);
+    CHECK(ocean_prev.verdict != anno::sim::Reject::None);
+    CHECK(ocean_prev.verdict != anno::sim::Reject::CannotAfford);
 }

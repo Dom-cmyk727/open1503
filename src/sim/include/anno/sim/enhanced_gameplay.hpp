@@ -423,6 +423,7 @@ struct PirateActionPayload {
 [[nodiscard]] Body make_set_road_access_cmd(bool any_side);
 /// Host command to enable or disable new La Golondrina orders.
 [[nodiscard]] Body make_set_golondrina_cmd(bool enabled);
+/// Settle an active scenario tribute demand to `demander` (deducting gold and goods).
 
 /// Parses and executes an enhanced command (0xF100..0xF119) inside World::apply.
 [[nodiscard]] ApplyResult apply_enhanced_command(World& world, const Command& cmd,

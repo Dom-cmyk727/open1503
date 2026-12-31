@@ -169,20 +169,21 @@ load_fixed_play(const fs::path& game_dir, const formats::fixed_map::FixedMap& ma
 
 } // namespace
 
-/// The world of the scenario file `resolved_file`, whose bytes are `buf`.
 static formats::Result<PlayLoad, std::string>
-load_scenario_play(const fs::path& game_dir, const fs::path& resolved_file,
+load_scenario_once(const fs::path& game_dir, const fs::path& resolved_file,
                    const std::vector<std::uint8_t>& buf,
                    const std::shared_ptr<const sim::TypeRegistry>& types,
                    const anno::sim_load::IslandTemplates& templates,
-                   const FixedPlayOptions& fixed) {
+                   const FixedPlayOptions& fixed, bool extended) {
     sim::SimConfig cfg;
     cfg.multiplayer = fixed.multiplayer;
     if (fixed.host_player) {
         cfg.host_player = *fixed.host_player;
     }
+    sim::UnitImportOptions unit_opts;
+    unit_opts.extended = extended;
     auto resolved = anno::sim_load::load_scenario_with_context(
-        buf, resolved_file, game_dir, templates, *types, cfg, fixed.rules);
+        buf, resolved_file, game_dir, templates, *types, cfg, fixed.rules, unit_opts);
     if (!resolved) {
         return resolved.error();
     }
@@ -208,6 +209,9 @@ load_scenario_play(const fs::path& game_dir, const fs::path& resolved_file,
     // The computer players' profiles come from the scenario, as in the original.
     sim::ExtensionContext extensions = fixed.extensions;
     extensions.ai_profiles = resolved.value().loaded.ai_profiles;
+    if (extended) {
+        extensions.scenario_script.extended = 1u;
+    }
     const sim::Seams seams = fixed.enhanced_seams ? sim::enhanced_seams(cfg) : sim::Seams{};
     auto created = sim::World::create(resolved.value().loaded.spec, types, cfg,
                                       fixed.rules, seams, sim::serial_executor(), extensions);
@@ -256,6 +260,21 @@ load_scenario_play(const fs::path& game_dir, const fs::path& resolved_file,
     return out;
 }
 
+/// The world of the scenario file `resolved_file`, whose bytes are `buf`.
+static formats::Result<PlayLoad, std::string>
+load_scenario_play(const fs::path& game_dir, const fs::path& resolved_file,
+                   const std::vector<std::uint8_t>& buf,
+                   const std::shared_ptr<const sim::TypeRegistry>& types,
+                   const anno::sim_load::IslandTemplates& templates,
+                   const FixedPlayOptions& fixed) {
+    auto play =
+        load_scenario_once(game_dir, resolved_file, buf, types, templates, fixed, false);
+    if (!play && fixed.extended_scenario) {
+        play = load_scenario_once(game_dir, resolved_file, buf, types, templates, fixed, true);
+    }
+    return play;
+}
+
 std::vector<std::string> scenario_start_errors(const fs::path& game_dir,
                                                const std::vector<fs::path>& files,
                                                const std::atomic<bool>& stop) {
@@ -270,6 +289,7 @@ std::vector<std::string> scenario_start_errors(const fs::path& game_dir,
     opt.rules = sim::enhanced_mode_rules();
     opt.extensions = sim::enhanced_mode_extensions();
     opt.enhanced_seams = true;
+    opt.extended_scenario = true;
     for (const fs::path& file : files) {
         if (stop) {
             return {};
@@ -327,7 +347,11 @@ formats::Result<PlayLoad, std::string> load_play(const fs::path& game_dir, const
         out.registry = registry.types;
         return out;
     }
-    return load_scenario_play(game_dir, resolved_file, buf, registry.types, templates, fixed);
+    auto play = load_scenario_play(game_dir, resolved_file, buf, registry.types, templates, fixed);
+    if (play) {
+        play.value().name = file.stem().string();
+    }
+    return play;
 }
 
 std::vector<sim::TypeId> buildable_types(const sim::TypeRegistry& registry,

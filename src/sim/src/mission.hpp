@@ -24,5 +24,9 @@ struct MissionOps {
     static void assign_unit(World& w, FigureId unit, PlayerId owner);
     /// Sails the ships of MOVE_UNIT on if they lost their order on the way.
     static void keep_moves(World& w);
+    /// Passes on what a script of the extended kind did to the mission state and events that the
+    /// quest log, the story texts, the camera and the tributes read.
+    static void take_over(World& w, const ScenarioScriptState& before,
+                          std::vector<SimEvent>& events);
 };
 } // namespace anno::sim

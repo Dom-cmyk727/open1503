@@ -16,6 +16,7 @@
 #include <anno/sim/mission_state.hpp>
 #include <anno/sim/hunting.hpp>
 #include <anno/sim/production_ext.hpp>
+#include <anno/sim/scenario_script_state.hpp>
 #include <anno/sim/wildlife.hpp>
 
 namespace anno::sim {
@@ -471,6 +472,45 @@ struct FireStateExtension {
     }
     static std::string validate(const Payload& payload) { return payload.validate(); }
 };
+// Islands tag 8: deterministic per-city research queue (0 bytes when empty).
+struct QueuedResearch {
+    IslandId island;
+    CityNo city;
+    std::uint8_t research_id = 0;
+    friend bool operator==(const QueuedResearch&, const QueuedResearch&) = default;
+};
+struct ResearchQueueState {
+    std::vector<QueuedResearch> entries;
+    friend bool operator==(const ResearchQueueState&, const ResearchQueueState&) = default;
+    [[nodiscard]] std::string validate() const {
+        if (entries.size() > 512u) {
+            return "research_queue exceeds 512 entries";
+        }
+        for (const auto& e : entries) {
+            if (e.research_id == 0u) {
+                return "research_queue entry has zero research_id";
+            }
+        }
+        return {};
+    }
+};
+struct ResearchQueueExtension {
+    using Payload = ResearchQueueState;
+    static constexpr std::uint16_t tag = 8;
+    static constexpr const char* name = "research_queue";
+    static Payload default_value() { return {}; }
+    template <class Context> static auto& state(Context& context) {
+        return context.research_queue;
+    }
+    template <class A, class P> static void fields(A& a, P& payload) {
+        ar::seq(a, payload.entries, 9, [&](auto& e) {
+            a.u32(e.island.v);
+            a.u32(e.city.v);
+            a.u8(e.research_id);
+        });
+    }
+    static std::string validate(const Payload& payload) { return payload.validate(); }
+};
 // Figures tag 1 (U4): player-assigned custom ship/figure names (figure_names.hpp). Empty by
 // default, so unmodified saves emit 0 bytes and keep their exact state hash.
 struct FigureNamesExtension {
@@ -485,6 +525,73 @@ struct FigureNamesExtension {
     static std::string validate(const Payload& payload) {
         return validate_figure_name_table(payload);
     }
+};
+// Script tag 1: persistent extended BigBrother scenario state (quests, briefings, outcome,
+// trade logs, tributes, loss counters). Default (extended == 0) emits 0 bytes.
+struct ScenarioScriptExtension {
+    using Payload = ScenarioScriptState;
+    static constexpr std::uint16_t tag = 1;
+    static constexpr const char* name = "scenario_script";
+    static Payload default_value() { return {}; }
+    template <class Context> static auto& state(Context& context) {
+        return context.scenario_script;
+    }
+    template <class A, class P> static void fields(A& a, P& payload) {
+        a.u8(payload.extended);
+        a.u8(payload.outcome);
+        a.u32(payload.outcome_player.v);
+        a.u32(payload.outcome_code);
+        a.i32(payload.bonus_score);
+        a.u32(payload.quest_draw_seq);
+        a.u32(payload.text_seq);
+        a.u8(payload.last_text_kind);
+        a.str(payload.last_text_file);
+        a.u32(payload.alert_seq);
+        a.i32(payload.alert_x);
+        a.i32(payload.alert_y);
+        a.u32(payload.goto_seq);
+        a.i32(payload.goto_x);
+        a.i32(payload.goto_y);
+        a.u8(payload.goto_zoom);
+        ar::seq(a, payload.quests, 13, [&](auto& q) {
+            a.u32(q.player.v);
+            a.str(q.key);
+            a.u8(q.visible);
+        });
+        ar::seq(a, payload.frozen_cities, 8, [&](auto& c) {
+            a.u32(c.island.v);
+            a.u32(c.city.v);
+        });
+        ar::seq(a, payload.ware_logs, 16, [&](auto& w) {
+            a.u32(w.buyer.v);
+            a.u32(w.seller.v);
+            a.u32(w.goods);
+            a.u32(w.amount_88);
+        });
+        ar::seq(a, payload.tributes, 29, [&](auto& t) {
+            a.u32(t.demander.v);
+            a.u32(t.payer.v);
+            a.u32(t.gold);
+            a.u32(t.good1);
+            a.u32(t.tons1);
+            a.u32(t.good2);
+            a.u32(t.tons2);
+            a.u8(t.paid);
+        });
+        ar::seq(a, payload.losses, 12, [&](auto& l) {
+            a.u32(l.player.v);
+            a.u32(l.ships_lost);
+            a.u32(l.soldiers_lost);
+        });
+        ar::seq(a, payload.pionier_items, 9, [&](auto& p) {
+            a.u32(p.player.v);
+            a.u32(p.item_id);
+            a.u8(p.active);
+        });
+        ar::seq(a, payload.suspended_ai, 4, [&](auto& p) { a.u32(p.v); });
+        ar::seq(a, payload.pirate_attack_all, 4, [&](auto& p) { a.u32(p.v); });
+    }
+    static std::string validate(const Payload& payload) { return payload.validate(); }
 };
 struct ExtensionContext {
     FisherRules fisher_rules;
@@ -505,7 +612,9 @@ struct ExtensionContext {
     SiegeArsenalState siege_arsenal;
     WildlifeState wildlife;
     FireState fires;
+    ResearchQueueState research_queue;
     FigureNameTable figure_names;
+    ScenarioScriptState scenario_script;
     friend bool operator==(const ExtensionContext&, const ExtensionContext&) = default;
     using Lists =
         std::tuple<ExtensionList<FisherRulesExtension, RoadRulesExtension, AiRulesExtension,
@@ -516,9 +625,9 @@ struct ExtensionContext {
                    ExtensionList<AiStateExtension, AiProfilesExtension, FreightReceiptsExtension>,
                    ExtensionList<CityTaxesExtension, HuntingExtension, HuntOrdersExtension,
                                  WhalingExtension, SiegeArsenalExtension, WildlifeExtension,
-                                 FireStateExtension>,
+                                 FireStateExtension, ResearchQueueExtension>,
                    ExtensionList<FigureNamesExtension>, ExtensionList<>,
-                   ExtensionList<>, ExtensionList<>>;
+                   ExtensionList<>, ExtensionList<ScenarioScriptExtension>>;
     template <StateSection S> using List = std::tuple_element_t<static_cast<std::size_t>(S), Lists>;
 };
 

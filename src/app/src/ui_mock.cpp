@@ -2270,6 +2270,53 @@ void blit_rgba_over_clipped(assets::Rgba& dst, const assets::Rgba& src, int x, i
     }
 }
 
+std::string fit_ui_text_ellipsis(const formats::zei::CharSet& font, const std::string& text,
+                                 unsigned max_w, std::array<std::uint8_t, 3> fill) {
+    if (max_w == 0u || text.empty()) {
+        return text;
+    }
+    if (render_info_text(font, text, fill).width <= max_w) {
+        return text;
+    }
+    const std::string ell = "...";
+    if (render_info_text(font, ell, fill).width > max_w) {
+        return {};
+    }
+    // Collect UTF-8 codepoint boundary offsets so multi-byte umlauts are never split.
+    std::vector<std::size_t> cuts;
+    cuts.reserve(text.size() + 1);
+    cuts.push_back(0u);
+    for (std::size_t i = 0; i < text.size();) {
+        const auto b = static_cast<unsigned char>(text[i]);
+        std::size_t step = 1u;
+        if ((b & 0xE0u) == 0xC0u) step = 2u;
+        else if ((b & 0xF0u) == 0xE0u) step = 3u;
+        else if ((b & 0xF8u) == 0xF0u) step = 4u;
+        i = std::min(text.size(), i + step);
+        cuts.push_back(i);
+    }
+    std::size_t lo = 0u;
+    std::size_t hi = cuts.size() - 1u;
+    while (lo < hi) {
+        const std::size_t mid = lo + (hi - lo + 1u) / 2u;
+        std::string cand = text.substr(0, cuts[mid]);
+        while (!cand.empty() && cand.back() == ' ') {
+            cand.pop_back();
+        }
+        cand += ell;
+        if (render_info_text(font, cand, fill).width <= max_w) {
+            lo = mid;
+        } else {
+            hi = mid - 1u;
+        }
+    }
+    std::string out = text.substr(0, cuts[lo]);
+    while (!out.empty() && out.back() == ' ') {
+        out.pop_back();
+    }
+    return out + ell;
+}
+
 } // namespace
 
 void draw_ui_text_rgba(assets::Rgba& dst, UiTexCache& cache_wrapper, const std::string& text, int x,
@@ -2282,8 +2329,15 @@ void draw_ui_text_rgba(assets::Rgba& dst, UiTexCache& cache_wrapper, const std::
     if (font == nullptr) {
         return;
     }
-    assets::Rgba img = render_info_text(*font, text, fill);
     const int pad = dark_halo ? 1 : 0;
+    const unsigned fit_w =
+        (box_w > 2 * pad) ? static_cast<unsigned>(box_w - 2 * pad) : 0u;
+    const std::string shown =
+        fit_w > 0u ? fit_ui_text_ellipsis(*font, text, fit_w, fill) : text;
+    if (shown.empty()) {
+        return;
+    }
+    assets::Rgba img = render_info_text(*font, shown, fill);
     if (dark_halo) {
         img = add_dark_halo(img);
     }
@@ -2306,7 +2360,14 @@ void draw_ui_text_in_rect_rgba(assets::Rgba& dst, UiTexCache& cache_wrapper,
     if (font == nullptr) {
         return;
     }
-    assets::Rgba img = render_info_text(*font, text, fill);
+    const int pad = dark_halo ? 1 : 0;
+    const unsigned fit_w = (rw > 2 * pad) ? static_cast<unsigned>(rw - 2 * pad) : 0u;
+    const std::string shown =
+        fit_w > 0u ? fit_ui_text_ellipsis(*font, text, fit_w, fill) : text;
+    if (shown.empty()) {
+        return;
+    }
+    assets::Rgba img = render_info_text(*font, shown, fill);
     if (dark_halo) {
         img = add_dark_halo(img);
     }

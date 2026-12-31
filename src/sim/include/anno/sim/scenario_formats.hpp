@@ -246,6 +246,11 @@ struct LoadedScenario {
     /// keys of each computer player's COMP record, then the opponent profile (COMPPROFIL2 ENTRY)
     /// its DEF entry gives it. Empty when the scenario sets none.
     AiProfileTable ai_profiles;
+    /// Presentation metadata (never hashed/serialized): display title (ALIASNAME/NAME),
+    /// initial briefing file (AUFTRAGTEXT), and human questlog HTML file (SPIELER.QUEST).
+    std::string display_name;
+    std::string briefing_htm;
+    std::string quest_htm;
 };
 
 /// Applies the keys of a player's COMP record (u32 type, u32 index, then NUL-terminated
@@ -280,6 +285,10 @@ struct UnitImportOptions {
     /// clipped. Raise these up to kListSizeBound for larger original-like inputs.
     std::uint32_t max_actors = 1U << 16;
     std::uint32_t max_registry_slots = 1U << 16;
+    /// Extended playable scenario import: admits military/special land actors, land pack mules,
+    /// active ship routes/tasks, and falls back safely for unmapped records while preserving
+    /// strict refusal behavior when false.
+    bool extended = false;
 };
 
 /// Reads an original scenario (root ANNO or ANNOADDON1 with one SCENE).

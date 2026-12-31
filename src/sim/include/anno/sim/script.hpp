@@ -33,6 +33,7 @@ struct ScriptEnvironment {
     std::uint32_t player_slots = 32, timer_count = 5;
     std::span<const std::string_view> goods_names{}; // registry order, index0 is UNUSED
     std::optional<std::string_view> asset_namespace{};
+    bool extended = false; // full BigBrother scenario compiler/VM (keeps strict tests untouched)
 };
 struct ScriptMapping {
     std::string name;
@@ -58,6 +59,25 @@ struct ScriptBuildingObject {
     std::string name;
     std::int32_t x = 0, y = 0;
     TypeId type;
+};
+struct ScriptExtQuery {
+    std::string subject; // "AREA", "OBJECT", "PLAYER"
+    std::string name;    // uppercased target name
+    std::string query;   // uppercased query verb
+    std::string arg;     // optional uppercased string argument
+    std::string str_value;
+    bool has_str_value = false;
+    std::uint32_t offset = 0;
+};
+struct ScriptExtArg {
+    enum class Kind : std::uint8_t { Bool, Number, String } kind = Kind::String;
+    std::string text;
+    std::int32_t number = 0;
+};
+struct ScriptExtCall {
+    std::string name; // uppercased action verb
+    std::vector<ScriptExtArg> args;
+    std::uint32_t offset = 0;
 };
 enum class ScriptQuery : std::uint8_t {
     Signal,
@@ -85,7 +105,8 @@ enum class ScriptQuery : std::uint8_t {
     UnitTouch,        ///< AREA .. TOUCHED_BY_OBJECT, other unit object
     PaidTribute,      ///< PLAYER .. PAID_TRIBUTE_TO "OTHER"
     PlayerGoods,      ///< PLAYER .. WARECOUNT, in all cities
-    BuildingOwner     ///< OBJECT .. OWNER == "PLAYER", index building object
+    BuildingOwner,    ///< OBJECT .. OWNER == "PLAYER", index building object
+    ExtendedQuery
 };
 inline constexpr std::uint32_t kScriptAllLevels = 0xffffffffu;
 enum class ScriptCompare : std::uint8_t { Truth, Equal, Less, Greater };
@@ -127,7 +148,8 @@ enum class ScriptAction : std::uint8_t {
     ShowUnit,      ///< index unit object, value visible
     MoveUnit,      ///< index unit object, other area
     AssignUnit,    ///< index unit object, other player
-    GiveGoods      ///< index city object, goods, value the signed tons
+    GiveGoods,     ///< index city object, goods, value the signed tons
+    ExtendedCall
 };
 struct ScriptInstruction {
     ScriptAction action = ScriptAction::Assign;
@@ -156,12 +178,15 @@ struct ScriptProgram {
     std::vector<ScriptBuildingObject> building_objects;
     std::vector<ScriptTribute> tributes;
     std::string asset_namespace;                // one normalized derived prefix per program
+    std::vector<ScriptExtQuery> ext_queries;            // extended mode only
+    std::vector<ScriptExtCall> ext_calls;               // extended mode only
     std::vector<std::string> assets; // relative names; total bytes bounded by source bytes
     std::vector<std::string> quest_keys; // upper case
     std::vector<ScriptExpr> expressions;
     std::vector<ScriptInstruction> init;
     std::vector<ScriptIf> branches;
     bool kernel_empty = true; // derived syntax fact; includes empty INIT/IF/SET presence
+    bool extended = false;
 };
 struct ScriptState {
     ScriptContext context = ScriptContext::Missing;
@@ -200,6 +225,13 @@ struct ScriptHost {
     }
     /// The visit ends here: the world has to carry out orders before the next condition is read.
     virtual bool ends_visit() const { return false; }
+    virtual bool ext_query(const ScriptProgram&, const ScriptExtQuery&, ScriptWork&,
+                           std::int32_t&) {
+        return false;
+    }
+    virtual bool ext_action(const ScriptProgram&, const ScriptExtCall&, ScriptWork&) {
+        return false;
+    }
     virtual std::uint32_t timer_seconds(std::uint32_t index) const = 0;
 };
 [[nodiscard]] formats::Result<ScriptProgram, ScriptError>

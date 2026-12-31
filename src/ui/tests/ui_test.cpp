@@ -2069,6 +2069,7 @@ TEST_CASE("ui: Continue in the main menu loads the newest save") {
     UiState st;
     st.screen = AppScreen::MainMenu;
     st.startup_name_prompt = false;
+    st.game_source_choice = false; // as on Android
     UiInput click;
     click.mouse_x = 640;
     click.mouse_y = 720 / 2 - 255 - 24 + 96 + 46 + 38 + 19;
@@ -2761,4 +2762,131 @@ TEST_CASE("The trade route window: ports both ways, goods to choose from, every 
     const auto* sent = std::get_if<ActSimCommand>(&r.actions[0]);
     REQUIRE(sent != nullptr);
     CHECK(std::get<AssignFreightRouteCmd>(sent->body).stops.size() == 8);
+}
+
+TEST_CASE("ui: game folder selector, scenario browser/HUD, research queue badges, ellipsis & right-panel scroll") {
+    set_active_language(UiLanguage::English);
+    anno::assets::Rgba target;
+    target.width = 1280;
+    target.height = 720;
+    target.pixels.assign(1280u * 720u * 4u, 24u);
+
+    const char* dump_dir = std::getenv("OPEN1503_UI_DUMP_DIR");
+    auto dump_ppm = [&](const std::string& name, const anno::assets::Rgba& img) {
+        if (dump_dir == nullptr || *dump_dir == '\0') {
+            return;
+        }
+        std::filesystem::create_directories(dump_dir);
+        std::ofstream f(std::filesystem::path(dump_dir) / (name + ".ppm"), std::ios::binary);
+        if (!f) return;
+        const std::string hdr =
+            "P6\n" + std::to_string(img.width) + " " + std::to_string(img.height) + "\n255\n";
+        f.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+        std::vector<char> rgb(static_cast<std::size_t>(img.width) * img.height * 3u);
+        for (std::size_t i = 0; i < static_cast<std::size_t>(img.width) * img.height; ++i) {
+            rgb[i * 3u + 0u] = static_cast<char>(img.pixels[i * 4u + 0u]);
+            rgb[i * 3u + 1u] = static_cast<char>(img.pixels[i * 4u + 1u]);
+            rgb[i * 3u + 2u] = static_cast<char>(img.pixels[i * 4u + 2u]);
+        }
+        f.write(rgb.data(), static_cast<std::streamsize>(rgb.size()));
+    };
+
+    UiState st;
+    GameHudView game;
+    MpHudView mp;
+
+    // 1. First-start Game Folder Selector modal renders cleanly with detected HE/GOG installs.
+    st.screen = AppScreen::MainMenu;
+    st.game_source_prompt = true;
+    st.game_source_first_start = true;
+    st.game_source_draft_valid = true;
+    st.game_source_path_draft = "C:\\Program Files (x86)\\Ubisoft\\Anno 1503 - History Edition";
+    st.detected_game_dirs = {
+        {"C:\\Program Files (x86)\\Ubisoft\\Anno 1503 - History Edition", "History Edition (Ubisoft)"},
+        {"E:\\Anno1503\\game\\app", "GOG Classic"}};
+    auto r_src = render_and_handle_ui(target, st, game, mp, UiInput{}, 100);
+    CHECK(r_src.any_drawn);
+    CHECK(r_src.captures_mouse);
+    dump_ppm("qa_01_game_source_modal", target);
+    st.game_source_prompt = false;
+
+    // 2. Scenario Browser with category tabs & Campaign / Singleplayer entries.
+    st.screen = AppScreen::ScenarioBrowser;
+    st.scenarios = {
+        {"0100Kampagne01", "S01_01_01", "Campaign 1: Discovery", "Scenes/S01_01_01.sze", false, false},
+        {"0200Single", "single30", "The Pirate Cove", "Scenes/single30.sze", false, false},
+        {"0005Tutorial", "01Discover01", "Discovery Tutorial", "Scenes/01Discover01.sze", false, false}};
+    std::fill(target.pixels.begin(), target.pixels.end(), std::uint8_t{20u});
+    auto r_scen = render_and_handle_ui(target, st, game, mp, UiInput{}, 200);
+    CHECK(r_scen.any_drawn);
+    dump_ppm("qa_02_scenario_browser", target);
+
+    // 3. Long city/ship ellipsis.
+    st.screen = AppScreen::InGame;
+    st.overlay = InGameOverlay::None;
+    CityHudInfo cinfo;
+    cinfo.ref = anno::sim::CityRef{anno::sim::IslandId{0}, anno::sim::CityNo{1}};
+    cinfo.name = "Supercalifragilisticexpialidocious Harbour Settlement of New Amsterdam";
+    cinfo.knowledge = 50;
+    cinfo.knowledge_cap = 60;
+    game.own_cities = {cinfo};
+    ShipHudInfo sinfo;
+    sinfo.id = anno::sim::FigureId{1};
+    sinfo.kind = 1503;
+    sinfo.label = "The Unbelievably Long Flagship Name That Must Truncate With Ellipsis";
+    sinfo.owner = anno::sim::PlayerId{0};
+    sinfo.is_own = true;
+    game.selected_ship = sinfo;
+    std::fill(target.pixels.begin(), target.pixels.end(), std::uint8_t{28u});
+    auto r_hud = render_and_handle_ui(target, st, game, mp, UiInput{}, 300);
+    CHECK(r_hud.any_drawn);
+    dump_ppm("qa_03_long_names", target);
+
+    // 4. Research Panel with active item + queued items (#1, #2) renders cleanly.
+    st.overlay = InGameOverlay::ResearchPanel;
+    st.research_category = 3u;
+    game.research_items.clear();
+    {
+        ResearchItemInfo r0;
+        r0.id = 49u; r0.category = 3u; r0.name = "Well"; r0.cost_knowledge = 10u; r0.cost_gold = 100u;
+        r0.in_progress = true; r0.progress_pct = 55;
+        ResearchItemInfo r1;
+        r1.id = 51u; r1.category = 3u; r1.name = "Fire Brigade"; r1.cost_knowledge = 15u; r1.cost_gold = 200u;
+        r1.can_research = true; r1.queue_pos = 1u;
+        ResearchItemInfo r2;
+        r2.id = 54u; r2.category = 3u; r2.name = "Hospital"; r2.cost_knowledge = 20u; r2.cost_gold = 350u;
+        r2.can_research = true; r2.queue_pos = 2u;
+        game.research_items = {r0, r1, r2};
+    }
+    std::fill(target.pixels.begin(), target.pixels.end(), std::uint8_t{28u});
+    auto r_res = render_and_handle_ui(target, st, game, mp, UiInput{}, 400);
+    CHECK(r_res.any_drawn);
+    CHECK(r_res.captures_mouse);
+    dump_ppm("qa_04_research_queue_badges", target);
+
+    // 5. Diplomacy panel renders Mongolen + [Break Pact] + scrollbar & scrolls on mouse wheel.
+    st.overlay = InGameOverlay::DiplomacyPanel;
+    st.diplomacy_scroll = 0;
+    game.diplomacy.clear();
+    for (int i = 2; i <= 18; ++i) {
+        DiplomacyPlayerRow dr;
+        dr.id = anno::sim::PlayerId{static_cast<std::uint32_t>(i)};
+        dr.name = (i == 2) ? "Mongolen" : ("Governor #" + std::to_string(i));
+        dr.kind = (i == 2) ? 14u : 12u;
+        dr.trade_pact = (i == 2 || i == 3);
+        game.diplomacy.push_back(dr);
+    }
+    std::fill(target.pixels.begin(), target.pixels.end(), std::uint8_t{28u});
+    auto r_dip0 = render_and_handle_ui(target, st, game, mp, UiInput{}, 495);
+    CHECK(r_dip0.any_drawn);
+    dump_ppm("qa_05_diplomacy_panel", target);
+
+    UiInput wheel_in;
+    wheel_in.mouse_x = 640;
+    wheel_in.mouse_y = 360;
+    wheel_in.wheel_y = -2;
+    auto r_dip = render_and_handle_ui(target, st, game, mp, wheel_in, 500);
+    CHECK(r_dip.any_drawn);
+    CHECK(r_dip.captures_mouse);
+    CHECK(st.diplomacy_scroll > 0);
 }

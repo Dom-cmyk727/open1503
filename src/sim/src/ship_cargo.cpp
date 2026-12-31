@@ -161,15 +161,39 @@ CargoDestination ShipCargo::destination(const World& w, const Figure& ship, Buil
         return bad(Reject::NoBuildingAtTile);
     const auto* type = w.types().find(building->type);
     const auto& cargo = w.rules().cargo;
-    if (type == nullptr || !std::binary_search(cargo.warehouse_prodtypes.begin(),
-                                               cargo.warehouse_prodtypes.end(), type->prodtype))
-        return bad(Reject::NotAWarehouse);
     const auto key = island.cache.by_id.find(warehouse);
     if (key == island.cache.by_id.end())
         return bad(Reject::NoBuildingAtTile);
     const auto* city = island.city(key->second.city.city);
     if (city == nullptr)
         return bad(Reject::UnknownCity);
+    const auto* city_owner = w.players().find(city->owner);
+    // Inland Native Tribes (e.g. Mongols in S01_01_01 / S01_05_01, Indians in S01_09_01) have
+    // only prodtype 34 Native Markets and no coastal prodtype 35 Kontor. In enhanced/scenario mode,
+    // allow trading with their Native Market from a ship anchored off that island's coast.
+    bool inland_native_market = false;
+    if ((w.rules().forestry_claim_hygiene || w.extension_rules().scenario_script.extended != 0u) &&
+        type != nullptr && type->prodtype == 34u && city_owner != nullptr &&
+        city_owner->kind == 14u) {
+        bool has_pt35 = false;
+        for (const auto& l : city->index.lists) {
+            for (const auto& sl : l.slots) {
+                if (sl.has_value()) {
+                    const auto* sbt = w.types().find(sl->type);
+                    if (sbt != nullptr && sbt->prodtype == 35u) {
+                        has_pt35 = true;
+                        break;
+                    }
+                }
+            }
+            if (has_pt35) break;
+        }
+        inland_native_market = !has_pt35;
+    }
+    if (type == nullptr || (!inland_native_market &&
+                            !std::binary_search(cargo.warehouse_prodtypes.begin(),
+                                                cargo.warehouse_prodtypes.end(), type->prodtype)))
+        return bad(Reject::NotAWarehouse);
     if (city->owner != ship.owner && !foreign_trade_allowed(w, ship.owner, city->owner))
         return bad(Reject::NotCityOwner);
     if (range) {
@@ -186,10 +210,38 @@ CargoDestination ShipCargo::destination(const World& w, const Figure& ship, Buil
                 ty = dy;
             }
         }
-        const auto [fw, fh] = footprint(*type, building->rotation);
-        if (!footprint_in_range(tx, ty, building->x, building->y, fw, fh, cargo) ||
-            !city_owns_outline_tile(island, city->number.v, tx, ty, cargo))
-            return bad(Reject::OutOfRange);
+        if (inland_native_market) {
+            // Ship must be anchored within 6 tiles of any land tile on the native tribe's island.
+            const std::int32_t ix0 = island.tiles.x0();
+            const std::int32_t iy0 = island.tiles.y0();
+            const std::int32_t iw = static_cast<std::int32_t>(island.tiles.width());
+            const std::int32_t ih = static_cast<std::int32_t>(island.tiles.height());
+            bool near_shore = false;
+            if (tx >= ix0 - 6 && tx < ix0 + iw + 6 && ty >= iy0 - 6 && ty < iy0 + ih + 6 &&
+                island.terrain) {
+                const std::int32_t x_lo = std::max<std::int32_t>(ix0, static_cast<std::int32_t>(tx) - 6);
+                const std::int32_t x_hi = std::min<std::int32_t>(ix0 + iw - 1, static_cast<std::int32_t>(tx) + 6);
+                const std::int32_t y_lo = std::max<std::int32_t>(iy0, static_cast<std::int32_t>(ty) - 6);
+                const std::int32_t y_hi = std::min<std::int32_t>(iy0 + ih - 1, static_cast<std::int32_t>(ty) + 6);
+                for (std::int32_t wy = y_lo; wy <= y_hi && !near_shore; ++wy) {
+                    const std::size_t row =
+                        static_cast<std::size_t>(wy - iy0) * static_cast<std::size_t>(iw);
+                    for (std::int32_t wx = x_lo; wx <= x_hi; ++wx) {
+                        if (island.terrain->height[row + static_cast<std::size_t>(wx - ix0)] >= 16u) {
+                            near_shore = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (!near_shore)
+                return bad(Reject::OutOfRange);
+        } else {
+            const auto [fw, fh] = footprint(*type, building->rotation);
+            if (!footprint_in_range(tx, ty, building->x, building->y, fw, fh, cargo) ||
+                !city_owns_outline_tile(island, city->number.v, tx, ty, cargo))
+                return bad(Reject::OutOfRange);
+        }
     }
     return {Reject::None, key->second.city};
 }
@@ -314,6 +366,8 @@ ApplyResult ShipCargo::unload(World& w, const Command& command, const UnloadCmd&
                 city->accounts.trade_purchases += ug;
             }
         }
+        w.extensions_.scenario_script.record_ware_trade(
+            city->owner, ship->owner, cmd.goods, static_cast<std::uint32_t>(x));
     }
     if (!city->stock.credit(cmd.goods, x)) {
         return refuse(Reject::AtomicAbort); // unreachable: x <= room
@@ -478,6 +532,8 @@ ApplyResult ShipCargo::load_impl(World& w, const Command& command, const LoadCmd
         if (ug <= umax - city->accounts.trade_sales) {
             city->accounts.trade_sales += ug;
         }
+        w.extensions_.scenario_script.record_ware_trade(
+            ship->owner, city->owner, cmd.goods, static_cast<std::uint32_t>(x));
     }
     if (!city->stock.debit(cmd.goods, x)) {
         return refuse(Reject::AtomicAbort); // unreachable: x <= floor_T(stock)

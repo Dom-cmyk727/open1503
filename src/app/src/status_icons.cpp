@@ -277,8 +277,12 @@ build_city_cart_road_reach(const sim::Island& island, const sim::City& city,
         if (obt == nullptr) {
             return false;
         }
+        if (sim::is_river_object(*obt)) {
+            return false; // Unbridged rivers & waterfalls never carry carts
+        }
         if (obt->walk_class == 1u || (obt->flags_word & sim::kRoadFlag) != 0u ||
-            sim::is_land_road(*obt) || sim::is_road_pier(*obt) || sim::is_road_ramp(*obt)) {
+            sim::is_land_road(*obt) || sim::is_road_pier(*obt) || sim::is_road_ramp(*obt) ||
+            sim::is_road_bridge(*obt)) {
             return true;
         }
         // HE Layer-3 Market Cart (fig 220) also traverses Wooden/Stone Bridges (2516-2519,

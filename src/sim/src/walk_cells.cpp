@@ -648,6 +648,21 @@ std::uint16_t WalkCells::point_mask(TileXY p) const {
 }
 WalkRecord WalkCells::record(TileXY p) const {
     if (mode_ != WalkCellMode::FisherSea && mode_ != WalkCellMode::FisherSeaEnhanced) {
+        // In Enhanced Mode, rivers & waterfalls (PRODTYPE 353 FLUSS / 355 WASSERFALL, e.g.
+        // 2701..2709) are impassable to all land walkers and carts unless bridged (PRODTYPE 198
+        // overwrites the tile object with the bridge piece). Strict Land/ResidentStrict keeps
+        // original-parity walk_record untouched for pinned canary tests.
+        if (mode_ == WalkCellMode::LandEnhanced || mode_ == WalkCellMode::ResidentEnhanced) {
+            if (const Slot ti = island_.tile_index(p.x, p.y); ti != kNoSlot) {
+                const std::uint32_t obj = island_.tiles.object(ti);
+                if (obj != 0u) {
+                    if (const BuildingType* bt = types_.find(TypeId{obj});
+                        bt != nullptr && is_river_object(*bt)) {
+                        return {7, 511, true};
+                    }
+                }
+            }
+        }
         auto r = walk_record(island_, types_, p);
         if ((mode_ != WalkCellMode::ResidentEnhanced && mode_ != WalkCellMode::ResidentStrict) ||
             r.code != 4) {

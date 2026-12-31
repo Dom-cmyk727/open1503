@@ -151,6 +151,22 @@ OriginalRegistryLoad load_original_registry(const fs::path& game_dir, FigureEntr
 
 namespace anno::sim_load {
 
+std::vector<std::string> default_canonical_city_names() {
+    return {
+        "Abemsville", "Abmont",      "Altenburg",  "Argenhall",  "Avenaria",    "Barlin",
+        "Baston",     "Bergen",      "Bichester",  "Bilbao",     "Blackpul",    "Bordeaux",
+        "Bremen",     "Bristol",     "Bruegge",    "Cadiz",      "Calais",      "Danzig",
+        "Drebtown",   "Emden",       "Faro",       "Flensburg",  "Genua",       "Groningen",
+        "Hamburg",    "Hanseheim",   "Harwich",    "Kiel",       "Korfu",       "La Rochelle",
+        "Lissabon",   "Luebeck",     "Malmoe",     "Marseille",  "Nantes",      "Neapel",
+        "Nordhaven",  "Oldenburg",   "Palermo",    "Plymouth",   "Porto",       "Puerto Pablo",
+        "Queckborm",  "Querfort",    "Radolfsell", "Ragusa",     "Riga",        "Rostock",
+        "Rotterdam",  "Santander",   "Sevilla",    "Stettin",    "Stralsund",   "Syrakus",
+        "Toulon",     "Triest",      "Ubleck",     "Uhlburg",    "Valencia",    "Vigo",
+        "Wismar",     "Wolgast",     "Yarmouth",   "Zeeland",
+    };
+}
+
 formats::Result<std::vector<std::string>, std::string>
 load_city_names(const std::filesystem::path& game_dir) {
     auto gs_res = formats::GameSource::open(game_dir);

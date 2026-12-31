@@ -834,19 +834,50 @@ bool UiCanvas::text_field(Rect r, std::string& value, std::string_view placehold
     }
     fill_rect(r, focused ? Color{252, 246, 230, 255} : Color{242, 232, 206, 255});
     stroke_rect(r, focused ? theme::kGoldBright : theme::kTimberLight, focused ? 2 : 1);
+    const int avail_w = std::max(0, r.w - 16);
+    auto fit_tail = [&](const std::string& src) -> std::string {
+        if (measure_text(src, 1) <= avail_w) {
+            return src;
+        }
+        std::size_t cut = 0;
+        while (cut < src.size() && measure_text("..." + src.substr(cut), 1) > avail_w) {
+            ++cut;
+            while (cut < src.size() && (static_cast<unsigned char>(src[cut]) & 0xC0u) == 0x80u) {
+                ++cut;
+            }
+        }
+        return "..." + src.substr(cut);
+    };
+    auto fit_head = [&](const std::string& src) -> std::string {
+        if (measure_text(src, 1) <= avail_w) {
+            return src;
+        }
+        std::size_t len = src.size();
+        while (len > 0 && measure_text(src.substr(0, len) + "...", 1) > avail_w) {
+            --len;
+            while (len > 0 && (static_cast<unsigned char>(src[len]) & 0xC0u) == 0x80u) {
+                --len;
+            }
+        }
+        return src.substr(0, len) + "...";
+    };
     set_clip(Rect{r.x + 4, r.y + 2, std::max(0, r.w - 8), std::max(0, r.h - 4)});
     if (value.empty() && !focused) {
         draw_text(r.x + 8, r.y + (r.h - 14) / 2, tr(placeholder), theme::kInkMuted, 1, false);
     } else if (is_all_sel()) {
-        const int tw = measure_text(value, 1);
+        const std::string shown = fit_head(value);
+        const int tw = measure_text(shown, 1);
         const int ty = r.y + (r.h - 14) / 2;
         fill_rect(Rect{r.x + 6, ty - 2, std::min(std::max(0, r.w - 12), tw + 4), 18},
                   Color{44, 108, 168, 220});
-        draw_text(r.x + 8, ty, value, theme::kCreamText, 1, false);
+        draw_text(r.x + 8, ty, shown, theme::kCreamText, 1, false);
     } else {
         std::string shown = value;
         if (focused) {
             shown.push_back('_');
+            shown = fit_tail(shown);
+        } else {
+            shown = fit_head(shown);
         }
         draw_text(r.x + 8, r.y + (r.h - 14) / 2, shown, theme::kInk, 1, false);
     }

@@ -2170,6 +2170,40 @@ formats::Result<LoadedScenario, std::string> load_scenario(Bytes file, const Typ
         }
     }
     out.ai_profiles = scenario_ai_profiles(scene, players.value(), spec);
+    // Passive presentation metadata (never affects state, hashes, or warning counts):
+    // ALIASNAME / NAME, AUFTRAGTEXT, and the human player's QUEST HTML filename.
+    for (const formats::chunk::Chunk& child : scene.children) {
+        const std::string_view cn = child.name();
+        if (cn == "ALIASNAME" && out.display_name.empty()) {
+            const auto s = c_string(child.payload);
+            if (!s.empty()) {
+                out.display_name.assign(s.begin(), s.end());
+            } else if (child.payload.size() > 8u && child.payload[0] == 'N' &&
+                       child.payload[1] == 'A' && child.payload[2] == 'M' &&
+                       child.payload[3] == 'E') {
+                const auto s2 = c_string(child.payload.subspan(8));
+                out.display_name.assign(s2.begin(), s2.end());
+            }
+        } else if (cn == "AUFTRAGTEXT" && out.briefing_htm.empty()) {
+            const auto s = c_string(child.payload);
+            out.briefing_htm.assign(s.begin(), s.end());
+        }
+    }
+    for (const sze::Player& pl : players.value()) {
+        const auto head = pl.head();
+        if (!head || !head->is_human()) {
+            continue;
+        }
+        if (const tagged::Record* qr = tagged::find(pl.records, "QUEST");
+            qr != nullptr && qr->payload.size() >= 2u) {
+            // QUEST payload is u8 string_len + NUL-terminated ASCII filename.
+            const auto s = c_string(qr->payload.subspan(1));
+            if (!s.empty()) {
+                out.quest_htm.assign(s.begin(), s.end());
+                break;
+            }
+        }
+    }
     return out;
 }
 

@@ -401,7 +401,8 @@ struct TransportStats {
 choose_source(const SerialWorld& world, const TypeRegistry& types, std::uint32_t job,
               const Building& home, const BuildingType& home_type, CityRef city,
               std::uint32_t capacity_88, std::uint32_t layer, TransportStats* stats = nullptr,
-              const WildlifeState* wildlife = nullptr, bool any_side_road_access = false);
+              const WildlifeState* wildlife = nullptr, bool any_side_road_access = false,
+              bool enhanced_rivers = false);
 
 /// The decoded tile path from the Q24.8 position `from` to the first reached entrance
 /// of `home` inside its area (step C's walk, / callback). `end`, when
@@ -410,7 +411,8 @@ choose_source(const SerialWorld& world, const TypeRegistry& types, std::uint32_t
 path_home(const Island& island, const TypeRegistry& types, const Building& home,
           const BuildingType& home_type, FixedPos from, std::uint32_t layer,
           WalkPoint* end = nullptr, bool fisher = false, bool resident_enhanced = false,
-          bool fisher_enhanced = false, bool any_side_road_access = false);
+          bool fisher_enhanced = false, bool any_side_road_access = false,
+          bool enhanced_rivers = false);
 
 /// Enhanced-mode open walkable-water perimeter tiles bordering a Fisher's Hut (excluding other
 /// coastal buildings like adjacent Warehouse piers) for clean launch and return docking.

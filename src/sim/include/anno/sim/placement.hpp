@@ -158,6 +158,15 @@ struct RoadParams {
 /// 2514/2515 cobblestone ramps, 2534/2535 dirt/wooden ramps).
 [[nodiscard]] bool is_road_ramp(const BuildingType& t, const RoadParams& params = {});
 
+/// Whether `t` is a 1x1 river bridge piece (PRODTYPE 198 BRUECKE, e.g. 2518 Stone Bridge,
+/// 2516/2517 stone bridge, 2536/2537 wooden bridge).
+[[nodiscard]] bool is_road_bridge(const BuildingType& t, const RoadParams& params = {});
+
+/// Whether `t` is a river or waterfall terrain object (PRODTYPE 353 FLUSS or 355 WASSERFALL).
+[[nodiscard]] inline bool is_river_object(const BuildingType& t) noexcept {
+    return t.prodtype == 353U || t.prodtype == 355U;
+}
+
 /// ROADS-2b: a road drag's records after the original's reshaper (road_shape.hpp; AnnoWelt
 /// , table), the objects already on the island given by `existing`. The road
 /// records (land roads whose id the reshaper places) form the path in record order; each gets its

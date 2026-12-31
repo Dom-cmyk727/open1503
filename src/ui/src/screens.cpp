@@ -407,7 +407,7 @@ void render_main_menu(UiCanvas& c, UiState& st, const GameHudView& game, const U
         return s.path.extension() == ".o153save";
     });
     const bool has_newest = newest != st.saves.end();
-    const bool compact = (H < (has_newest ? 720 : 690));
+    const bool compact = (H < (has_newest ? 720 : 690) + (st.game_source_choice ? 48 : 0));
     const int bh = compact ? 33 : 38;
     const int gap = compact ? 7 : 10;
     const int extra = has_newest ? bh + gap : 0;
@@ -415,16 +415,16 @@ void render_main_menu(UiCanvas& c, UiState& st, const GameHudView& game, const U
     draw_title_banner(c, cx, top_y);
 
     const int panel_w = 476;
-    const int panel_h = (compact ? 356 : 398) + extra;
+    const int panel_h = (compact ? 356 : 398) + extra + (st.game_source_choice ? bh + gap : 0);
     const Rect panel{cx - panel_w / 2, top_y + (compact ? 84 : 96), panel_w, panel_h};
     c.draw_parchment_panel(panel, "MAIN MENU");
 
-    int by = panel.y + (compact ? 40 : 46);
+    int by = panel.y + (compact ? 38 : 44);
     const int bx = panel.x + 28;
     const int bw = panel.w - 56;
 
-    const bool menu_enabled =
-        !st.startup_name_prompt && st.overlay == InGameOverlay::None;
+    const bool menu_enabled = !st.game_source_prompt && !st.startup_name_prompt &&
+                              st.overlay == InGameOverlay::None;
     // Editable Player Name right on the Main Menu (persists across sessions; gated behind modal)
     c.draw_text(bx, by + 7, tr("Governor:"), theme::kInk);
     if (!menu_enabled) {
@@ -488,13 +488,124 @@ void render_main_menu(UiCanvas& c, UiState& st, const GameHudView& game, const U
         st.overlay = InGameOverlay::InGameMenu;
         st.menu_tab = InGameMenuTab::GraphicsWater;
     }
-    by += bh + gap + 4;
+    by += bh + gap;
+    if (st.game_source_choice) {
+        if (c.button(Rect{bx, by, bw, bh}, "Anno 1503 Game Folder (HE / GOG)", in, menu_enabled)) {
+            st.game_source_prompt = true;
+            st.game_source_first_start = false;
+            st.game_source_path_draft = st.game_source_current_path;
+            st.game_source_path_focused = false;
+        }
+        by += bh + gap;
+    }
+    by += 4;
     if (c.button(Rect{bx, by, bw, bh}, "Exit to Desktop", in, menu_enabled, theme::kAccentRed)) {
         out.actions.push_back(ActQuit{});
     }
 
+    // First-start & Main-Menu Anno 1503 (HE / GOG) Game Folder Selection modal
+    if (st.game_source_prompt) {
+        c.fill_rect(Rect{0, 0, W, H}, theme::kBackdrop);
+        const int mw = std::min(W - 32, 640);
+        const int det_rows = static_cast<int>(std::min<std::size_t>(st.detected_game_dirs.size(), 3u));
+        const int mh = 256 + (det_rows > 0 ? (26 + det_rows * 30) : 0);
+        const Rect modal{cx - mw / 2, std::max(24, (H - mh) / 2), mw, mh};
+        c.draw_parchment_panel(modal, "ANNO 1503 GAME FOLDER (HE / GOG)");
+
+        int my = modal.y + 44;
+        const int mx = modal.x + 22;
+        const int cw = modal.w - 44;
+        c.draw_text(mx, my,
+                    tr("Select your Anno 1503 History Edition (Steam/Ubisoft) or GOG folder:"),
+                    theme::kInk);
+        my += 24;
+
+        if (det_rows > 0) {
+            c.draw_text(mx, my, tr("Auto-detected installations:"), theme::kInkMuted);
+            my += 20;
+            for (int i = 0; i < det_rows; ++i) {
+                const auto& det = st.detected_game_dirs[static_cast<std::size_t>(i)];
+                const bool active = (st.game_source_path_draft == det.path);
+                std::string lbl = det.label + "  -  " + det.path;
+                const int max_chars = std::max(16, (cw - 20) / 8);
+                if (static_cast<int>(lbl.size()) > max_chars) {
+                    lbl = lbl.substr(0, static_cast<std::size_t>(max_chars - 3)) + "...";
+                }
+                if (c.button(Rect{mx, my, cw, 26}, lbl, in, true,
+                             active ? theme::kAccentBlue : theme::kButtonNorm)) {
+                    st.game_source_path_draft = det.path;
+                }
+                my += 30;
+            }
+            my += 6;
+        }
+
+        c.draw_text(mx, my, tr("Game directory path:"), theme::kInk);
+        my += 20;
+        const int browse_w = 132;
+        const int field_w = std::max(160, cw - browse_w - 10);
+        const bool was_foc = st.game_source_path_focused;
+        (void)c.text_field(Rect{mx, my, field_w, 32}, st.game_source_path_draft,
+                           "C:/.../Anno 1503 - History Edition", st.game_source_path_focused, in,
+                           260);
+        if (c.button(Rect{mx + field_w + 10, my, browse_w, 32}, "Browse...", in, true,
+                     theme::kAccentBlue)) {
+            st.game_source_path_focused = false;
+            out.actions.push_back(ActBrowseGameDir{});
+        }
+        my += 42;
+
+        // Live validation badge
+        const Rect sbox{mx, my, cw, 34};
+        c.fill_rect(sbox, st.game_source_draft_valid ? Color{36, 68, 38, 225}
+                                                     : Color{84, 30, 26, 225});
+        c.stroke_rect(sbox, st.game_source_draft_valid ? theme::kAccentGreen : theme::kAccentRed, 1);
+        std::string smsg = st.game_source_status_msg;
+        if (smsg.empty()) {
+            smsg = st.game_source_draft_valid
+                       ? (is_german() ? "G\xC3\xBCltiges Anno-1503-Verzeichnis erkannt."
+                                      : "Valid Anno 1503 installation folder detected.")
+                       : (is_german() ? "Bitte ein g\xC3\xBCltiges Anno-1503-Verzeichnis w\xC3\xA4hlen."
+                                      : "Please select a valid Anno 1503 HE or GOG folder.");
+        }
+        const int smax = std::max(16, (cw - 24) / 8);
+        if (static_cast<int>(smsg.size()) > smax) {
+            std::size_t cut = static_cast<std::size_t>(smax - 3);
+            while (cut > 0 && (static_cast<unsigned char>(smsg[cut]) & 0xC0u) == 0x80u) {
+                --cut;
+            }
+            smsg = smsg.substr(0, cut) + "...";
+        }
+        c.draw_text_centered(sbox, smsg,
+                             st.game_source_draft_valid ? Color{210, 252, 206, 255}
+                                                        : Color{255, 214, 206, 255},
+                             1, true);
+
+        const int fy = modal.bottom() - 50;
+        if (!st.game_source_first_start) {
+            if (c.button(Rect{mx, fy, 130, 34}, "Cancel", in)) {
+                st.game_source_prompt = false;
+                st.game_source_path_focused = false;
+            }
+        } else if (!st.game_source_draft_valid) {
+            if (c.button(Rect{mx, fy, 160, 34}, "Continue Later", in)) {
+                st.game_source_prompt = false;
+                st.game_source_path_focused = false;
+            }
+        }
+        const bool confirm_click =
+            c.button(Rect{modal.right() - 212, fy, 190, 34}, "Confirm & Load", in,
+                     st.game_source_draft_valid, theme::kAccentGreen);
+        if ((confirm_click || (was_foc && in.key_enter)) && st.game_source_draft_valid) {
+            out.actions.push_back(ActSetGameDir{st.game_source_path_draft, true});
+            st.game_source_prompt = false;
+            st.game_source_first_start = false;
+            st.game_source_path_focused = false;
+        }
+    }
+
     // First-launch Startup Player Name Prompt modal
-    if (st.startup_name_prompt) {
+    if (!st.game_source_prompt && st.startup_name_prompt) {
         c.fill_rect(Rect{0, 0, W, H}, theme::kBackdrop);
         const Rect modal{cx - 230, H / 2 - 110, 460, 220};
         c.draw_parchment_panel(modal, "WELCOME TO OPEN1503");
@@ -3232,7 +3343,19 @@ void render_ship_panel(UiCanvas& c, UiState& st, const GameHudView& game, const 
     const auto& s = *game.selected_ship;
     const bool docked = s.is_own && s.nearby_kontor.has_value();
     const Rect p = ship_panel_rect(c, docked);
-    c.draw_parchment_panel(p, s.label + (s.is_own ? " (Your Fleet)" : " (Foreign Vessel)"));
+    std::string hdr = s.label + (s.is_own ? " (Your Fleet)" : " (Foreign Vessel)");
+    const int hdr_max_w = std::max(80, p.w - 32);
+    if (c.measure_text(hdr, 1) > hdr_max_w) {
+        std::size_t len = hdr.size();
+        while (len > 0 && c.measure_text(hdr.substr(0, len) + "...", 1) > hdr_max_w) {
+            --len;
+            while (len > 0 && (static_cast<unsigned char>(hdr[len]) & 0xC0u) == 0x80u) {
+                --len;
+            }
+        }
+        hdr = hdr.substr(0, len) + "...";
+    }
+    c.draw_parchment_panel(p, hdr);
 
     int y = p.y + 40;
     const int x = p.x + 14;
@@ -3992,10 +4115,19 @@ void render_bottom_status_bar(UiCanvas& c, const GameHudView& game) {
         const auto& city =
             game.own_cities[std::min(game.selected_city_idx, game.own_cities.size() - 1)];
         const bool compact = bar.w < 1100;
+        std::string city_lbl = font_bytes(city.name);
+        const std::size_t city_lim = compact ? 12u : 18u;
+        if (city_lbl.size() > city_lim) {
+            std::size_t cut = city_lim - 3u;
+            while (cut > 0 && (static_cast<unsigned char>(city_lbl[cut]) & 0xC0u) == 0x80u) {
+                --cut;
+            }
+            city_lbl = city_lbl.substr(0, cut) + "...";
+        }
         std::snprintf(res_txt, sizeof(res_txt),
-                      compact ? "  |  %.12s  Cap %ut  T%u W%u B%u M%u F%u"
-                              : "  |  %.18s  Cap %ut  Tools %u  Wood %u  Bricks %u  Marble %u  Food %u",
-                      font_bytes(city.name).c_str(), city.capacity_tons, game.stock_tools, game.stock_wood,
+                      compact ? "  |  %s  Cap %ut  T%u W%u B%u M%u F%u"
+                              : "  |  %s  Cap %ut  Tools %u  Wood %u  Bricks %u  Marble %u  Food %u",
+                      city_lbl.c_str(), city.capacity_tons, game.stock_tools, game.stock_wood,
                       game.stock_bricks, game.stock_marble, game.stock_food);
         resources += res_txt;
     }
@@ -4099,6 +4231,17 @@ void render_diplomacy_panel(UiCanvas& c, UiState& st, const GameHudView& game, c
         }
         const int max_scroll = std::max(0, static_cast<int>(visible.size()) - max_rows);
         st.diplomacy_scroll = std::clamp(st.diplomacy_scroll, 0, max_scroll);
+        if (max_scroll > 0) {
+            const int track_y = p.y + 46;
+            const int track_h = std::max(32, p.bottom() - 52 - track_y);
+            const Rect track{p.right() - 12, track_y, 6, track_h};
+            c.fill_rect(track, Color{42, 32, 22, 180});
+            const int thumb_h = std::max(
+                18, (track_h * max_rows) / std::max(1, static_cast<int>(visible.size())));
+            const int thumb_y =
+                track_y + ((track_h - thumb_h) * st.diplomacy_scroll) / std::max(1, max_scroll);
+            c.fill_rect(Rect{track.x, thumb_y, track.w, thumb_h}, theme::kGoldBorder);
+        }
         for (int vi = st.diplomacy_scroll; vi < static_cast<int>(visible.size()); ++vi) {
             if (y + 38 > p.bottom() - 48) {
                 break;
@@ -4116,7 +4259,15 @@ void render_diplomacy_panel(UiCanvas& c, UiState& st, const GameHudView& game, c
                                    : (d.kind == 16u) ? (de ? "Venedig" : "Venice")
                                    : (d.kind == 12u) ? (de ? "KI" : "AI")
                                                      : (de ? "Spieler" : "Player");
-            const std::string name_line = d.name.substr(0, 16) + " [" + role_tag + "]";
+            std::string short_nm = d.name;
+            if (short_nm.size() > 16u) {
+                std::size_t cut = 13u;
+                while (cut > 0u && (static_cast<unsigned char>(short_nm[cut]) & 0xC0u) == 0x80u) {
+                    --cut;
+                }
+                short_nm = short_nm.substr(0, cut) + "...";
+            }
+            const std::string name_line = short_nm + " [" + role_tag + "]";
             c.draw_text(row.x + 28, row.y + 5, name_line, theme::kInk);
 
             // Standing / Attitude bar (0..100) right below faction name
@@ -4190,7 +4341,7 @@ void render_diplomacy_panel(UiCanvas& c, UiState& st, const GameHudView& game, c
                 }
                 bx += 92;
                 if (d.trade_pact || d.alliance) {
-                    if (c.button(Rect{bx, row.y + 6, 92, 24}, de ? "Kündigen" : "Cancel", in, d.alive,
+                    if (c.button(Rect{bx, row.y + 6, 92, 24}, "Break Pact", in, d.alive,
                                  theme::kAccentAmber)) {
                         out.actions.push_back(ActSimCommand{
                             sim::make_diplomacy_cmd({d.id, sim::DiplomacyKind::CancelTreaty, 0})});
@@ -5151,16 +5302,21 @@ void render_research_panel(UiCanvas& c, UiState& st, const GameHudView& game, co
         }
         const bool has_bldg =
             item.requires_university ? game.has_university : (game.has_school || game.has_university);
-        const Color bg = item.researched
-                             ? Color{200, 224, 188, 252}
-                             : (item.in_progress
-                                    ? Color{234, 220, 176, 252}
-                                    : (item.can_research ? Color{238, 228, 204, 252}
-                                                         : Color{196, 186, 166, 245}));
+        const Color bg =
+            item.researched
+                ? Color{200, 224, 188, 252}
+                : (item.in_progress
+                       ? Color{234, 220, 176, 252}
+                       : (item.queue_pos > 0u
+                              ? Color{202, 224, 236, 252}
+                              : (item.can_research ? Color{238, 228, 204, 252}
+                                                   : Color{196, 186, 166, 245})));
         const Color bd = is_hov ? Color{214, 164, 48, 255}
-                                : (item.researched ? theme::kAccentGreen
-                                                   : (item.in_progress ? theme::kAccentBlue
-                                                                       : theme::kTimberLight));
+                                : (item.researched
+                                       ? theme::kAccentGreen
+                                       : ((item.in_progress || item.queue_pos > 0u)
+                                              ? theme::kAccentBlue
+                                              : theme::kTimberLight));
         c.fill_rect(r, bg);
         c.stroke_rect(r, bd, is_hov ? 2 : 1);
 
@@ -5206,6 +5362,13 @@ void render_research_panel(UiCanvas& c, UiState& st, const GameHudView& game, co
             char plbl[32];
             std::snprintf(plbl, sizeof(plbl), "%d%%", item.progress_pct);
             c.draw_text_centered(act_r, plbl, Color{255, 250, 238, 255}, 1, true);
+        } else if (item.queue_pos > 0u) {
+            char qlbl[40];
+            std::snprintf(qlbl, sizeof(qlbl), de ? "#%u Warteschlange (X)" : "#%u Queued (Cancel)",
+                          static_cast<unsigned>(item.queue_pos));
+            if (c.button(act_r, qlbl, in, true, theme::kAccentBlue)) {
+                out.actions.push_back(ActSimCommand{sim::make_research_cmd({item.id})});
+            }
         } else {
             char blbl[40];
             std::snprintf(blbl, sizeof(blbl), de ? "%u Wi / %ug" : "%u Kn / %ug",
