@@ -1055,6 +1055,11 @@ void Scheduler::merge(World& w, Effects& fx, std::uint64_t tick, std::uint32_t t
             if (harvest_cuttable(*w.types_, id)) {
                 is->tiles.set_object(idx, id - 1);
                 is->tiles.set_phase(idx, static_cast<std::uint8_t>(is->tiles.phase(idx) & 0x80U));
+            } else if (const BuildingType* rbt = w.types_->find(TypeId{id});
+                       rbt != nullptr && rbt->prodtype == 321u && rbt->max_hp > 0u) {
+                // Destructible rockfall boulder cleared by siege mortar barrage (e.g. S01_06_01).
+                clear_object_record(is->tiles, *w.types_, e.tile.x, e.tile.y);
+                ++is->cache.building_revision;
             } else if (w.transport_stats_ != nullptr) {
                 ++w.transport_stats_->forestry.cut_mismatches;
             }
@@ -1263,7 +1268,37 @@ void Scheduler::merge(World& w, Effects& fx, std::uint64_t tick, std::uint32_t t
                 }
                 const std::uint32_t cur_hp = building_current_hp(tb, *w.types_);
                 const PlayerId def_owner = c->owner;
-                if (cur_hp <= ce.amount) {
+                const bool is_scenario_fortress_capture =
+                    w.extensions_.scenario_script.extended != 0u && ce.attacker.valid() &&
+                    ce.attacker != def_owner &&
+                    (is_fortress_building(*tbt) || tb.type.v == 1382u || tb.type.v == 1383u) &&
+                    (cur_hp <= ce.amount || (cur_hp - ce.amount) <= tbt->max_hp / 4u);
+                if (is_scenario_fortress_capture) {
+                    w.extensions_.fires.extinguish(ce.target_building);
+                    c->owner = ce.attacker;
+                    tb.byte0e = 64u;
+                    auto cit =
+                        std::lower_bound(c->player_mask.begin(), c->player_mask.end(), ce.attacker);
+                    if (cit == c->player_mask.end() || *cit != ce.attacker) {
+                        c->player_mask.insert(cit, ce.attacker);
+                    }
+                    auto pit = std::lower_bound(iopt->players_present.begin(),
+                                                iopt->players_present.end(), ce.attacker);
+                    if (pit == iopt->players_present.end() || *pit != ce.attacker) {
+                        iopt->players_present.insert(pit, ce.attacker);
+                    }
+                    SimEvent ev;
+                    ev.kind = SimEventKind::Notice;
+                    ev.tick = tick;
+                    ev.player = ce.attacker;
+                    ev.x = tb.x;
+                    ev.y = tb.y;
+                    ev.code = 0x514Eu;
+                    if (in_advance) {
+                        w.out_.events.push_back(ev);
+                    }
+                    w.host_events_.push(ev);
+                } else if (cur_hp <= ce.amount) {
                     const bool was_fire =
                         !ce.attacker.valid() &&
                         w.extensions_.fires.find(ce.target_building) != nullptr;
@@ -1410,9 +1445,66 @@ void Scheduler::merge(World& w, Effects& fx, std::uint64_t tick, std::uint32_t t
             }
         }
     }
+    // 7f. Promote queued research entries whenever a city finishes its active research.
+    if (!w.extensions_.research_queue.entries.empty()) {
+        auto& rq = w.extensions_.research_queue.entries;
+        std::vector<QueuedResearch> remaining;
+        remaining.reserve(rq.size());
+        for (const auto& qe : rq) {
+            if (qe.island.v >= w.islands_.size() || !w.islands_[qe.island.v].has_value()) {
+                continue;
+            }
+            Island& isl = *w.islands_[qe.island.v];
+            if (qe.city.v >= isl.cities.size() || !isl.cities[qe.city.v].has_value()) {
+                continue;
+            }
+            City& city = *isl.cities[qe.city.v];
+            Player* pl = w.players_.find(city.owner);
+            if (pl == nullptr || qe.research_id == 0u ||
+                qe.research_id >= pl->research.state.size()) {
+                continue;
+            }
+            if (pl->research.researched(qe.research_id) ||
+                city.active_research_id == qe.research_id) {
+                continue;
+            }
+            const ResearchSpec* spec = find_research_spec(qe.research_id);
+            const bool prereqs_done =
+                spec == nullptr ||
+                ((spec->pre1 == 0u || pl->research.researched(spec->pre1)) &&
+                 (spec->pre2 == 0u || pl->research.researched(spec->pre2)));
+            if (city.active_research_id == 0u && prereqs_done) {
+                city.active_research_id = qe.research_id;
+                city.research_stamp = static_cast<std::uint16_t>(w.clock_.tick());
+                if (qe.research_id < pl->research.progress.size()) {
+                    pl->research.progress[qe.research_id] = 0u;
+                }
+                SimEvent ev;
+                ev.kind = SimEventKind::Notice;
+                ev.tick = w.clock_.tick();
+                ev.player = city.owner;
+                ev.code = 0xAE4Fu;
+                ev.x = static_cast<std::int32_t>(qe.research_id);
+                fx.ui.push_back(std::move(ev));
+            } else {
+                remaining.push_back(qe);
+            }
+        }
+        rq = std::move(remaining);
+    }
     // 8. UI events, and the telemetry of the call (inside an advance only: between two
     // advances SimOutput belongs to the last advance and is not touched).
     for (const SimEvent& e : fx.ui) {
+        if (w.extensions_.scenario_script.extended != 0u &&
+            e.kind == SimEventKind::CombatVfx && e.combat_vfx.has_value()) {
+            const auto ck = e.combat_vfx->kind;
+            if (ck == CombatVfxKind::ShipSink) {
+                w.extensions_.scenario_script.record_ship_loss(e.player);
+            } else if (ck == CombatVfxKind::KilledByBlade || ck == CombatVfxKind::KilledByArrow ||
+                       ck == CombatVfxKind::KilledByStone || ck == CombatVfxKind::KilledByCannon) {
+                w.extensions_.scenario_script.record_soldier_loss(e.player);
+            }
+        }
         if (in_advance) {
             w.out_.events.push_back(e);
         }
@@ -1487,6 +1579,8 @@ void Scheduler::run_figures(World& w, const TickContext& ctx, CountingDraw& draw
                         const FigureId sid = live_ship.id;
                         const FigureIndexKey idx_before = capture_figure_index_key(live_ship);
                         const bool had_stamp = live_ship.expiry_stamp.has_value();
+                        const auto ticket_before =
+                            live_ship.nav ? live_ship.nav->ticket : std::nullopt;
                         scratch_fx.clear();
                         {
                             SerialWorld serial(w.islands_, w.config_.layout, reg, w.players_,
@@ -1496,6 +1590,9 @@ void Scheduler::run_figures(World& w, const TickContext& ctx, CountingDraw& draw
                             scratch_fx.draws = draw_records_between(before, draw.counts);
                         }
                         live_ship.id = sid;
+                        if (live_ship.nav) {
+                            note_ticket(reg, ticket_before, live_ship.nav->ticket);
+                        }
                         sync_figure_lists(reg, live_ship, had_stamp, scratch_fx);
                         sync_figure_index(reg, live_ship, idx_before);
                         merge(w, scratch_fx, ctx.tick, t);
@@ -1526,6 +1623,7 @@ void Scheduler::run_figures(World& w, const TickContext& ctx, CountingDraw& draw
                     const FigureId id = fig.id;
                     const FigureIndexKey idx_before = capture_figure_index_key(fig);
                     const bool had_stamp = fig.expiry_stamp.has_value();
+                    const auto ticket_before = fig.nav ? fig.nav->ticket : std::nullopt;
                     scratch_fx.clear();
                     {
                         SerialWorld serial(w.islands_, w.config_.layout, reg, w.players_,
@@ -1535,6 +1633,9 @@ void Scheduler::run_figures(World& w, const TickContext& ctx, CountingDraw& draw
                         scratch_fx.draws = draw_records_between(before, draw.counts);
                     }
                     fig.id = id; // the identity is the registry's, never the seam's
+                    if (fig.nav) {
+                        note_ticket(reg, ticket_before, fig.nav->ticket);
+                    }
                     sync_figure_lists(reg, fig, had_stamp, scratch_fx);
                     sync_figure_index(reg, fig, idx_before);
                     merge(w, scratch_fx, ctx.tick, t); // may grow the list: `fig` is not used below
@@ -1743,14 +1844,28 @@ std::uint64_t Scheduler::advance(World& w, std::uint32_t game_ms) {
         return w.clock_.tick();
     }
     std::vector<SimEvent> script_events;
+    std::vector<Command> script_cmds;
+    ScriptWorldContext script_ext{&w.figures_,
+                                  &w.islands_,
+                                  &w.extensions_.scenario_script,
+                                  &w.extensions_.ai_profiles,
+                                  &w.extensions_.fires,
+                                  &w.config_,
+                                  &w.rules_,
+                                  &w.ids_,
+                                  &script_cmds};
     if (!advance_script(w.script_, w.players_, w.timers_, *w.types_,
                         static_cast<std::uint32_t>(w.clock_.tick()), &w.figures_, &w.settings_,
-                        &script_events, w.clock_.tick(), w.islands_)) {
+                        &script_events, w.clock_.tick(), w.islands_,
+                        w.extensions_.scenario_script.extended != 0u ? &script_ext : nullptr)) {
         w.faulted_ = true;
         w.fault_message_ = "script runtime fault";
         w.out_ = SimOutput{};
         w.out_.rng_cursor_before = w.out_.rng_cursor_after = w.rng_.cursor();
         return w.clock_.tick();
+    }
+    for (const Command& scmd : script_cmds) {
+        static_cast<void>(Commands::apply(w, scmd, nullptr));
     }
     phase(1);
     w.route_cache_.begin_advance(); // derived index: compare again before the first plan
@@ -1866,7 +1981,8 @@ std::uint64_t Scheduler::advance(World& w, std::uint32_t game_ms) {
                           &w.extensions_.wildlife,
                           &w.extensions_.fires,
                           w.any_side_road_access(),
-                          w.wildlife_density()};
+                          w.wildlife_density(),
+                          &w.extensions_.scenario_script};
     // 1. The islands, in table order (nulls skipped): aura sync + growth sweep
     // + pure enhanced fauna sweep run in parallel across islands on ctx.executor, then the
     // serial post-pass and Effects merge run strictly in ascending island order (bit-identical
@@ -2020,11 +2136,25 @@ std::string World::initialize_scripts() {
     if (clock_.ms != 0 || clock_.last_tick != 0)
         return "script startup requires a fresh zero clock";
     std::vector<SimEvent> script_events;
+    std::vector<Command> script_cmds;
+    ScriptWorldContext script_ext{&figures_,
+                                  &islands_,
+                                  &extensions_.scenario_script,
+                                  &extensions_.ai_profiles,
+                                  &extensions_.fires,
+                                  &config_,
+                                  &rules_,
+                                  &ids_,
+                                  &script_cmds};
     if (!advance_script(script_, players_, timers_, *types_, 0, &figures_, &settings_,
-                        &script_events, clock_.tick(), islands_)) {
+                        &script_events, clock_.tick(), islands_,
+                        extensions_.scenario_script.extended != 0u ? &script_ext : nullptr)) {
         faulted_ = true;
         fault_message_ = "script runtime fault";
         return fault_message_;
+    }
+    for (const Command& scmd : script_cmds) {
+        static_cast<void>(Commands::apply(*this, scmd, nullptr));
     }
     for (const auto& e : script_events) {
         out_.events.push_back(e);

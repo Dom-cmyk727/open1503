@@ -321,7 +321,7 @@ void ShipMover::visit(World& w, const TickContext& ctx, Figure& ship, Effects& f
     }
     const NavFacts& facts = *type->nav;
     NavMotion& m = *ship.nav;
-    const std::optional<std::uint64_t> ticket_before = m.ticket;
+    std::optional<std::uint64_t> ticket_before = m.ticket;
     std::vector<NavEvent> events;
     // A ship that entered a blocked state drops its order and ticket (12.2 rule 1).
     if (m.order.has_value() && (ship.state_word & w.rules_.nav.move_blocked_mask) != 0) {
@@ -367,6 +367,11 @@ void ShipMover::visit(World& w, const TickContext& ctx, Figure& ship, Effects& f
             if (berth_blocked) {
                 m.order->routed = false;
                 m.nodes.clear();
+                if (!m.ticket.has_value()) {
+                    m.ticket = w.ids_.next_ticket++;
+                }
+                note_ticket(w.figures_, ticket_before, m.ticket);
+                ticket_before = m.ticket;
             }
         }
     }

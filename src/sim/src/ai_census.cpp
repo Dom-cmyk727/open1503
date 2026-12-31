@@ -375,9 +375,7 @@ CityCensus build_city_census(const TickContext& tc, const Island& isl, const Cit
             }
         }
     }
-    if (tc.ai_improved) {
-        build_kontor_land(cc, tc);
-    }
+    build_kontor_land(cc, tc);
     return cc;
 }
 

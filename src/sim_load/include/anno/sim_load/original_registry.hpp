@@ -42,6 +42,10 @@ struct OriginalRegistryLoad {
 [[nodiscard]] OriginalRegistryLoad load_original_registry(const std::filesystem::path& game_dir,
                                                           FigureEntries figures);
 
+/// Locale-independent canonical Anno 1503 city name roster (used for deterministic multiplayer
+/// lockstep naming across mixed DE/EN/GOG/HE clients, and as fallback when Texte.dat is absent).
+[[nodiscard]] std::vector<std::string> default_canonical_city_names();
+
 /// The city-name list of `game_dir`: the lines of the `[STAEDTE]` section of Texte.dat, in file
 /// order (the list the original attaches to the world after
 /// the scene is loaded and draws founding names from). It is language-dependent, so a game start

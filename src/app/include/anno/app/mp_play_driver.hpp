@@ -71,6 +71,7 @@ class GameSessionDriver {
     GameSessionDriver& operator=(const GameSessionDriver&) = delete;
 
     [[nodiscard]] const std::filesystem::path& game_dir() const { return game_dir_; }
+    [[nodiscard]] bool set_game_dir(std::filesystem::path new_dir);
     [[nodiscard]] const std::filesystem::path& saves_dir() const { return saves_dir_; }
     [[nodiscard]] std::string edition_label() const;
     [[nodiscard]] std::vector<formats::ScenarioEntry> list_scenarios() const;
@@ -672,6 +673,24 @@ class GameSessionDriver {
     };
     mutable std::vector<PendingAutoPlant> pending_auto_plants_;
     void prune_pending_auto_plants() const;
+
+    // Parsed scenario HTML questlog & briefing presentation cache (never sim state).
+    struct ScenarioQuestHtmlRow {
+        std::string key;
+        std::string text;
+        bool is_done_icon = false;
+        bool default_hidden = false;
+    };
+    std::string scenario_display_name_;
+    std::string scenario_briefing_htm_;
+    std::string scenario_quest_htm_;
+    std::string scenario_briefing_text_;
+    std::vector<ScenarioQuestHtmlRow> scenario_quest_rows_;
+    mutable std::uint32_t cached_script_text_seq_ = 0;
+    mutable std::string cached_script_text_body_;
+    void load_scenario_htm_assets(const std::filesystem::path& scenario_file,
+                                  const std::string& display_name,
+                                  const std::string& briefing_htm, const std::string& quest_htm);
 };
 
 } // namespace anno::app

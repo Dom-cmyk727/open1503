@@ -474,7 +474,9 @@ struct SpriteDraw {
     /// when interleaved with live units.
     int parent_sort_y = 0;
     /// Placement ghost rendering mode in `pack_overlay_sprites` / `sprite_fs`:
-    /// 0 = opaque (default), 1 = valid translucent ghost (72% alpha), 2 = refused red-tinted ghost.
+    /// 0 = opaque (default), 1 = valid translucent ghost (72% alpha),
+    /// 2 = refused red-tinted ghost (invalid terrain/blocked),
+    /// 3 = amber/gold-tinted ghost (valid terrain, missing gold/materials).
     std::uint8_t ghost_mode = 0;
 
     /// Screen rectangle (x, y, w, h) of the frame box.

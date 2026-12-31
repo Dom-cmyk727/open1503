@@ -10,6 +10,8 @@
 //     planting, auto-prospecting & mines/quarries, Market territory expansion & warehouse upgrades
 //   - CPirateCompPlayer: multi-ship fleet raiding, patrol, retreat & replacement
 //   - CHandelCompPlayer: physical Venetian trade ship loop across active player Kontors
+#include <anno/sim/scenario_script_state.hpp>
+
 #include "ai_engine.hpp"
 #include "ai_internal.hpp"
 
@@ -190,6 +192,9 @@ void run_ai_pass(AiTraceSink* trace, const TickContext& tc, const SerialWorld& s
     for (std::uint32_t pslot = 0u; pslot < max_slots; ++pslot) {
         const Player* pl = sw.players().find(PlayerId{pslot});
         if (pl == nullptr || pl->state != PlayerState::Alive) {
+            continue;
+        }
+        if (tc.scenario_script != nullptr && tc.scenario_script->is_ai_suspended(pl->index)) {
             continue;
         }
         const bool is_ai = (pl->kind == 12u || pl->kind == 13u) ||

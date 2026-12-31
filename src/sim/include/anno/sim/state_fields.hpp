@@ -1847,14 +1847,21 @@ struct StateIO {
             if (!section_version(a, kSectionVersions[9]))
                 return;
             fields(a, script);
+            section_extensions<StateSection::Script>(a, extensions);
             if constexpr (A::kReading) {
                 if (!a.failed()) {
-                    auto problem = restore_script(script, types, players, config);
+                    const bool extended = [&] {
+                        if constexpr (requires { extensions.scenario_script.extended; }) {
+                            return extensions.scenario_script.extended != 0u;
+                        } else {
+                            return false;
+                        }
+                    }();
+                    auto problem = restore_script(script, types, players, config, extended);
                     if (!problem.empty())
                         a.fail(problem);
                 }
             }
-            section_extensions<StateSection::Script>(a, extensions);
         });
     }
 

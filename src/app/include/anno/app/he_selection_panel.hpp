@@ -289,4 +289,12 @@ void draw_he_sidebar_view(assets::Rgba& canvas, int ui_w, int ui_h, const HudLay
                                           const HeSidebarMenuState& menu_state, double rx,
                                           float& out_volume);
 
+/// Scrolls the active scrollable list in the right-hand HE UI panel (Diplomacy, Cities, Ships,
+/// Load/Save, Music, Ship/City lists, Trade picker, Fortress units). `wheel_y > 0` scrolls up.
+[[nodiscard]] bool scroll_he_panel_wheel(const std::string& view_name, int subtab, bool collapsed,
+                                         bool construction_open, bool info_view_open,
+                                         const ui::GameHudView& game_hud,
+                                         const ui::UiState& ui_state, HeSelectionState& sel_state,
+                                         HeSidebarMenuState& menu_state, int wheel_y);
+
 } // namespace anno::app

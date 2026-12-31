@@ -599,13 +599,32 @@ void build_kontor_land(CityCensus& cc, const TickContext& tc) {
         by1 = std::min(by1, my1);
     }
     const auto vgrid = VertexGrid::of(isl);
-    auto is_bridge_or_road_tile = [&](std::int32_t wx, std::int32_t wy, Slot idx) -> bool {
-        if (tile_is_road(isl, tc.types, wx, wy)) {
-            return true;
-        }
+    auto is_bridge_tile = [&](Slot idx) -> bool {
         const std::uint32_t oid = isl.tiles.object(idx);
+        if (oid == 0u) {
+            return false;
+        }
+        if (const BuildingType* obt = tc.types.find(TypeId{oid}); obt != nullptr) {
+            if (obt->prodtype == 198u || is_road_bridge(*obt) || is_road_pier(*obt) ||
+                is_road_ramp(*obt)) {
+                return true;
+            }
+        }
         return (oid >= 2509u && oid <= 2519u) || (oid >= 2529u && oid <= 2537u) ||
                (oid >= 3955u && oid <= 3998u);
+    };
+    auto is_river_tile = [&](Slot idx) -> bool {
+        const std::uint32_t obj = isl.tiles.object(idx);
+        if (obj == 0u) {
+            return false;
+        }
+        if (obj >= 2701u && obj <= 2709u) {
+            return true;
+        }
+        if (const BuildingType* obt = tc.types.find(TypeId{obj}); obt != nullptr) {
+            return is_river_object(*obt);
+        }
+        return false;
     };
     auto tile_avg_h = [&](std::int32_t wx, std::int32_t wy, Slot idx) -> std::int32_t {
         if (vgrid.ok()) {
@@ -636,12 +655,15 @@ void build_kontor_land(CityCensus& cc, const TickContext& tc) {
                 return false; // never flood through another city's territory on shared islands
             }
         }
-        if (is_bridge_or_road_tile(wx, wy, idx)) {
+        if (is_bridge_tile(idx)) {
             return true;
         }
-        const std::uint32_t obj = isl.tiles.object(idx);
-        if (obj >= 2701u && obj <= 2707u) {
+        if (is_river_tile(idx)) {
             return false; // unbridged river / waterfall / river mouth
+        }
+        if (isl.tiles.object(idx) == 0u && isl.tiles.walk_code(idx) == 7u &&
+            isl.tiles.walk_mask(idx) == 0x1ffu) {
+            return false; // demolished bridge channel over river
         }
         if (vgrid.ok()) {
             const auto h00 = vgrid.at(wx, wy);
@@ -692,8 +714,14 @@ void build_kontor_land(CityCensus& cc, const TickContext& tc) {
     if (anchor != nullptr) {
         if (const BuildingType* abt = tc.types.find(anchor->type); abt != nullptr) {
             const auto [afw, afh] = footprint(*abt, anchor->rotation);
-            for (std::int32_t oy = -2; oy <= static_cast<std::int32_t>(afh) + 1; ++oy) {
-                for (std::int32_t ox = -2; ox <= static_cast<std::int32_t>(afw) + 1; ++ox) {
+            // Seed strictly inside & orthogonally adjacent (1 tile) to the Kontor so a 1-tile-wide
+            // river running beside the Kontor is NEVER jumped across during BFS seeding.
+            for (std::int32_t oy = -1; oy <= static_cast<std::int32_t>(afh); ++oy) {
+                for (std::int32_t ox = -1; ox <= static_cast<std::int32_t>(afw); ++ox) {
+                    if ((ox == -1 || ox == static_cast<std::int32_t>(afw)) &&
+                        (oy == -1 || oy == static_cast<std::int32_t>(afh))) {
+                        continue;
+                    }
                     seed_tile(anchor->x + ox, anchor->y + oy);
                 }
             }
@@ -730,7 +758,7 @@ void build_kontor_land(CityCensus& cc, const TickContext& tc) {
                 continue;
             }
             const std::int32_t nh = tile_avg_h(nx, ny, nidx);
-            if (std::abs(nh - ch) > 16 && !is_bridge_or_road_tile(nx, ny, nidx)) {
+            if (std::abs(nh - ch) > 16 && !is_bridge_tile(nidx)) {
                 continue;
             }
             cc.kontor_land[static_cast<std::size_t>(nidx)] = 1u;
@@ -743,7 +771,8 @@ namespace {
 
 bool footprint_reaches_kontor(const CityCensus& cc, const TickContext& tc, std::int32_t x,
                               std::int32_t y, std::uint32_t fw, std::uint32_t fh) {
-    if (!tc.ai_improved || cc.island == nullptr || cc.kontor_land.empty()) {
+    (void)tc;
+    if (cc.island == nullptr || cc.kontor_land.empty()) {
         return true;
     }
     const auto& reach = cc.kontor_land;
@@ -950,8 +979,9 @@ std::optional<PlacementWire> find_best_placement(const CityCensus& cc, const Tic
                     if (h0 && h1 && h2 && h3) {
                         const std::uint8_t hi = std::max({*h0, *h1, *h2, *h3});
                         const std::uint8_t lo = std::min({*h0, *h1, *h2, *h3});
-                        if (zone == PlaceZone::Quarry && !bt.highmap.empty() && hi < 48u) {
-                            continue; // pure sea/beach/low-flat cannot hold a mountain Quarry
+                        if (zone == PlaceZone::Quarry && !bt.highmap.empty() &&
+                            (hi < 64u || lo < 48u)) {
+                            continue; // beach/low-flat slopes cannot hold a mountain Quarry
                         }
                         if (zone == PlaceZone::Coast &&
                             site::coast_class_supported(bt.flags_word) && lo >= 48u) {
@@ -1590,7 +1620,7 @@ std::optional<PlacementWire> find_best_placement(const CityCensus& cc, const Tic
                 if (!site_valid_for_build(isl, city, tc, bt, wx, wy, rot)) {
                     continue;
                 }
-                if (tc.ai_improved && !footprint_reaches_kontor(cc, tc, wx, wy, fw, fh)) {
+                if (!footprint_reaches_kontor(cc, tc, wx, wy, fw, fh)) {
                     continue;
                 }
                 const bool on_block_street = use_plan && blocks.blocks_street({wx, wy, fw, fh});

@@ -2316,9 +2316,13 @@ fn sprite_fs(in: SpriteOut) -> @location(0) vec4<f32> {
     }
     if (flags & 2u) != 0u {
         // Placement preview ghost: bit 1 = valid translucent ghost (72% alpha; 90% for draped
-        // roads matching HE's crisp Feldweg preview), bit 1 + bit 7 = refused red-tinted ghost.
+        // roads matching HE's crisp Feldweg preview), bit 1 + bit 7 = invalid terrain red ghost,
+        // bit 1 + bit 17 = valid terrain but missing gold/materials amber-gold ghost.
         if (flags & 128u) != 0u {
             return vec4<f32>(mix(c.rgb, vec3<f32>(1.0, 0.20, 0.16), 0.52), c.a * 0.65);
+        }
+        if (flags & 0x20000u) != 0u {
+            return vec4<f32>(mix(c.rgb, vec3<f32>(1.0, 0.72, 0.12), 0.52), c.a * 0.76);
         }
         let ghost_a = select(0.72, 0.90, (flags & 32u) != 0u);
         return vec4<f32>(c.rgb, c.a * ghost_a);
@@ -2802,7 +2806,7 @@ fn range_veil_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         let fp_col = select(
             vec4<f32>(1.0, 0.933, 0.333, 0.95),
             select(vec4<f32>(0.910, 0.235, 0.188, 0.95),
-                   vec4<f32>(0.910, 0.267, 0.220, 0.95), range_u.has_fp == 3u),
+                   vec4<f32>(0.985, 0.720, 0.120, 0.96), range_u.has_fp == 3u),
             range_u.has_fp >= 2u);
         if in_fp && ((tf.x < edge_w && ti.x == range_u.fp_x0) ||
                      (1.0 - tf.x < edge_w && ti.x + 1 == range_u.fp_x1) ||

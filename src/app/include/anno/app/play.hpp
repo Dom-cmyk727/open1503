@@ -59,6 +59,10 @@ struct PlayLoad {
     std::vector<PlacedIsland> placed;
     /// The scene name (the file's stem).
     std::string name;
+    /// Optional presentation metadata from the scenario file (never hashed).
+    std::string display_name;
+    std::string briefing_htm;
+    std::string quest_htm;
     /// The world's type registry (shared: the developer tool reads it after the world moves).
     std::shared_ptr<const sim::TypeRegistry> registry;
 };
@@ -92,6 +96,9 @@ struct FixedPlayOptions {
     bool enhanced_seams = false;
     /// Bitmask of lobby seat indices (0..31) occupied by human players in an AuthoredScenario MP match.
     std::uint32_t mp_human_seat_mask = 0;
+    /// Enables extended original-scenario unit import + full BigBrother script VM (keeps strict
+    /// parity test loaders unchanged when false).
+    bool extended_scenario = false;
 };
 
 /// Registry, `load_scenario_with_links`, `World::create`. The link list names

@@ -218,8 +218,10 @@ formats::Result<PlayLoad, std::string> load_play(const fs::path& game_dir, const
     if (fixed.host_player) {
         cfg.host_player = *fixed.host_player;
     }
+    sim::UnitImportOptions unit_opts;
+    unit_opts.extended = fixed.extended_scenario;
     auto resolved = anno::sim_load::load_scenario_with_context(
-        buf, resolved_file, game_dir, templates, *registry.types, cfg, fixed.rules);
+        buf, resolved_file, game_dir, templates, *registry.types, cfg, fixed.rules, unit_opts);
     if (!resolved) {
         return resolved.error();
     }
@@ -245,6 +247,9 @@ formats::Result<PlayLoad, std::string> load_play(const fs::path& game_dir, const
     // The computer players' profiles come from the scenario, as in the original.
     sim::ExtensionContext extensions = fixed.extensions;
     extensions.ai_profiles = resolved.value().loaded.ai_profiles;
+    if (fixed.extended_scenario) {
+        extensions.scenario_script.extended = 1u;
+    }
     const sim::Seams seams = fixed.enhanced_seams ? sim::enhanced_seams(cfg) : sim::Seams{};
     auto created = sim::World::create(resolved.value().loaded.spec, registry.types, cfg,
                                       fixed.rules, seams, sim::serial_executor(), extensions);
@@ -289,6 +294,10 @@ formats::Result<PlayLoad, std::string> load_play(const fs::path& game_dir, const
     out.world = std::move(created).value();
     out.islands = std::move(islands);
     out.links = std::move(links);
+    out.name = file.stem().string();
+    out.display_name = loaded.display_name;
+    out.briefing_htm = loaded.briefing_htm;
+    out.quest_htm = loaded.quest_htm;
     out.registry = registry.types;
     return out;
 }

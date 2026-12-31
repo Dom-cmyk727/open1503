@@ -374,18 +374,18 @@ void render_main_menu(UiCanvas& c, UiState& st, const GameHudView& game, const U
     draw_title_banner(c, cx, top_y);
 
     const int panel_w = 476;
-    const int panel_h = compact ? 356 : 398;
-    const Rect panel{cx - panel_w / 2, top_y + (compact ? 84 : 96), panel_w, panel_h};
+    const int panel_h = compact ? 394 : 444;
+    const Rect panel{cx - panel_w / 2, top_y + (compact ? 80 : 92), panel_w, panel_h};
     c.draw_parchment_panel(panel, "MAIN MENU");
 
-    int by = panel.y + (compact ? 40 : 46);
+    int by = panel.y + (compact ? 38 : 44);
     const int bx = panel.x + 28;
     const int bw = panel.w - 56;
-    const int bh = compact ? 33 : 38;
-    const int gap = compact ? 7 : 10;
+    const int bh = compact ? 32 : 36;
+    const int gap = compact ? 6 : 9;
 
-    const bool menu_enabled =
-        !st.startup_name_prompt && st.overlay == InGameOverlay::None;
+    const bool menu_enabled = !st.game_source_prompt && !st.startup_name_prompt &&
+                              st.overlay == InGameOverlay::None;
     // Editable Player Name right on the Main Menu (persists across sessions; gated behind modal)
     c.draw_text(bx, by + 7, tr("Governor:"), theme::kInk);
     if (!menu_enabled) {
@@ -432,13 +432,121 @@ void render_main_menu(UiCanvas& c, UiState& st, const GameHudView& game, const U
         st.overlay = InGameOverlay::InGameMenu;
         st.menu_tab = InGameMenuTab::GraphicsWater;
     }
+    by += bh + gap;
+    if (c.button(Rect{bx, by, bw, bh}, "Anno 1503 Game Folder (HE / GOG)", in, menu_enabled)) {
+        st.game_source_prompt = true;
+        st.game_source_first_start = false;
+        st.game_source_path_draft = st.game_source_current_path;
+        st.game_source_path_focused = false;
+    }
     by += bh + gap + 4;
     if (c.button(Rect{bx, by, bw, bh}, "Exit to Desktop", in, menu_enabled, theme::kAccentRed)) {
         out.actions.push_back(ActQuit{});
     }
 
+    // First-start & Main-Menu Anno 1503 (HE / GOG) Game Folder Selection modal
+    if (st.game_source_prompt) {
+        c.fill_rect(Rect{0, 0, W, H}, theme::kBackdrop);
+        const int mw = std::min(W - 32, 640);
+        const int det_rows = static_cast<int>(std::min<std::size_t>(st.detected_game_dirs.size(), 3u));
+        const int mh = 256 + (det_rows > 0 ? (26 + det_rows * 30) : 0);
+        const Rect modal{cx - mw / 2, std::max(24, (H - mh) / 2), mw, mh};
+        c.draw_parchment_panel(modal, "ANNO 1503 GAME FOLDER (HE / GOG)");
+
+        int my = modal.y + 44;
+        const int mx = modal.x + 22;
+        const int cw = modal.w - 44;
+        c.draw_text(mx, my,
+                    tr("Select your Anno 1503 History Edition (Steam/Ubisoft) or GOG folder:"),
+                    theme::kInk);
+        my += 24;
+
+        if (det_rows > 0) {
+            c.draw_text(mx, my, tr("Auto-detected installations:"), theme::kInkMuted);
+            my += 20;
+            for (int i = 0; i < det_rows; ++i) {
+                const auto& det = st.detected_game_dirs[static_cast<std::size_t>(i)];
+                const bool active = (st.game_source_path_draft == det.path);
+                std::string lbl = det.label + "  -  " + det.path;
+                const int max_chars = std::max(16, (cw - 20) / 8);
+                if (static_cast<int>(lbl.size()) > max_chars) {
+                    lbl = lbl.substr(0, static_cast<std::size_t>(max_chars - 3)) + "...";
+                }
+                if (c.button(Rect{mx, my, cw, 26}, lbl, in, true,
+                             active ? theme::kAccentBlue : theme::kButtonNorm)) {
+                    st.game_source_path_draft = det.path;
+                }
+                my += 30;
+            }
+            my += 6;
+        }
+
+        c.draw_text(mx, my, tr("Game directory path:"), theme::kInk);
+        my += 20;
+        const int browse_w = 132;
+        const int field_w = std::max(160, cw - browse_w - 10);
+        const bool was_foc = st.game_source_path_focused;
+        (void)c.text_field(Rect{mx, my, field_w, 32}, st.game_source_path_draft,
+                           "C:/.../Anno 1503 - History Edition", st.game_source_path_focused, in,
+                           260);
+        if (c.button(Rect{mx + field_w + 10, my, browse_w, 32}, "Browse...", in, true,
+                     theme::kAccentBlue)) {
+            st.game_source_path_focused = false;
+            out.actions.push_back(ActBrowseGameDir{});
+        }
+        my += 42;
+
+        // Live validation badge
+        const Rect sbox{mx, my, cw, 34};
+        c.fill_rect(sbox, st.game_source_draft_valid ? Color{36, 68, 38, 225}
+                                                     : Color{84, 30, 26, 225});
+        c.stroke_rect(sbox, st.game_source_draft_valid ? theme::kAccentGreen : theme::kAccentRed, 1);
+        std::string smsg = st.game_source_status_msg;
+        if (smsg.empty()) {
+            smsg = st.game_source_draft_valid
+                       ? (is_german() ? "G\xC3\xBCltiges Anno-1503-Verzeichnis erkannt."
+                                      : "Valid Anno 1503 installation folder detected.")
+                       : (is_german() ? "Bitte ein g\xC3\xBCltiges Anno-1503-Verzeichnis w\xC3\xA4hlen."
+                                      : "Please select a valid Anno 1503 HE or GOG folder.");
+        }
+        const int smax = std::max(16, (cw - 24) / 8);
+        if (static_cast<int>(smsg.size()) > smax) {
+            std::size_t cut = static_cast<std::size_t>(smax - 3);
+            while (cut > 0 && (static_cast<unsigned char>(smsg[cut]) & 0xC0u) == 0x80u) {
+                --cut;
+            }
+            smsg = smsg.substr(0, cut) + "...";
+        }
+        c.draw_text_centered(sbox, smsg,
+                             st.game_source_draft_valid ? Color{210, 252, 206, 255}
+                                                        : Color{255, 214, 206, 255},
+                             1, true);
+
+        const int fy = modal.bottom() - 50;
+        if (!st.game_source_first_start) {
+            if (c.button(Rect{mx, fy, 130, 34}, "Cancel", in)) {
+                st.game_source_prompt = false;
+                st.game_source_path_focused = false;
+            }
+        } else if (!st.game_source_draft_valid) {
+            if (c.button(Rect{mx, fy, 160, 34}, "Continue Later", in)) {
+                st.game_source_prompt = false;
+                st.game_source_path_focused = false;
+            }
+        }
+        const bool confirm_click =
+            c.button(Rect{modal.right() - 212, fy, 190, 34}, "Confirm & Load", in,
+                     st.game_source_draft_valid, theme::kAccentGreen);
+        if ((confirm_click || (was_foc && in.key_enter)) && st.game_source_draft_valid) {
+            out.actions.push_back(ActSetGameDir{st.game_source_path_draft, true});
+            st.game_source_prompt = false;
+            st.game_source_first_start = false;
+            st.game_source_path_focused = false;
+        }
+    }
+
     // First-launch Startup Player Name Prompt modal
-    if (st.startup_name_prompt) {
+    if (!st.game_source_prompt && st.startup_name_prompt) {
         c.fill_rect(Rect{0, 0, W, H}, theme::kBackdrop);
         const Rect modal{cx - 230, H / 2 - 110, 460, 220};
         c.draw_parchment_panel(modal, "WELCOME TO OPEN1503");
@@ -649,10 +757,61 @@ void render_scenario_browser(UiCanvas& c, UiState& st, const GameHudView& game, 
     draw_maritime_backdrop(c, now_ms, game.edition_label);
     const int cx = c.width() / 2;
     const int cy = c.height() / 2;
-    const Rect p{cx - 350, std::max(24, cy - 270), 700, 540};
+    const Rect p{cx - 370, std::max(24, cy - 280), 740, 560};
     c.draw_parchment_panel(p, "SCENARIOS & HISTORY EDITION MAPS");
 
-    const Rect list_box{p.x + 24, p.y + 52, p.w - 48, 376};
+    // Category filter strip: All, Campaign, Singleplayer, Tutorial, Endless, Multiplayer
+    static constexpr const char* kCatLabels[6] = {"All",      "Campaign", "Single",
+                                                  "Tutorial", "Endless",  "Multi"};
+    const int tab_y = p.y + 46;
+    const int tab_w = (p.w - 48 - 5 * 6) / 6;
+    for (int t = 0; t < 6; ++t) {
+        const Rect tr{p.x + 24 + t * (tab_w + 6), tab_y, tab_w, 26};
+        const bool active = (st.scenario_category_filter == t);
+        if (c.button(tr, kCatLabels[t], in, true,
+                     active ? theme::kAccentBlue : theme::kTimberMid)) {
+            st.scenario_category_filter = t;
+            st.scenario_scroll = 0;
+        }
+    }
+
+    auto cat_matches = [](const formats::ScenarioEntry& sc, int filter) -> bool {
+        if (filter == 0) return true;
+        std::string low = sc.category;
+        for (char& ch : low) {
+            if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+        }
+        if (filter == 1) return low.find("kampagne") != std::string::npos;
+        if (filter == 2) return low.find("single") != std::string::npos && !sc.endless;
+        if (filter == 3) return low.find("tutorial") != std::string::npos;
+        if (filter == 4) return sc.endless && !sc.multiplayer;
+        if (filter == 5) return sc.multiplayer;
+        return true;
+    };
+    auto friendly_cat = [](const std::string& cat) -> const char* {
+        std::string low = cat;
+        for (char& ch : low) {
+            if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+        }
+        if (low.find("kampagne") != std::string::npos) return "Campaign";
+        if (low == "0200single") return "Single";
+        if (low == "0201singleaddon") return "Add-On";
+        if (low.find("tutorial") != std::string::npos) return "Tutorial";
+        if (low.find("multiendlos") != std::string::npos) return "MP Endless";
+        if (low.find("multi") != std::string::npos) return "Multiplayer";
+        if (low.find("endlos") != std::string::npos) return "Endless";
+        return cat.empty() ? "Scenario" : cat.c_str();
+    };
+
+    std::vector<int> filtered;
+    filtered.reserve(st.scenarios.size());
+    for (int i = 0; i < static_cast<int>(st.scenarios.size()); ++i) {
+        if (cat_matches(st.scenarios[static_cast<std::size_t>(i)], st.scenario_category_filter)) {
+            filtered.push_back(i);
+        }
+    }
+
+    const Rect list_box{p.x + 24, tab_y + 34, p.w - 48, 356};
     c.fill_rect(list_box, theme::kParchmentDeep);
     c.stroke_rect(list_box, theme::kTimberLight, 1);
 
@@ -660,17 +819,18 @@ void render_scenario_browser(UiCanvas& c, UiState& st, const GameHudView& game, 
     if (in.wheel_y != 0 && list_box.contains(in.mouse_x, in.mouse_y)) {
         st.scenario_scroll -= in.wheel_y * 2;
     }
-    const int max_scroll = std::max(0, static_cast<int>(st.scenarios.size()) - visible_rows);
+    const int max_scroll = std::max(0, static_cast<int>(filtered.size()) - visible_rows);
     st.scenario_scroll = std::clamp(st.scenario_scroll, 0, max_scroll);
 
-    if (st.scenarios.empty()) {
-        c.draw_text_centered(list_box, "No .sze scenarios found in game directory.", theme::kInkMuted);
+    if (filtered.empty()) {
+        c.draw_text_centered(list_box, "No .sze scenarios found in this category.", theme::kInkMuted);
     } else {
         for (int i = 0; i < visible_rows; ++i) {
-            const int idx = st.scenario_scroll + i;
-            if (idx >= static_cast<int>(st.scenarios.size())) {
+            const int fidx = st.scenario_scroll + i;
+            if (fidx >= static_cast<int>(filtered.size())) {
                 break;
             }
+            const int idx = filtered[static_cast<std::size_t>(fidx)];
             const auto& sc = st.scenarios[static_cast<std::size_t>(idx)];
             const Rect row{list_box.x + 2, list_box.y + 2 + i * 28, list_box.w - 4, 26};
             const bool sel = (idx == st.scenario_selected);
@@ -680,9 +840,11 @@ void render_scenario_browser(UiCanvas& c, UiState& st, const GameHudView& game, 
             } else if (hov) {
                 c.fill_rect(row, Color{198, 178, 138, 255});
             }
-            std::string label = "[" + sc.category + "]  " + sc.name;
-            if (sc.multiplayer) {
-                label += "  (MP)";
+            std::string label = std::string("[") + friendly_cat(sc.category) + "]  ";
+            if (!sc.title.empty() && sc.title != sc.name) {
+                label += sc.title + "  (" + sc.name + ")";
+            } else {
+                label += sc.name;
             }
             c.draw_text(row.x + 10, row.y + 6, label, sel ? theme::kGoldBright : theme::kInk, 1,
                         sel);
@@ -692,15 +854,15 @@ void render_scenario_browser(UiCanvas& c, UiState& st, const GameHudView& game, 
         }
     }
 
-    c.checkbox(Rect{p.x + 24, list_box.bottom() + 10, 290, 28},
-               "Enable Enhanced Rules (Living Economy + AI)", st.scenario_enhanced_rules, in);
+    c.checkbox(Rect{p.x + 24, list_box.bottom() + 10, 278, 28},
+               "Enhanced Rules (Economy + AI)", st.scenario_enhanced_rules, in);
     if (st.scenario_enhanced_rules) {
-        if (c.cycle_button(Rect{p.x + 324, list_box.bottom() + 10, 170, 28}, "AI:",
+        if (c.cycle_button(Rect{p.x + 314, list_box.bottom() + 10, 174, 28}, "AI:",
                            st.scenario_ai_mode != 0u ? "Improved" : "Classic", in)) {
             st.scenario_ai_mode = st.scenario_ai_mode != 0u ? 0u : 1u;
         }
         if (st.scenario_ai_mode != 0u) {
-            c.checkbox(Rect{p.x + 502, list_box.bottom() + 10, 114, 28}, "AI Bonus",
+            c.checkbox(Rect{p.x + 498, list_box.bottom() + 10, 118, 28}, "AI Bonus",
                        st.scenario_ai_subsidy, in);
         }
     }
@@ -2843,7 +3005,19 @@ void render_ship_panel(UiCanvas& c, UiState& st, const GameHudView& game, const 
     const auto& s = *game.selected_ship;
     const bool docked = s.is_own && s.nearby_kontor.has_value();
     const Rect p = ship_panel_rect(c, docked);
-    c.draw_parchment_panel(p, s.label + (s.is_own ? " (Your Fleet)" : " (Foreign Vessel)"));
+    std::string hdr = s.label + (s.is_own ? " (Your Fleet)" : " (Foreign Vessel)");
+    const int hdr_max_w = std::max(80, p.w - 32);
+    if (c.measure_text(hdr, 1) > hdr_max_w) {
+        std::size_t len = hdr.size();
+        while (len > 0 && c.measure_text(hdr.substr(0, len) + "...", 1) > hdr_max_w) {
+            --len;
+            while (len > 0 && (static_cast<unsigned char>(hdr[len]) & 0xC0u) == 0x80u) {
+                --len;
+            }
+        }
+        hdr = hdr.substr(0, len) + "...";
+    }
+    c.draw_parchment_panel(p, hdr);
 
     int y = p.y + 40;
     const int x = p.x + 14;
@@ -3603,10 +3777,19 @@ void render_bottom_status_bar(UiCanvas& c, const GameHudView& game) {
         const auto& city =
             game.own_cities[std::min(game.selected_city_idx, game.own_cities.size() - 1)];
         const bool compact = bar.w < 1100;
+        std::string city_lbl = font_bytes(city.name);
+        const std::size_t city_lim = compact ? 12u : 18u;
+        if (city_lbl.size() > city_lim) {
+            std::size_t cut = city_lim - 3u;
+            while (cut > 0 && (static_cast<unsigned char>(city_lbl[cut]) & 0xC0u) == 0x80u) {
+                --cut;
+            }
+            city_lbl = city_lbl.substr(0, cut) + "...";
+        }
         std::snprintf(res_txt, sizeof(res_txt),
-                      compact ? "  |  %.12s  Cap %ut  T%u W%u B%u M%u F%u"
-                              : "  |  %.18s  Cap %ut  Tools %u  Wood %u  Bricks %u  Marble %u  Food %u",
-                      font_bytes(city.name).c_str(), city.capacity_tons, game.stock_tools, game.stock_wood,
+                      compact ? "  |  %s  Cap %ut  T%u W%u B%u M%u F%u"
+                              : "  |  %s  Cap %ut  Tools %u  Wood %u  Bricks %u  Marble %u  Food %u",
+                      city_lbl.c_str(), city.capacity_tons, game.stock_tools, game.stock_wood,
                       game.stock_bricks, game.stock_marble, game.stock_food);
         resources += res_txt;
     }
@@ -3710,6 +3893,17 @@ void render_diplomacy_panel(UiCanvas& c, UiState& st, const GameHudView& game, c
         }
         const int max_scroll = std::max(0, static_cast<int>(visible.size()) - max_rows);
         st.diplomacy_scroll = std::clamp(st.diplomacy_scroll, 0, max_scroll);
+        if (max_scroll > 0) {
+            const int track_y = p.y + 46;
+            const int track_h = std::max(32, p.bottom() - 52 - track_y);
+            const Rect track{p.right() - 12, track_y, 6, track_h};
+            c.fill_rect(track, Color{42, 32, 22, 180});
+            const int thumb_h = std::max(
+                18, (track_h * max_rows) / std::max(1, static_cast<int>(visible.size())));
+            const int thumb_y =
+                track_y + ((track_h - thumb_h) * st.diplomacy_scroll) / std::max(1, max_scroll);
+            c.fill_rect(Rect{track.x, thumb_y, track.w, thumb_h}, theme::kGoldBorder);
+        }
         for (int vi = st.diplomacy_scroll; vi < static_cast<int>(visible.size()); ++vi) {
             if (y + 38 > p.bottom() - 48) {
                 break;
@@ -3727,7 +3921,15 @@ void render_diplomacy_panel(UiCanvas& c, UiState& st, const GameHudView& game, c
                                    : (d.kind == 16u) ? (de ? "Venedig" : "Venice")
                                    : (d.kind == 12u) ? (de ? "KI" : "AI")
                                                      : (de ? "Spieler" : "Player");
-            const std::string name_line = d.name.substr(0, 16) + " [" + role_tag + "]";
+            std::string short_nm = d.name;
+            if (short_nm.size() > 16u) {
+                std::size_t cut = 13u;
+                while (cut > 0u && (static_cast<unsigned char>(short_nm[cut]) & 0xC0u) == 0x80u) {
+                    --cut;
+                }
+                short_nm = short_nm.substr(0, cut) + "...";
+            }
+            const std::string name_line = short_nm + " [" + role_tag + "]";
             c.draw_text(row.x + 28, row.y + 5, name_line, theme::kInk);
 
             // Standing / Attitude bar (0..100) right below faction name
@@ -3801,7 +4003,7 @@ void render_diplomacy_panel(UiCanvas& c, UiState& st, const GameHudView& game, c
                 }
                 bx += 92;
                 if (d.trade_pact || d.alliance) {
-                    if (c.button(Rect{bx, row.y + 6, 92, 24}, "Cancel", in, d.alive,
+                    if (c.button(Rect{bx, row.y + 6, 92, 24}, "Break Pact", in, d.alive,
                                  theme::kAccentAmber)) {
                         out.actions.push_back(ActSimCommand{
                             sim::make_diplomacy_cmd({d.id, sim::DiplomacyKind::CancelTreaty, 0})});
@@ -4769,16 +4971,21 @@ void render_research_panel(UiCanvas& c, UiState& st, const GameHudView& game, co
         }
         const bool has_bldg =
             item.requires_university ? game.has_university : (game.has_school || game.has_university);
-        const Color bg = item.researched
-                             ? Color{200, 224, 188, 252}
-                             : (item.in_progress
-                                    ? Color{234, 220, 176, 252}
-                                    : (item.can_research ? Color{238, 228, 204, 252}
-                                                         : Color{196, 186, 166, 245}));
+        const Color bg =
+            item.researched
+                ? Color{200, 224, 188, 252}
+                : (item.in_progress
+                       ? Color{234, 220, 176, 252}
+                       : (item.queue_pos > 0u
+                              ? Color{202, 224, 236, 252}
+                              : (item.can_research ? Color{238, 228, 204, 252}
+                                                   : Color{196, 186, 166, 245})));
         const Color bd = is_hov ? Color{214, 164, 48, 255}
-                                : (item.researched ? theme::kAccentGreen
-                                                   : (item.in_progress ? theme::kAccentBlue
-                                                                       : theme::kTimberLight));
+                                : (item.researched
+                                       ? theme::kAccentGreen
+                                       : ((item.in_progress || item.queue_pos > 0u)
+                                              ? theme::kAccentBlue
+                                              : theme::kTimberLight));
         c.fill_rect(r, bg);
         c.stroke_rect(r, bd, is_hov ? 2 : 1);
 
@@ -4824,6 +5031,13 @@ void render_research_panel(UiCanvas& c, UiState& st, const GameHudView& game, co
             char plbl[32];
             std::snprintf(plbl, sizeof(plbl), "%d%%", item.progress_pct);
             c.draw_text_centered(act_r, plbl, Color{255, 250, 238, 255}, 1, true);
+        } else if (item.queue_pos > 0u) {
+            char qlbl[40];
+            std::snprintf(qlbl, sizeof(qlbl), de ? "#%u Warteschlange (X)" : "#%u Queued (Cancel)",
+                          static_cast<unsigned>(item.queue_pos));
+            if (c.button(act_r, qlbl, in, true, theme::kAccentBlue)) {
+                out.actions.push_back(ActSimCommand{sim::make_research_cmd({item.id})});
+            }
         } else {
             char blbl[40];
             std::snprintf(blbl, sizeof(blbl), de ? "%u Wi / %ug" : "%u Kn / %ug",
@@ -6291,6 +6505,144 @@ void render_ingame_hud(UiCanvas& c, UiState& st, const GameHudView& game, const 
         render_ingame_menu(c, st, game, mp, in, out);
     }
 
+    // Active Scenario Mission Objectives & Briefing HUD (Campaign / Singleplayer / Tutorial)
+    bool scenario_hud_capture = false;
+    if (game.is_scenario_mission && st.overlay == InGameOverlay::None) {
+        if (game.scenario_text_seq > st.last_seen_scenario_text_seq &&
+            !game.scenario_briefing_text.empty()) {
+            st.last_seen_scenario_text_seq = game.scenario_text_seq;
+            st.scenario_briefing_open = true;
+        }
+        const int top_y =
+            mp_pill_rect.w > 0 ? mp_pill_rect.bottom() + 8 : (st.use_he_hud ? 12 : 44);
+        const Rect toggle_btn{12, top_y, 172, 26};
+        const std::string qlabel =
+            is_german() ? (st.scenario_questlog_open ? "Auftr\xC3\xA4ge [J] (-)" : "Auftr\xC3\xA4ge [J] (+)")
+                        : (st.scenario_questlog_open ? "Objectives [J] (-)" : "Objectives [J] (+)");
+        if (c.button(toggle_btn, qlabel, in, true, theme::kTimberMid)) {
+            st.scenario_questlog_open = !st.scenario_questlog_open;
+        }
+        scenario_hud_capture = scenario_hud_capture || toggle_btn.contains(in.mouse_x, in.mouse_y);
+        if (!game.scenario_briefing_text.empty()) {
+            const Rect bbtn{toggle_btn.right() + 6, top_y, 92, 26};
+            if (c.button(bbtn, is_german() ? "Bericht" : "Briefing", in, true, theme::kAccentBlue)) {
+                st.scenario_briefing_open = !st.scenario_briefing_open;
+            }
+            scenario_hud_capture = scenario_hud_capture || bbtn.contains(in.mouse_x, in.mouse_y);
+        }
+        if (game.scenario_alert_seq > 0u && game.scenario_alert_x >= 0 && game.scenario_alert_y >= 0) {
+            const Rect abtn{toggle_btn.right() + (game.scenario_briefing_text.empty() ? 6 : 104),
+                            top_y, 108, 26};
+            if (c.button(abtn, is_german() ? "Ziel zeigen" : "Show Alert", in, true,
+                         theme::kGoldBorder)) {
+                out.actions.push_back(ActMinimapPan{static_cast<float>(game.scenario_alert_x),
+                                                    static_cast<float>(game.scenario_alert_y)});
+            }
+            scenario_hud_capture = scenario_hud_capture || abtn.contains(in.mouse_x, in.mouse_y);
+        }
+        if (st.scenario_questlog_open) {
+            const int qw = std::min(380, std::max(260, c.width() / 3));
+            const int max_lines = 10;
+            std::vector<std::pair<std::string, bool>> wrapped;
+            for (const auto& obj : game.scenario_objectives) {
+                const std::string prefix = obj.completed ? "[OK] " : "* ";
+                std::string cur = prefix + obj.text;
+                const std::size_t max_chars = static_cast<std::size_t>(std::max(24, (qw - 24) / 7));
+                while (cur.size() > max_chars && static_cast<int>(wrapped.size()) < max_lines) {
+                    std::size_t sp = cur.rfind(' ', max_chars);
+                    if (sp == std::string::npos || sp < 8u) sp = max_chars;
+                    wrapped.push_back({cur.substr(0, sp), obj.completed});
+                    cur = "  " + cur.substr(sp + (cur[sp] == ' ' ? 1u : 0u));
+                }
+                if (!cur.empty() && static_cast<int>(wrapped.size()) < max_lines) {
+                    wrapped.push_back({cur, obj.completed});
+                }
+            }
+            if (wrapped.empty()) {
+                wrapped.push_back({is_german() ? "* Mission aktiv — siehe Bericht."
+                                               : "* Mission active — see Briefing.",
+                                   false});
+            }
+            const int trib_h = static_cast<int>(game.scenario_tributes.size()) * 32;
+            const int qh = 34 + static_cast<int>(wrapped.size()) * 16 + trib_h + 10;
+            const Rect qbox{12, toggle_btn.bottom() + 4, qw, qh};
+            c.fill_rect(qbox, Color{30, 23, 16, 224});
+            c.stroke_rect(qbox, theme::kGoldBorder, 1);
+            c.draw_text(qbox.x + 10, qbox.y + 8, game.scenario_title, theme::kGoldBright, 1, true);
+            int ly = qbox.y + 28;
+            for (const auto& [line, done] : wrapped) {
+                c.draw_text(qbox.x + 10, ly, line,
+                            done ? Color{140, 230, 145, 255} : Color{242, 230, 200, 255});
+                ly += 16;
+            }
+            for (const auto& tr : game.scenario_tributes) {
+                std::string tlabel =
+                    (is_german() ? "Tribut: " : "Pay ") + tr.demander_name + " (";
+                if (tr.gold > 0u) tlabel += std::to_string(tr.gold) + "g";
+                if (!tr.goods_label.empty()) {
+                    if (tr.gold > 0u) tlabel += " + ";
+                    tlabel += tr.goods_label;
+                }
+                tlabel += ")";
+                const Rect tbtn{qbox.x + 10, ly + 4, qbox.w - 20, 26};
+                const int tmax_w = std::max(60, tbtn.w - 16);
+                if (c.measure_text(tlabel, 1) > tmax_w) {
+                    std::size_t len = tlabel.size();
+                    while (len > 0 && c.measure_text(tlabel.substr(0, len) + "...", 1) > tmax_w) {
+                        --len;
+                        while (len > 0 && (static_cast<unsigned char>(tlabel[len]) & 0xC0u) == 0x80u) {
+                            --len;
+                        }
+                    }
+                    tlabel = tlabel.substr(0, len) + "...";
+                }
+                if (c.button(tbtn, tlabel, in, tr.can_afford,
+                             tr.can_afford ? theme::kAccentGreen : theme::kTimberDark)) {
+                    out.actions.push_back(ActPayTribute{tr.demander});
+                }
+                ly += 32;
+            }
+            scenario_hud_capture = scenario_hud_capture || qbox.contains(in.mouse_x, in.mouse_y);
+        }
+        if (st.scenario_briefing_open && !game.scenario_briefing_text.empty()) {
+            const int bw = std::min(560, c.width() - 60);
+            const int bh = 280;
+            const Rect br{(c.width() - bw) / 2, (c.height() - bh) / 2, bw, bh};
+            c.draw_parchment_panel(br, game.scenario_briefing_title.empty()
+                                           ? (is_german() ? "MISSIONSBERICHT" : "MISSION BRIEFING")
+                                           : game.scenario_briefing_title);
+            const int wrap_max_w = std::max(180, bw - 56);
+            std::string rem = game.scenario_briefing_text;
+            int by = br.y + 52;
+            for (int line_i = 0; line_i < 10 && !rem.empty(); ++line_i) {
+                if (c.measure_text(rem, 1) <= wrap_max_w) {
+                    c.draw_text(br.x + 24, by, rem, theme::kInk);
+                    rem.clear();
+                } else {
+                    std::size_t cut = rem.size();
+                    while (cut > 1u && c.measure_text(rem.substr(0, cut), 1) > wrap_max_w) {
+                        --cut;
+                        while (cut > 1u && (static_cast<unsigned char>(rem[cut]) & 0xC0u) == 0x80u) {
+                            --cut;
+                        }
+                    }
+                    std::size_t sp = rem.rfind(' ', cut);
+                    if (sp != std::string::npos && sp >= 10u) {
+                        cut = sp;
+                    }
+                    c.draw_text(br.x + 24, by, rem.substr(0, cut), theme::kInk);
+                    rem = rem.substr(cut + (cut < rem.size() && rem[cut] == ' ' ? 1u : 0u));
+                }
+                by += 17;
+            }
+            if (c.button(Rect{br.x + (bw - 150) / 2, br.bottom() - 48, 150, 32},
+                         is_german() ? "Weiter" : "Continue", in, true, theme::kAccentGreen)) {
+                st.scenario_briefing_open = false;
+            }
+            scenario_hud_capture = true;
+        }
+    }
+
     // K4: Victory / Defeat / Bankruptcy End-of-Match Modal Overlay (f_09h23m45s)
     const bool show_match_result =
         (game.local_player_defeated || game.local_player_victorious) &&
@@ -6299,16 +6651,27 @@ void render_ingame_hud(UiCanvas& c, UiState& st, const GameHudView& game, const 
         const Rect mr{(c.width() - 520) / 2, (c.height() - 230) / 2, 520, 230};
         const std::string title =
             game.local_player_victorious
-                ? "VICTORY  -  EMPIRE TRIUMPHANT!"
-                : (game.local_player_bankrupt ? "BANKRUPTCY  -  TREASURY INSOLVENT"
-                                              : "DEFEAT  -  COLONY LOST");
+                ? (game.is_scenario_mission
+                       ? (is_german() ? "MISSION ERF\xC3\x9CLLT!" : "SCENARIO VICTORY!")
+                       : "VICTORY  -  EMPIRE TRIUMPHANT!")
+                : (game.local_player_bankrupt
+                       ? "BANKRUPTCY  -  TREASURY INSOLVENT"
+                       : (game.is_scenario_mission
+                              ? (is_german() ? "MISSION GESCHEITERT" : "SCENARIO FAILED")
+                              : "DEFEAT  -  COLONY LOST"));
         c.draw_parchment_panel(mr, title);
         const std::string body_msg =
             game.local_player_victorious
-                ? "All rival governors have fallen. Your empire rules the archipelago!"
+                ? (game.is_scenario_mission
+                       ? (is_german() ? "Alle Missionsziele wurden erfolgreich erf\xC3\xBCllt!"
+                                      : "All scenario objectives have been completed!")
+                       : "All rival governors have fallen. Your empire rules the archipelago!")
                 : (game.local_player_bankrupt
                        ? "Your coffers fell below -3000g past the grace period and creditors seized your colonies."
-                       : "Your last settlement and flagship have been lost.");
+                       : (game.is_scenario_mission
+                              ? (is_german() ? "Die Missionsbedingungen konnten nicht erf\xC3\xBCllt werden."
+                                             : "The scenario mission objectives were failed.")
+                              : "Your last settlement and flagship have been lost."));
         c.draw_text_centered(Rect{mr.x + 20, mr.y + 56, mr.w - 40, 32}, body_msg,
                              game.local_player_victorious ? theme::kAccentGreen : theme::kAccentRed);
         char stats[128];
@@ -6352,6 +6715,7 @@ void render_ingame_hud(UiCanvas& c, UiState& st, const GameHudView& game, const 
             }
         }
         out.captures_mouse = out.captures_mouse || panel_input || over_panel(st.overlay) ||
+                             scenario_hud_capture ||
                              (mp_pill_rect.w > 0 && mp_pill_rect.contains(in.mouse_x, in.mouse_y)) ||
                              (chat_input_rect.w > 0 &&
                               chat_input_rect.contains(in.mouse_x, in.mouse_y));
@@ -6389,6 +6753,7 @@ UiRenderResult render_and_handle_ui(assets::Rgba& target, UiState& state, const 
     // result, the notification stack is the only part of the window we touch.
     const bool toasts_only = state.screen == AppScreen::InGame && state.use_he_hud &&
                              state.overlay == InGameOverlay::None && !mp.active &&
+                             !game.is_scenario_mission &&
                              (state.match_result_dismissed ||
                               (!game.local_player_victorious && !game.local_player_defeated));
     if (state.dragging_panel != state.overlay || input.mouse_clicked) {

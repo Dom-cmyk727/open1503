@@ -33,6 +33,7 @@ struct ScriptEnvironment {
     std::uint32_t player_slots = 32, timer_count = 5;
     std::span<const std::string_view> goods_names{}; // registry order, index0 is UNUSED
     std::optional<std::string_view> asset_namespace{};
+    bool extended = false; // full BigBrother scenario compiler/VM (keeps strict tests untouched)
 };
 struct ScriptMapping {
     std::string name;
@@ -48,13 +49,42 @@ struct ScriptCityObject {
     IslandId island;
     CityNo city;
 };
+struct ScriptFigureObject {
+    std::string name;
+    std::uint32_t raw_id = 0;
+};
+struct ScriptBuildingObject {
+    std::string name;
+    std::int32_t x = 0, y = 0;
+    TypeId type;
+};
+struct ScriptExtQuery {
+    std::string subject; // "AREA", "OBJECT", "PLAYER"
+    std::string name;    // uppercased target name
+    std::string query;   // uppercased query verb
+    std::string arg;     // optional uppercased string argument
+    std::string str_value;
+    bool has_str_value = false;
+    std::uint32_t offset = 0;
+};
+struct ScriptExtArg {
+    enum class Kind : std::uint8_t { Bool, Number, String } kind = Kind::String;
+    std::string text;
+    std::int32_t number = 0;
+};
+struct ScriptExtCall {
+    std::string name; // uppercased action verb
+    std::vector<ScriptExtArg> args;
+    std::uint32_t offset = 0;
+};
 enum class ScriptQuery : std::uint8_t {
     Signal,
     Playtime,
     Timer,
     ShipTouch,
     SoldierTouch,
-    CityKilled
+    CityKilled,
+    ExtendedQuery
 };
 enum class ScriptCompare : std::uint8_t { Truth, Equal, Less, Greater };
 struct ScriptExpr {
@@ -73,7 +103,8 @@ enum class ScriptAction : std::uint8_t {
     TimerStart,
     TimerStop,
     MoneyAdd,
-    PlayWave
+    PlayWave,
+    ExtendedCall
 };
 struct ScriptInstruction {
     ScriptAction action = ScriptAction::Assign;
@@ -92,13 +123,18 @@ struct ScriptProgram {
     std::vector<std::uint8_t> initial;
     std::vector<ScriptMapping> mappings;
     std::vector<ScriptArea> areas;
-    std::vector<ScriptCityObject> city_objects; // derived from source, never persisted
-    std::string asset_namespace;                // one normalized derived prefix per program
+    std::vector<ScriptCityObject> city_objects;         // derived from source, never persisted
+    std::vector<ScriptFigureObject> figure_objects;     // extended mode only
+    std::vector<ScriptBuildingObject> building_objects; // extended mode only
+    std::vector<ScriptExtQuery> ext_queries;            // extended mode only
+    std::vector<ScriptExtCall> ext_calls;               // extended mode only
+    std::string asset_namespace;                        // one normalized derived prefix per program
     std::vector<std::string> assets; // relative names; total bytes bounded by source bytes
     std::vector<ScriptExpr> expressions;
     std::vector<ScriptInstruction> init;
     std::vector<ScriptIf> branches;
     bool kernel_empty = true; // derived syntax fact; includes empty INIT/IF/SET presence
+    bool extended = false;
 };
 struct ScriptState {
     ScriptContext context = ScriptContext::Missing;
@@ -129,6 +165,13 @@ struct ScriptHost {
     virtual bool money(std::uint32_t, std::int32_t) { return false; }
     virtual bool touch(const ScriptArea&, std::uint32_t, bool, ScriptWork&, bool&) { return false; }
     virtual bool city_killed(IslandId, CityNo, bool&) { return false; }
+    virtual bool ext_query(const ScriptProgram&, const ScriptExtQuery&, ScriptWork&,
+                           std::int32_t&) {
+        return false;
+    }
+    virtual bool ext_action(const ScriptProgram&, const ScriptExtCall&, ScriptWork&) {
+        return false;
+    }
     virtual std::uint32_t timer_seconds(std::uint32_t index) const = 0;
 };
 [[nodiscard]] formats::Result<ScriptProgram, ScriptError>

@@ -94,7 +94,9 @@ enum EnhancedWireType : std::uint16_t {
     /// Toggle optional any-side building road connection rule (header tag 5 road_access_rules).
     kWireSetRoadAccess = 0xF118,
     kWireSetGolondrina = 0xF119,
-    kWireEnhancedLast = kWireSetGolondrina,
+    /// Scenario tribute settlement (SETTRIBUTE -> PLAYER.PAID_TRIBUTE_TO).
+    kWirePayTribute = 0xF11A,
+    kWireEnhancedLast = kWirePayTribute,
 };
 
 /// Enhanced gameplay land-figure job codes (shared by sim, figure layer, minimap & app controls).
@@ -416,6 +418,8 @@ struct PirateActionPayload {
 [[nodiscard]] Body make_set_road_access_cmd(bool any_side);
 /// Host command to enable or disable new La Golondrina orders.
 [[nodiscard]] Body make_set_golondrina_cmd(bool enabled);
+/// Settle an active scenario tribute demand to `demander` (deducting gold and goods).
+[[nodiscard]] Body make_pay_tribute_cmd(PlayerId demander);
 
 /// Parses and executes an enhanced command (0xF100..0xF119) inside World::apply.
 [[nodiscard]] ApplyResult apply_enhanced_command(World& world, const Command& cmd,

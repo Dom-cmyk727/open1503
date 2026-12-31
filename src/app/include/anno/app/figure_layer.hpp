@@ -373,6 +373,7 @@ class FigureLayer {
     std::vector<render::UnitSprite> land_hp_bars_;
     std::vector<render::UnitSprite> wake_foams_;
     std::map<std::uint32_t, render::UnitSprite> ship_flags_;
+    std::unordered_map<std::uint64_t, std::pair<std::int16_t, std::int16_t>> mast_tips_;
     std::vector<render::UnitSprite> vfx_balls_;
     std::vector<render::UnitSprite> vfx_flashes_;
     std::vector<render::UnitSprite> vfx_smokes_;

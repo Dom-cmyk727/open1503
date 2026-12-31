@@ -18,7 +18,17 @@ std::uint32_t group_of(std::uint32_t prodtype) {
     return ((prodtype - 1U) & ~0x1fU) + 1U;
 }
 
-enum class Class : std::uint8_t { Ordinary, Coast, Road, Pier, Ramp, Mountain, TileObject, Other };
+enum class Class : std::uint8_t {
+    Ordinary,
+    Coast,
+    Road,
+    Pier,
+    Ramp,
+    Bridge,
+    Mountain,
+    TileObject,
+    Other
+};
 
 /// Whether the registry holds ore evidence for `ware`: a figure type that is an ore symbol
 /// (BEWOHNTYPE 145) of that WARE (stream 135 FigureType::ware, AnnoWelt deposit class +0x84). The
@@ -77,6 +87,9 @@ Class classify(const BuildingType& t, const PlacementParams& p, const TypeRegist
     }
     if (p.allow_road_piers && is_road_ramp(t)) {
         return Class::Ramp;
+    }
+    if (p.allow_road_piers && is_road_bridge(t)) {
+        return Class::Bridge;
     }
     // FERTILITY-1 1a: the single-quad tile object (the type's own flag word &
     // 3
@@ -302,6 +315,13 @@ bool is_road_ramp(const BuildingType& t, const RoadParams& p) {
            (t.flags_word & 0x10U) == 0 && cls == p.road_class && t.width == 1 && t.height == 1;
 }
 
+bool is_road_bridge(const BuildingType& t, const RoadParams& p) {
+    const std::uint32_t cls = t.flags_word & 0x7000U;
+    return t.prodtype == p.bridge_prodtype && t.flags_word <= 0xffffU &&
+           (t.flags_word & 0x10U) == 0 && (cls == p.road_class || cls == p.slope_class) &&
+           t.width == 1 && t.height == 1;
+}
+
 bool is_road_family(const BuildingType& t, const RoadParams& p) {
     return t.prodtype != 0 && group_of(t.prodtype) == p.road_group &&
            t.prodtype != p.bridge_prodtype && (t.flags_word & p.road_family_flag) != 0;
@@ -369,15 +389,27 @@ PlacementResult placement_rule(const Island& island, const TypeRegistry& types,
             if (existing == nullptr) {
                 return kUnsupported;
             }
-            if (site::overlap_with_existing(effective, *existing) != site::Compat::Compatible) {
+            if (params.allow_road_piers && is_river_object(*existing)) {
+                // Only bridges may be built on river/waterfall tiles; regular roads & buildings
+                // never pave over rivers.
+                if (cls != Class::Bridge) {
+                    return {Reject::Occupied, 0};
+                }
+            } else if (site::overlap_with_existing(effective, *existing) != site::Compat::Compatible) {
                 // In Enhanced Mode, roads/ramps clear 1x1 foothill boulders & coastal rocks
                 // (group 0x141: FELSEN 321 / KLIPPE 322) while never slicing halfway into
                 // multi-tile mountain crags whose sprite would clip over the road.
                 const bool rock_clearable =
-                    params.allow_road_piers && (cls == Class::Road || cls == Class::Ramp) &&
+                    params.allow_road_piers &&
+                    (cls == Class::Road || cls == Class::Ramp || cls == Class::Bridge) &&
                     group_of(existing->prodtype) == 0x141U && existing->width == 1u &&
                     existing->height == 1u;
-                if (!rock_clearable) {
+                const bool bridge_replaces_road =
+                    cls == Class::Bridge &&
+                    (is_land_road(*existing) || is_road_ramp(*existing) ||
+                     is_road_bridge(*existing) ||
+                     types.crop_info(existing->id).is_crop_family);
+                if (!rock_clearable && !bridge_replaces_road) {
                     return {Reject::Occupied, 0};
                 }
             }
@@ -424,6 +456,57 @@ PlacementResult placement_rule(const Island& island, const TypeRegistry& types,
             return {Reject::TerrainRefused, 0};
         }
         return {Reject::None, static_cast<std::uint8_t>(base_lo)};
+    }
+    if (cls == Class::Bridge) {
+        const std::optional<WindowLevels> win = read_window(grid, rec, fw, fh);
+        if (!win) {
+            return kUnsupported;
+        }
+        // Bridges cross rivers/waterfalls (PRODTYPE 353/355) or connect immediately adjacent to a
+        // river/bridge tile on the bank, refusing sheer cliff walls and open deep ocean.
+        if ((win->mx - win->raw_lo) > 32U || win->mx < 32U) {
+            return {Reject::TerrainRefused, 0};
+        }
+        auto tile_obj = [&](std::int32_t tx, std::int32_t ty) -> std::uint32_t {
+            const Slot ti = island.tiles.index_of(tx, ty);
+            if (ti == kNoSlot) {
+                return 0u;
+            }
+            if (params.object_overlay != nullptr) {
+                if (const auto it = params.object_overlay->find(ti);
+                    it != params.object_overlay->end()) {
+                    return it->second.v;
+                }
+            }
+            return island.tiles.object(ti);
+        };
+        auto is_river_or_bridge_at = [&](std::int32_t tx, std::int32_t ty) -> bool {
+            const std::uint32_t oid = tile_obj(tx, ty);
+            if (oid != 0u) {
+                if (const BuildingType* bt = types.find(TypeId{oid}); bt != nullptr) {
+                    return is_river_object(*bt) || is_road_bridge(*bt) || bt->prodtype == 198U;
+                }
+            }
+            const Slot ti = island.tiles.index_of(tx, ty);
+            return ti != kNoSlot && island.tiles.walk_mask(ti) == 0x1ffu &&
+                   island.tiles.walk_code(ti) == 7u;
+        };
+        bool on_or_by_river = is_river_or_bridge_at(rec.x, rec.y);
+        if (!on_or_by_river) {
+            static constexpr std::array<std::pair<std::int32_t, std::int32_t>, 4> kN4{
+                {{1, 0}, {-1, 0}, {0, 1}, {0, -1}}};
+            for (const auto& [dx, dy] : kN4) {
+                if (is_river_or_bridge_at(rec.x + dx, rec.y + dy)) {
+                    on_or_by_river = true;
+                    break;
+                }
+            }
+        }
+        if (!on_or_by_river) {
+            return {Reject::TerrainRefused, 0};
+        }
+        const unsigned deck = std::max<unsigned>(win->mx & 0xf0U, 48U);
+        return {Reject::None, static_cast<std::uint8_t>(deck)};
     }
     if (cls == Class::Pier) {
         const std::optional<WindowLevels> win = read_window(grid, rec, fw, fh);
@@ -527,9 +610,10 @@ PlacementResult placement_rule(const Island& island, const TypeRegistry& types,
         if (result < params.min_level && group_of(effective.prodtype) != params.exempt_group) {
             return {Reject::TerrainRefused, 0};
         }
-        // In Enhanced Mode, Mines and Quarries must sit on an actual mountain/hill slope (never
-        // flat green grass meadows where HIGHMAP's upper-bound table vacuously passes).
-        if (params.allow_road_piers && win->mx < 64U && (win->mx - win->lo) < 16U) {
+        // In Enhanced Mode, Mines and Quarries must sit on an actual mountain/rock slope (mx >= 64
+        // and never touching shoreline/beach sand below plateau 48 where 32->48 coastal ramps
+        // previously passed `mx - lo >= 16`).
+        if (params.allow_road_piers && (win->mx < 64U || win->raw_lo < 48U)) {
             return {Reject::TerrainRefused, 0};
         }
         return {Reject::None, static_cast<std::uint8_t>(result)};
@@ -718,7 +802,7 @@ std::vector<PlacementWire> shape_road_placements(const TypeRegistry& types,
 }
 
 bool is_demolishable_tile_object(const TypeRegistry& types, const BuildingType& t) {
-    if (is_land_road(t) || is_road_pier(t) || is_road_ramp(t)) {
+    if (is_land_road(t) || is_road_pier(t) || is_road_ramp(t) || is_road_bridge(t)) {
         return true;
     }
     // Plazas, fences, walls, gates, and built monuments.

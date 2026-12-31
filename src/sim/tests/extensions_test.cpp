@@ -53,6 +53,8 @@ struct TestContext {
     sim::SiegeArsenalState siege_arsenal{};
     sim::WildlifeState wildlife{};
     sim::FireState fires{};
+    sim::ResearchQueueState research_queue{};
+    sim::ScenarioScriptState scenario_script{};
     template <sim::StateSection Section>
     using List = std::conditional_t<Section == sim::StateSection::Figures,
                                     sim::TestExtensionList<SyntheticExtension>,
@@ -308,7 +310,7 @@ TEST_CASE("extensions schema: production lists are sorted unique and exclude the
     static_assert(!sim::valid_extension_list<false, SyntheticExtension>());
     static_assert(!sim::valid_extension_list<true, SyntheticExtension, SyntheticExtension>());
     using Section = sim::StateSection;
-    constexpr std::array<sim::ExtensionSchemaEntry, 18> expected{{
+    constexpr std::array<sim::ExtensionSchemaEntry, 20> expected{{
         {Section::Header, 1, "fisher_rules"},
         {Section::Header, 2, "road_rules"},
         {Section::Header, 3, "ai_rules"},
@@ -326,15 +328,18 @@ TEST_CASE("extensions schema: production lists are sorted unique and exclude the
         {Section::Islands, 5, "siege_arsenal"},
         {Section::Islands, 6, "wildlife"},
         {Section::Islands, 7, "fires"},
+        {Section::Islands, 8, "research_queue"},
         {Section::Figures, 1, "figure_names"},
+        {Section::Script, 1, "scenario_script"},
     }};
     static_assert(sim::kKnownExtensions == expected);
     // TestContext replaces only the figure extension with its reserved synthetic tag.
     constexpr auto schema = sim::extension_schema<TestContext>();
     static_assert(schema.size() == expected.size());
-    static_assert(std::equal(schema.begin(), schema.end() - 1, expected.begin()));
-    static_assert(schema.back() == sim::ExtensionSchemaEntry{Section::Figures, 0xf001,
-                                                              "synthetic_extension"});
+    static_assert(std::equal(schema.begin(), schema.begin() + 18, expected.begin()));
+    static_assert(schema[18] == sim::ExtensionSchemaEntry{Section::Figures, 0xf001,
+                                                          "synthetic_extension"});
+    static_assert(schema[19] == expected[19]);
     CHECK(sim::kStateHashVersion == 139);
     // Header and islands are base 2 since ISLAND-CROPS-1 1b (world_state_test lists all ten).
     for (const auto& section : sim::kSectionVersions)

@@ -300,6 +300,8 @@ ApplyResult ShipCargo::unload(World& w, const Command& command, const UnloadCmd&
                 city->accounts.trade_purchases += ug;
             }
         }
+        w.extensions_.scenario_script.record_ware_trade(
+            city->owner, ship->owner, cmd.goods, static_cast<std::uint32_t>(x));
     }
     if (!city->stock.credit(cmd.goods, x)) {
         return refuse(Reject::AtomicAbort); // unreachable: x <= room
@@ -461,6 +463,8 @@ ApplyResult ShipCargo::load_impl(World& w, const Command& command, const LoadCmd
         if (ug <= umax - city->accounts.trade_sales) {
             city->accounts.trade_sales += ug;
         }
+        w.extensions_.scenario_script.record_ware_trade(
+            ship->owner, city->owner, cmd.goods, static_cast<std::uint32_t>(x));
     }
     if (!city->stock.debit(cmd.goods, x)) {
         return refuse(Reject::AtomicAbort); // unreachable: x <= floor_T(stock)

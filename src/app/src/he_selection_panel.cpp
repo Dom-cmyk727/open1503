@@ -529,9 +529,15 @@ void draw_good_slot(assets::Rgba& canvas, UiTexCache& cache, int x, int y, sim::
                     bool green_bar = false, bool framed = false, bool grey_icon = false,
                     bool show_empty_bar = false) {
     if (const auto tid = goods_icon_tex_id(gid)) {
-        // WARENICONS_BEDARF (727..740) have greyed counterparts at +14 (741..754).
-        const int use_tid = (grey_icon && *tid >= 727 && *tid <= 740) ? (*tid + 14) : *tid;
-        blit_tex(canvas, cache, kFenster, use_tid, x, y);
+        // WARENICONS_BEDARF (727..740) have native greyed counterparts at +14 (741..754);
+        // other goods (Building Materials 755..758, Raw 685..705, Weapons 763..770) dim smoothly.
+        if (grey_icon && *tid >= 727 && *tid <= 740) {
+            blit_tex(canvas, cache, kFenster, *tid + 14, x, y);
+        } else if (grey_icon) {
+            blit_tex_dimmed(canvas, cache, kFenster, *tid, x, y);
+        } else {
+            blit_tex(canvas, cache, kFenster, *tid, x, y);
+        }
     } else if (const auto itid = infra_icon_tex_id(gid)) {
         // WARENICONS_INFRA (771..784) have greyed counterparts at +14 (785..798).
         const int use_tid = grey_icon ? (*itid + 14) : *itid;
@@ -656,7 +662,17 @@ const std::vector<sim::GoodsId>& warehouse_category_goods(int city_subtab) {
     }
 }
 
-enum class ActivePanelMode { None, Ship, Unit, CityKontor, House, Shipyard, SchoolResearch, Building };
+enum class ActivePanelMode {
+    None,
+    Ship,
+    Unit,
+    CityKontor,
+    ForeignKontor,
+    House,
+    Shipyard,
+    SchoolResearch,
+    Building
+};
 
 ActivePanelMode resolve_panel_mode(const ui::GameHudView& hud, bool construction_open,
                                    bool info_view_open) {
@@ -671,6 +687,9 @@ ActivePanelMode resolve_panel_mode(const ui::GameHudView& hud, bool construction
     }
     if (hud.selected_building.has_value()) {
         if (!hud.selected_building->is_own) {
+            if (hud.selected_building->is_trade_partner_kontor) {
+                return ActivePanelMode::ForeignKontor;
+            }
             return ActivePanelMode::Building;
         }
         if (hud.selected_building->is_market_or_kontor) {
@@ -874,7 +893,7 @@ void draw_ship_panel(assets::Rgba& canvas, int dx, UiTexCache& cache, const ui::
             draw_ui_text_rgba(canvas, cache,
                               (ui::is_german() ? "Unterhalt: " : "Upkeep: ") +
                                   std::to_string(sh.upkeep) + "g",
-                              806 + dx, 628, false, 0, kMuted);
+                              806 + dx, 628, false, 146, kGold, false, true);
         }
         // All 12 troop slots fit directly inside the 3x4 unit grid above (HE Monique parity).
 
@@ -884,27 +903,34 @@ void draw_ship_panel(assets::Rgba& canvas, int dx, UiTexCache& cache, const ui::
         }
     } else if (tab == 1) {
         // S2: Ship Behaviour (Stop, Flag, Patrol/Auto-Shuttle, Scuttle)
+        const bool de = ui::is_german();
         blit_tex(canvas, cache, kFenster, kTexShipFightBk, 779 + dx, 301);
         blit_tex(canvas, cache, kFenster, kTexShipStop, 846 + dx, 401);
         blit_tex(canvas, cache, kFenster, kTexShipFlag, 835 + dx, 576);
         blit_tex(canvas, cache, kFenster, kTexShipPatrol + (sh.has_freight_route && !sh.freight_suspended ? 1 : 0),
                  839 + dx, 672);
         blit_tex(canvas, cache, kFenster, kTexShipSink, 935 + dx, 677);
-        draw_ui_text_rgba(canvas, cache, "Stop / Patrol", 806 + dx, 326, true, 206, kGold);
+        draw_ui_text_rgba(canvas, cache, de ? "Stopp / Patrouille" : "Stop / Patrol", 806 + dx,
+                          326, true, 206, kGold);
     } else if (tab == 2) {
         // S3: Repair
+        const bool de = ui::is_german();
         blit_tex(canvas, cache, kFenster, kTexShipMainBk, 779 + dx, 301);
         blit_tex(canvas, cache, kFenster, kTexShipRepair, 856 + dx, 380);
         draw_ui_text_rgba(canvas, cache,
-                          "Hull: " + std::to_string(sh.hp) + " / " + std::to_string(sh.max_hp),
+                          (de ? "Rumpf: " : "Hull: ") + std::to_string(sh.hp) + " / " +
+                              std::to_string(sh.max_hp),
                           806 + dx, 330, true, 206, kWhite);
-        draw_ui_text_rgba(canvas, cache,
-                          sh.hp >= sh.max_hp
-                              ? "Hull at full strength"
-                              : (sh.nearby_shipyard ? "Click to repair at Shipyard"
-                                                    : "Sail near a Shipyard to repair"),
-                          806 + dx, 490, true, 206,
-                          sh.hp >= sh.max_hp ? kMuted : (sh.nearby_shipyard ? kGreen : kGold));
+        draw_ui_text_rgba(
+            canvas, cache,
+            sh.hp >= sh.max_hp
+                ? (de ? "Rumpf voll intakt" : "Hull at full strength")
+                : (sh.nearby_shipyard ? (de ? "Klick f\xC3\xBCr Werft-Reparatur"
+                                            : "Click to repair at Shipyard")
+                                      : (de ? "Nahe Werft reparieren"
+                                            : "Sail near a Shipyard to repair")),
+            806 + dx, 490, true, 206,
+            sh.hp >= sh.max_hp ? kMuted : (sh.nearby_shipyard ? kGreen : kGold));
     } else if (tab == 3) {
         // S4: Load / Unload at own Kontor (1:1 match to Real HE he_tab4.png!)
         blit_tex(canvas, cache, kFenster, kTexShipMainBk, 779 + dx, 301);
@@ -942,13 +968,15 @@ void draw_ship_panel(assets::Rgba& canvas, int dx, UiTexCache& cache, const ui::
         const int cat_y = plank_y + 48;
         const int grid_y = cat_y + 62;
         if (sh.nearby_kontor.has_value()) {
+            const bool de = ui::is_german();
             blit_tex(canvas, cache, kFenster, kTexPlankeKlein, 804 + dx, plank_y);
             blit_tex(canvas, cache, kFenster, kTexTownEmblem, 976 + dx, plank_y - 8);
             const std::string plank_lbl =
                 sh.nearby_kontor_is_own
                     ? (sh.nearby_city_name.empty() ? "Kontor" : sh.nearby_city_name)
-                    : ((sh.nearby_city_name.empty() ? "Partner" : sh.nearby_city_name) + " [TRADE]");
-            draw_ui_text_rgba(canvas, cache, plank_lbl, 808 + dx, plank_y + 10, true, 168,
+                    : ((sh.nearby_city_name.empty() ? "Partner" : sh.nearby_city_name) +
+                       (de ? " [HANDEL]" : " [TRADE]"));
+            draw_ui_text_rgba(canvas, cache, plank_lbl, 808 + dx, plank_y + 10, true, 164,
                               sh.nearby_kontor_is_own ? kWhite : kGold);
             // CHOOSEWAREN_TAB layout in fenster.tex: +0..+3 = {Raw, Build, Consumer, Weapons} OFF, +4..+7 = ON!
             const int cat = std::clamp(st.ship_trade_cat, 0, 3);
@@ -988,19 +1016,38 @@ void draw_ship_panel(assets::Rgba& canvas, int dx, UiTexCache& cache, const ui::
                 const ui::CityGoodRow* cg = find_nearby_good(gid);
                 std::uint32_t t = cg != nullptr ? cg->tons : 0u;
                 bool offered = true;
+                bool for_sale = false;
+                bool wanted = false;
+                std::uint32_t trade_price = 0u;
                 if (!sh.nearby_kontor_is_own) {
-                    const bool for_sale = (cg != nullptr && cg->sell_slot != sim::kAppendIndex &&
-                                           cg->tons > cg->sell_above);
-                    const bool wanted = (cg != nullptr && cg->buy_slot != sim::kAppendIndex);
+                    for_sale = (cg != nullptr && cg->sell_slot != sim::kAppendIndex &&
+                                cg->tons > cg->sell_above);
+                    wanted = (cg != nullptr && cg->buy_slot != sim::kAppendIndex);
                     t = for_sale ? (cg->tons - cg->sell_above) : 0u;
                     offered = for_sale || wanted;
+                    if (for_sale && cg != nullptr) {
+                        trade_price = cg->sell_price > 0u ? cg->sell_price : cg->price;
+                    } else if (wanted && cg != nullptr) {
+                        trade_price = cg->buy_price > 0u ? cg->buy_price : cg->price;
+                    }
                 }
                 const std::optional<int> bar_pct =
                     (t > 0u) ? std::optional<int>(std::clamp(
                                    static_cast<int>((t * 100u) / nearby_cap), 1, 100))
                              : std::nullopt;
                 draw_good_slot(canvas, cache, gx, gy, gid, t, bar_pct, false,
-                               !sh.nearby_kontor_is_own && t > 0u, !offered);
+                               !sh.nearby_kontor_is_own && for_sale, !offered);
+                if (!sh.nearby_kontor_is_own && offered && trade_price > 0u) {
+                    const std::string pstr = std::to_string(trade_price) + "g";
+                    const int pw = std::clamp(static_cast<int>(pstr.size()) * 7 + 6, 18, 42);
+                    fill_rect_rgba(canvas, gx + 1, gy + 1, pw, 13, 18, 14, 10, 204);
+                    draw_ui_text_rgba(canvas, cache, pstr, gx + 3, gy, false, pw - 2,
+                                      for_sale ? kGreen : kGold, false, true);
+                    if (wanted && !for_sale) {
+                        fill_rect_rgba(canvas, gx, gy, 46, 2, 76, 198, 246, 235);
+                        fill_rect_rgba(canvas, gx, gy + 45, 46, 2, 76, 198, 246, 235);
+                    }
+                }
             }
             if (pages > 1u) {
                 const int py = 736;
@@ -1014,10 +1061,13 @@ void draw_ship_panel(assets::Rgba& canvas, int dx, UiTexCache& cache, const ui::
                 draw_ui_text_in_rect_rgba(canvas, cache, ">", 965 + dx, py, 44, 24, kGold);
             }
         } else {
-            draw_ui_text_rgba(canvas, cache, "Sail near own or", 806 + dx, plank_y + 20, true, 206,
-                              kMuted);
-            draw_ui_text_rgba(canvas, cache, "trade-partner Kontor", 806 + dx, plank_y + 46, true,
-                              206, kMuted);
+            const bool de = ui::is_german();
+            draw_ui_text_rgba(canvas, cache,
+                              de ? "Nahe eigenem oder" : "Sail near own or", 806 + dx, plank_y + 20,
+                              true, 206, kMuted);
+            draw_ui_text_rgba(canvas, cache,
+                              de ? "Handelspartner-Kontor" : "trade-partner Kontor", 806 + dx,
+                              plank_y + 46, true, 206, kMuted);
         }
     } else if (tab == 5) {
         // S6: Ship list (paginated 12/page so >12 ships remain reachable)
@@ -1829,8 +1879,30 @@ void draw_building_panel(assets::Rgba& canvas, int dx, int ui_h, UiTexCache& cac
             blit_tex_scaled(canvas, cache, kFenster, kTexWarenRahmen, sx, sy + press_dy, sw, sh,
                             !enabled);
         } else {
-            blit_tex_scaled(canvas, cache, kFenster, kTexAutoPlantFields, sx, sy + press_dy, sw, sh,
-                            !enabled);
+            if (!enabled) {
+                // Clearly desaturated disabled state vs vibrant active button
+                if (const assets::Rgba* sp = cache.decode(kFenster, kTexAutoPlantFields)) {
+                    assets::Rgba tmp = *sp;
+                    for (std::size_t pi = 0; pi + 3 < tmp.pixels.size(); pi += 4) {
+                        if (tmp.pixels[pi + 3] == 0u) continue;
+                        const int lum = (int{tmp.pixels[pi]} * 77 + int{tmp.pixels[pi + 1]} * 150 +
+                                         int{tmp.pixels[pi + 2]} * 29) >>
+                                        8;
+                        tmp.pixels[pi + 0] = static_cast<std::uint8_t>((int{tmp.pixels[pi + 0]} + lum * 3) / 6);
+                        tmp.pixels[pi + 1] = static_cast<std::uint8_t>((int{tmp.pixels[pi + 1]} + lum * 3) / 6);
+                        tmp.pixels[pi + 2] = static_cast<std::uint8_t>((int{tmp.pixels[pi + 2]} + lum * 3) / 6);
+                    }
+                    blit_scaled(canvas, &tmp, sx, sy + press_dy, sw, sh, false);
+                }
+            } else {
+                blit_tex_scaled(canvas, cache, kFenster, kTexAutoPlantFields, sx, sy + press_dy, sw,
+                                sh, false);
+                // Crisp subtle golden highlight frame when fertile tiles are ready to plant
+                fill_rect_rgba(canvas, sx, sy + press_dy, sw, 1, 244, 210, 92, 220);
+                fill_rect_rgba(canvas, sx, sy + press_dy + sh - 1, sw, 1, 244, 210, 92, 220);
+                fill_rect_rgba(canvas, sx, sy + press_dy, 1, sh, 244, 210, 92, 220);
+                fill_rect_rgba(canvas, sx + sw - 1, sy + press_dy, 1, sh, 244, 210, 92, 220);
+            }
         }
         if (bi.auto_plant_pending) {
             fill_rect_rgba(canvas, sx, sy, sw, 2, 232, 178, 64, 240);
@@ -2671,6 +2743,15 @@ void draw_school_research_panel(assets::Rgba& canvas, int dx, int ui_h, UiTexCac
                 const int pct = std::clamp(ri.progress_pct, 0, 100);
                 fill_rect_rgba(canvas, nx + 4, ny + 41, 42, 5, 20, 14, 10, 240);
                 fill_rect_rgba(canvas, nx + 5, ny + 42, (40 * pct) / 100, 3, 84, 228, 72, 255);
+            } else if (ri.queue_pos > 0u) {
+                blit_tex(canvas, cache, kFenster, research_icon_tex_id(ri.id, false), nx, ny);
+                fill_rect_rgba(canvas, nx, ny, 50, 2, 76, 198, 246, 255);
+                fill_rect_rgba(canvas, nx, ny + 48, 50, 2, 76, 198, 246, 255);
+                fill_rect_rgba(canvas, nx, ny, 2, 50, 76, 198, 246, 255);
+                fill_rect_rgba(canvas, nx + 48, ny, 2, 50, 76, 198, 246, 255);
+                fill_rect_rgba(canvas, nx + 2, ny + 32, 24, 16, 18, 34, 52, 232);
+                draw_ui_text_rgba(canvas, cache, "#" + std::to_string(ri.queue_pos), nx + 4,
+                                  ny + 31, false, 22, {152, 232, 255}, false, true);
             } else if (blocked_univ) {
                 // Authentic HE 'X' icon when University-only tech is viewed inside a School
                 blit_tex(canvas, cache, kFenster, kTexForschungQuestion + 1, nx, ny);
@@ -2708,6 +2789,99 @@ void draw_school_research_panel(assets::Rgba& canvas, int dx, int ui_h, UiTexCac
     for (int i = 0; i < 5; ++i) {
         blit_tex(canvas, cache, kFenster, kTexForschungTab + i * 2 + (i == tab ? 1 : 0), 762 + dx,
                  303 + i * 46);
+    }
+    draw_panel_bottom_separator(canvas, dx, ui_h);
+}
+
+void draw_foreign_kontor_panel(assets::Rgba& canvas, int dx, int ui_h, UiTexCache& cache,
+                               const ui::BuildingHudInfo& bi) {
+    const bool de = ui::is_german();
+    draw_help_tab_selected(canvas, cache, dx);
+    blit_tex(canvas, cache, kFenster, kTexMainUntergrund, 779 + dx, 244);
+    blit_tex(canvas, cache, kFenster, kTexPlankeGross, 783 + dx, 252);
+    blit_tex(canvas, cache, kFenster, kTexTownEmblem, 980 + dx, 249);
+    const std::string title =
+        !bi.foreign_city_name.empty() ? bi.foreign_city_name
+                                      : (!bi.owner_name.empty() ? bi.owner_name : bi.name);
+    draw_ui_text_rgba(canvas, cache, title, 788 + dx, 261, true, 190, kGold);
+
+    draw_foreign_owner_badge(canvas, cache, 796 + dx, 304, 212, bi.owner_name, bi.owner_colour,
+                             bi.owner_is_human, "Trade Partner", "Handelspartner");
+
+    std::vector<const ui::CityGoodRow*> offers;
+    std::vector<const ui::CityGoodRow*> wants;
+    for (const auto& r : bi.foreign_trade_goods) {
+        if (r.sell_slot != sim::kAppendIndex) {
+            offers.push_back(&r);
+        }
+        if (r.buy_slot != sim::kAppendIndex) {
+            wants.push_back(&r);
+        }
+    }
+
+    draw_ui_text_rgba(canvas, cache, de ? "Verkauft (Kaufen):" : "Offers (Buy):", 798 + dx, 356,
+                      false, 210, kGreen, false, true);
+    for (int i = 0; i < 4; ++i) {
+        const int sx = 800 + dx + i * 52;
+        const int sy = 378;
+        if (i < static_cast<int>(offers.size())) {
+            const auto& r = *offers[static_cast<std::size_t>(i)];
+            const std::uint32_t avail = r.tons > r.sell_above ? (r.tons - r.sell_above) : 0u;
+            const std::uint32_t price = r.sell_price > 0u ? r.sell_price : r.price;
+            draw_good_slot(canvas, cache, sx, sy, r.id, avail, std::nullopt, false, avail > 0u,
+                           avail == 0u);
+            draw_ui_text_rgba(canvas, cache, std::to_string(price) + "g/t", sx - 2, sy + 49, true,
+                              50, avail > 0u ? kGold : kMuted, false, true);
+        } else {
+            blit_tex(canvas, cache, kFenster, kTexSlotEmpty, sx, sy);
+        }
+    }
+
+    draw_ui_text_rgba(canvas, cache, de ? "Kauft an (Verkaufen):" : "Buys (Sell):", 798 + dx, 456,
+                      false, 210, {146, 224, 255}, false, true);
+    for (int i = 0; i < 4; ++i) {
+        const int sx = 800 + dx + i * 52;
+        const int sy = 478;
+        if (i < static_cast<int>(wants.size())) {
+            const auto& r = *wants[static_cast<std::size_t>(i)];
+            const std::uint32_t need = r.buy_target > r.tons ? (r.buy_target - r.tons) : r.buy_target;
+            const std::uint32_t price = r.buy_price > 0u ? r.buy_price : r.price;
+            draw_good_slot(canvas, cache, sx, sy, r.id, need, std::nullopt, false, true, false);
+            draw_ui_text_rgba(canvas, cache, std::to_string(price) + "g/t", sx - 2, sy + 49, true,
+                              50, kGold, false, true);
+        } else {
+            blit_tex(canvas, cache, kFenster, kTexSlotEmpty, sx, sy);
+        }
+    }
+
+    if (offers.empty() && wants.empty()) {
+        draw_ui_text_rgba(canvas, cache,
+                          de ? "Derzeit keine Handelswaren" : "No goods offered currently",
+                          796 + dx, 558, true, 212, kMuted, false, true);
+    }
+
+    if (bi.nearby_own_ship.has_value()) {
+        const std::string ship_lbl =
+            (de ? "Schiff vor Ort: " : "Ship in range: ") + bi.nearby_own_ship_name;
+        draw_ui_text_rgba(canvas, cache, ship_lbl, 796 + dx, 588, true, 212, kGreen, false, true);
+        fill_rect_rgba(canvas, 804 + dx, 616, 196, 36, 48, 34, 22, 240);
+        fill_rect_rgba(canvas, 804 + dx, 616, 196, 1, 214, 182, 102, 255);
+        fill_rect_rgba(canvas, 804 + dx, 651, 196, 1, 214, 182, 102, 255);
+        fill_rect_rgba(canvas, 804 + dx, 616, 1, 36, 214, 182, 102, 255);
+        fill_rect_rgba(canvas, 999 + dx, 616, 1, 36, 214, 182, 102, 255);
+        fill_rect_rgba(canvas, 806 + dx, 618, 192, 32, 68, 114, 58, 255);
+        draw_ui_text_rgba(canvas, cache, de ? "Handelsmen\xC3\xBC \xC3\xB6""ffnen" : "Open Trade Menu",
+                          806 + dx, 623, true, 192, kWhite, false, true);
+    } else {
+        fill_rect_rgba(canvas, 796 + dx, 594, 212, 54, 34, 26, 18, 228);
+        fill_rect_rgba(canvas, 796 + dx, 594, 212, 1, 152, 122, 76, 235);
+        fill_rect_rgba(canvas, 796 + dx, 647, 212, 1, 152, 122, 76, 235);
+        draw_ui_text_rgba(canvas, cache,
+                          de ? "Kein eigenes Schiff nahe" : "No own ship in range", 800 + dx, 601,
+                          true, 204, kGold, false, true);
+        draw_ui_text_rgba(canvas, cache,
+                          de ? "Rechtsklick mit Schiff = Handel" : "Right-click with ship to trade",
+                          800 + dx, 622, true, 204, kWhite, false, true);
     }
     draw_panel_bottom_separator(canvas, dx, ui_h);
 }
@@ -2774,6 +2948,9 @@ void draw_he_selection_panel(assets::Rgba& canvas, int ui_w, int ui_h, const Hud
     case ActivePanelMode::CityKontor:
         draw_city_panel(canvas, dx, cache, game_hud, active_city_for(game_hud), sel_state);
         draw_panel_bottom_separator(canvas, dx, ui_h);
+        break;
+    case ActivePanelMode::ForeignKontor:
+        draw_foreign_kontor_panel(canvas, dx, ui_h, cache, *game_hud.selected_building);
         break;
     case ActivePanelMode::House:
         draw_house_panel(canvas, dx, ui_h, cache, *game_hud.selected_building);
@@ -3058,6 +3235,19 @@ HePanelAction click_he_selection_panel(const ui::GameHudView& game_hud, HeSelect
                 out.unit_id = u.id;
                 return out;
             }
+        }
+        return out;
+    }
+
+    if (mode == ActivePanelMode::ForeignKontor && game_hud.selected_building) {
+        const auto& bi = *game_hud.selected_building;
+        if (bi.nearby_own_ship.has_value() &&
+            (in_rect(rx, ry, 804, 616, 196, 36) || in_rect(rx, ry, 800, 378, 208, 48) ||
+             in_rect(rx, ry, 800, 478, 208, 48))) {
+            out.kind = HePanelActionKind::SelectShipById;
+            out.ship_id = *bi.nearby_own_ship;
+            out.int_arg = 3; // Open directly on Ship Tab 4 (Trade / Load-Unload)
+            return out;
         }
         return out;
     }
@@ -3391,6 +3581,15 @@ HePanelAction click_he_selection_panel(const ui::GameHudView& game_hud, HeSelect
                     out.feedback_toast =
                         ri.name + (de ? ": wird derzeit erforscht (" : ": currently researching (") +
                         std::to_string(ri.progress_pct) + "%).";
+                    return out;
+                }
+                if (ri.queue_pos > 0u) {
+                    out.kind = HePanelActionKind::StartResearch;
+                    out.u32_arg = ri.id;
+                    out.city_ref = bi.city;
+                    out.feedback_toast =
+                        ri.name + (de ? ": aus Warteschlange entfernt (erstattet)."
+                                      : ": removed from research queue (refunded).");
                     return out;
                 }
                 if (ri.requires_university && !is_univ) {
@@ -4273,7 +4472,7 @@ void draw_he_sidebar_view(assets::Rgba& canvas, int ui_w, int ui_h, const HudLay
     };
 
     if (view_name == "player") {
-        draw_banner_title(de ? "Datenplaner" : "Data Planner");
+        draw_banner_title(de ? "Datenplaner" : "Player Info");
         if (subtab == 1) {
             // Diplomatiestatus: 6-row SCHATTENPLATTE_KLEIN (1145) + faction-colored rows + stance
             blit_tex(canvas, cache, kFenster, kTexListPlateSmall, 804 + dx, 319);
@@ -4287,13 +4486,15 @@ void draw_he_sidebar_view(assets::Rgba& canvas, int ui_w, int ui_h, const HudLay
                 const int ry = 320 + r * 28;
                 blit_tex(canvas, cache, kFenster, kTexListRow, 806 + dx, ry);
                 const auto col = dp.alive ? player_text_rgb(dp.colour) : kMuted;
-                draw_ui_text_rgba(canvas, cache, dp.name, 814 + dx, ry + 3, false, 128, col);
+                draw_ui_text_rgba(canvas, cache, dp.name, 814 + dx, ry + 3, false, 122, col);
+                const bool has_trade = dp.trade_pact || dp.kind == 14u || dp.kind == 16u;
                 const char* st_txt = !dp.alive     ? (de ? "Besiegt" : "Out")
                                      : dp.at_war   ? (de ? "Krieg" : "War")
-                                     : dp.alliance ? (de ? "Allianz" : "Ally")
-                                     : dp.trade_pact ? (de ? "Handel" : "Trade")
-                                                     : (de ? "Frieden" : "Peace");
-                const auto st_col = dp.at_war ? kRed : (dp.alliance || dp.trade_pact ? kGreen : kWhite);
+                                     : dp.alliance ? (de ? "B\xC3\xBCndnis" : "Ally")
+                                     : has_trade   ? (de ? "Handel" : "Trade")
+                                                   : (de ? "Frieden" : "Peace");
+                const auto st_col =
+                    dp.at_war ? kRed : (dp.alliance || has_trade ? kGreen : kWhite);
                 draw_ui_text_rgba(canvas, cache, st_txt, 814 + dx, ry + 3, false, 188, st_col, true);
             }
             fill_rect_rgba(canvas, 808 + dx, 540, 204, 34, 48, 34, 22, 240);
@@ -4817,6 +5018,120 @@ bool drag_he_sidebar_slider(const std::string& view_name, int subtab,
     if (subtab == 4 && menu_state.speech_slider_dragging) {
         out_volume = static_cast<float>(std::clamp((rx - 827.0) / 155.0, 0.0, 1.0));
         return true;
+    }
+    return false;
+}
+
+bool scroll_he_panel_wheel(const std::string& view_name, int subtab, bool collapsed,
+                           bool construction_open, bool info_view_open,
+                           const ui::GameHudView& game_hud, const ui::UiState& ui_state,
+                           HeSelectionState& sel_state, HeSidebarMenuState& menu_state,
+                           int wheel_y) {
+    if (collapsed || wheel_y == 0) {
+        return false;
+    }
+    const int step = wheel_y > 0 ? -1 : 1; // wheel up -> scroll toward top (index 0)
+    const auto mode = resolve_panel_mode(game_hud, construction_open, info_view_open);
+    if (mode == ActivePanelMode::Ship && game_hud.selected_ship && game_hud.selected_ship->is_own) {
+        const int tab = std::clamp(sel_state.ship_subtab, 0, 7);
+        if (tab == 3 && game_hud.selected_ship->nearby_kontor.has_value()) {
+            const auto& cat_goods =
+                warehouse_category_goods(4 + std::clamp(sel_state.ship_trade_cat, 0, 3));
+            const std::size_t per_page = game_hud.selected_ship->holds.size() > 4u ? 8u : 12u;
+            const int max_p = std::max(0, static_cast<int>((cat_goods.size() + per_page - 1u) / per_page) - 1);
+            const int next = std::clamp(sel_state.ship_trade_page + step, 0, max_p);
+            if (next != sel_state.ship_trade_page) {
+                sel_state.ship_trade_page = next;
+                return true;
+            }
+            return false;
+        }
+        if (tab == 5) {
+            constexpr std::size_t kPerPage = 12u;
+            const int max_p = std::max(0, static_cast<int>((game_hud.own_ships.size() + kPerPage - 1u) / kPerPage) - 1);
+            const int next = std::clamp(sel_state.ship_list_page + step, 0, max_p);
+            if (next != sel_state.ship_list_page) {
+                sel_state.ship_list_page = next;
+                return true;
+            }
+            return false;
+        }
+        return false;
+    }
+    if (mode == ActivePanelMode::CityKontor) {
+        const int tab = std::clamp(sel_state.city_subtab, 0, 7);
+        if (tab == 1) {
+            constexpr std::size_t kPerPage = 12u;
+            const int max_p = std::max(0, static_cast<int>((game_hud.own_cities.size() + kPerPage - 1u) / kPerPage) - 1);
+            const int next = std::clamp(sel_state.city_list_page + step, 0, max_p);
+            if (next != sel_state.city_list_page) {
+                sel_state.city_list_page = next;
+                return true;
+            }
+            return false;
+        }
+        if ((tab == 2 || tab == 3) && sel_state.trade_draft.active &&
+            sel_state.trade_draft.picking_good) {
+            const auto& cat_goods =
+                warehouse_category_goods(4 + std::clamp(sel_state.trade_draft.pick_cat, 0, 3));
+            constexpr std::size_t kPerPage = 12u;
+            const int max_p = std::max(0, static_cast<int>((cat_goods.size() + kPerPage - 1u) / kPerPage) - 1);
+            const int next = std::clamp(sel_state.trade_draft.pick_page + step, 0, max_p);
+            if (next != sel_state.trade_draft.pick_page) {
+                sel_state.trade_draft.pick_page = next;
+                return true;
+            }
+            return false;
+        }
+        return false;
+    }
+    if (mode == ActivePanelMode::Building && game_hud.selected_building &&
+        game_hud.selected_building->is_own && game_hud.selected_building->is_castle) {
+        const int next = std::clamp(sel_state.fortress_page + step, 0, kFortressPages - 1);
+        if (next != sel_state.fortress_page) {
+            sel_state.fortress_page = next;
+            return true;
+        }
+        return false;
+    }
+    if (mode != ActivePanelMode::None) {
+        return false;
+    }
+    if (view_name == "player") {
+        int max_scr = 0;
+        if (subtab == 1) {
+            max_scr = std::max(0, static_cast<int>(game_hud.diplomacy.size()) - 6);
+        } else if (subtab == 2) {
+            max_scr = std::max(0, static_cast<int>(game_hud.own_cities.size()) - 14);
+        } else if (subtab == 3) {
+            max_scr = std::max(0, static_cast<int>(game_hud.own_ships.size()) - 14);
+        } else {
+            return false;
+        }
+        const int next = std::clamp(menu_state.planner_scroll + step, 0, max_scr);
+        if (next != menu_state.planner_scroll) {
+            menu_state.planner_scroll = next;
+            return true;
+        }
+        return false;
+    }
+    if (view_name == "options") {
+        int max_scr = 0;
+        if (subtab == 1) {
+            max_scr = std::max(0, static_cast<int>(ui_state.saves.size()) - 7);
+        } else if (subtab == 2) {
+            max_scr = std::max(0, static_cast<int>(ui_state.saves.size()) - 5);
+        } else if (subtab == 3) {
+            max_scr = std::max(0, static_cast<int>(ui_state.music_tracks.size()) - 6);
+        } else {
+            return false;
+        }
+        const int next = std::clamp(menu_state.options_scroll + step, 0, max_scr);
+        if (next != menu_state.options_scroll) {
+            menu_state.options_scroll = next;
+            return true;
+        }
+        return false;
     }
     return false;
 }

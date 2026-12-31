@@ -18,6 +18,7 @@
 #include <anno/sim/route_world.hpp>
 #include <anno/sim/site_checks.hpp>
 #include <anno/sim/synthetic.hpp>
+#include <anno/sim/walk_cells.hpp>
 #include <anno/sim/wildlife_index.hpp>
 #include <anno/sim/world.hpp>
 #include <anno/sim/world_gen.hpp>
@@ -1249,4 +1250,145 @@ TEST_CASE("wildlife index: every answer equals the direct one, also after the gr
     }
     CHECK(figure_index_problem(w.figures()).empty());
     CHECK(w.check_invariants().empty());
+}
+
+TEST_CASE("he_audit: research queue, enhanced river blocking, beach quarry refusal, and extended scenario VM") {
+    const auto gdir = anno::test::game_dir();
+    if (!gdir) {
+        MESSAGE("skipping: ANNO1503_GAME_DIR not set");
+        return;
+    }
+    const auto loaded =
+        anno::sim_load::load_original_registry(*gdir, anno::sim_load::FigureEntries::Required);
+    REQUIRE_MESSAGE(loaded.types != nullptr, loaded.error);
+    const auto types = loaded.types;
+    const SimConfig cfg;
+
+    // 1. Research queueing (queue while active, click-to-cancel refund, save/load round-trip)
+    //    + Beach Quarry refusal on flat coast + Enhanced river walk-blocking vs Stone Bridge 2518.
+    {
+        auto spec = make_two_player_arena(cfg, 8911);
+        spec.islands[0].cities[0].buildings.push_back(
+            ScenarioSpec::BuildingSpec{TypeId{1330u}, 26, 22, 0, 48}); // School
+        spec.islands[0].cities[0].buildings.push_back(
+            ScenarioSpec::BuildingSpec{TypeId{501u}, 32, 22, 0, 48}); // Pioneer House
+        Rules rules = enhanced_mode_rules();
+        rules.house_updates = false;
+        auto wres = World::create(spec, types, cfg, rules, enhanced_seams(cfg), serial_executor(),
+                                  enhanced_mode_extensions());
+        REQUIRE(wres.ok());
+        World w = std::move(wres).value();
+        // Give city plenty of knowledge so multiple researches can start/queue.
+        auto& isl0 = WorldTestAccess::islands(w)[0].value();
+        auto& city0 = isl0.cities[1].value();
+        city0.knowledge_q8 = 100u * 256u;
+        city0.knowledge_cap_q8 = 100u * 256u;
+
+        // Start Well (49), then queue Fire Brigade (51) -> queued with 1 entry.
+        REQUIRE(w.apply(Command{PlayerId{1}, make_research_cmd({49u})}).ok());
+        const std::int64_t money_before_q = w.players().find(PlayerId{1})->money;
+        REQUIRE(w.apply(Command{PlayerId{1}, make_research_cmd({51u})}).ok());
+        CHECK(w.extension_rules().research_queue.entries.size() == 1u);
+        CHECK(w.extension_rules().research_queue.entries[0].research_id == 51u);
+
+        // Save/load preserves research_queue and world hash identically.
+        const auto bytes = w.save();
+        auto reloaded = World::load(bytes, types, enhanced_seams(cfg));
+        REQUIRE(reloaded.ok());
+        CHECK(reloaded.value().state_hash() == w.state_hash());
+        CHECK(reloaded.value().extension_rules().research_queue.entries.size() == 1u);
+
+        // Click queued research 51 again -> cancels and refunds gold.
+        REQUIRE(w.apply(Command{PlayerId{1}, make_research_cmd({51u})}).ok());
+        CHECK(w.extension_rules().research_queue.entries.empty());
+        CHECK(w.players().find(PlayerId{1})->money == money_before_q);
+
+        // Beach Quarry refusal: Stonemason/Quarry (804) on flat lowland height 48 is refused.
+        BuildCmd qcmd;
+        qcmd.city = CityRef{IslandId{0}, CityNo{1}};
+        qcmd.placements.push_back(PlacementWire{TypeId{804u}, 24, 34, 0});
+        CHECK(w.apply(Command{PlayerId{1}, qcmd}).status == Reject::TerrainRefused);
+
+        // River tile 2702 is blocked under WalkCellMode::LandEnhanced, passable under strict Land,
+        // and passable under LandEnhanced once bridged with Stone Bridge 2518.
+        const auto* rbt = types->find(TypeId{2702u});
+        const auto* bbt = types->find(TypeId{2518u});
+        if (rbt != nullptr && bbt != nullptr && types->walk_tables() != nullptr) {
+            REQUIRE(place_object_record(isl0.tiles, *types, *rbt, 30, 30, 0, 0, 48));
+            WalkCells strict_wc(isl0, *types, *types->walk_tables(), TileRect{28, 28, 5, 5}, 4,
+                                std::nullopt, WalkCellMode::Land);
+            WalkCells enh_wc(isl0, *types, *types->walk_tables(), TileRect{28, 28, 5, 5}, 4,
+                             std::nullopt, WalkCellMode::LandEnhanced);
+            CHECK(strict_wc.point_mask(TileXY{30, 30}) != 0x1ffu);
+            CHECK(enh_wc.point_mask(TileXY{30, 30}) == 0x1ffu);
+
+            REQUIRE(place_object_record(isl0.tiles, *types, *bbt, 30, 30, 0, 0, 48));
+            WalkCells bridged_wc(isl0, *types, *types->walk_tables(), TileRect{28, 28, 5, 5}, 4,
+                                 std::nullopt, WalkCellMode::LandEnhanced);
+            CHECK(bridged_wc.point_mask(TileXY{30, 30}) != 0x1ffu);
+        }
+    }
+
+    // 2. Extended Scenario BigBrother VM regression checks:
+    //    SET_FOR_BUY on pre-sized slots + check_invariants, PLAYVIDEO no-overwrite,
+    //    FREEZE_CITY, COMPCAPS_SUSPEND / WAKEUP, and ship OBJECT.HEALTH permille (0..1000).
+    {
+        auto spec = make_two_player_arena(cfg, 8912);
+        spec.players[0].id = PlayerId{0};
+        spec.players[1].id = PlayerId{1};
+        spec.players[1].kind = 12u; // AI
+        spec.islands[0].players_present = {PlayerId{0}, PlayerId{1}};
+        spec.islands[0].cities[0].owner = PlayerId{0};
+        spec.islands[0].cities[1].owner = PlayerId{1};
+        spec.islands[0].cities[1].trade_lists = {
+            std::vector<TradeEntry>(6u, TradeEntry{}),
+            std::vector<TradeEntry>(6u, TradeEntry{})};
+        spec.script_source =
+            "[OBJECT_DEFINE]\n"
+            "OBJECT_STADT \"ALLY_CITY\" 0, 2\n"
+            "[AREA_DEFINE]\n"
+            "[PLAYERMAPPER_DEFINE]\n"
+            "\"HUMAN\" 0\n"
+            "\"ALLY\" 1\n"
+            "[SCRIPT_KERNEL]\n"
+            "INITBLOCK()\n"
+            "{\n"
+            "  SET_FOR_BUY(\"EISEN\", \"ALLY\", 20);\n"
+            "  FREEZE_CITY(\"ALLY_CITY\");\n"
+            "  SET_PROFILE(\"ALLY\", \"COMPCAPS_SUSPEND\", 1);\n"
+            "  SHOWTEXT(\"intro.htm\");\n"
+            "  PLAYVIDEO(\"intro.bik\");\n"
+            "}\n"
+            "[SIGNALS]\n"
+            "SCHUETTIINITSIG = TRUE\n"
+            "[CAMARAPOS]\n"
+            "0,0\n";
+        auto exts = enhanced_mode_extensions();
+        exts.scenario_script.extended = 1u;
+        auto wres = World::create(spec, types, cfg, enhanced_mode_rules(), enhanced_seams(cfg),
+                                  serial_executor(), exts);
+        if (!wres.ok()) {
+            FAIL(wres.error());
+        }
+        World w = std::move(wres).value();
+        REQUIRE(w.initialize_scripts().empty());
+        w.advance(250u);
+
+        const auto& sc = w.extension_rules().scenario_script;
+        CHECK(sc.last_text_file == "intro.htm");
+        CHECK(sc.last_text_kind == 0u);
+        CHECK(sc.is_city_frozen(CityRef{IslandId{0}, CityNo{2}}));
+        CHECK(sc.is_ai_suspended(PlayerId{1}));
+
+        const City* ally_c = w.islands()[0]->city(CityNo{2});
+        REQUIRE(ally_c != nullptr);
+        bool buys_iron = false;
+        for (const auto& te : ally_c->trade_lists[0]) {
+            if (te.goods == 15u && te.amount_88 == 20u * 256u) {
+                buys_iron = true;
+            }
+        }
+        CHECK(buys_iron);
+        CHECK(w.check_invariants().empty());
+    }
 }

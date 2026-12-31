@@ -43,17 +43,10 @@ constexpr std::uint32_t kSaveMagic = 0x53333531u; // "153S"
 constexpr std::uint32_t kSaveVersion = 2u;
 
 std::string player_display_name(const sim::Player& p) {
-    if (!p.name.empty()) {
-        std::string s(p.name.begin(), p.name.end());
-        while (!s.empty() && s.back() == '\0') {
-            s.pop_back();
-        }
-        if (!s.empty()) {
-            return s;
-        }
-    }
     const bool de = ui::is_german();
     if (p.kind == 14u) {
+        // Native tribe names are stored in English by world_gen; localize default tribe names
+        // cleanly for the active UI language so German UI shows "Mongolen" instead of "Mongols".
         switch (p.volk) {
         case 2u: return de ? "Mauren" : "Moors";
         case 3u: return de ? "Beduinen" : "Bedouins";
@@ -63,8 +56,58 @@ std::string player_display_name(const sim::Player& p) {
         case 7u: return "Inuit";
         case 8u: return de ? "Indianer" : "Native Americans";
         case 9u: return de ? "Polynesier" : "Polynesians";
-        default: return de ? "Ureinwohner" : "Native Tribe";
+        default: break;
         }
+    }
+    if (!p.name.empty()) {
+        std::string s(p.name.begin(), p.name.end());
+        while (!s.empty() && s.back() == '\0') {
+            s.pop_back();
+        }
+        if (!s.empty()) {
+            // Convert legacy Windows-1252 scenario player names (e.g. Pelés, Bärentatze) to UTF-8
+            // while leaving already-valid UTF-8 strings untouched.
+            bool valid_utf8 = true;
+            for (std::size_t i = 0; i < s.size();) {
+                const unsigned char c = static_cast<unsigned char>(s[i]);
+                if (c < 0x80u) {
+                    ++i;
+                } else if ((c & 0xE0u) == 0xC0u && i + 1 < s.size() &&
+                           (static_cast<unsigned char>(s[i + 1]) & 0xC0u) == 0x80u) {
+                    i += 2;
+                } else if ((c & 0xF0u) == 0xE0u && i + 2 < s.size() &&
+                           (static_cast<unsigned char>(s[i + 1]) & 0xC0u) == 0x80u &&
+                           (static_cast<unsigned char>(s[i + 2]) & 0xC0u) == 0x80u) {
+                    i += 3;
+                } else {
+                    valid_utf8 = false;
+                    break;
+                }
+            }
+            if (valid_utf8) {
+                return s;
+            }
+            std::string utf8;
+            utf8.reserve(s.size() + 8);
+            for (unsigned char c : s) {
+                if (c < 0x80u) {
+                    utf8.push_back(static_cast<char>(c));
+                } else if (c == 0x91u || c == 0x92u) {
+                    utf8.push_back('\'');
+                } else if (c == 0x93u || c == 0x94u) {
+                    utf8.push_back('"');
+                } else if (c == 0x96u || c == 0x97u) {
+                    utf8.push_back('-');
+                } else {
+                    utf8.push_back(static_cast<char>(0xC0u | (c >> 6)));
+                    utf8.push_back(static_cast<char>(0x80u | (c & 0x3Fu)));
+                }
+            }
+            return utf8;
+        }
+    }
+    if (p.kind == 14u) {
+        return de ? "Ureinwohner" : "Native Tribe";
     }
     if (p.kind == 15u) {
         return de ? "Piraten" : "Pirates";
@@ -557,6 +600,26 @@ GameSessionDriver::GameSessionDriver(std::filesystem::path game_dir,
     (void)lan_browser_->start();
 }
 
+bool GameSessionDriver::set_game_dir(std::filesystem::path new_dir) {
+    stop_world();
+    if (islands_job_.valid()) {
+        islands_stop_ = true;
+        islands_job_.wait();
+    }
+    islands_built_.reset();
+    islands_wanted_.reset();
+    game_dir_ = std::move(new_dir);
+    source_.reset();
+    building_names_.clear();
+    registry_.reset();
+    if (auto src = formats::GameSource::open(game_dir_); src.ok()) {
+        source_ = std::move(src).value();
+        building_names_ = load_building_names(*source_);
+        return true;
+    }
+    return false;
+}
+
 std::string GameSessionDriver::edition_label() const {
     if (!source_) {
         return "Game Directory Not Found";
@@ -668,6 +731,13 @@ void GameSessionDriver::refresh_initial_camera() {
                                                    r.y0 + static_cast<std::int32_t>(r.h / 2)};
                 return;
             }
+        }
+    }
+    for (const auto& slot : world_->figures().list.slots) {
+        if (slot.has_value() && !slot->expiry_stamp.has_value() && slot->owner == local_player_ &&
+            (slot->state_word & 0x2000u) == 0u) {
+            initial_camera_tile_ = sim::TileXY{slot->pos.x / 256, slot->pos.y / 256};
+            return;
         }
     }
     initial_camera_tile_ = sim::TileXY{
@@ -1377,10 +1447,19 @@ GameSessionDriver::start_scenario(const std::filesystem::path& scenario_file, bo
     enhanced_rules_ = enhanced_rules;
     sandbox_mode_ = false;
     FixedPlayOptions opt;
+    opt.extended_scenario = true;
     opt.multiplayer = multiplayer;
     opt.mp_human_seat_mask = mp_human_seat_mask;
+    std::vector<std::string> scen_city_names;
+    if (multiplayer) {
+        scen_city_names = sim_load::default_canonical_city_names();
+    } else if (auto cn = sim_load::load_city_names(game_dir_); cn.ok() && !cn.value().empty()) {
+        scen_city_names = std::move(cn).value();
+    } else {
+        scen_city_names = sim_load::default_canonical_city_names();
+    }
     if (enhanced_rules) {
-        opt.rules = sim::enhanced_mode_rules();
+        opt.rules = sim::enhanced_mode_rules(std::move(scen_city_names));
         opt.extensions = sim::enhanced_mode_extensions();
         if (ai_mode != 0u) {
             opt.extensions.ai_rules.mode = ai_mode;
@@ -1388,10 +1467,13 @@ GameSessionDriver::start_scenario(const std::filesystem::path& scenario_file, bo
         }
         opt.enhanced_seams = true;
     } else {
+        opt.rules.city_names = std::move(scen_city_names);
         opt.rules.house_updates = true;
         opt.rules.city_booking = true;
-        // Review #9: Strict/Parity scenario play uses HE market-count storage & trade-slot growth.
+        // Review #9: Strict/Parity scenario play uses HE market-count storage & trade-slot growth,
+        // and still needs unit movement/combat seams so scenario soldiers & scouts work.
         opt.extensions.storage_rules.enabled = true;
+        opt.enhanced_seams = true;
     }
     opt.extensions.road_access_rules.any_side = any_side_road_access ? 1u : 0u;
     opt.extensions.golondrina.enabled = allow_golondrina ? 1u : 0u;
@@ -1420,16 +1502,27 @@ GameSessionDriver::start_scenario(const std::filesystem::path& scenario_file, bo
     world_.emplace(std::move(pl.world));
     reset_world_caches();
     (void)world_->initialize_scripts();
-    local_player_ = sim::PlayerId{1};
+    local_player_ = sim::PlayerId{0};
+    bool found_local = false;
     for (const auto& slot : world_->players().slots) {
-        if (slot.has_value() && (slot->kind == 8u || slot->kind == 11u)) {
+        if (slot.has_value() && slot->kind == 8u) {
             local_player_ = slot->index;
+            found_local = true;
             break;
         }
     }
+    if (!found_local) {
+        for (const auto& slot : world_->players().slots) {
+            if (slot.has_value() && slot->kind == 11u) {
+                local_player_ = slot->index;
+                break;
+            }
+        }
+    }
     map_origin_ = pl.fixed_map ? MapOrigin::Endless : MapOrigin::Scenario;
-    map_name_ = pl.name;
+    map_name_ = !pl.display_name.empty() ? pl.display_name : pl.name;
     scenario_path_ = scenario_file;
+    load_scenario_htm_assets(scenario_file, pl.display_name, pl.briefing_htm, pl.quest_htm);
     placed_islands_ = std::move(pl.placed);
     scenario_links_ = std::move(pl.links);
     sp_paused_ = false;
@@ -1616,6 +1709,17 @@ GameSessionDriver::load_save_file(const std::filesystem::path& save_path, bool w
     local_player_ = staged_local_player;
     map_name_ = std::move(staged_map_name);
     scenario_path_ = std::move(staged_scenario_path);
+    if (!scenario_path_.empty()) {
+        load_scenario_htm_assets(scenario_path_, map_name_, {}, {});
+    } else {
+        scenario_display_name_.clear();
+        scenario_briefing_htm_.clear();
+        scenario_quest_htm_.clear();
+        scenario_briefing_text_.clear();
+        scenario_quest_rows_.clear();
+        cached_script_text_seq_ = 0;
+        cached_script_text_body_.clear();
+    }
     placed_islands_ = std::move(staged_placed);
     scenario_links_ = std::move(staged_links);
     world_.emplace(std::move(loaded_w).value());
@@ -2970,7 +3074,9 @@ GameSessionDriver::BuildPreviewResult GameSessionDriver::evaluate_build_preview(
         return res;
     }
     res.action_radius = bt->action_radius;
-    res.is_road = sim::is_land_road(*bt) || (bt->prodtype == 193u);
+    const bool is_bridge_type =
+        w.rules().forestry_claim_hygiene && sim::is_road_bridge(*bt);
+    res.is_road = sim::is_land_road(*bt) || (bt->prodtype == 193u) || is_bridge_type;
     res.resolved_rotation = rotation & 3u;
     const auto [init_fw, init_fh] = sim::footprint(*bt, res.resolved_rotation);
     res.footprint_w = init_fw;
@@ -3021,7 +3127,15 @@ GameSessionDriver::BuildPreviewResult GameSessionDriver::evaluate_build_preview(
             // Automatically substitute coastal wooden Pier (2529 dirt / 2509 cobble) when building
             // a road onto owned coastal slopes / shallow water tiles (lo < 48, mx <= 48, flush at
             // height 48 with Kontor docks and flat land roads — 1:1 Anno 1503 HE behavior).
-            if (have_pier && res.city && vgrid.ok()) {
+            if (is_bridge_type) {
+                pw.type = type;
+                if (path.size() > 1) {
+                    const std::size_t ref = i > 0 ? i - 1 : 1;
+                    const int dx = path[i].x - path[ref].x;
+                    const int dy = path[i].y - path[ref].y;
+                    pw.rotation = (std::abs(dx) >= std::abs(dy)) ? 0u : 1u;
+                }
+            } else if (have_pier && res.city && vgrid.ok()) {
                 const auto v00 = vgrid.at(pw.x, pw.y);
                 const auto v10 = vgrid.at(pw.x + 1, pw.y);
                 const auto v01 = vgrid.at(pw.x, pw.y + 1);
@@ -4706,39 +4820,9 @@ GameSessionDriver::plan_auto_plant_fields(sim::BuildingId building_id) const {
     std::int64_t rem_gold = player->money;
     std::vector<std::uint32_t> rem_stock = city->stock.stock;
 
-    // First press plants up to the optimal field count (16 for r<=4, 20 for r>=5) on open meadow
-    // without clear-cutting surrounding forests. If the farm already meets the optimal count and
-    // more fertile tiles remain inside its displayed radius, a second press expands cleanly into
-    // the remaining radius instead of disabling the button with a misleading "already planted" msg.
-    const std::size_t crop_field_cap =
-        (!plan.is_forester && !plan.is_small_farm) ? (r >= 5 ? 20u : 16u) : 0u;
-    std::size_t existing_same_crops = 0u;
-    if (crop_field_cap > 0u) {
-        for (const auto& t : candidates) {
-            const auto ti = isl->tile_index(t.x, t.y);
-            if (ti == sim::kNoSlot || isl->tiles.owner(ti) != city->number.v) {
-                continue;
-            }
-            const std::uint32_t oid = isl->tiles.object(ti);
-            if (oid == 0u) {
-                continue;
-            }
-            const sim::CropInfo ci = w.types().crop_info(sim::TypeId{oid});
-            if (ci.is_crop_family &&
-                (oid == field_type->v || oid == field_type->v + 1u ||
-                 (want_crop_good != 0u && ci.output_good == want_crop_good && !ci.is_dry))) {
-                ++existing_same_crops;
-            }
-        }
-    }
-    const bool expanding_past_optimal =
-        (crop_field_cap > 0u && existing_same_crops >= crop_field_cap);
-
+    // One press / click fills ALL valid fertile tiles in the entire working radius at once
+    // (no artificial 16/20 two-stage cap that forced players to mash [F] multiple times).
     for (const auto& t : candidates) {
-        if (crop_field_cap > 0u && !expanding_past_optimal &&
-            existing_same_crops + plan.placements.size() >= crop_field_cap) {
-            break;
-        }
         const auto ti = isl->tile_index(t.x, t.y);
         if (ti == sim::kNoSlot || isl->tiles.owner(ti) != city->number.v) {
             ++plan.outside_ownership;
@@ -4952,18 +5036,10 @@ GameSessionDriver::plan_auto_plant_fields(sim::BuildingId building_id) const {
                       (n == 1u ? " tile (" : " tiles (") + cost_s + ")");
         } else {
             const std::string cname = good_display_name(w.types(), want_crop_good);
-            if (expanding_past_optimal) {
-                plan.tooltip =
-                    de ? (cname + " erweitern [F]: +" + std::to_string(n) + " Felder (" + cost_s +
-                          ", Optimalzahl " + std::to_string(crop_field_cap) + " erreicht)")
-                       : ("Expand " + cname + " [F]: +" + std::to_string(n) + " tiles (" + cost_s +
-                          ", optimal " + std::to_string(crop_field_cap) + " reached)");
-            } else {
-                plan.tooltip = de ? (cname + " anpflanzen [F]: " + std::to_string(n) +
-                                     " Felder (" + cost_s + ")")
-                                  : ("Plant " + cname + " [F]: " + std::to_string(n) +
-                                     " tiles (" + cost_s + ")");
-            }
+            plan.tooltip = de ? (cname + " anpflanzen [F]: " + std::to_string(n) +
+                                 " Felder (" + cost_s + ")")
+                              : ("Plant " + cname + " [F]: " + std::to_string(n) +
+                                 " tiles (" + cost_s + ")");
         }
     }
     return plan;
@@ -8622,6 +8698,52 @@ ui::GameHudView GameSessionDriver::build_game_hud_view(
                     std::to_string(claimed) + " / " + std::to_string(total_ent);
             } else if (std::holds_alternative<sim::Market>(b->payload)) {
                 bi.is_market_or_kontor = true;
+                const bool is_kontor_wh =
+                    (bt != nullptr && bt->prodtype == 35u) || b->type.v == 1302u ||
+                    b->type.v == 1304u || b->type.v == 1306u ||
+                    (bt != nullptr && bt->cls == sim::RuntimeClass::MarketCombi);
+                if (!bi.is_own && is_kontor_wh && building_city != nullptr) {
+                    const sim::Player* loc_pl = w.players().find(local_player_);
+                    const sim::Player* own_pl = w.players().find(building_city->owner);
+                    const bool trade_ok =
+                        loc_pl != nullptr && own_pl != nullptr &&
+                        own_pl->state == sim::PlayerState::Alive &&
+                        !sim::diplomacy_at_war(w.players(), local_player_, building_city->owner) &&
+                        (own_pl->kind == 14u || own_pl->kind == 16u ||
+                         loc_pl->relation(0, building_city->owner) != 0u ||
+                         own_pl->relation(0, local_player_) != 0u ||
+                         loc_pl->relation(1, building_city->owner) != 0u ||
+                         own_pl->relation(1, local_player_) != 0u);
+                    if (trade_ok) {
+                        bi.is_trade_partner_kontor = true;
+                        const sim::Island* b_isl = w.island_at(b->x, b->y);
+                        bi.foreign_city_name =
+                            !building_city->name.empty() ? building_city->name : bi.owner_name;
+                        bi.foreign_trade_goods = build_city_goods_rows(
+                            w, *building_city, b_isl != nullptr ? b_isl->climate : 2u);
+                        // Check if local player already has an own ship in trade range (<=12 tiles)
+                        int best_d2 = 145;
+                        for (const auto& fslot : w.figures().list.slots) {
+                            if (!fslot.has_value() || fslot->owner != local_player_ ||
+                                !fslot->nav.has_value() || fslot->expiry_stamp.has_value()) {
+                                continue;
+                            }
+                            const int sdx = (fslot->pos.x >> 8) - b->x;
+                            const int sdy = (fslot->pos.y >> 8) - b->y;
+                            const int sd2 = sdx * sdx + sdy * sdy;
+                            if (sd2 <= 144 && sd2 < best_d2) {
+                                best_d2 = sd2;
+                                bi.nearby_own_ship = fslot->id;
+                                const auto* cname =
+                                    w.extension_rules().figure_names.find(fslot->id.v);
+                                bi.nearby_own_ship_name =
+                                    (cname && !cname->name.empty())
+                                        ? cname->name
+                                        : ship_display_name(fslot->kind);
+                            }
+                        }
+                    }
+                }
             } else if (bt != nullptr && bt->cls == sim::RuntimeClass::Hunter) {
                 populate_hunting_hud(bi, *b, bt, w.extension_rules().hunting.products(b->id),
                                      w.extension_rules().wildlife.find_lodge(b->id), enhanced_rules_,
@@ -8953,7 +9075,9 @@ ui::GameHudView GameSessionDriver::build_game_hud_view(
                         const bool foreign_ok =
                             (cpl->kind == 14u || cpl->kind == 16u ||
                              ship_lpl->relation(0, city->owner) != 0u ||
-                             cpl->relation(0, local_player_) != 0u);
+                             cpl->relation(0, local_player_) != 0u ||
+                             ship_lpl->relation(1, city->owner) != 0u ||
+                             cpl->relation(1, local_player_) != 0u);
                         if (!foreign_ok) {
                             continue;
                         }
@@ -9061,8 +9185,8 @@ ui::GameHudView GameSessionDriver::build_game_hud_view(
         v.active_knowledge = best_fac_k;
         v.active_knowledge_cap = best_fac_cap;
     }
-    // Collect active research across ALL own cities (not just one scalar) so concurrent
-    // research in multiple cities shows live progress on every active tech card.
+    // Collect active AND queued research across ALL own cities so concurrent research & queued
+    // items show live progress / #1..#N queue badges and unlock downstream queueing.
     std::vector<std::uint32_t> active_res_ids;
     for (const auto& isl_slot : w.islands()) {
         if (!isl_slot) continue;
@@ -9072,6 +9196,28 @@ ui::GameHudView GameSessionDriver::build_game_hud_view(
             }
         }
     }
+    std::vector<std::uint32_t> queued_res_ids;
+    for (const auto& qe : w.extension_rules().research_queue.entries) {
+        if (qe.island.v < w.islands().size() && w.islands()[qe.island.v].has_value()) {
+            const auto& qisl = *w.islands()[qe.island.v];
+            if (qe.city.v < qisl.cities.size() && qisl.cities[qe.city.v].has_value() &&
+                qisl.cities[qe.city.v]->owner == local_player_) {
+                queued_res_ids.push_back(qe.research_id);
+            }
+        }
+    }
+    auto prereq_satisfied = [&](std::uint8_t pre) -> bool {
+        if (pre == 0u || (local_pl != nullptr && local_pl->research.researched(pre))) {
+            return true;
+        }
+        if (!w.rules().forestry_claim_hygiene) {
+            return false;
+        }
+        return std::find(active_res_ids.begin(), active_res_ids.end(), pre) !=
+                   active_res_ids.end() ||
+               std::find(queued_res_ids.begin(), queued_res_ids.end(), pre) !=
+                   queued_res_ids.end();
+    };
     const bool de_ui = ui::is_german();
     const auto catalog = sim::research_catalog();
     v.research_items.reserve(catalog.size());
@@ -9091,18 +9237,27 @@ ui::GameHudView GameSessionDriver::build_game_hud_view(
         }
         ri.requires_university = spec.requires_university;
         ri.researched = local_pl != nullptr && local_pl->research.researched(spec.id);
-        ri.prereqs_met =
-            (spec.pre1 == 0 || (local_pl != nullptr && local_pl->research.researched(spec.pre1))) &&
-            (spec.pre2 == 0 || (local_pl != nullptr && local_pl->research.researched(spec.pre2)));
-        const std::int64_t avail_k = spec.requires_university ? idle_univ_k : idle_school_k;
+        ri.prereqs_met = prereq_satisfied(spec.pre1) && prereq_satisfied(spec.pre2);
+        // In Enhanced Mode, players may queue additional research whenever any eligible city has
+        // enough Knowledge & Gold (no need to wait for the current tech to finish).
+        const std::int64_t avail_k =
+            w.rules().forestry_claim_hygiene
+                ? (spec.requires_university ? best_univ_k : best_school_k)
+                : (spec.requires_university ? idle_univ_k : idle_school_k);
         const bool has_req_fac = spec.requires_university ? any_univ_fac : any_school_fac;
         const std::int64_t fac_cap = spec.requires_university ? best_univ_cap : best_school_cap;
         const std::int64_t fac_k = std::max<std::int64_t>(
             0, spec.requires_university ? best_univ_k : best_school_k);
+        if (auto qit = std::find(queued_res_ids.begin(), queued_res_ids.end(), spec.id);
+            qit != queued_res_ids.end()) {
+            ri.queue_pos = static_cast<std::uint8_t>(
+                std::min<std::size_t>(255u, static_cast<std::size_t>(qit - queued_res_ids.begin()) + 1u));
+        }
         ri.can_research =
-            !ri.researched &&
+            !ri.researched && ri.queue_pos == 0u &&
             (free_res ||
-             (ri.prereqs_met && avail_k >= static_cast<std::int64_t>(spec.cost_knowledge) &&
+             (ri.prereqs_met && has_req_fac &&
+              avail_k >= static_cast<std::int64_t>(spec.cost_knowledge) &&
               v.gold >= static_cast<std::int64_t>(spec.cost_gold)));
         const bool is_active_anywhere =
             (v.active_research_id == spec.id) ||
@@ -9202,7 +9357,201 @@ ui::GameHudView GameSessionDriver::build_game_hud_view(
         }
         v.diplomacy.push_back(std::move(dr));
     }
-    if (!v.local_player_defeated && rival_count > 0 && alive_rivals == 0) {
+    const auto& sc_ext = w.extension_rules().scenario_script;
+    const bool scripted_mission =
+        sc_ext.extended != 0u &&
+        (!w.script().source.empty() || !scenario_quest_rows_.empty() ||
+         !scenario_briefing_text_.empty());
+    v.is_scenario_mission = scripted_mission;
+    if (scripted_mission) {
+        v.scenario_title = !scenario_display_name_.empty() ? scenario_display_name_ : map_name_;
+        v.scenario_outcome = sc_ext.outcome;
+        if (sc_ext.outcome == 1u) {
+            v.local_player_victorious = (sc_ext.outcome_player == local_player_);
+            v.local_player_defeated = !v.local_player_victorious;
+        } else if (sc_ext.outcome == 2u) {
+            v.local_player_defeated = (sc_ext.outcome_player == local_player_);
+            v.local_player_victorious = false;
+        }
+        v.scenario_alert_x = sc_ext.alert_x;
+        v.scenario_alert_y = sc_ext.alert_y;
+        v.scenario_alert_seq = sc_ext.alert_seq;
+        v.scenario_goto_x = sc_ext.goto_x;
+        v.scenario_goto_y = sc_ext.goto_y;
+        v.scenario_goto_seq = sc_ext.goto_seq;
+        v.scenario_text_seq = sc_ext.text_seq;
+
+        // Resolve live Quest Log objectives from parsed Questlog_*.htm + BigBrother QUESTLOG_SHOW overrides.
+        std::map<std::string, bool> overrides;
+        for (const auto& qe : sc_ext.quests) {
+            if (qe.player == local_player_) {
+                overrides[qe.key] = (qe.visible != 0u);
+            }
+        }
+        for (const auto& row : scenario_quest_rows_) {
+            bool visible = !row.default_hidden;
+            if (auto it = overrides.find(row.key); it != overrides.end()) {
+                visible = it->second;
+            }
+            if (visible && !row.text.empty()) {
+                v.scenario_objectives.push_back(
+                    ui::QuestObjectiveHud{row.text, row.is_done_icon});
+            }
+        }
+        // Resolve latest SHOWTEXT / SHOWMESSAGE HTML text, falling back to scenario AUFTRAGTEXT.
+        if (sc_ext.text_seq != cached_script_text_seq_) {
+            cached_script_text_seq_ = sc_ext.text_seq;
+            cached_script_text_body_.clear();
+            if (sc_ext.last_text_kind != 2u && !sc_ext.last_text_file.empty() &&
+                !scenario_path_.empty()) {
+                const auto dir = scenario_path_.parent_path();
+                std::filesystem::path found;
+                std::string want_low = sc_ext.last_text_file;
+                for (char& ch : want_low) {
+                    if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+                }
+                const bool is_html =
+                    want_low.ends_with(".htm") || want_low.ends_with(".html");
+                std::error_code ec;
+                if (is_html) {
+                    for (const auto& ent : std::filesystem::directory_iterator(dir, ec)) {
+                        if (!ent.is_regular_file(ec)) continue;
+                        std::string fn = ent.path().filename().string();
+                        for (char& ch : fn) {
+                            if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+                        }
+                        if (fn == want_low) {
+                            found = ent.path();
+                            break;
+                        }
+                    }
+                }
+                if (!found.empty()) {
+                    if (std::ifstream hf(found, std::ios::binary); hf) {
+                        std::string raw((std::istreambuf_iterator<char>(hf)), {});
+                        // Strip HTML tags & decode common Windows-1252 / HTML entities cleanly.
+                        std::string out;
+                        bool in_tag = false;
+                        for (std::size_t i = 0; i < raw.size(); ++i) {
+                            const unsigned char ch = static_cast<unsigned char>(raw[i]);
+                            if (ch == '<') {
+                                in_tag = true;
+                                continue;
+                            }
+                            if (ch == '>') {
+                                in_tag = false;
+                                if (!out.empty() && out.back() != ' ' && out.back() != '\n')
+                                    out.push_back(' ');
+                                continue;
+                            }
+                            if (in_tag) continue;
+                            if (ch == '&') {
+                                const auto semi = raw.find(';', i);
+                                if (semi != std::string::npos && semi - i <= 8u) {
+                                    const std::string ent_s = raw.substr(i + 1, semi - i - 1);
+                                    if (ent_s == "nbsp") out.push_back(' ');
+                                    else if (ent_s == "amp") out.push_back('&');
+                                    else if (ent_s == "quot") out.push_back('"');
+                                    else if (ent_s == "auml") out += "\xC3\xA4";
+                                    else if (ent_s == "ouml") out += "\xC3\xB6";
+                                    else if (ent_s == "uuml") out += "\xC3\xBC";
+                                    else if (ent_s == "Auml") out += "\xC3\x84";
+                                    else if (ent_s == "Ouml") out += "\xC3\x96";
+                                    else if (ent_s == "Uuml") out += "\xC3\x9C";
+                                    else if (ent_s == "szlig") out += "\xC3\x9F";
+                                    i = semi;
+                                    continue;
+                                }
+                            }
+                            if (ch == '\r' || ch == '\n' || ch == '\t') {
+                                if (!out.empty() && out.back() != ' ') out.push_back(' ');
+                            } else if (ch < 0x80u) {
+                                out.push_back(static_cast<char>(ch));
+                            } else if (ch == 0x92u || ch == 0x91u) {
+                                out.push_back('\'');
+                            } else if (ch == 0x93u || ch == 0x94u) {
+                                out.push_back('"');
+                            } else if (ch == 0x96u || ch == 0x97u) {
+                                out.push_back('-');
+                            } else {
+                                out.push_back(static_cast<char>(0xC0u | (ch >> 6)));
+                                out.push_back(static_cast<char>(0x80u | (ch & 0x3Fu)));
+                            }
+                        }
+                        // Strip leading #metadata* and [#...#] markers from Anno 1503 HTM templates.
+                        while (true) {
+                            const auto hp = out.find('#');
+                            const auto sp =
+                                hp != std::string::npos ? out.find('*', hp + 1) : std::string::npos;
+                            if (hp != std::string::npos && sp != std::string::npos &&
+                                sp - hp < 48u) {
+                                out.erase(hp, sp - hp + 1);
+                            } else {
+                                break;
+                            }
+                        }
+                        while (true) {
+                            const auto bp = out.find("[#");
+                            const auto ep =
+                                bp != std::string::npos ? out.find(']', bp + 2) : std::string::npos;
+                            if (bp != std::string::npos && ep != std::string::npos &&
+                                ep - bp < 64u) {
+                                out.erase(bp, ep - bp + 1);
+                            } else {
+                                break;
+                            }
+                        }
+                        while (!out.empty() && out.front() == ' ') out.erase(out.begin());
+                        while (!out.empty() && out.back() == ' ') out.pop_back();
+                        cached_script_text_body_ = std::move(out);
+                    }
+                }
+            }
+        }
+        v.scenario_briefing_title = v.scenario_title;
+        v.scenario_briefing_text = !cached_script_text_body_.empty() ? cached_script_text_body_
+                                                                     : scenario_briefing_text_;
+        // Active unpaid tribute demands targeting the local player (SETTRIBUTE).
+        for (const auto& tr : sc_ext.tributes) {
+            if (tr.payer != local_player_ || tr.paid != 0u) {
+                continue;
+            }
+            ui::TributeOfferHud th;
+            th.demander = tr.demander;
+            if (const auto* dp = w.players().find(tr.demander)) {
+                th.demander_name = player_display_name(*dp);
+            } else {
+                th.demander_name = "Governor";
+            }
+            th.gold = tr.gold;
+            auto stock_have = [&](sim::GoodsId g) -> std::uint32_t {
+                std::uint64_t sum = 0;
+                for (const auto& isl : w.islands()) {
+                    if (!isl) continue;
+                    for (const auto& c : isl->cities) {
+                        if (c && c->owner == local_player_ && g < c->stock.stock.size()) {
+                            sum += c->stock.stock[g] / sim::kTon;
+                        }
+                    }
+                }
+                return static_cast<std::uint32_t>(sum);
+            };
+            bool ok = (tr.gold == 0u || v.gold >= static_cast<std::int64_t>(tr.gold));
+            if (tr.good1 != 0u && tr.tons1 > 0u) {
+                th.goods_label += std::to_string(tr.tons1) + "t " +
+                                  localized_good_name(w.types(), tr.good1);
+                if (stock_have(tr.good1) < tr.tons1) ok = false;
+            }
+            if (tr.good2 != 0u && tr.tons2 > 0u) {
+                if (!th.goods_label.empty()) th.goods_label += ", ";
+                th.goods_label += std::to_string(tr.tons2) + "t " +
+                                  localized_good_name(w.types(), tr.good2);
+                if (stock_have(tr.good2) < tr.tons2) ok = false;
+            }
+            th.can_afford = ok;
+            v.scenario_tributes.push_back(std::move(th));
+        }
+    } else if (!v.local_player_defeated && rival_count > 0 && alive_rivals == 0) {
         v.local_player_victorious = true;
     }
 
@@ -9280,6 +9629,238 @@ ui::GameHudView GameSessionDriver::build_game_hud_view(
     }
 
     return v;
+}
+
+void GameSessionDriver::load_scenario_htm_assets(const std::filesystem::path& scenario_file,
+                                                 const std::string& display_name,
+                                                 const std::string& briefing_htm,
+                                                 const std::string& quest_htm) {
+    scenario_display_name_ = display_name;
+    scenario_briefing_htm_ = briefing_htm;
+    scenario_quest_htm_ = quest_htm;
+    scenario_briefing_text_.clear();
+    scenario_quest_rows_.clear();
+    cached_script_text_seq_ = 0;
+    cached_script_text_body_.clear();
+
+    const auto lower_ascii = [](std::string_view s) {
+        std::string out(s);
+        for (char& ch : out) {
+            if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+        }
+        return out;
+    };
+    const auto upper_ascii = [](std::string_view s) {
+        std::string out(s);
+        for (char& ch : out) {
+            if (ch >= 'a' && ch <= 'z') ch = static_cast<char>(ch - 'a' + 'A');
+        }
+        return out;
+    };
+    const auto decode_html = [](std::string_view raw) -> std::string {
+        std::string out;
+        bool in_tag = false;
+        for (std::size_t i = 0; i < raw.size(); ++i) {
+            const unsigned char ch = static_cast<unsigned char>(raw[i]);
+            if (ch == '<') {
+                in_tag = true;
+                continue;
+            }
+            if (ch == '>') {
+                in_tag = false;
+                if (!out.empty() && out.back() != ' ') out.push_back(' ');
+                continue;
+            }
+            if (in_tag) continue;
+            if (ch == '&') {
+                const auto semi = raw.find(';', i);
+                if (semi != std::string_view::npos && semi - i <= 8u) {
+                    const std::string_view ent = raw.substr(i + 1, semi - i - 1);
+                    if (ent == "nbsp") out.push_back(' ');
+                    else if (ent == "amp") out.push_back('&');
+                    else if (ent == "quot") out.push_back('"');
+                    else if (ent == "auml") out += "\xC3\xA4";
+                    else if (ent == "ouml") out += "\xC3\xB6";
+                    else if (ent == "uuml") out += "\xC3\xBC";
+                    else if (ent == "Auml") out += "\xC3\x84";
+                    else if (ent == "Ouml") out += "\xC3\x96";
+                    else if (ent == "Uuml") out += "\xC3\x9C";
+                    else if (ent == "szlig") out += "\xC3\x9F";
+                    i = semi;
+                    continue;
+                }
+            }
+            if (ch == '\r' || ch == '\n' || ch == '\t') {
+                if (!out.empty() && out.back() != ' ') out.push_back(' ');
+            } else if (ch < 0x80u) {
+                out.push_back(static_cast<char>(ch));
+            } else if (ch == 0x91u || ch == 0x92u) {
+                out.push_back('\'');
+            } else if (ch == 0x93u || ch == 0x94u) {
+                out.push_back('"');
+            } else if (ch == 0x96u || ch == 0x97u) {
+                out.push_back('-');
+            } else {
+                out.push_back(static_cast<char>(0xC0u | (ch >> 6)));
+                out.push_back(static_cast<char>(0x80u | (ch & 0x3Fu)));
+            }
+        }
+        while (true) {
+            const auto hp = out.find('#');
+            const auto sp = hp != std::string::npos ? out.find('*', hp + 1) : std::string::npos;
+            if (hp != std::string::npos && sp != std::string::npos && sp - hp < 48u) {
+                out.erase(hp, sp - hp + 1);
+            } else {
+                break;
+            }
+        }
+        while (true) {
+            const auto bp = out.find("[#");
+            const auto ep = bp != std::string::npos ? out.find(']', bp + 2) : std::string::npos;
+            if (bp != std::string::npos && ep != std::string::npos && ep - bp < 64u) {
+                out.erase(bp, ep - bp + 1);
+            } else {
+                break;
+            }
+        }
+        std::string collapsed;
+        for (char c : out) {
+            if (c == ' ' && (collapsed.empty() || collapsed.back() == ' ')) continue;
+            collapsed.push_back(c);
+        }
+        while (!collapsed.empty() && collapsed.back() == ' ') collapsed.pop_back();
+        return collapsed;
+    };
+
+    // If loaded from a savegame without cached metadata, peek the .sze for QUEST / AUFTRAGTEXT.
+    if (scenario_quest_htm_.empty() || scenario_briefing_htm_.empty()) {
+        if (std::ifstream sf(scenario_file, std::ios::binary); sf) {
+            std::string head(32768, '\0');
+            sf.read(head.data(), static_cast<std::streamsize>(head.size()));
+            head.resize(static_cast<std::size_t>(sf.gcount()));
+            if (scenario_quest_htm_.empty()) {
+                const auto qp = head.find("QUEST\0", 0, 6);
+                if (qp != std::string::npos && qp + 10u < head.size()) {
+                    const std::size_t start = qp + 9u;
+                    const auto nul = head.find('\0', start);
+                    if (nul != std::string::npos && nul > start && nul - start < 128u) {
+                        scenario_quest_htm_ = head.substr(start, nul - start);
+                    }
+                }
+            }
+            if (scenario_briefing_htm_.empty()) {
+                const auto ap = head.find("AUFTRAGTEXT\0", 0, 12);
+                if (ap != std::string::npos && ap + 17u < head.size()) {
+                    const std::size_t start = ap + 16u;
+                    const auto nul = head.find('\0', start);
+                    if (nul != std::string::npos && nul > start && nul - start < 128u) {
+                        scenario_briefing_htm_ = head.substr(start, nul - start);
+                    }
+                }
+            }
+        }
+    }
+
+    const auto find_htm = [&](const std::string& filename) -> std::filesystem::path {
+        if (filename.empty()) return {};
+        const auto dir = scenario_file.parent_path();
+        const std::string want = lower_ascii(filename);
+        std::error_code ec;
+        for (const auto& ent : std::filesystem::directory_iterator(dir, ec)) {
+            if (!ent.is_regular_file(ec)) continue;
+            if (lower_ascii(ent.path().filename().string()) == want) {
+                return ent.path();
+            }
+        }
+        return {};
+    };
+
+    if (const auto bp = find_htm(scenario_briefing_htm_); !bp.empty()) {
+        if (std::ifstream f(bp, std::ios::binary); f) {
+            std::string raw((std::istreambuf_iterator<char>(f)), {});
+            // Anno 1503 AUFTRAGTEXT files store an anchor key in col 1 and prose in col 2.
+            const std::string low = lower_ascii(raw);
+            std::string col2_joined;
+            std::size_t pos = 0;
+            while (true) {
+                const auto tr0 = low.find("<tr", pos);
+                if (tr0 == std::string::npos) break;
+                const auto tr1 = low.find("</tr>", tr0);
+                if (tr1 == std::string::npos) break;
+                pos = tr1 + 5u;
+                const std::string_view row_raw(raw.data() + tr0, tr1 - tr0);
+                const std::string_view row_low(low.data() + tr0, tr1 - tr0);
+                const auto td1 = row_low.find("<td");
+                if (td1 == std::string_view::npos) continue;
+                const auto td1_end = row_low.find("</td>", td1);
+                if (td1_end == std::string_view::npos) continue;
+                const auto td2 = row_low.find("<td", td1_end + 5u);
+                if (td2 == std::string_view::npos) continue;
+                const auto td2_end = row_low.find("</td>", td2);
+                const std::size_t td2_lim =
+                    td2_end == std::string_view::npos ? row_raw.size() : td2_end;
+                std::string t = decode_html(row_raw.substr(td2, td2_lim - td2));
+                if (!t.empty()) {
+                    if (!col2_joined.empty()) col2_joined.push_back('\n');
+                    col2_joined += t;
+                }
+            }
+            scenario_briefing_text_ =
+                !col2_joined.empty() ? std::move(col2_joined) : decode_html(raw);
+        }
+    }
+    if (const auto qp = find_htm(scenario_quest_htm_); !qp.empty()) {
+        if (std::ifstream f(qp, std::ios::binary); f) {
+            std::string raw((std::istreambuf_iterator<char>(f)), {});
+            const std::string low = lower_ascii(raw);
+            std::size_t pos = 0;
+            while (true) {
+                const auto tr0 = low.find("<tr", pos);
+                if (tr0 == std::string::npos) break;
+                const auto tr1 = low.find("</tr>", tr0);
+                if (tr1 == std::string::npos) break;
+                pos = tr1 + 5u;
+                const std::string_view row_raw(raw.data() + tr0, tr1 - tr0);
+                const std::string_view row_low(low.data() + tr0, tr1 - tr0);
+                const auto td1 = row_low.find("<td");
+                if (td1 == std::string_view::npos) continue;
+                const auto td1_end = row_low.find("</td>", td1);
+                if (td1_end == std::string_view::npos) continue;
+                const auto td2 = row_low.find("<td", td1_end + 5u);
+                if (td2 == std::string_view::npos) continue;
+                const auto td2_end = row_low.find("</td>", td2);
+                const std::size_t td2_lim =
+                    td2_end == std::string_view::npos ? row_raw.size() : td2_end;
+                const std::string_view col1 = row_raw.substr(td1, td1_end - td1);
+                const std::string_view col1_low = row_low.substr(td1, td1_end - td1);
+                const std::string_view col2 = row_raw.substr(td2, td2_lim - td2);
+                const std::string_view col2_low = row_low.substr(td2, td2_lim - td2);
+
+                std::string key;
+                if (const auto np = col1_low.find("name="); np != std::string_view::npos) {
+                    std::size_t ks = np + 5u;
+                    char quote = 0;
+                    if (ks < col1.size() && (col1[ks] == '"' || col1[ks] == '\'')) {
+                        quote = col1[ks++];
+                    }
+                    std::size_t ke = ks;
+                    while (ke < col1.size() &&
+                           (quote ? col1[ke] != quote
+                                  : (col1[ke] != '>' && col1[ke] != ' ' && col1[ke] != '\t'))) {
+                        ++ke;
+                    }
+                    key = upper_ascii(col1.substr(ks, ke - ks));
+                }
+                const bool hidden = col1_low.find("***hide***") != std::string_view::npos;
+                const bool done_icon = col2_low.find("image002") != std::string_view::npos;
+                std::string text = decode_html(col2);
+                if (!text.empty() && (!key.empty() || !hidden)) {
+                    scenario_quest_rows_.push_back(
+                        ScenarioQuestHtmlRow{std::move(key), std::move(text), done_icon, hidden});
+                }
+            }
+        }
+    }
 }
 
 ui::MpHudView GameSessionDriver::build_mp_hud_view() const {

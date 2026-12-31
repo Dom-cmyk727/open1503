@@ -586,7 +586,8 @@ Checked check_record(const CheckEnv& env, const Island& is, const City& city, co
         const bool tile_object = !env.cfg.layout.list_for(type->prodtype).has_value();
         const bool enhanced_tile_object =
             env.rules.forestry_claim_hygiene &&
-            (is_road_pier(*type) || is_road_ramp(*type) || type->prodtype == 226u ||
+            (is_road_pier(*type) || is_road_ramp(*type) || is_road_bridge(*type) ||
+             type->prodtype == 226u ||
              (type->prodtype >= 199u && type->prodtype <= 201u) ||
              (type->prodtype >= 257u && type->prodtype <= 259u) ||
              (type->prodtype >= 289u && type->prodtype <= 291u));
@@ -1736,7 +1737,10 @@ ApplyResult demolish(Env& env, const Command& c, const DemolishCmd& cmd) {
                 continue;
             }
             const bool was_road =
-                ot != nullptr && (is_land_road(*ot) || is_road_pier(*ot) || is_road_ramp(*ot));
+                ot != nullptr &&
+                (is_land_road(*ot) || is_road_pier(*ot) || is_road_ramp(*ot) ||
+                 is_road_bridge(*ot));
+            const bool was_bridge = ot != nullptr && is_road_bridge(*ot);
             const bool was_ag_crop =
                 ot != nullptr && env.types.crop_info(ot->id).is_agricultural_crop;
             // deviation: the non-building command path is still open (OQ-201).
@@ -1748,6 +1752,28 @@ ApplyResult demolish(Env& env, const Command& c, const DemolishCmd& cmd) {
                                 env.w.fisher_enabled() ? is.terrain.get() : nullptr);
             restore_building_tiles_after_clear(is, env.types, cleared);
             invalidate_claims(is, env.rules, cleared); // enhanced only (forestry.md 3.5)
+            // Demolishing a river bridge must re-close the river channel immediately so it never
+            // leaves a walkable dry gap across the river.
+            if (was_bridge && is.tiles.object(idx) == 0u) {
+                static constexpr std::array<std::pair<int, int>, 4> kDirsB{
+                    {{0, -1}, {1, 0}, {0, 1}, {-1, 0}}};
+                bool touches_river = false;
+                for (const auto& [dx, dy] : kDirsB) {
+                    const Slot nidx = is.tiles.index_of(tile.x + dx, tile.y + dy);
+                    if (nidx == kNoSlot) continue;
+                    const std::uint32_t nid = is.tiles.object(nidx);
+                    if (const BuildingType* nbt =
+                            nid != 0u ? env.types.find(TypeId{nid}) : nullptr;
+                        nbt != nullptr && is_river_object(*nbt)) {
+                        touches_river = true;
+                        break;
+                    }
+                }
+                if (touches_river) {
+                    is.tiles.set_walk_code(idx, 7u);
+                    is.tiles.set_walk_mask(idx, 0x1ffu);
+                }
+            }
             // Restoring natural pasture grass when agricultural crops (e.g. Small Farm potatoes)
             // are demolished on fertile flat ground lets Small Farms / Cattle / Sheep immediately
             // resume grazing Food/Wool/Hides instead of leaving permanent dead bare turf.

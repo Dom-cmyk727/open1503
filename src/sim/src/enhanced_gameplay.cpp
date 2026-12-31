@@ -1138,7 +1138,7 @@ std::uint64_t det_mix(std::uint64_t a, std::uint64_t b, std::uint64_t c) {
 
 bool tile_walkable_land(const Island& isl, const TypeRegistry& types, const SimConfig& cfg,
                         std::int32_t wx, std::int32_t wy, bool avoid_roads, bool strict_inland,
-                        bool through_plants = false) {
+                        bool through_plants = false, bool allow_forest = false) {
     const TileRect r = isl.rect();
     const std::int32_t pad = strict_inland ? 3 : 1;
     if (wx < r.x0 + pad || wy < r.y0 + pad ||
@@ -1165,9 +1165,9 @@ bool tile_walkable_land(const Island& isl, const TypeRegistry& types, const SimC
         const std::uint8_t lo_h = std::min({*h00, *h10, *h01, *h11});
         const std::uint8_t hi_h = std::max({*h00, *h10, *h01, *h11});
         // Wildlife (strict_inland) stays on flat lowland (slope <= 16, height < 64).
-        // Land units (Scout/Soldiers) walk gentle hills and elevated mountain passes (slope <= 32,
-        // matching Anno 1503 hill road slope) while still blocked by steep cliff walls (> 32).
-        const unsigned max_slope = strict_inland ? 16u : 32u;
+        // Land units (Scout/Soldiers) walk gentle hills and elevated mountain passes (slope <= 36:
+        // original .isd 2-step ramps can encode 95->128 = 33) while still blocked by steep cliffs.
+        const unsigned max_slope = strict_inland ? 16u : 36u;
         if (static_cast<unsigned>(hi_h - lo_h) > max_slope) {
             return false;
         }
@@ -1228,9 +1228,15 @@ bool tile_walkable_land(const Island& isl, const TypeRegistry& types, const SimC
     } else if (isl.terrain && idx < isl.terrain->height.size() && isl.terrain->height[idx] < 32u) {
         return false;
     }
+    const std::uint32_t cur_obj = isl.tiles.object(idx);
+    const BuildingType* cur_bt = cur_obj != 0u ? types.find(TypeId{cur_obj}) : nullptr;
+    const bool cur_is_plant =
+        cur_bt != nullptr &&
+        (cur_bt->prodtype == 225u || cur_bt->prodtype == 226u || cur_bt->prodtype == 227u);
+    const bool bypass_walk_mask = through_plants || (allow_forest && cur_is_plant);
     const std::uint16_t wc = isl.tiles.walk_code(idx);
     // Roads (Anlagen 2500-2537) have walk_code == 0 and are walkable when !avoid_roads.
-    if ((!through_plants && ((isl.tiles.walk_mask(idx) & 0x1ffu) == 0x1ffu || wc == 3u)) ||
+    if ((!bypass_walk_mask && ((isl.tiles.walk_mask(idx) & 0x1ffu) == 0x1ffu || wc == 3u)) ||
         (avoid_roads && wc == 0u)) {
         return false;
     }
@@ -1246,7 +1252,7 @@ bool tile_walkable_land(const Island& isl, const TypeRegistry& types, const SimC
                 return false; // river, waterfall, or river mouth
             }
             const std::uint16_t nwc = isl.tiles.walk_code(nidx);
-            if ((!through_plants && nwc == 3u) || (avoid_roads && nwc == 0u)) {
+            if ((!bypass_walk_mask && nwc == 3u) || (avoid_roads && nwc == 0u)) {
                 return false;
             }
         }
@@ -1450,7 +1456,8 @@ std::vector<FixedPos> find_land_unit_path(const Island& isl, const TypeRegistry&
             return lp.walk_kind[idx];
         }
         if (!tile_walkable_land(isl, types, cfg, wx, wy, /*avoid_roads=*/false,
-                                /*strict_inland=*/false)) {
+                                /*strict_inland=*/false, /*through_plants=*/false,
+                                /*allow_forest=*/true)) {
             lp.walk_kind[idx] = 0;
             return 0;
         }
@@ -3048,6 +3055,57 @@ void enhanced_figure_tick(void* /*ctx*/, const TickContext& tc, SerialWorld& sw,
                             }
                             fig.cargo_88 = my_stats.cooldown_ticks;
                             fig.state_word |= kSoldierAttackStateBit;
+                        } else if (fig.kind == 711u && uisl != nullptr) {
+                            // Mortars (kind 711) can blast destructible rockfall boulders
+                            // (prodtype 321 with max_hp > 0, e.g. oid 1603 in Campaign S01_06_01).
+                            const std::int32_t fx = tile_of_q8(fig.pos.x);
+                            const std::int32_t fy = tile_of_q8(fig.pos.y);
+                            std::optional<TileXY> best_rock;
+                            std::int64_t best_rd2 = 7LL * 7LL + 1LL;
+                            for (std::int32_t rdy = -7; rdy <= 7; ++rdy) {
+                                for (std::int32_t rdx = -7; rdx <= 7; ++rdx) {
+                                    const std::int64_t d2 =
+                                        static_cast<std::int64_t>(rdx) * rdx +
+                                        static_cast<std::int64_t>(rdy) * rdy;
+                                    if (d2 == 0 || d2 >= best_rd2) {
+                                        continue;
+                                    }
+                                    const Slot rti = uisl->tile_index(fx + rdx, fy + rdy);
+                                    if (rti == kNoSlot) {
+                                        continue;
+                                    }
+                                    const std::uint32_t roid = uisl->tiles.object(rti);
+                                    if (roid == 0u) {
+                                        continue;
+                                    }
+                                    const BuildingType* rbt = tc.types.find(TypeId{roid});
+                                    if (rbt != nullptr && rbt->prodtype == 321u &&
+                                        rbt->max_hp > 0u) {
+                                        best_rd2 = d2;
+                                        best_rock = TileXY{fx + rdx, fy + rdy};
+                                    }
+                                }
+                            }
+                            if (best_rock.has_value()) {
+                                engaged_this_tick = true;
+                                const FixedPos rpos{best_rock->x * 256 + 128,
+                                                    best_rock->y * 256 + 128};
+                                fig.dir16 = dir16_from_delta(
+                                    static_cast<std::int64_t>(rpos.x) - fig.pos.x,
+                                    static_cast<std::int64_t>(rpos.y) - fig.pos.y);
+                                sw.fx.tile_edits.push_back(TileEdit{
+                                    TileEdit::Kind::Cut, uisl->index, *best_rock, fig.id});
+                                SimEvent vev;
+                                vev.kind = SimEventKind::CombatVfx;
+                                vev.tick = tc.tick;
+                                vev.player = fig.owner;
+                                vev.figure = fig.id;
+                                vev.combat_vfx = CombatVfxEvent{
+                                    CombatVfxKind::TowerCannon, fig.pos, rpos, fig.dir16, 2u};
+                                sw.fx.ui.push_back(vev);
+                                fig.cargo_88 = my_stats.cooldown_ticks;
+                                fig.state_word |= kSoldierAttackStateBit;
+                            }
                         }
                     }
                 }
@@ -6664,6 +6722,87 @@ struct EnhancedCommands {
             return res;
         }
 
+        if (raw.type == kWirePayTribute) {
+            if (bytes.size() != 4) {
+                res.status = Reject::BadValue;
+                return res;
+            }
+            const PlayerId demander{formats::u32_le(bytes, 0)};
+            Player* payer = w.players_.find(cmd.issuer);
+            if (!payer) {
+                res.status = Reject::UnknownIssuer;
+                return res;
+            }
+            ScenarioTribute* target = nullptr;
+            for (auto& tr : w.extensions_.scenario_script.tributes) {
+                if (tr.demander == demander && tr.payer == cmd.issuer && tr.paid == 0u) {
+                    target = &tr;
+                    break;
+                }
+            }
+            if (!target) {
+                res.status = Reject::BadValue;
+                return res;
+            }
+            if (target->gold > 0u && !payer->free_build &&
+                payer->money < static_cast<std::int64_t>(target->gold)) {
+                res.status = Reject::CannotAfford;
+                return res;
+            }
+            auto check_good = [&](GoodsId g, std::uint32_t tons) -> bool {
+                if (g == 0u || tons == 0u)
+                    return true;
+                std::uint64_t have = 0;
+                for (const auto& isl : w.islands_) {
+                    if (!isl)
+                        continue;
+                    for (const auto& c : isl->cities) {
+                        if (c && c->owner == cmd.issuer && g < c->stock.stock.size()) {
+                            have += c->stock.stock[g] / kTon;
+                        }
+                    }
+                }
+                return have >= tons;
+            };
+            if (!check_good(target->good1, target->tons1) ||
+                !check_good(target->good2, target->tons2)) {
+                res.status = Reject::StockShort;
+                return res;
+            }
+            auto deduct_good = [&](GoodsId g, std::uint32_t tons) {
+                if (g == 0u || tons == 0u)
+                    return;
+                std::uint64_t rem = static_cast<std::uint64_t>(tons) * kTon;
+                for (auto& isl : w.islands_) {
+                    if (!isl || rem == 0u)
+                        continue;
+                    for (auto& c : isl->cities) {
+                        if (!c || c->owner != cmd.issuer || g >= c->stock.stock.size() ||
+                            rem == 0u) {
+                            continue;
+                        }
+                        const std::uint64_t take =
+                            std::min<std::uint64_t>(rem, c->stock.stock[g]);
+                        if (take > 0u && c->stock.debit(g, take)) {
+                            rem -= take;
+                        }
+                    }
+                }
+            };
+            if (target->gold > 0u && !payer->free_build) {
+                payer->money =
+                    add_money_saturating(payer->money, -static_cast<std::int64_t>(target->gold));
+            }
+            if (Player* dp = w.players_.find(demander); dp != nullptr && target->gold > 0u) {
+                dp->money =
+                    add_money_saturating(dp->money, static_cast<std::int64_t>(target->gold));
+            }
+            deduct_good(target->good1, target->tons1);
+            deduct_good(target->good2, target->tons2);
+            target->paid = 1u;
+            return res;
+        }
+
         if (raw.type == kWireRenameCity) {
             if (bytes.size() < 9) {
                 res.status = Reject::BadValue;
@@ -6911,6 +7050,7 @@ struct EnhancedCommands {
                     }
                     scout->parent = FigureId{};
                     scout->crew_slot.reset();
+                    scout->state_word &= ~0x88u;
                     scout->job = kJobScoutPatrol;
                     scout->pos = FixedPos{land_spot->x * 256 + 128, land_spot->y * 256 + 128};
                     scout->stamp = static_cast<std::uint16_t>(w.clock_.tick());
@@ -6926,6 +7066,7 @@ struct EnhancedCommands {
                             mule->hp = compute_land_unit_max_hp(mule->kind, spl);
                         }
                         mule->parent = FigureId{};
+                        mule->state_word &= ~0x88u;
                         mule->job = kJobScoutMule;
                         mule->home = BuildingId{};
                         mule->home_counter = static_cast<std::uint32_t>(scout->id.v & 0xFFFFFFFFu);
@@ -6986,6 +7127,7 @@ struct EnhancedCommands {
                     }
                     sold->parent = FigureId{};
                     sold->crew_slot.reset();
+                    sold->state_word &= ~0x88u;
                     sold->job = kJobSoldierPatrol;
                     sold->pos = FixedPos{dst.x * 256 + 128 + ox, dst.y * 256 + 128 + oy};
                     sold->stamp = static_cast<std::uint16_t>(w.clock_.tick());
@@ -7222,13 +7364,112 @@ struct EnhancedCommands {
                 w.host_events_.push(ev);
                 return res;
             }
-            if ((spec->pre1 != 0 && !pl->research.researched(spec->pre1)) ||
-                (spec->pre2 != 0 && !pl->research.researched(spec->pre2))) {
+            // Clicking an already-queued tech cancels it (plus any queued techs depending on it)
+            // and refunds both gold and city knowledge cleanly.
+            auto& rq = w.extensions_.research_queue.entries;
+            auto owned_queue_entry = [&](const QueuedResearch& qe) -> City* {
+                if (qe.island.v >= w.islands_.size() || !w.islands_[qe.island.v].has_value()) {
+                    return nullptr;
+                }
+                Island& qisl = *w.islands_[qe.island.v];
+                if (qe.city.v >= qisl.cities.size() || !qisl.cities[qe.city.v].has_value()) {
+                    return nullptr;
+                }
+                City& qc = *qisl.cities[qe.city.v];
+                return qc.owner == cmd.issuer ? &qc : nullptr;
+            };
+            bool already_queued_own = false;
+            for (const auto& qe : rq) {
+                if (qe.research_id == rid && owned_queue_entry(qe) != nullptr) {
+                    already_queued_own = true;
+                    break;
+                }
+            }
+            if (already_queued_own) {
+                std::vector<std::uint8_t> cancel_ids{static_cast<std::uint8_t>(rid)};
+                bool grew = true;
+                while (grew) {
+                    grew = false;
+                    for (const auto& qe : rq) {
+                        if (owned_queue_entry(qe) == nullptr) continue;
+                        if (std::find(cancel_ids.begin(), cancel_ids.end(), qe.research_id) !=
+                            cancel_ids.end()) {
+                            continue;
+                        }
+                        const ResearchSpec* dep = find_research_spec(qe.research_id);
+                        if (dep != nullptr &&
+                            ((dep->pre1 != 0 &&
+                              std::find(cancel_ids.begin(), cancel_ids.end(), dep->pre1) !=
+                                  cancel_ids.end()) ||
+                             (dep->pre2 != 0 &&
+                              std::find(cancel_ids.begin(), cancel_ids.end(), dep->pre2) !=
+                                  cancel_ids.end()))) {
+                            cancel_ids.push_back(qe.research_id);
+                            grew = true;
+                        }
+                    }
+                }
+                std::vector<QueuedResearch> kept;
+                kept.reserve(rq.size());
+                for (const auto& qe : rq) {
+                    City* qc = owned_queue_entry(qe);
+                    if (qc != nullptr &&
+                        std::find(cancel_ids.begin(), cancel_ids.end(), qe.research_id) !=
+                            cancel_ids.end()) {
+                        if (const ResearchSpec* cs = find_research_spec(qe.research_id)) {
+                            pl->money += cs->cost_gold;
+                            const std::uint32_t ref_k = std::uint32_t{cs->cost_knowledge} << 8;
+                            qc->knowledge_q8 = std::min(
+                                qc->knowledge_cap_q8 > 0u ? qc->knowledge_cap_q8
+                                                          : (qc->knowledge_q8 + ref_k),
+                                qc->knowledge_q8 + ref_k);
+                        }
+                    } else {
+                        kept.push_back(qe);
+                    }
+                }
+                rq = std::move(kept);
+                return res;
+            }
+
+            // Prerequisites are satisfied if already researched, currently researching, OR already
+            // queued ahead in one of this player's cities.
+            auto prereq_ready = [&](std::uint8_t pre) -> bool {
+                if (pre == 0u || pl->research.researched(pre)) {
+                    return true;
+                }
+                if (!w.rules_.forestry_claim_hygiene) {
+                    return false;
+                }
+                for (const auto& isl : w.islands_) {
+                    if (!isl.has_value()) continue;
+                    for (const auto& c : isl->cities) {
+                        if (c.has_value() && c->owner == cmd.issuer &&
+                            c->active_research_id == pre) {
+                            return true;
+                        }
+                    }
+                }
+                for (const auto& qe : rq) {
+                    if (qe.research_id == pre && owned_queue_entry(qe) != nullptr) {
+                        return true;
+                    }
+                }
+                return false;
+            };
+            if (!prereq_ready(spec->pre1) || !prereq_ready(spec->pre2)) {
                 res.status = Reject::BadValue;
                 return res;
             }
+            const std::int64_t cost_gold = spec->cost_gold;
+            const std::uint32_t need_know_q8 = std::uint32_t{spec->cost_knowledge} << 8;
             bool any_facility = false;
+            bool any_idle = false;
             City* best_idle = nullptr;
+            IslandId best_idle_isl{};
+            City* best_busy = nullptr;
+            IslandId best_busy_isl{};
+            std::size_t best_busy_qlen = 1000u;
             for (auto& isl : w.islands_) {
                 if (!isl.has_value()) {
                     continue;
@@ -7262,31 +7503,90 @@ struct EnhancedCommands {
                         continue;
                     }
                     any_facility = true;
-                    if (c->active_research_id == 0 &&
-                        (best_idle == nullptr || c->knowledge_q8 > best_idle->knowledge_q8)) {
-                        best_idle = &*c;
+                    if (c->active_research_id == 0) {
+                        any_idle = true;
+                        if (best_idle == nullptr || c->knowledge_q8 > best_idle->knowledge_q8) {
+                            best_idle = &*c;
+                            best_idle_isl = isl->index;
+                        }
+                    } else if (w.rules_.forestry_claim_hygiene) {
+                        std::size_t qlen = 0u;
+                        for (const auto& qe : rq) {
+                            if (qe.island == isl->index && qe.city == c->number) {
+                                ++qlen;
+                            }
+                        }
+                        const bool has_k = (c->knowledge_q8 >= need_know_q8);
+                        const bool prev_has_k =
+                            (best_busy != nullptr && best_busy->knowledge_q8 >= need_know_q8);
+                        if (best_busy == nullptr || (has_k && !prev_has_k) ||
+                            (has_k == prev_has_k &&
+                             (qlen < best_busy_qlen ||
+                              (qlen == best_busy_qlen &&
+                               c->knowledge_q8 > best_busy->knowledge_q8)))) {
+                            best_busy = &*c;
+                            best_busy_isl = isl->index;
+                            best_busy_qlen = qlen;
+                        }
                     }
                 }
             }
-            if (!any_facility || best_idle == nullptr) {
+            if (!any_facility) {
                 res.status = Reject::BadValue;
                 return res;
             }
-            const std::int64_t cost_gold = spec->cost_gold;
-            const std::uint32_t need_know_q8 = std::uint32_t{spec->cost_knowledge} << 8;
+            // Prefer an idle city with enough knowledge, else queue in a busy city with enough
+            // knowledge (or fallback to best_idle/best_busy to return InsufficientKnowledge).
+            const bool prereqs_done_now =
+                (spec->pre1 == 0 || pl->research.researched(spec->pre1)) &&
+                (spec->pre2 == 0 || pl->research.researched(spec->pre2));
+            City* chosen = nullptr;
+            IslandId chosen_isl{};
+            bool must_queue = !prereqs_done_now;
+            if (!must_queue && best_idle != nullptr && best_idle->knowledge_q8 >= need_know_q8) {
+                chosen = best_idle;
+                chosen_isl = best_idle_isl;
+            } else if (best_busy != nullptr && best_busy->knowledge_q8 >= need_know_q8) {
+                chosen = best_busy;
+                chosen_isl = best_busy_isl;
+                must_queue = true;
+            } else if (best_idle != nullptr) {
+                chosen = best_idle;
+                chosen_isl = best_idle_isl;
+            } else if (best_busy != nullptr) {
+                chosen = best_busy;
+                chosen_isl = best_busy_isl;
+                must_queue = true;
+            }
+            if (chosen == nullptr || (!w.rules_.forestry_claim_hygiene && !any_idle)) {
+                res.status = Reject::BadValue;
+                return res;
+            }
             if (pl->money < cost_gold) {
                 res.status = Reject::CannotAfford;
                 return res;
             }
-            if (best_idle->knowledge_q8 < need_know_q8) {
+            if (chosen->knowledge_q8 < need_know_q8) {
                 res.status = Reject::InsufficientKnowledge;
                 return res;
             }
             pl->money -= cost_gold;
-            best_idle->knowledge_q8 -= need_know_q8;
+            chosen->knowledge_q8 -= need_know_q8;
             if (w.rules_.forestry_claim_hygiene) {
-                best_idle->active_research_id = static_cast<std::uint8_t>(rid);
-                best_idle->research_stamp = static_cast<std::uint16_t>(w.clock_.tick());
+                if (must_queue || chosen->active_research_id != 0) {
+                    rq.push_back(QueuedResearch{chosen_isl, chosen->number,
+                                                static_cast<std::uint8_t>(rid)});
+                    SimEvent ev;
+                    ev.kind = SimEventKind::Notice;
+                    ev.tick = w.clock_.tick();
+                    ev.player = cmd.issuer;
+                    ev.code = 0xAE4Fu;
+                    ev.x = static_cast<std::int32_t>(rid);
+                    w.host_events_.push(ev);
+                    return res;
+                }
+                chosen->active_research_id = static_cast<std::uint8_t>(rid);
+                chosen->research_stamp = static_cast<std::uint16_t>(w.clock_.tick());
                 if (rid < pl->research.progress.size()) {
                     pl->research.progress[rid] = 0u;
                 }
@@ -8652,6 +8952,13 @@ Body make_set_golondrina_cmd(bool enabled) {
     LegacyRawCmd raw;
     raw.type = kWireSetGolondrina;
     raw.payload.push_back(enabled ? 1u : 0u);
+    return raw;
+}
+
+Body make_pay_tribute_cmd(PlayerId demander) {
+    LegacyRawCmd raw;
+    raw.type = kWirePayTribute;
+    push_u32(raw.payload, demander.v);
     return raw;
 }
 

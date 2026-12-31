@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <limits>
 #include <set>
@@ -178,6 +179,55 @@ struct Compiler {
                         return false;
                     i.value = static_cast<std::uint32_t>(*seconds);
                 }
+            } else if (env.extended) {
+                static constexpr std::array<std::string_view, 38> kExtActions{
+                    "QUESTLOG_SHOW",   "QUESTLOG_DRAW",       "SHOWTEXT",
+                    "SHOWMESSAGE",     "PLAYVIDEO",           "MINIMAP_ALERT",
+                    "GOTO_SCREEN",     "WON",                 "LOST",
+                    "SET_DIPLOMACY",   "ADD_DIPLOMACY",       "SET_UNIT_VISIBLE",
+                    "ASSIGN_OBJECT",   "ASSIGN_ALL_SOLDIERS", "ASSIGN_ALL_SHIPS",
+                    "ATTACK_AREA",     "ATTACK_OBJECT",       "MOVE_UNIT",
+                    "WAKEUP",          "FREEZE_CITY",         "SET_PROFILE",
+                    "SET_FOR_BUY",     "SET_FOR_SELL",        "SETWARELOG",
+                    "SETTRIBUTE",      "CHEAT",               "ADD_HEALTH",
+                    "SUB_HEALTH",      "ADD_SCORE",           "SET_PIONIER_ITEM",
+                    "BEAMUP",          "BEAMDOWN",            "KILLPLAYER",
+                    "DISASTER_AT",     "MONEY_SET",           "UPGRADE_ENABLE",
+                    "SET_REBELLION",   "CAMERA_MEMORY"};
+                const bool known =
+                    std::find(kExtActions.begin(), kExtActions.end(), name) != kExtActions.end() ||
+                    name == "CAMERA_RECALL";
+                if (!known)
+                    return fail(at, "unsupported action: " + name);
+                ScriptExtCall call;
+                call.name = name;
+                call.offset = static_cast<std::uint32_t>(at);
+                call.args.reserve(c.args.size());
+                for (const auto& arg_v : c.args) {
+                    ScriptExtArg ea;
+                    if (arg_v.kind == bb::ValueKind::Bool) {
+                        ea.kind = ScriptExtArg::Kind::Bool;
+                        auto b = boolean(arg_v, at);
+                        if (!b)
+                            return false;
+                        ea.number = static_cast<std::int32_t>(*b);
+                        ea.text = upper(arg_v.text);
+                    } else if (arg_v.kind == bb::ValueKind::Number) {
+                        ea.kind = ScriptExtArg::Kind::Number;
+                        auto n = number(arg_v.text, at);
+                        if (!n)
+                            return false;
+                        ea.number = *n;
+                        ea.text = arg_v.text;
+                    } else {
+                        ea.kind = ScriptExtArg::Kind::String;
+                        ea.text = std::string(arg_v.contents());
+                    }
+                    call.args.push_back(std::move(ea));
+                }
+                i.action = ScriptAction::ExtendedCall;
+                i.index = static_cast<std::uint32_t>(p.ext_calls.size());
+                p.ext_calls.push_back(std::move(call));
             } else
                 return fail(at, "unsupported action: " + name);
         }
@@ -201,48 +251,118 @@ struct Compiler {
             const auto& l = *g.leaf;
             e.offset = static_cast<std::uint32_t>(l.offset);
             if (!l.subject.empty()) {
+                const auto subj = upper(l.subject);
                 const auto query = upper(l.query);
-                if (upper(l.subject) == "OBJECT" && query == "KILLED" && !l.arg && !l.value) {
-                    auto object =
-                        std::find_if(p.city_objects.begin(), p.city_objects.end(),
-                                     [&](const auto& o) { return upper(o.name) == upper(l.name); });
-                    if (object == p.city_objects.end()) {
-                        fail(l.offset, "unknown city object: " + l.name);
+                if (!env.extended) {
+                    if (subj == "OBJECT" && query == "KILLED" && !l.arg && !l.value) {
+                        auto object = std::find_if(
+                            p.city_objects.begin(), p.city_objects.end(),
+                            [&](const auto& o) { return upper(o.name) == upper(l.name); });
+                        if (object == p.city_objects.end()) {
+                            fail(l.offset, "unknown city object: " + l.name);
+                            return std::nullopt;
+                        }
+                        e.query = ScriptQuery::CityKilled;
+                        e.index = static_cast<std::uint32_t>(object - p.city_objects.begin());
+                        p.expressions.push_back(e);
+                        return static_cast<std::uint32_t>(p.expressions.size() - 1);
+                    }
+                    if (subj != "AREA" || !l.arg || l.value ||
+                        (query != "TOUCHED_BY_SHIP_FROM" && query != "TOUCHED_BY_SOLDIER_FROM")) {
+                        fail(l.offset, "unsupported query: " + bb::describe(l));
                         return std::nullopt;
                     }
-                    e.query = ScriptQuery::CityKilled;
-                    e.index = static_cast<std::uint32_t>(object - p.city_objects.begin());
+                    auto area = std::find_if(p.areas.begin(), p.areas.end(), [&](const auto& a) {
+                        return a.offset < l.offset && upper(a.name) == upper(l.name);
+                    });
+                    const auto goods =
+                        std::find_if(env.goods_names.begin(), env.goods_names.end(),
+                                     [&](auto name) { return upper(name) == upper(*l.arg); });
+                    if (l.arg->find_first_of("@:") != std::string::npos ||
+                        (goods != env.goods_names.end() && goods != env.goods_names.begin())) {
+                        fail(l.offset, "unsupported area cargo qualifier");
+                        return std::nullopt;
+                    }
+                    auto mapping =
+                        std::find_if(p.mappings.begin(), p.mappings.end(), [&](const auto& m) {
+                            return m.offset < l.offset && upper(m.name) == upper(*l.arg);
+                        });
+                    if (area == p.areas.end() || mapping == p.mappings.end()) {
+                        fail(l.offset, "unknown area or player mapping");
+                        return std::nullopt;
+                    }
+                    e.query = query == "TOUCHED_BY_SHIP_FROM" ? ScriptQuery::ShipTouch
+                                                              : ScriptQuery::SoldierTouch;
+                    e.index = static_cast<std::uint32_t>(area - p.areas.begin());
+                    e.mapping = static_cast<std::uint32_t>(mapping - p.mappings.begin());
                     p.expressions.push_back(e);
                     return static_cast<std::uint32_t>(p.expressions.size() - 1);
                 }
-                if (upper(l.subject) != "AREA" || !l.arg || l.value ||
-                    (query != "TOUCHED_BY_SHIP_FROM" && query != "TOUCHED_BY_SOLDIER_FROM")) {
+                // Extended mode: validate all shipped AREA / OBJECT / PLAYER queries.
+                static constexpr std::array<std::string_view, 11> kAreaQueries{
+                    "TOUCHED_BY_SHIP_FROM",  "TOUCHED_BY_SOLDIER_FROM",
+                    "TOUCHED_BY_SOLDIERS_FROM", "TOUCHED_BY_OBJECT",
+                    "TOUCHED_BY_CONSTRUCTION",  "TOUCHED_BY_ANYCITY",
+                    "TOUCHED_BY_ANYSHIP",    "TOUCHED_BY_ANYSOLDIER",
+                    "CONTAINS",              "SHIPCNT_FROM",
+                    "SOLDIERCNT_FROM"};
+                static constexpr std::array<std::string_view, 6> kObjQueries{
+                    "KILLED", "OWNER", "HEALTH", "INHABITANTCOUNT", "WARECOUNT", "CONTAINS"};
+                static constexpr std::array<std::string_view, 19> kPlayerQueries{
+                    "DEAD",               "INHABITANTCOUNT",   "INHABITANT_AMOUNT",
+                    "WARECOUNT",          "SHIPCNT",           "SOLDIERCOUNT",
+                    "WAR_STATUS",         "HANDELSPAKT_STATUS","KRIEGSPAKT_STATUS",
+                    "BOUGHT",             "SOLD",              "MAKES_PROFIT",
+                    "MAKES_LOSS",         "PAID_TRIBUTE_TO",   "SHIPLOST",
+                    "SOLDIERLOST",        "MONEY",             "CONSTRUCTIONCOUNT",
+                    "HAS_CONSTRUCTION"};
+                const bool ok_q =
+                    (subj == "AREA" &&
+                     std::find(kAreaQueries.begin(), kAreaQueries.end(), query) !=
+                         kAreaQueries.end()) ||
+                    (subj == "OBJECT" &&
+                     std::find(kObjQueries.begin(), kObjQueries.end(), query) !=
+                         kObjQueries.end()) ||
+                    (subj == "PLAYER" &&
+                     std::find(kPlayerQueries.begin(), kPlayerQueries.end(), query) !=
+                         kPlayerQueries.end());
+                if (!ok_q) {
                     fail(l.offset, "unsupported query: " + bb::describe(l));
                     return std::nullopt;
                 }
-                auto area = std::find_if(p.areas.begin(), p.areas.end(), [&](const auto& a) {
-                    return a.offset < l.offset && upper(a.name) == upper(l.name);
-                });
-                const auto goods =
-                    std::find_if(env.goods_names.begin(), env.goods_names.end(),
-                                 [&](auto name) { return upper(name) == upper(*l.arg); });
-                if (l.arg->find_first_of("@:") != std::string::npos ||
-                    (goods != env.goods_names.end() && goods != env.goods_names.begin())) {
-                    fail(l.offset, "unsupported area cargo qualifier");
-                    return std::nullopt;
+                ScriptExtQuery eq;
+                eq.subject = subj;
+                eq.name = upper(l.name);
+                eq.query = query;
+                if (l.arg)
+                    eq.arg = upper(*l.arg);
+                eq.offset = static_cast<std::uint32_t>(l.offset);
+                if (l.value) {
+                    if (l.value->kind == bb::ValueKind::String) {
+                        eq.has_str_value = true;
+                        eq.str_value = upper(l.value->contents());
+                        e.compare = ScriptCompare::Truth;
+                    } else if (l.value->kind == bb::ValueKind::Bool) {
+                        auto b = boolean(*l.value, l.offset);
+                        if (!b)
+                            return std::nullopt;
+                        e.value = static_cast<std::int32_t>(*b);
+                        e.compare = ScriptCompare::Equal;
+                    } else {
+                        auto n = number(l.value->text, l.offset);
+                        if (!n)
+                            return std::nullopt;
+                        e.value = *n;
+                        e.compare = l.op == "=="  ? ScriptCompare::Equal
+                                    : l.op == "<" ? ScriptCompare::Less
+                                                  : ScriptCompare::Greater;
+                    }
+                } else {
+                    e.compare = ScriptCompare::Truth;
                 }
-                auto mapping =
-                    std::find_if(p.mappings.begin(), p.mappings.end(), [&](const auto& m) {
-                        return m.offset < l.offset && upper(m.name) == upper(*l.arg);
-                    });
-                if (area == p.areas.end() || mapping == p.mappings.end()) {
-                    fail(l.offset, "unknown area or player mapping");
-                    return std::nullopt;
-                }
-                e.query = query == "TOUCHED_BY_SHIP_FROM" ? ScriptQuery::ShipTouch
-                                                          : ScriptQuery::SoldierTouch;
-                e.index = static_cast<std::uint32_t>(area - p.areas.begin());
-                e.mapping = static_cast<std::uint32_t>(mapping - p.mappings.begin());
+                e.query = ScriptQuery::ExtendedQuery;
+                e.index = static_cast<std::uint32_t>(p.ext_queries.size());
+                p.ext_queries.push_back(std::move(eq));
                 p.expressions.push_back(e);
                 return static_cast<std::uint32_t>(p.expressions.size() - 1);
             }
@@ -339,10 +459,16 @@ Evaluation eval(const ScriptProgram& p, const ScriptState& s, std::uint32_t n, S
         const bool ok = host.city_killed(object.island, object.city, result);
         return {result, false, ok};
     }
-    const std::int32_t value = e.query == ScriptQuery::Signal ? s.signals[e.index]
-                               : e.query == ScriptQuery::Playtime
-                                   ? std::bit_cast<std::int32_t>(s.last_arg) / 500
-                                   : static_cast<std::int32_t>(host.timer_seconds(e.index));
+    std::int32_t value = 0;
+    if (e.query == ScriptQuery::ExtendedQuery) {
+        if (!host.ext_query(p, p.ext_queries[e.index], w, value))
+            return {false, false, false};
+    } else {
+        value = e.query == ScriptQuery::Signal ? s.signals[e.index]
+                : e.query == ScriptQuery::Playtime
+                    ? std::bit_cast<std::int32_t>(s.last_arg) / 500
+                    : static_cast<std::int32_t>(host.timer_seconds(e.index));
+    }
     bool b = false;
     switch (e.compare) {
     case ScriptCompare::Truth:
@@ -401,6 +527,7 @@ compile_script(std::string source, const ScriptEnvironment& env, ScriptLimits li
     Compiler c{{}, env, {}, 0};
     c.p.source = std::move(source);
     c.p.limits = limits;
+    c.p.extended = env.extended;
     if (env.asset_namespace)
         c.p.asset_namespace = portable(*env.asset_namespace);
     const auto& a = ast.value();
@@ -411,16 +538,32 @@ compile_script(std::string source, const ScriptEnvironment& env, ScriptLimits li
     for (const auto& object : a.objects) {
         if (!c.node(object.offset))
             break;
-        if (upper(object.kind) != "OBJECT_STADT" || object.numbers.size() != 1) {
+        const auto kind = upper(object.kind);
+        if (kind == "OBJECT_STADT" && object.numbers.size() == 1) {
+            auto value = c.number(object.numbers.front(), object.offset);
+            if (!value)
+                break;
+            // AnnoScene 0x100236b6: low-word store; 0x100118a7/0x100118bc: byte pair.
+            const auto packed = static_cast<std::uint32_t>(*value) & 0xffffu;
+            c.p.city_objects.push_back(
+                {object.name, IslandId{packed & 0xffu}, CityNo{packed >> 8}});
+        } else if (env.extended && kind == "OBJECT_FIGUR" && object.numbers.size() == 1) {
+            auto value = c.number(object.numbers.front(), object.offset);
+            if (!value)
+                break;
+            c.p.figure_objects.push_back({object.name, static_cast<std::uint32_t>(*value)});
+        } else if (env.extended && kind == "OBJECT_ANLAGE" && object.numbers.size() == 3) {
+            auto vx = c.number(object.numbers[0], object.offset);
+            auto vy = c.number(object.numbers[1], object.offset);
+            auto vt = c.number(object.numbers[2], object.offset);
+            if (!vx || !vy || !vt)
+                break;
+            c.p.building_objects.push_back(
+                {object.name, *vx, *vy, TypeId{static_cast<std::uint32_t>(*vt)}});
+        } else {
             c.fail(object.offset, "unsupported object definition: " + object.kind);
             break;
         }
-        auto value = c.number(object.numbers.front(), object.offset);
-        if (!value)
-            break;
-        // : low-word store;: byte pair.
-        const auto packed = static_cast<std::uint32_t>(*value) & 0xffffu;
-        c.p.city_objects.push_back({object.name, IslandId{packed & 0xffu}, CityNo{packed >> 8}});
     }
     for (const auto& area : a.areas) {
         if (!c.node(area.offset) || area.corners.size() != 4) {
@@ -583,6 +726,11 @@ bool visit_script(const ScriptProgram& p, ScriptState& state, std::uint32_t arg,
             } else if (i.action == ScriptAction::MoneyAdd) {
                 if (!host.money(i.index, std::bit_cast<std::int32_t>(i.value)))
                     return false;
+            } else if (i.action == ScriptAction::ExtendedCall) {
+                if (!host.ext_action(p, p.ext_calls[i.index], work)) {
+                    fault = work.exhausted ? ScriptFault::Budget : ScriptFault::Host;
+                    return false;
+                }
             } else if (!host.timer(i.action, i.index, i.value))
                 return false;
         }

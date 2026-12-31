@@ -112,6 +112,7 @@ struct ResearchItemInfo {
     bool can_research = false;
     bool in_progress = false;
     int progress_pct = 0;
+    std::uint8_t queue_pos = 0; // 0 = not queued, 1+ = 1-based position in player's queue
     bool researched = false;
     std::uint8_t pre2 = 0;
     std::string blocker_reason;
@@ -356,6 +357,11 @@ struct BuildingHudInfo {
     int active_research_pct = 0;
     std::uint32_t city_capacity_tons = 50;
     bool is_market_or_kontor = false;
+    bool is_trade_partner_kontor = false;
+    std::string foreign_city_name;
+    std::vector<CityGoodRow> foreign_trade_goods;
+    std::optional<sim::FigureId> nearby_own_ship;
+    std::string nearby_own_ship_name;
     bool deny_build_materials = false;
     bool deny_tools = false;
     bool deny_wood = false;
@@ -595,6 +601,19 @@ struct LandUnitHudInfo {
     std::string status_text;
 };
 
+struct QuestObjectiveHud {
+    std::string text;
+    bool completed = false;
+};
+
+struct TributeOfferHud {
+    sim::PlayerId demander;
+    std::string demander_name;
+    std::uint32_t gold = 0;
+    std::string goods_label;
+    bool can_afford = false;
+};
+
 struct GameHudView {
     std::string edition_label = "Anno 1503 - History Edition";
     std::string map_name;
@@ -656,6 +675,21 @@ struct GameHudView {
     MinimapHudView minimap;
     std::optional<sim::TileXY> flagship_tile;
     StatisticsHudView stats;
+    // Active scripted scenario mission HUD state (Campaign / Singleplayer / Tutorial)
+    bool is_scenario_mission = false;
+    std::string scenario_title;
+    std::vector<QuestObjectiveHud> scenario_objectives;
+    std::vector<TributeOfferHud> scenario_tributes;
+    std::string scenario_briefing_title;
+    std::string scenario_briefing_text;
+    std::uint32_t scenario_text_seq = 0;
+    std::uint8_t scenario_outcome = 0; // 0=active, 1=Won, 2=Lost
+    std::int32_t scenario_alert_x = -1;
+    std::int32_t scenario_alert_y = -1;
+    std::uint32_t scenario_alert_seq = 0;
+    std::int32_t scenario_goto_x = -1;
+    std::int32_t scenario_goto_y = -1;
+    std::uint32_t scenario_goto_seq = 0;
 };
 
 // --- Actions emitted by the UI to the application shell ---
@@ -710,6 +744,11 @@ struct ActLobbyName {
 struct ActSetPlayerName {
     std::string name;
 };
+struct ActBrowseGameDir {};
+struct ActSetGameDir {
+    std::string path;
+    bool confirmed = true;
+};
 struct ActCopyClipboard {
     std::string text;
 };
@@ -761,6 +800,9 @@ struct ActSmartAutoFillRoute {
 struct ActRotateCamera {
     int delta = 1;
 };
+struct ActPayTribute {
+    sim::PlayerId demander;
+};
 struct ActReturnToMainMenu {};
 struct ActQuit {};
 
@@ -768,11 +810,11 @@ using UiAction =
     std::variant<ActStartEndless, ActStartScenario, ActLoadSave, ActSaveGame, ActQuickSave,
                  ActQuickLoad, ActHostMp, ActJoinMp, ActRefreshLan, ActLeaveMp, ActLobbyReady,
                  ActLobbyColour, ActLobbySeatKind, ActLobbyConfig, ActLobbyName, ActSetPlayerName,
-                 ActCopyClipboard, ActPasteIp,
+                 ActBrowseGameDir, ActSetGameDir, ActCopyClipboard, ActPasteIp,
                  ActLobbyStart, ActSendChat, ActSetPause, ActSetSpeed, ActApplyGraphics,
                  ActApplyAudio, ActSimCommand, ActArmFounding, ActArmBuild, ActCancelTool,
                  ActToggleDemolish, ActMinimapPan, ActZoomStep, ActJumpToShip, ActJumpToCity,
-                 ActToggleAutoFreight, ActSmartAutoFillRoute, ActRotateCamera,
+                 ActToggleAutoFreight, ActSmartAutoFillRoute, ActRotateCamera, ActPayTribute,
                  ActReturnToMainMenu, ActQuit>;
 
 /// Mutable interactive UI state owned by the application shell.
@@ -839,6 +881,19 @@ struct UiState {
     bool main_name_focused = false;
     bool startup_name_prompt = false;
     bool startup_name_focused = false;
+    // First-start & Main-Menu Anno 1503 (HE / GOG) game folder selector
+    struct DetectedGameDir {
+        std::string path;
+        std::string label;
+    };
+    bool game_source_prompt = false;
+    bool game_source_first_start = false;
+    bool game_source_path_focused = false;
+    bool game_source_draft_valid = false;
+    std::string game_source_path_draft;
+    std::string game_source_current_path;
+    std::string game_source_status_msg;
+    std::vector<DetectedGameDir> detected_game_dirs;
     std::string mp_lobby_name_draft;
     bool mp_lobby_name_focused = false;
     bool mp_colour_picker_open = false;
@@ -874,6 +929,13 @@ struct UiState {
     int chronicle_scroll = 0;
     std::deque<EventLogEntry> event_log;
     bool match_result_dismissed = false;
+    // Scenario Browser category filter & in-game Mission Objectives / Briefing state
+    int scenario_category_filter = 0; // 0=All, 1=Campaign, 2=Single, 3=Tutorial, 4=Endless, 5=MP
+    bool scenario_questlog_open = true;
+    bool scenario_briefing_open = false;
+    std::uint32_t last_seen_scenario_text_seq = 0;
+    std::uint32_t last_seen_scenario_goto_seq = 0;
+    std::uint32_t last_seen_scenario_alert_seq = 0;
 
     // Detailed In-Game Statistics Menu state (F2 / Tab)
     std::uint8_t stats_tab = 0; // 0=Goods & Forecast, 1=Finances, 2=Population, 3=Chains, 4=Fleet
