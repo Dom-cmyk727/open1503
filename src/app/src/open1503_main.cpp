@@ -2,9 +2,24 @@
 // Launches directly into the Main Menu with auto-detected Anno 1503 - History Edition assets,
 // Enhanced Water ON by default, robust UDP lockstep multiplayer, and the brand-new In-Game Menu.
 #include <SDL3/SDL.h>
+#ifdef __ANDROID__
+#include <cstdint>
+
+#include <SDL3/SDL_main.h> // renames main to SDL_main, which SDLActivity calls
+
+#include <android/log.h>
+#include <jni.h>
+#include <malloc.h>
+
+namespace anno::render::gpu {
+std::uint64_t vulkan_memory_bytes(); // vulkan_android.cpp
+void release_vulkan_spare();
+}
+#endif
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -14,6 +29,7 @@
 #include <fstream>
 #include <map>
 #include <memory>
+#include <functional>
 #include <future>
 #include <optional>
 #include <set>
@@ -32,6 +48,7 @@
 #include <anno/app/he_selection_panel.hpp>
 #include <anno/app/hud_tabs.hpp>
 #include <anno/app/minimap.hpp>
+#include <anno/app/movie.hpp>
 #include <anno/app/mp_play_driver.hpp>
 #include <anno/app/placement_ghost.hpp>
 #include <anno/app/png.hpp>
@@ -54,6 +71,7 @@
 #include <anno/render/iso.hpp>
 #include <anno/render/picking.hpp>
 #include <anno/render/scene.hpp>
+#include <anno/sim/founding.hpp>
 #include <anno/sim/enhanced_gameplay.hpp>
 #include <anno/sim/house_transition.hpp>
 #include <anno/sim/market_storage.hpp>
@@ -69,6 +87,11 @@
 #include <anno/render/gpu.hpp>
 
 #include "gpu_surface.hpp"
+#endif
+#include "touch_input.hpp"
+#include "touch_tools.hpp"
+#ifdef __ANDROID__
+#include "crash_log.hpp"
 #endif
 
 #ifdef _WIN32
@@ -87,16 +110,8 @@ __declspec(dllexport) DWORD NvOptimusEnablement = 1;
 __declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
 }
 #else
-#include <cerrno>
-#include <csignal>
-
-#include <fcntl.h>
-#include <poll.h>
-#include <spawn.h>
-#include <sys/wait.h>
 #include <unistd.h>
 
-extern char** environ;
 #endif
 
 namespace {
@@ -104,102 +119,38 @@ namespace {
 namespace fs = std::filesystem;
 using Clock = std::chrono::steady_clock;
 
-#ifndef _WIN32
-/// A child process whose standard output is a pipe: the intro's ffmpeg decoders on Linux and
-/// macOS (the Windows build uses CreateProcessW). Its standard input and error are /dev/null.
-class PipedChild {
-public:
-    PipedChild() = default;
-    PipedChild(const PipedChild&) = delete;
-    PipedChild& operator=(const PipedChild&) = delete;
-    ~PipedChild() { stop(); }
-
-    /// Starts args[0], looked up in PATH. False (errno set) if it could not be started.
-    bool start(const std::vector<std::string>& args) {
-        int fds[2] = {-1, -1};
-        if (::pipe(fds) != 0) {
-            return false;
-        }
-        ::fcntl(fds[0], F_SETFD, FD_CLOEXEC);
-        posix_spawn_file_actions_t actions;
-        posix_spawn_file_actions_init(&actions);
-        posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
-        posix_spawn_file_actions_adddup2(&actions, fds[1], STDOUT_FILENO);
-        posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
-        posix_spawn_file_actions_addclose(&actions, fds[1]);
-        std::vector<char*> argv;
-        argv.reserve(args.size() + 1);
-        for (const std::string& a : args) {
-            argv.push_back(const_cast<char*>(a.c_str()));
-        }
-        argv.push_back(nullptr);
-        const int rc = ::posix_spawnp(&pid_, argv[0], &actions, nullptr, argv.data(), environ);
-        posix_spawn_file_actions_destroy(&actions);
-        ::close(fds[1]);
-        if (rc != 0) {
-            ::close(fds[0]);
-            pid_ = -1;
-            errno = rc;
-            return false;
-        }
-        out_ = fds[0];
-        return true;
+/// `picture` as large as fits into width x height, centred on black.
+void fit_movie_picture(const anno::assets::Rgba& picture, int width, int height,
+                       anno::assets::Rgba& out) {
+    out.width = static_cast<std::uint16_t>(width);
+    out.height = static_cast<std::uint16_t>(height);
+    out.pixels.assign(static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 4u, 0u);
+    for (std::size_t i = 3; i < out.pixels.size(); i += 4) {
+        out.pixels[i] = 255u;
     }
-
-    /// Waits up to timeout_ms for output: the bytes read (> 0), 0 at the end of the output or on
-    /// an error, -1 if nothing came in time.
-    long read_some(std::uint8_t* buf, std::size_t len, int timeout_ms) {
-        pollfd p{out_, POLLIN, 0};
-        const int ready = ::poll(&p, 1, timeout_ms);
-        if (ready == 0 || (ready < 0 && errno == EINTR)) {
-            return -1;
-        }
-        if (ready < 0) {
-            return 0;
-        }
-        const ssize_t got = ::read(out_, buf, len);
-        if (got < 0) {
-            return errno == EINTR || errno == EAGAIN ? -1 : 0;
-        }
-        return static_cast<long>(got);
+    const int pw = picture.width, ph = picture.height;
+    if (pw == 0 || ph == 0) {
+        return;
     }
-
-    /// Reads exactly len bytes, blocking: false at the end of the output or on an error.
-    bool read_exact(std::uint8_t* buf, std::size_t len) {
-        std::size_t filled = 0;
-        while (filled < len) {
-            const ssize_t got = ::read(out_, buf + filled, len - filled);
-            if (got < 0 && errno == EINTR) {
-                continue;
-            }
-            if (got <= 0) {
-                return false;
-            }
-            filled += static_cast<std::size_t>(got);
-        }
-        return true;
+    const double scale = std::min(static_cast<double>(width) / pw, static_cast<double>(height) / ph);
+    const int dw = std::clamp(static_cast<int>(std::lround(pw * scale)), 1, width);
+    const int dh = std::clamp(static_cast<int>(std::lround(ph * scale)), 1, height);
+    const int ox = (width - dw) / 2, oy = (height - dh) / 2;
+    std::vector<std::size_t> from(static_cast<std::size_t>(dw));
+    for (int x = 0; x < dw; ++x) {
+        from[static_cast<std::size_t>(x)] = static_cast<std::size_t>(x * pw / dw) * 4u;
     }
-
-    /// Closes the pipe, asks the child to end and reaps it.
-    void stop() {
-        if (out_ >= 0) {
-            ::close(out_);
-            out_ = -1;
-        }
-        if (pid_ > 0) {
-            ::kill(pid_, SIGTERM);
-            int status = 0;
-            while (::waitpid(pid_, &status, 0) < 0 && errno == EINTR) {
-            }
-            pid_ = -1;
+    for (int y = 0; y < dh; ++y) {
+        const auto* row = picture.pixels.data() +
+                          static_cast<std::size_t>(y * ph / dh) * static_cast<std::size_t>(pw) * 4u;
+        auto* to = out.pixels.data() + (static_cast<std::size_t>(oy + y) * static_cast<std::size_t>(width) +
+                                        static_cast<std::size_t>(ox)) * 4u;
+        for (const std::size_t x : from) {
+            std::memcpy(to, row + x, 4);
+            to += 4;
         }
     }
-
-private:
-    pid_t pid_ = -1;
-    int out_ = -1;
-};
-#endif
+}
 
 struct LaunchOptions {
     std::optional<fs::path> game_dir;
@@ -248,6 +199,7 @@ struct FramePerf {
         Sprites,
         GpuRender,
         Present,
+        Limit, ///< waiting for the frame limit
         Other,
         // Breakdowns inside `sim` (added with add(), not part of the mark chain).
         SimAdvance,
@@ -267,13 +219,13 @@ struct FramePerf {
     static constexpr std::array<const char*, kCount> kNames = {
         "rotate",      "input",      "sim",        "scene",      "figs",       "hudview",
         "hudcomp",     "ui",         "overlay",    "ghostpatch", "acquire",    "figprep",
-        "render",      "present",    "other",      "sim.adv",    "sim.dirty",  "hud.minimap",
+        "render",      "present",    "limit",      "other",      "sim.adv",    "sim.dirty",  "hud.minimap",
         "hud.draw",    "hud.scale",  "fig.filter", "fig.live",   "fig.status", "fig.prewarm"};
     void add(Phase p, double ms) { cur[p] += ms; }
 
     struct Window {
         std::vector<double> frame_ms;
-        std::vector<double> work_ms; ///< without the wait for the display
+        std::vector<double> work_ms; ///< without the waits for the display and the limit
         std::array<double, kCount> sum{};
         std::array<double, kCount> max{};
         void clear() {
@@ -297,6 +249,20 @@ struct FramePerf {
     double last_frame_ms = 16.0;
     double last_report_ms = 2000.0;
     Clock::time_point report_start = frame_start;
+    Clock::duration report_every = std::chrono::seconds(2);
+    std::string note;          ///< more about this frame, for its line in case it is slow
+    double cpu_at_start = 0.0; ///< this thread's own computing time, for the slow frames' lines
+    bool resting = false; ///< this frame waited on purpose (paused, no input): not counted
+    /// Turns the log on or off while playing (the graphics options on Android).
+    void set_log(bool on, Clock::duration every) {
+        if (on != log) {
+            report.clear();
+            report_start = Clock::now();
+        }
+        log = on;
+        report_every = every;
+        slow_ms = 25.0;
+    }
     /// --perf-bench --headless with OPEN1503_BENCH_HZ: waits as a display of that rate would.
     void wait_for_display() {
         static const char* const env = std::getenv("OPEN1503_BENCH_HZ");
@@ -316,6 +282,16 @@ struct FramePerf {
         }
     }
 
+    static double thread_cpu_ms() {
+#ifdef __linux__
+        timespec ts{};
+        if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) == 0) {
+            return static_cast<double>(ts.tv_sec) * 1e3 + static_cast<double>(ts.tv_nsec) / 1e6;
+        }
+#endif
+        return 0.0;
+    }
+
     void mark(Phase p) {
         const auto now = Clock::now();
         cur[p] += std::chrono::duration<double, std::milli>(now - last).count();
@@ -328,18 +304,19 @@ struct FramePerf {
         cur[Other] += std::chrono::duration<double, std::milli>(now - last).count();
         const double total = std::chrono::duration<double, std::milli>(now - frame_start).count();
         last_frame_ms = total;
+        const bool calm = std::exchange(resting, false);
         for (Window* w : {log ? &report : nullptr, bench ? &segment : nullptr}) {
-            if (w == nullptr) {
+            if (w == nullptr || calm) {
                 continue;
             }
             w->frame_ms.push_back(total);
-            w->work_ms.push_back(total - cur[Acquire]);
+            w->work_ms.push_back(total - cur[Acquire] - cur[Limit]);
             for (std::size_t i = 0; i < kCount; ++i) {
                 w->sum[i] += cur[i];
                 w->max[i] = std::max(w->max[i], cur[i]);
             }
         }
-        if ((bench || log) && total > slow_ms) {
+        if ((bench || log) && !calm && total > slow_ms) {
             std::string line;
             char b[48];
             for (std::size_t i = 0; i < kCount; ++i) {
@@ -348,19 +325,30 @@ struct FramePerf {
                     line += b;
                 }
             }
+            if (const double cpu = thread_cpu_ms(); cpu > 0.0) {
+                std::snprintf(b, sizeof(b), " | computing %.1f", cpu - cpu_at_start);
+                line += b; // the rest was waiting: for a lock, the display, or a free processor
+            }
+            line += note;
             std::fprintf(stderr, "[slow] %.1f ms:%s\n", total, line.c_str());
             if (log) {
                 std::fflush(stderr);
             }
         }
+        if (bench || log) {
+            cpu_at_start = thread_cpu_ms();
+        }
         prev = cur;
+        note.clear();
         cur.fill(0.0);
         frame_start = now;
         last = now;
-        if (log && now - report_start >= std::chrono::seconds(2)) {
+        if (log && now - report_start >= report_every) {
             last_report_ms = std::chrono::duration<double, std::milli>(now - report_start).count();
-            std::fprintf(stderr, "[perf] %s\n", summary(report).c_str());
-            std::fflush(stderr);
+            if (!report.frame_ms.empty()) {
+                std::fprintf(stderr, "[perf] %s\n", summary(report).c_str());
+                std::fflush(stderr);
+            }
             report.clear();
             report_start = now;
             return true;
@@ -601,6 +589,11 @@ collect_shipyard_water_highlights(const anno::render::Scene* scene, int vx, int 
     return out;
 }
 
+/// How many times larger the explanations of the interface are written (1; by touch, a readable size).
+int g_hint_scale = 1;
+/// The same for the hints and ore labels over the map.
+int g_map_hint_scale = 1;
+
 // Check badge visibility before materializing the full window-sized CPU overlay.
 std::optional<std::pair<int, int>>
 ore_badge_position(const anno::assets::Rgba& dst, const anno::app::PointerFrame& pf,
@@ -615,15 +608,15 @@ ore_badge_position(const anno::assets::Rgba& dst, const anno::app::PointerFrame&
                                                    static_cast<float>(ore.y) + 0.5f)
                                .value_or(0.0f)
                          : 0.0;
-    const int cy = static_cast<int>(std::lround((sy - z * lift_per_h - pf.map.y0) * scale)) - 22;
+    const int cy = static_cast<int>(std::lround((sy - z * lift_per_h - pf.map.y0) * scale)) - 22 * g_map_hint_scale;
     const int right_bound =
         (minimap_curl_left_px > 0 && cy < minimap_curl_bottom_px)
             ? minimap_curl_left_px
             : (map_right_px > 0 ? map_right_px : static_cast<int>(dst.width));
-    if (cx < 58 || cx > right_bound - 62) {
+    if (cx < 58 * g_map_hint_scale || cx > right_bound - 62 * g_map_hint_scale) {
         return std::nullopt;
     }
-    if (cy < 32 || cy >= static_cast<int>(dst.height) - 44) {
+    if (cy < 32 * g_map_hint_scale || cy >= static_cast<int>(dst.height) - 44) {
         return std::nullopt;
     }
     return std::pair{cx, cy};
@@ -636,7 +629,7 @@ struct OreBadge {
 };
 const OreBadge& ore_badge(const anno::app::GameSessionDriver::OreMarker& ore,
                           anno::app::UiTexCache* tex_cache) {
-    static std::map<std::tuple<int, bool, bool>, OreBadge> cache;
+    static std::map<std::tuple<int, bool, bool, int>, OreBadge> cache;
     const bool de = anno::ui::is_german();
     std::uint8_t br = 228, bg = 144, bb = 72; // 0 Iron (warm rust-orange)
     const char* label = de ? "Eisen" : "Iron";
@@ -662,20 +655,22 @@ const OreBadge& ore_badge(const anno::app::GameSessionDriver::OreMarker& ore,
     const anno::assets::Rgba* icon =
         tex_cache != nullptr ? tex_cache->decode("toolgfx/fenster.tex", icon_tex) : nullptr;
     const auto [slot, made] = cache.try_emplace(
-        {std::clamp<int>(ore.kind, 0, 5), de, icon != nullptr && icon->width > 0});
+        {std::clamp<int>(ore.kind, 0, 5), de, icon != nullptr && icon->width > 0, g_map_hint_scale});
     if (!made) {
         return slot->second;
     }
-    constexpr int kIconSz = 22;
+    // The frame is drawn at its own size and enlarged; icon and name are drawn at the final size.
+    const int hs = g_map_hint_scale;
+    constexpr int kFrameIcon = 22;
     const int label_w = anno::ui::UiCanvas::measure_text(label, 1);
-    const int half_w = std::max(24, (icon != nullptr ? (kIconSz + 6 + label_w) : (label_w + 14)) / 2 + 6);
+    const int half_w = std::max(24, (icon != nullptr ? (kFrameIcon + 6 + label_w) : (label_w + 14)) / 2 + 6);
     constexpr int kHalfH = 14;
     const int bw = half_w * 2 + 4;
     const int bh = kHalfH * 2 + 16;
     const int lcx = half_w + 2;
     const int lcy = kHalfH + 2;
-    slot->second.anchor_x = lcx;
-    slot->second.anchor_y = lcy;
+    slot->second.anchor_x = lcx * hs + hs / 2;
+    slot->second.anchor_y = lcy * hs + hs / 2;
     anno::assets::Rgba& badge = slot->second.image;
     badge.width = static_cast<std::uint16_t>(bw);
     badge.height = static_cast<std::uint16_t>(bh);
@@ -719,9 +714,26 @@ const OreBadge& ore_badge(const anno::app::GameSessionDriver::OreMarker& ore,
             }
         }
     }
+    if (hs > 1) {
+        anno::assets::Rgba large;
+        large.width = static_cast<std::uint16_t>(bw * hs);
+        large.height = static_cast<std::uint16_t>(bh * hs);
+        large.pixels.resize(static_cast<std::size_t>(large.width) * large.height * 4u);
+        for (std::size_t y = 0; y < large.height; ++y) {
+            for (std::size_t x = 0; x < large.width; ++x) {
+                const std::size_t from = (y / static_cast<std::size_t>(hs) * badge.width +
+                                          x / static_cast<std::size_t>(hs)) * 4u;
+                std::copy_n(badge.pixels.begin() + static_cast<std::ptrdiff_t>(from), 4,
+                            large.pixels.begin() +
+                                static_cast<std::ptrdiff_t>((y * large.width + x) * 4u));
+            }
+        }
+        badge = std::move(large);
+    }
+    const int kIconSz = kFrameIcon * hs;
     // Blit crisp area-filtered downsampled ore icon (cached per icon_tex, U-04: replaces nearest
     // 50x50 -> 22x22 sampling that distorted rock salt crystal 687 into a face-like artifact).
-    int ltx = lcx - label_w / 2;
+    int ltx = (lcx - label_w / 2) * hs;
     if (icon != nullptr && icon->width > 0 && icon->height > 0) {
         static std::unordered_map<std::uint64_t, anno::assets::Rgba> s_ore_icon_cache;
         const std::uint64_t ckey =
@@ -731,9 +743,9 @@ const OreBadge& ore_badge(const anno::app::GameSessionDriver::OreMarker& ore,
         auto [cit, inserted] = s_ore_icon_cache.try_emplace(ckey);
         if (inserted) {
             anno::assets::Rgba& scaled = cit->second;
-            scaled.width = kIconSz;
-            scaled.height = kIconSz;
-            scaled.pixels.assign(static_cast<std::size_t>(kIconSz) * kIconSz * 4u, 0u);
+            scaled.width = static_cast<std::uint16_t>(kIconSz);
+            scaled.height = static_cast<std::uint16_t>(kIconSz);
+            scaled.pixels.assign(static_cast<std::size_t>(kIconSz) * static_cast<std::size_t>(kIconSz) * 4u, 0u);
             const double sx_scale = static_cast<double>(icon->width) / static_cast<double>(kIconSz);
             const double sy_scale = static_cast<double>(icon->height) / static_cast<double>(kIconSz);
             for (int py = 0; py < kIconSz; ++py) {
@@ -759,7 +771,7 @@ const OreBadge& ore_badge(const anno::app::GameSessionDriver::OreMarker& ore,
                         }
                     }
                     const std::size_t dof =
-                        (static_cast<std::size_t>(py) * kIconSz + static_cast<std::size_t>(px)) * 4u;
+                        (static_cast<std::size_t>(py) * static_cast<std::size_t>(kIconSz) + static_cast<std::size_t>(px)) * 4u;
                     if (a_sum > 0.0 && w_sum > 0.0) {
                         scaled.pixels[dof + 0] = static_cast<std::uint8_t>(
                             std::clamp(std::lround(r_sum / a_sum), 0L, 255L));
@@ -774,20 +786,20 @@ const OreBadge& ore_badge(const anno::app::GameSessionDriver::OreMarker& ore,
             }
         }
         const anno::assets::Rgba& filtered = cit->second;
-        const int ix0 = lcx - half_w + 5;
-        const int iy0 = lcy - kIconSz / 2;
+        const int ix0 = (lcx - half_w + 5) * hs;
+        const int iy0 = (lcy - kFrameIcon / 2) * hs;
         for (int py = 0; py < kIconSz; ++py) {
             const int dy_p = iy0 + py;
-            if (dy_p < 0 || dy_p >= bh) continue;
+            if (dy_p < 0 || dy_p >= badge.height) continue;
             for (int px = 0; px < kIconSz; ++px) {
                 const int dx_p = ix0 + px;
-                if (dx_p < 0 || dx_p >= bw) continue;
+                if (dx_p < 0 || dx_p >= badge.width) continue;
                 const std::size_t so =
-                    (static_cast<std::size_t>(py) * kIconSz + static_cast<std::size_t>(px)) * 4u;
+                    (static_cast<std::size_t>(py) * static_cast<std::size_t>(kIconSz) + static_cast<std::size_t>(px)) * 4u;
                 const std::uint8_t sa = filtered.pixels[so + 3];
                 if (sa <= 16u) continue;
                 const std::size_t doff =
-                    (static_cast<std::size_t>(dy_p) * static_cast<std::size_t>(bw) +
+                    (static_cast<std::size_t>(dy_p) * static_cast<std::size_t>(badge.width) +
                      static_cast<std::size_t>(dx_p)) * 4u;
                 const unsigned a = sa;
                 const unsigned inv = 255u - a;
@@ -800,12 +812,13 @@ const OreBadge& ore_badge(const anno::app::GameSessionDriver::OreMarker& ore,
                 badge.pixels[doff + 3] = std::max(badge.pixels[doff + 3], sa);
             }
         }
-        ltx = ix0 + kIconSz + 4;
+        ltx = ix0 + kIconSz + 4 * hs;
     }
-    const int lty = lcy - 6;
-    if (ltx >= 0 && lty >= 0 && ltx + label_w <= bw && lty + 14 <= bh) {
+    const int lty = (lcy - 6) * hs;
+    if (ltx >= 0 && lty >= 0 && ltx + label_w * hs <= badge.width &&
+        lty + 14 * hs <= badge.height) {
         anno::ui::UiCanvas oc(badge);
-        oc.draw_text(ltx, lty, label, anno::ui::Color{br, bg, bb, 255}, 1, false);
+        oc.draw_text(ltx, lty, label, anno::ui::Color{br, bg, bb, 255}, hs, false);
     }
     return slot->second;
 }
@@ -829,6 +842,49 @@ void draw_ore_badge_under(anno::assets::Rgba& dst, std::pair<int, int> position,
                               badge.pixels[o + 2], sa);
         }
     }
+}
+
+/// Android: the picture's pixels as a share of the screen's, per axis (GraphicsSettings::render_percent).
+[[maybe_unused]] float g_render_share = 1.0f;
+
+/// The highest interface scale a profile may hold. Android goes past the History Edition's 2.0 on
+/// large tablets; the screen's own limit is largest_ui_scale.
+#ifdef __ANDROID__
+constexpr float kMaxUiScale = 3.0f;
+#else
+constexpr float kMaxUiScale = 2.0f;
+#endif
+
+/// What other apps leave to the game's sound (anno::app::AudioFocus), set by GameActivity.
+std::atomic<int> g_audio_focus{static_cast<int>(anno::app::AudioFocus::Full)};
+
+/// g_map_hint_scale, or less when `text` with its margins would be wider than the window.
+int hint_scale_for(std::string_view text, int win_w) {
+    int s = g_map_hint_scale;
+    while (s > 1 && anno::ui::UiCanvas::measure_text(text, s) + 18 * s > win_w) {
+        --s;
+    }
+    return s;
+}
+
+/// The red box beside the pointer that says why nothing can be built there.
+/// `missing`: only materials or gold are missing (amber), otherwise the place is refused (red).
+void draw_refusal_hint(anno::assets::Rgba& dst, std::string_view text, int mouse_x, int mouse_y,
+                       bool missing = false) {
+    const int win_w = static_cast<int>(dst.width);
+    const int win_h = static_cast<int>(dst.height);
+    const int hs = hint_scale_for(text, win_w);
+    const int w = anno::ui::UiCanvas::measure_text(text, hs) + 16 * hs;
+    const int h = 22 * hs;
+    const anno::ui::Rect box{std::clamp(mouse_x + 16, 8, std::max(8, win_w - w - 8)),
+                             std::clamp(mouse_y - 12 - h, 8, std::max(8, win_h - h - 10)), w, h};
+    anno::ui::UiCanvas canvas(dst);
+    using anno::ui::Color;
+    canvas.fill_rect(box, missing ? Color{78, 52, 14, 240} : Color{76, 22, 18, 236});
+    canvas.stroke_rect(box, missing ? Color{246, 194, 58, 255} : Color{235, 96, 84, 255}, 1);
+    canvas.draw_text_centered(box, text,
+                              missing ? Color{255, 242, 196, 255} : Color{255, 224, 214, 255}, hs,
+                              true);
 }
 
 // 1:1 Anno 1503 History Edition 54x12 px segmented productivity bar directly above farm/plantation
@@ -952,14 +1008,15 @@ void draw_farm_productivity_bar_under(anno::assets::Rgba& dst, const anno::app::
     const std::string caption = !detail.empty() ? detail : (std::to_string(clamped) + "%");
     if (!caption.empty()) {
         anno::ui::UiCanvas tc(dst);
-        const int dw = anno::ui::UiCanvas::measure_text(caption, 1) + 12;
-        const int dh = 18;
+        const int hs = hint_scale_for(caption, static_cast<int>(dst.width));
+        const int dw = anno::ui::UiCanvas::measure_text(caption, hs) + 12 * hs;
+        const int dh = 18 * hs;
         const int dx0 = std::clamp(center_x - dw / 2, 4, std::max(4, static_cast<int>(dst.width) - dw - 4));
         const int dy0 = std::clamp(by - dh - 3, 4, std::max(4, static_cast<int>(dst.height) - dh - 4));
         const anno::ui::Rect r{dx0, dy0, dw, dh};
         tc.fill_rect(r, anno::ui::Color{24, 18, 12, 224});
         tc.stroke_rect(r, anno::ui::theme::kGoldBorder, 1);
-        tc.draw_text(dx0 + 6, dy0 + 3, caption, anno::ui::theme::kGoldBright, 1, true);
+        tc.draw_text(dx0 + 6 * hs, dy0 + 3 * hs, caption, anno::ui::theme::kGoldBright, hs, true);
     }
 }
 
@@ -1044,33 +1101,29 @@ fs::path find_ui_data_dir() {
     return {};
 }
 
-/// The burning-building loop made with tools/fire_showcase. Without it the original's fire is
-/// drawn.
-void load_building_fire(anno::app::FigureLayer& figures) {
+/// The burning-building loop made with tools/fire_showcase. Empty without it: the original's fire
+/// is drawn then.
+anno::assets::Rgba read_building_fire() {
+    anno::assets::Rgba sheet;
 #if SDL_VERSION_ATLEAST(3, 4, 0) // SDL_LoadPNG
     const fs::path path = find_ui_data_dir().parent_path() / "effects" / "building_fire.png";
     SDL_Surface* png = SDL_LoadPNG(anno::app::to_utf8(path).c_str());
     SDL_Surface* rgba = png != nullptr ? SDL_ConvertSurface(png, SDL_PIXELFORMAT_RGBA32) : nullptr;
-    bool ok = false;
     if (rgba != nullptr && rgba->w <= UINT16_MAX && rgba->h <= UINT16_MAX) {
-        anno::assets::Rgba sheet;
         sheet.width = static_cast<std::uint16_t>(rgba->w);
         sheet.height = static_cast<std::uint16_t>(rgba->h);
         const auto* row = static_cast<const std::uint8_t*>(rgba->pixels);
         for (int y = 0; y < rgba->h; ++y, row += rgba->pitch) {
             sheet.pixels.insert(sheet.pixels.end(), row, row + rgba->w * 4);
         }
-        ok = figures.set_building_fire(sheet);
-    }
-    if (!ok) {
+    } else {
         std::fprintf(stderr, "open1503: %s not usable (%s); drawing the original fire\n",
                      anno::app::to_utf8(path).c_str(), SDL_GetError());
     }
     SDL_DestroySurface(rgba);
     SDL_DestroySurface(png);
-#else
-    (void)figures;
 #endif
+    return sheet;
 }
 
 const char* reject_reason_text(anno::sim::Reject r) {
@@ -1093,7 +1146,10 @@ const char* reject_reason_text(anno::sim::Reject r) {
     case anno::sim::Reject::NotResearched:
         return de ? "Noch nicht freigeschaltet" : "Not yet unlocked";
     case anno::sim::Reject::OutOfRange:
-        return de ? "Schiff ist zu weit vom Ufer entfernt" : "Ship is too far from the shore";
+        return de ? "Zu weit entfernt" : "Too far away";
+    case anno::sim::Reject::NotWeakened:
+        return de ? "Erst fast zerst\xC3\xB6ren, dann \xC3\xBC" "berbauen"
+                  : "Nearly destroy it first, then build over it";
     case anno::sim::Reject::OwnCityOnIsland:
         return de ? "Sie haben bereits eine Siedlung auf dieser Insel"
                   : "You already have a settlement on this island";
@@ -1467,6 +1523,39 @@ struct HeHudShell {
         std::uint64_t expires_ms = 0;
     };
     std::vector<AlertIcon> alert_icons;
+    /// Places blinking on the minimap: where the mission points to, a fire, an attack.
+    struct MapAlert {
+        anno::app::MapFigure place;
+        std::uint32_t rgb = 0;
+        std::uint64_t expires_ms = 0;
+    };
+    std::vector<MapAlert> map_alerts;
+    bool map_alerts_lit = false;
+
+    void push_map_alert(int tx, int ty, bool danger, std::uint64_t now_ms) {
+        constexpr std::size_t kMost = 8;
+        std::erase_if(map_alerts, [&](const auto& a) {
+            return static_cast<int>(a.place.x) == tx && static_cast<int>(a.place.y) == ty;
+        });
+        if (map_alerts.size() >= kMost) {
+            map_alerts.erase(map_alerts.begin());
+        }
+        MapAlert alert;
+        alert.place.x = tx + 0.5;
+        alert.place.y = ty + 0.5;
+        alert.rgb = danger ? 0xFF3020u : 0xFFE640u;
+        alert.expires_ms = now_ms + 15000u;
+        map_alerts.push_back(alert);
+        dirty = true;
+    }
+    void blink_map_alerts(std::uint64_t now_ms) {
+        const bool lit = now_ms / 400u % 2u == 0u;
+        const auto gone = std::erase_if(map_alerts, [&](const auto& a) { return now_ms >= a.expires_ms; });
+        if (gone != 0 || (!map_alerts.empty() && lit != map_alerts_lit)) {
+            dirty = true;
+        }
+        map_alerts_lit = lit;
+    }
     std::vector<std::uint64_t> seen_ore_keys;
     bool ores_seeded = false;
     bool last_alert_armed_offset = false;
@@ -1563,6 +1652,41 @@ struct HeHudShell {
     // cached by revision for frames that draw floating UI / build outlines onto a copy.
     bool gpu_stretch = false;
     anno::app::UiTransform last_t{};
+    /// The row at the top left, in units of the HUD layer.
+    struct TopRow {
+        anno::ui::Rect stats, pause, clock; ///< by touch, the clock also changes the speed
+        std::optional<anno::ui::Rect> fps;   ///< a click there opens the graphics options
+        std::string stats_label, pause_label;
+        int font = 1;
+        bool fps_low = true; ///< room for the lowest rate as well
+        [[nodiscard]] int right() const { return fps ? fps->right() : clock.right(); }
+        /// A finger may also land in the gaps, above the row and just below it.
+        [[nodiscard]] static bool hit(const anno::ui::Rect& r, int x, int y) {
+            return anno::ui::Rect{r.x - 3, 0, r.w + 6, r.bottom() + 6}.contains(x, y);
+        }
+    } row;
+    /// HUD units per dp when played by touch (the row is then finger-sized), 0 with a mouse.
+    float touch_dp = 0.0f;
+    /// The buttons at the left edge when played by touch, in HUD units.
+    std::vector<anno::app::TouchToolButton> side;
+    std::vector<anno::app::TouchTool> side_tools;
+    bool side_selecting = false;
+    int safe_left = 0; ///< covered by a camera cutout
+    void set_side(std::vector<anno::app::TouchTool> tools, bool selecting, int covered) {
+        if (tools != side_tools || selecting != side_selecting || covered != safe_left) {
+            side_tools = std::move(tools);
+            side_selecting = selecting;
+            safe_left = covered;
+            side.clear(); // until they are drawn
+            dirty = true;
+        }
+    }
+    /// Finger-sized; the pictures' own 50 pixels, which stay sharp, where that comes close.
+    [[nodiscard]] int side_size() const {
+        const int size = static_cast<int>(std::lround(48.0f * touch_dp));
+        return std::abs(size - 50) <= 6 ? 50 : size;
+    }
+    [[nodiscard]] int side_gap() const { return static_cast<int>(std::lround(8.0f * touch_dp)); }
     std::uint64_t full_cached_rev = 0;
     const anno::assets::Rgba* full_cached_ptr = nullptr;
     double last_minimap_ms = 0.0, last_draw_ms = 0.0, last_scale_ms = 0.0;
@@ -1571,6 +1695,14 @@ struct HeHudShell {
     bool dirty = true;
     std::uint64_t revision = 0;
     std::uint64_t last_compose_ms = 0;
+    // Three times a second the layer is drawn again. Mostly only the minimap, the clock and the
+    // frame rate differ: then only they are (a whole redraw took 20 ms on a tablet, a dropped frame).
+    std::string last_key;          ///< everything the rest of the layer shows
+    std::uint64_t last_whole_ms = 0;
+    std::array<anno::app::UiClip, 2> last_parts{};
+    bool last_marks_inside = false;
+    std::uint64_t partial_from = 0; ///< the revision the last partial redraw changed, or 0
+    std::uint32_t partial_rows = 0; ///< in the rows [0, partial_rows)
     double last_cam_tx = -1e9;
     double last_cam_ty = -1e9;
     std::uint8_t last_cam_rot = 0;
@@ -1660,6 +1792,7 @@ struct HeHudShell {
         menu_state = {};
         fertility_row = {};
         alert_icons.clear();
+        map_alerts.clear();
         seen_ore_keys.clear();
         ores_seeded = false;
         last_alert_armed_offset = false;
@@ -1722,7 +1855,13 @@ struct HeHudShell {
         if (win_h >= 2100 && setting <= 1.01f) {
             setting = 2.0f;
         }
-        return anno::app::he_ui_transform(win_w, win_h, setting, scale_rule);
+        auto rule = scale_rule;
+#ifdef __ANDROID__
+        rule.force_one_max_h = 0; // phones are dense: scale below 1200 lines too, as far as it fits
+        setting *= g_render_share; // the same size on the screen, whatever the picture's resolution
+        rule.max_setting = anno::app::largest_ui_scale(win_w, win_h, kMaxUiScale, rule);
+#endif
+        return anno::app::he_ui_transform(win_w, win_h, setting, rule);
     }
 
     anno::app::UiMockSpec current_spec() const {
@@ -1851,6 +1990,71 @@ struct HeHudShell {
                                       cam_rot);
     }
 
+    [[nodiscard]] TopRow top_row(const anno::app::GameSessionDriver& driver, int ui_w, int ui_h,
+                                 bool show_fps) const {
+        const auto measure = [](std::string_view text, int font) {
+            return anno::ui::UiCanvas::measure_text(text, font);
+        };
+        const bool multi = driver.is_multiplayer();
+        const bool governed = multi && driver.mp_session() != nullptr &&
+                              driver.mp_session()->speed_governed();
+        TopRow out;
+        out.stats_label = anno::ui::tr("Stats (F2)");
+        out.pause_label = anno::ui::tr(driver.is_paused() ? "Paused" : "Pause (P)");
+        if (touch_dp <= 0.0f) {
+            const int x = multi ? (governed ? 246 : 182) : 12;
+            out.stats = {x, 8, std::max(96, measure(out.stats_label, 1) + 18), 26};
+            out.pause = {out.stats.right() + 6, 8, std::max(80, measure(out.pause_label, 1) + 18),
+                         26};
+            out.clock = {out.pause.right() + 6, 8, 92, 26};
+            if (show_fps) {
+                out.fps = anno::ui::Rect{out.clock.right() + 6, 8, 136, 26};
+            }
+            return out;
+        }
+        const auto without_key = [](std::string& label) { // there is no keyboard
+            label.resize(std::min(label.size(), label.find(" (")));
+        };
+        without_key(out.stats_label);
+        without_key(out.pause_label);
+        std::string pause_other(anno::ui::tr(driver.is_paused() ? "Pause (P)" : "Paused"));
+        without_key(pause_other);
+        const int h = std::clamp(static_cast<int>(std::lround(36.0f * touch_dp)), 26, 56);
+        // On a very low screen the four buttons at the left edge reach up beside the row.
+        const float high = static_cast<float>(ui_h);
+        int x0 = safe_left + (high < 340.0f * touch_dp + 36.0f
+                                  ? static_cast<int>(std::lround(60.0f * touch_dp))
+                                  : 12);
+        if (multi) { // behind the connection's state, which grows with the panels (view_zoom)
+            const float zoom = std::max(1.0f, std::min(touch_dp, high / 600.0f));
+            x0 = std::max(x0, static_cast<int>(std::lround((governed ? 238.0f : 174.0f) * zoom)) + 6);
+        }
+        // The largest letters that leave the column at the right free.
+        const int largest = std::clamp(static_cast<int>(std::lround(1.5f * touch_dp)), 1, 3);
+        for (int step = 2 * largest; step >= 1; --step) {
+            out.font = (step + 1) / 2;
+            out.fps_low = step % 2 == 0;
+            int x = x0;
+            const auto next = [&](int text_w, int least) {
+                const anno::ui::Rect r{x, 8, std::max(least, text_w + 12 + 6 * out.font), h};
+                x = r.right() + 6;
+                return r;
+            };
+            out.stats = next(measure(out.stats_label, out.font), h);
+            out.pause = next(std::max(measure(out.pause_label, out.font),
+                                      measure(pause_other, out.font)), h);
+            out.clock = next(measure("00:00 0.5x", out.font), 0);
+            out.fps.reset();
+            if (show_fps) {
+                out.fps = next(measure(out.fps_low ? "100 FPS, low 60" : "100 FPS", out.font), 0);
+            }
+            if (out.right() <= ui_w - 282) {
+                break;
+            }
+        }
+        return out;
+    }
+
     const anno::assets::Rgba*
     compose(int win_w, int win_h, float ui_scale_pref, const anno::app::GameSessionDriver& driver,
             const anno::render::Scene* scene, double cam_tx, double cam_ty, std::size_t zoom_group,
@@ -1890,6 +2094,7 @@ struct HeHudShell {
         }
         last_armed_on_hud = armed_type.has_value() && cursor_on_hud;
 
+        const bool only_due = !force && !dirty && !resized && !rot_changed && cached_scaled != nullptr;
         const auto mm_t0 = Clock::now();
         // Refresh minimap world + territory layers only when they change
         const auto& tv = driver.territory_view();
@@ -1975,6 +2180,24 @@ struct HeHudShell {
             minimap_overlay.marks.reserve(minimap_overlay.marks.size() + raw_marks.size());
             for (const auto& rm : raw_marks) {
                 minimap_overlay.marks.push_back({rm.x, rm.y, rm.rgb});
+            }
+            if (map_alerts_lit) {
+                for (const auto& alert : map_alerts) {
+                    auto place = alert.place;
+                    place.owner = owner_rule.viewer;
+                    place.list = 1u;
+                    for (const auto& at : anno::app::minimap_markers(minimap_cfg, rect, win, {place},
+                                                                     minimap_world.w, minimap_world.h,
+                                                                     owner_rule.viewer, cam_turn)) {
+                        for (int dy = -3; dy <= 3; ++dy) {
+                            for (int dx = -3; dx <= 3; ++dx) {
+                                const bool edge = std::max(std::abs(dx), std::abs(dy)) == 3;
+                                minimap_overlay.marks.push_back(
+                                    {at.x + dx, at.y + dy, edge ? 0x000000u : alert.rgb});
+                            }
+                        }
+                    }
+                }
             }
             mm_ptr = &minimap_overlay;
         }
@@ -2152,14 +2375,122 @@ struct HeHudShell {
             draw_spec.subtab = 0;
         }
 
+        // The top row is drawn below; from the clock on it changes by itself.
+        row = top_row(driver, t.ui_w, t.ui_h,
+                      show_fps && game_hud != nullptr && game_hud->fps > 0.0);
+        side = anno::app::place_side_tools(side_tools,
+                                           safe_left + static_cast<int>(std::lround(4.0f * touch_dp)),
+                                           t.ui_h - 36, side_size(),
+                                           side_gap());
+        const std::array<anno::app::UiClip, 2> parts{
+            anno::app::UiClip{row.clock.x, 8, row.right(), row.clock.bottom()},
+            mm_ptr != nullptr && mm_ptr->raster != nullptr
+                ? anno::app::UiClip{mm_ptr->x, mm_ptr->y, mm_ptr->x + int{mm_ptr->raster->width},
+                                    mm_ptr->y + int{mm_ptr->raster->height}}
+                : anno::app::UiClip{}};
+        const bool marks_inside =
+            mm_ptr == nullptr ||
+            (std::all_of(mm_ptr->box.begin(), mm_ptr->box.end(),
+                         [&](const auto& p) { return parts[1].has(p.first, p.second); }) &&
+             std::all_of(mm_ptr->marks.begin(), mm_ptr->marks.end(),
+                         [&](const auto& m) { return parts[1].has(m.x, m.y); }));
+        std::string key;
+        const auto put = [&key](const auto& v) {
+            if constexpr (std::is_convertible_v<decltype(v), std::string_view>) {
+                key += v;
+            } else {
+                key += std::to_string(v);
+            }
+            key += '|';
+        };
+        const auto put_opt = [&](const auto& v) {
+            if (v) {
+                put(*v);
+            } else {
+                key += "-|";
+            }
+        };
+        put_opt(counters.gold);
+        put_opt(counters.tools);
+        put_opt(counters.wood);
+        put_opt(counters.bricks);
+        put_opt(counters.marble);
+        put_opt(counters.residents);
+        for (const auto v : counters.fertility) {
+            put(v);
+        }
+        for (const auto v : counters.fertility_pct) {
+            put(int{v});
+        }
+        for (const auto& [name, value] : counters.rows) {
+            put(name);
+            put(value);
+        }
+        put(spec.category);
+        put(spec.view);
+        put(spec.subtab);
+        for (const auto& [type, allowed] : elig) {
+            put(type.v * 2u + (allowed ? 1u : 0u));
+        }
+        put(int{driver.is_paused()} + 2 * int{selected_house} + 4 * int{construction_open} +
+            8 * int{placement_open} + 16 * int{demolish_armed} + 32 * int{show_fps} +
+            64 * int{game_hud != nullptr && game_hud->fps > 0.0} + 128 * int{anno::ui::is_german()});
+        put(row.stats.x);
+        put(row.stats.h);
+        put(row.font);
+        for (const auto& b : side) {
+            put(static_cast<int>(b.tool));
+            put(b.rect.x);
+            put(b.rect.y);
+        }
+        put(int{side_selecting});
+        if (game_hud != nullptr) {
+            for (const auto& own : game_hud->own_cities) {
+                put(own.name);
+                put(own.capacity_tons);
+            }
+        }
+        if (active_city) {
+            put(active_city->island.v);
+            put(active_city->city.v);
+        }
+        if (pick.counters_city) {
+            put(pick.counters_city->island.v);
+            put(pick.counters_city->city.v);
+        }
+        if (hovered_build_type) {
+            put(hovered_build_type->v);
+            put(hovered_build_lock_reason);
+        }
+        const auto same = [](const anno::app::UiClip& a, const anno::app::UiClip& b) {
+            return a.x0 == b.x0 && a.y0 == b.y0 && a.x1 == b.x1 && a.y1 == b.y1;
+        };
+        // Below the minimap's frame other texts are drawn over the layer. A whole redraw every few
+        // seconds in any case.
+        const bool partial = only_due && !sel_active && !info && !counters.armed_cost &&
+                             key == last_key && marks_inside && last_marks_inside &&
+                             same(parts[0], last_parts[0]) && same(parts[1], last_parts[1]) &&
+                             parts[1].y1 <= 256 && parts[0].x1 <= parts[1].x0 &&
+                             now_ms < last_whole_ms + 5000 && base_canvas.width == t.ui_w &&
+                             base_canvas.height == t.ui_h;
+        last_key = sel_active || info || counters.armed_cost ? std::string() : std::move(key);
+        last_parts = parts;
+        last_marks_inside = marks_inside;
+        if (!partial) {
+            last_whole_ms = now_ms;
+        }
+
         const std::string err = anno::app::draw_live_screen_rgba_into(
             base_canvas, t.ui_w, t.ui_h, hud, construction, masks, draw_spec, *tex_cache, &elig,
             counters, construction_open && placement_open, demolish_armed, driver.is_paused(),
-            selected_house, info ? &*info : nullptr, scene ? &scene->anlagen : nullptr, mm_ptr);
+            selected_house, info ? &*info : nullptr, scene ? &scene->anlagen : nullptr, mm_ptr,
+            partial ? std::span<const anno::app::UiClip>(parts) : std::span<const anno::app::UiClip>{});
         if (!err.empty()) {
             return cached_scaled;
         }
-        if (sel_active) {
+        if (partial) {
+            // Everything up to the top pills lies outside the redrawn parts.
+        } else if (sel_active) {
             anno::app::draw_he_selection_panel(base_canvas, t.ui_w, t.ui_h, hud, *tex_cache,
                                                scene ? &scene->anlagen : nullptr, *game_hud,
                                                sel_state, construction_open, is_info_view());
@@ -2168,13 +2499,15 @@ struct HeHudShell {
             // Authentic HE build grid keeps uniform NO_KLICK ('?') tiles on all locked cells.
             anno::ui::UiCanvas cc(base_canvas);
             // Keep the keyboard hint on the pickaxe itself, including on 768px-high screens.
-            if (const auto* pickaxe = hud.element("abrissicon")) {
+            if (const auto* pickaxe = hud.element("abrissicon"); pickaxe != nullptr && touch_dp <= 0.0f) {
                 const anno::ui::Rect key{pickaxe->pos_x + dx + 2, pickaxe->pos_y + 33, 18, 18};
                 cc.draw_timber_bar(key);
                 cc.draw_text_centered(key, "X", anno::ui::theme::kGoldBright, 1, true);
             }
         }
-        if (!sel_active && construction_open && !placement_open && t.ui_h >= 1080) {
+        if (partial) {
+            // As above.
+        } else if (!sel_active && construction_open && !placement_open && t.ui_h >= 1080) {
             // Keep the stone strip strictly inside plain mainuntergrund stone above FUELLER03
             // (height 256, so ui_h >= 1080 guarantees y 768..823 is clear of the iron chain, U7);
             // locked '?' cells stay masked without spoiler previews (authentic HE).
@@ -2232,7 +2565,8 @@ struct HeHudShell {
                     bx, by + 2, bw, bh - 4, {255, 196, 128});
             } else if (!armed_type.has_value()) {
                 anno::app::draw_ui_text_in_rect_rgba(
-                    base_canvas, *tex_cache, std::string(anno::ui::tr("Hover to see build costs")),
+                    base_canvas, *tex_cache, std::string(anno::ui::tr(touch_dp > 0.0f ? "Hold a building for its costs"
+                                                             : "Hover to see build costs")),
                     bx, by + 2, bw, bh - 4, {248, 238, 212});
             }
         } else if (!sel_active && !construction_open && game_hud != nullptr &&
@@ -2320,26 +2654,25 @@ struct HeHudShell {
         // Subtle bronze top-left Stats (F2) & Pause (P) pills drawn into the cached HE HUD layer
         // (visible from Frame 1 with zero per-frame overlay copy cost).
         {
-            const bool mp_gov =
-                driver.is_multiplayer() && driver.mp_session() != nullptr &&
-                driver.mp_session()->speed_governed();
-            const int qx = driver.is_multiplayer() ? (mp_gov ? 246 : 182) : 12;
+            if (!partial) {
+                for (const auto& b : side) {
+                    anno::app::draw_side_tool(
+                        base_canvas, b, side_selecting && b.tool == anno::app::TouchTool::Select,
+                        [&](int id) { return tex_cache->decode("toolgfx/fenster.tex", id); });
+                }
+            }
             anno::ui::UiCanvas qc(base_canvas);
-            const std::string stats_lbl(anno::ui::tr("Stats (F2)"));
-            const std::string pause_lbl(anno::ui::tr(driver.is_paused() ? "Paused" : "Pause (P)"));
-            const int sw = std::max(96, qc.measure_text(stats_lbl) + 18);
-            const int pw = std::max(80, qc.measure_text(pause_lbl) + 18);
-            const anno::ui::Rect sb{qx, 8, sw, 26};
-            const anno::ui::Rect pb{qx + sw + 6, 8, pw, 26};
             const auto draw_pill = [&](anno::ui::Rect r, const char* lbl, anno::ui::Color bg) {
                 qc.fill_rect(r, bg);
                 qc.stroke_rect(r, anno::ui::Color{132, 108, 72, 225}, 1);
-                qc.draw_text_centered(r, lbl, anno::ui::Color{232, 214, 174, 255}, 1, true);
+                qc.draw_text_centered(r, lbl, anno::ui::Color{232, 214, 174, 255}, row.font, true);
             };
-            draw_pill(sb, stats_lbl.c_str(), anno::ui::Color{44, 34, 24, 215});
+            if (!partial) {
+                draw_pill(row.stats, row.stats_label.c_str(), anno::ui::Color{44, 34, 24, 215});
+            }
             // Same scope as the four material counters, including their hover/focus fallback.
             // Never disclose a foreign warehouse when only its population is visible.
-            if (game_hud != nullptr && counters.tools) {
+            if (!partial && game_hud != nullptr && counters.tools) {
                 const auto ref = pick.counters_city ? pick.counters_city : active_city;
                 for (const auto& own : game_hud->own_cities) {
                     if (!ref || own.ref != *ref) {
@@ -2380,10 +2713,11 @@ struct HeHudShell {
                     break;
                 }
             }
-            draw_pill(pb, pause_lbl.c_str(),
-                      driver.is_paused() ? anno::ui::Color{104, 68, 28, 235}
-                                         : anno::ui::Color{44, 34, 24, 215});
-            int pill_x = pb.right() + 6;
+            if (!partial) {
+                draw_pill(row.pause, row.pause_label.c_str(),
+                          driver.is_paused() ? anno::ui::Color{104, 68, 28, 235}
+                                             : anno::ui::Color{44, 34, 24, 215});
+            }
             if (game_hud != nullptr) {
                 const std::uint64_t gs = game_hud->game_seconds;
                 const std::uint64_t hh = gs / 3600u;
@@ -2405,16 +2739,17 @@ struct HeHudShell {
                                   static_cast<unsigned long long>(mm),
                                   static_cast<unsigned long long>(ss), sbuf);
                 }
-                draw_pill(anno::ui::Rect{pill_x, 8, 92, 26}, cbuf,
-                          anno::ui::Color{38, 30, 20, 215});
-                pill_x += 98;
+                draw_pill(row.clock, cbuf, anno::ui::Color{38, 30, 20, 215});
             }
-            if (show_fps && game_hud != nullptr && game_hud->fps > 0.0) {
+            if (row.fps) {
                 char fbuf[32];
-                std::snprintf(fbuf, sizeof(fbuf), "%.0f FPS, low %.0f", game_hud->fps,
-                              game_hud->fps_low);
-                draw_pill(anno::ui::Rect{pill_x, 8, 136, 26}, fbuf,
-                          anno::ui::Color{38, 30, 20, 215});
+                if (row.fps_low) {
+                    std::snprintf(fbuf, sizeof(fbuf), "%.0f FPS, low %.0f", game_hud->fps,
+                                  game_hud->fps_low);
+                } else {
+                    std::snprintf(fbuf, sizeof(fbuf), "%.0f FPS", game_hud->fps);
+                }
+                draw_pill(*row.fps, fbuf, anno::ui::Color{38, 30, 20, 215});
             }
         }
         const auto scale_t0 = Clock::now();
@@ -2432,6 +2767,8 @@ struct HeHudShell {
         last_zoom_group = zoom_group;
         last_zoom_scale = zoom_scale;
         dirty = false;
+        partial_from = partial ? revision : 0;
+        partial_rows = partial ? static_cast<std::uint32_t>(std::max(parts[0].y1, parts[1].y1)) : 0u;
         ++revision;
         return cached_scaled;
     }
@@ -2448,6 +2785,22 @@ WGPUTextureFormat linear_format(WGPUTextureFormat f) {
     return f;
 }
 
+#ifdef __ANDROID__
+/// Android destroys the window when the app goes into the background, and wgpu ends the program when
+/// a surface without a window is configured. From leaving until the return nothing is drawn, and the
+/// surface is made anew for the new window. Set from SDL's event watch, on the game's thread;
+/// GameActivity waits for it before it lets the window go.
+std::atomic<bool> g_in_background{false};
+/// The start screen may have imported saves while the game was in the background.
+std::atomic<bool> g_saves_stale{false};
+#ifdef __ANDROID__
+/// A refresh of the display and the time from one to the next, ns of steady_clock; period 0: not
+/// known yet. GameActivity measures them four times a second.
+std::atomic<std::int64_t> g_vsync_ns{0}, g_vsync_period_ns{0};
+#endif
+bool g_surface_stale = false;
+#endif
+
 struct WindowGpu {
     bool wave_simulation = false;
     bool headless = false;
@@ -2461,6 +2814,8 @@ struct WindowGpu {
     /// Fifo (vsync) unless OPEN1503_PRESENT=mailbox|immediate names a mode the surface supports.
     WGPUPresentMode present_mode = WGPUPresentMode_Fifo;
     std::unique_ptr<anno::render::gpu::GpuFrame> frame;
+    /// The river quality measured on an earlier start, "<0-2>|<adapter>" as in the profile.
+    std::string river_saved;
     anno::render::gpu::Texture headless_tex;
     anno::render::gpu::TextureView headless_view;
 
@@ -2478,9 +2833,55 @@ struct WindowGpu {
         }
     }
 
-    std::size_t prewarm_budget_mb() const {
-        return (ctx.adapter_type == WGPUAdapterType_DiscreteGPU) ? 128u : 64u;
+    /// What to keep of the river quality this frame has measured; empty = nothing new.
+    std::string river_measured() const {
+        if (!frame || frame->river_costs().size() < 2 ||
+            !std::ranges::all_of(frame->river_costs(), [](const auto& c) { return c.measured(); })) {
+            return {};
+        }
+        return std::to_string(static_cast<int>(frame->river_quality())) + "|" + ctx.name;
     }
+
+    std::size_t prewarm_budget_mb() const {
+#ifdef __ANDROID__
+        return 128u; // shared with everything else on the device
+#else
+        return (ctx.adapter_type == WGPUAdapterType_DiscreteGPU) ? 128u : 64u;
+#endif
+    }
+
+#ifdef __ANDROID__
+    /// Whether the window can be drawn on now; makes a surface for a new window.
+    bool surface_ready(SDL_Window* win) {
+        if (g_in_background) {
+            return false;
+        }
+        if (g_surface_stale) {
+            surface.reset();
+            auto made = anno::app::create_surface(ctx.instance.get(), win, metal_view);
+            if (!made) {
+                return false; // no window yet: the next frame tries again
+            }
+            surface = std::move(made).value();
+            g_surface_stale = false;
+            configure(width, height);
+            if (!g_surface_stale) {
+                std::fprintf(stderr, "open1503: new surface, %ux%u\n", width, height);
+            }
+        }
+        return !g_surface_stale;
+    }
+
+    /// Whether the surface still has its window: without one it supports no format.
+    bool surface_alive() const {
+        WGPUSurfaceCapabilities caps = WGPU_SURFACE_CAPABILITIES_INIT;
+        const bool ok = wgpuSurfaceGetCapabilities(surface.get(), ctx.adapter.get(), &caps) ==
+                            WGPUStatus_Success &&
+                        caps.formatCount != 0;
+        wgpuSurfaceCapabilitiesFreeMembers(caps);
+        return ok;
+    }
+#endif
 
     void configure(std::uint32_t w, std::uint32_t h) {
         if (w == 0 || h == 0) {
@@ -2499,7 +2900,11 @@ struct WindowGpu {
             c.viewFormatCount = view_format != format ? 1 : 0;
             c.viewFormats = &view_format;
             c.presentMode = present_mode;
-            wgpuSurfaceConfigure(surface.get(), &c);
+#ifdef __ANDROID__
+            g_surface_stale = g_surface_stale || !surface || !surface_alive();
+            if (!g_surface_stale) // otherwise surface_ready() configures the next one
+#endif
+                wgpuSurfaceConfigure(surface.get(), &c);
         }
         width = w;
         height = h;
@@ -2540,6 +2945,22 @@ struct WindowGpu {
         lim.wave_simulation = gfx.wave_simulation;
         lim.ship_waterline = true;
         lim.object_waterline = true;
+#ifdef __ANDROID__
+        lim.smooth_original_sea = true;
+        lim.original_programs = true;
+        lim.tile_gpu = true;
+        lim.release_sea = true;
+        lim.bake_sea = true;
+        lim.pool_planes = 160;
+        lim.active_chunk_limit = 176;
+#else
+        lim.smooth_original_sea = std::getenv("OPEN1503_SMOOTH_SEA") != nullptr;
+#endif
+        lim.compile_in_background = true;
+        if (river_saved.size() > 2 && river_saved[0] >= '0' && river_saved[0] <= '2' &&
+            std::string_view(river_saved).substr(1) == "|" + ctx.name) {
+            lim.river_quality = static_cast<anno::render::RiverQuality>(river_saved[0] - '0');
+        }
         lim.uploads_per_frame = 32; // count caps bursts; upload_budget_ms + gpu_chunks_per_frame bound heavy uploads
         lim.upload_budget_ms = 4.0;
         lim.gpu_chunks_per_frame = 8;
@@ -2584,8 +3005,10 @@ struct WindowGpu {
 };
 
 std::unique_ptr<WindowGpu> create_window_gpu(SDL_Window* win, int w, int h,
-                                             const anno::ui::GraphicsSettings& gfx) {
+                                             const anno::ui::GraphicsSettings& gfx,
+                                             std::string river_saved) {
     auto g = std::make_unique<WindowGpu>();
+    g->river_saved = std::move(river_saved);
     // Vulkan alone starts in a fraction of the time all backends take (wgpu's GL start-up costs
     // 0.6-1.8 s on Windows); all backends only when there is no Vulkan adapter or WGPU_BACKEND
     // asks for another one.
@@ -2624,12 +3047,17 @@ std::unique_ptr<WindowGpu> create_window_gpu(SDL_Window* win, int w, int h,
         caps.formatCount == 0) {
         return nullptr;
     }
-    for (std::size_t i = 0; i < caps.formatCount; ++i) {
-        const WGPUTextureFormat lf = linear_format(caps.formats[i]);
-        if (lf == WGPUTextureFormat_BGRA8Unorm || lf == WGPUTextureFormat_RGBA8Unorm) {
-            g->format = caps.formats[i];
-            g->view_format = lf;
-            break;
+    // A linear format first: drawing to an sRGB surface through a linear view needs
+    // SURFACE_VIEW_FORMATS, which some drivers lack (Huawei's Maleoon 920C); wgpu aborts there.
+    for (const bool linear_only : {true, false}) {
+        for (std::size_t i = 0;
+             i < caps.formatCount && g->view_format == WGPUTextureFormat_Undefined; ++i) {
+            const WGPUTextureFormat lf = linear_format(caps.formats[i]);
+            if ((lf == WGPUTextureFormat_BGRA8Unorm || lf == WGPUTextureFormat_RGBA8Unorm) &&
+                (!linear_only || lf == caps.formats[i])) {
+                g->format = caps.formats[i];
+                g->view_format = lf;
+            }
         }
     }
     if (const char* pm = std::getenv("OPEN1503_PRESENT"); pm != nullptr) {
@@ -3980,7 +4408,11 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
     // OPEN1503_PERF=1 also traces where startup time goes.
     const auto boot_t0 = Clock::now();
     const char* boot_env = std::getenv("OPEN1503_PERF");
+#ifdef __ANDROID__
+    const bool boot_trace = boot_env == nullptr || *boot_env != '0'; // a few lines in the log
+#else
     const bool boot_trace = boot_env != nullptr && *boot_env != '\0' && *boot_env != '0';
+#endif
     auto boot_mark = [&](const char* what) {
         if (boot_trace) {
             std::fprintf(stderr, "open1503: boot %-14s %7.0f ms%c", what,
@@ -3988,6 +4420,20 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                          10);
         }
     };
+    // The same for loading a world later on: each step's own time.
+    auto load_mark = [&, last = Clock::now()](const char* what) mutable {
+        const auto now = Clock::now();
+        if (boot_trace && what != nullptr) {
+            std::fprintf(stderr, "open1503: load %-14s %7.0f ms%c", what,
+                         std::chrono::duration<double, std::milli>(now - last).count(), 10);
+        }
+        last = now;
+    };
+    // Fingers are translated by TouchInput; SDL must not also turn them into mouse events.
+    SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
+    SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");
+    // Without this, SDL allows a resizable window every orientation, whatever the manifest says.
+    SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO)) {
         std::fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
         return 1;
@@ -4005,7 +4451,9 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
         return 1;
     }
     if (!opt.headless) {
+#ifndef __ANDROID__ // would keep the on-screen keyboard open
         SDL_StartTextInput(window);
+#endif
         SDL_GetWindowSizeInPixels(window, &win_w, &win_h);
     }
     win_w = std::max(320, win_w);
@@ -4017,23 +4465,31 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
     SDL_Texture* sdl_tex = nullptr;
     int tex_w = 0, tex_h = 0;
 
-    anno::app::GameSessionDriver driver(game_dir, anno::app::prepared_saves_dir());
+    // The language chosen in the options, before anything opens the game's files: they follow
+    // OPEN1503_LANG. --lang and the variable itself come first; the automated modes ignore it.
+    const auto profile_dir = anno::app::prepared_saves_dir();
+    if (const char* env_l = std::getenv("OPEN1503_LANG");
+        (env_l == nullptr || *env_l == '\0') && !opt.interactive_smoke_dir &&
+        !opt.screenshot_suite_dir && !opt.perf_bench_out && !opt.mp_self_test) {
+        if (const auto chosen = anno::app::load_profile_value(profile_dir, "language")) {
+            const bool de =
+                anno::ui::parse_language_code(*chosen) == anno::ui::UiLanguage::German;
+#ifdef _WIN32
+            _putenv_s("OPEN1503_LANG", de ? "Ger" : "Eng");
+#else
+            setenv("OPEN1503_LANG", de ? "Ger" : "Eng", 1);
+#endif
+        }
+    }
+    anno::app::GameSessionDriver driver(game_dir, profile_dir);
     auto figures = std::make_unique<anno::app::FigureLayer>(game_dir);
-    load_building_fire(*figures);
-    boot_mark("building_fire");
     // Option B: interactive render & picking never block on foreground volume reads or joins.
     figures->set_async_only(true);
     bool world_fig_discovered = false;
     std::vector<anno::app::LiveFigureSnapshot> near_figs_scratch;
     HeHudShell he_hud;
-    (void)he_hud.init(game_dir);
     std::shared_ptr<const anno::app::StatusIconLayer> status_icons;
-    if (auto sil = anno::app::StatusIconLayer::load(game_dir); sil.ok()) {
-        status_icons = std::move(sil).value();
-    }
     anno::ui::UiState ui_state;
-    ui_state.use_he_hud = he_hud.ok;
-    ui_state.scenarios = driver.list_scenarios();
     auto refresh_saves = [&]() {
         auto primary = anno::ui::scan_save_slots(driver.saves_dir());
         const auto fb = anno::app::fallback_saves_dir();
@@ -4049,13 +4505,29 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                 }
             }
             std::sort(primary.begin(), primary.end(), [](const auto& a, const auto& b) {
-                return a.modified_label > b.modified_label;
+                return a.modified > b.modified;
             });
         }
         ui_state.saves = std::move(primary);
     };
-    refresh_saves();
-    boot_mark("assets");
+    // The menu's files are read while the GPU starts; until menu_files.get() below, nothing here
+    // may touch what these threads fill in.
+    anno::assets::Rgba fire_sheet;
+    auto menu_files = std::async(std::launch::async, [&] {
+#ifndef __ANDROID__ // there once something burns (wants_building_fire)
+        auto fire = std::async(std::launch::async, [&] { fire_sheet = read_building_fire(); });
+#endif
+        auto icons = std::async(std::launch::async, [&] {
+            if (auto sil = anno::app::StatusIconLayer::load(game_dir); sil.ok()) {
+                status_icons = std::move(sil).value();
+            }
+        });
+        auto lists = std::async(std::launch::async, [&] {
+            ui_state.scenarios = driver.list_scenarios();
+            refresh_saves();
+        });
+        (void)he_hud.init(game_dir);
+    });
     // Both intro playback paths read master/mute directly, before the game mixer opens.
     ui_state.audio = anno::app::load_audio_profile(driver.saves_dir());
     bool audio_profile_dirty = false;
@@ -4066,6 +4538,13 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
         audio_profile_dirty = false;
     };
     std::uint64_t ambience_check_ms = 0;
+    // Which scenarios start, found out in the background when their list is first shown.
+    struct ScenarioCheck {
+        bool started = false;
+        std::atomic<bool> stop{false};
+        std::future<std::vector<std::string>> job;
+        ~ScenarioCheck() { stop = true; } // the job's end is then waited for
+    } scenario_check;
     const auto saved_name = anno::app::load_saved_player_name(driver.saves_dir());
     if (const auto saved_kp = anno::app::load_profile_value(driver.saves_dir(), "kontor_pos")) {
         ui_state.kontor_norm_pos = anno::app::parse_normalized_panel_pos(*saved_kp);
@@ -4078,6 +4557,28 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
             anno::app::load_profile_value(driver.saves_dir(), "any_side_road_access")) {
         ui_state.graphics.any_side_road_access = (*saved_as == "1");
         ui_state.endless_params.any_side_road_access = ui_state.graphics.any_side_road_access;
+    }
+    if (const auto saved_scale = anno::app::load_profile_value(driver.saves_dir(), "ui_scale")) {
+        const double v = std::atof(saved_scale->c_str());
+        if (v >= 1.0 && v <= kMaxUiScale) {
+            ui_state.graphics.ui_scale = static_cast<float>(v);
+        }
+    } else {
+#ifdef __ANDROID__
+        // Finger-sized by default, as far as the screen keeps room for the original layout.
+        const float wanted = SDL_GetWindowDisplayScale(window);
+        const float room = anno::app::largest_ui_scale(std::max(win_w, win_h),
+                                                       std::min(win_w, win_h), kMaxUiScale);
+        ui_state.graphics.ui_scale = std::clamp(wanted, 1.0f, room);
+#else
+        if (!opt.headless && win_h > 1200) {
+            const float dscale = SDL_GetWindowDisplayScale(window);
+            if (std::isfinite(dscale) && dscale >= 1.25f) {
+                ui_state.graphics.ui_scale =
+                    std::clamp(std::round(dscale * 10.0f) / 10.0f, 1.0f, 2.0f);
+            }
+        }
+#endif
     }
     if (const auto saved_wl =
             anno::app::load_profile_value(driver.saves_dir(), "wildlife_density")) {
@@ -4108,20 +4609,37 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                 const auto value = anno::app::load_profile_value(driver.saves_dir(), key);
                 return value ? *value != "0" : otherwise;
             };
+            const auto number = [&](std::string_view key, int otherwise) {
+                const auto value = anno::app::load_profile_value(driver.saves_dir(), key);
+                return value ? std::atoi(value->c_str()) : otherwise;
+            };
+            int fps_default = 0, percent_default = 100;
+            bool waves_default = ui_state.graphics.wave_simulation;
+            bool water_default = ui_state.graphics.water_style == anno::render::WaterStyle::Enhanced;
+#ifdef __ANDROID__
+            // Battery and heat: 60 frames, no more pixels than the interface can use, and on
+            // phones no wave simulation. All of it can be changed in the options.
+            const bool tablet = SDL_IsTablet();
+            fps_default = 60;
+            waves_default = tablet;
+            water_default = false; // three times the frame rate on a tablet's Maleoon 920C
+            // A tablet's Maleoon 920C with 1600 lines: at most 14 ms of GPU time a frame at 75 %.
+            percent_default = std::min(win_w, win_h) > (tablet ? 1200 : 1080) ? 75 : 100;
+#endif
+            const int fps = number("fps_limit", fps_default);
+            ui_state.graphics.fps_limit = fps <= 0 ? 0 : std::clamp(fps, 20, 240);
+            ui_state.graphics.render_percent =
+                std::clamp(number("render_percent", percent_default), 50, 100);
+            ui_state.graphics.wave_simulation = saved("wave_simulation", waves_default);
+            ui_state.graphics.water_style = saved("enhanced_water", water_default)
+                                                ? anno::render::WaterStyle::Enhanced
+                                                : anno::render::WaterStyle::Original;
             ui_state.graphics.ragdolls = saved("ragdolls", ui_state.graphics.ragdolls);
             ui_state.graphics.blood = saved("blood", ui_state.graphics.blood);
-            if (const auto saved_us = anno::app::load_profile_value(driver.saves_dir(), "ui_scale")) {
-                const float v = static_cast<float>(std::atof(saved_us->c_str()));
-                if (std::isfinite(v) && v >= 1.0f && v <= 2.0f) {
-                    ui_state.graphics.ui_scale = v;
-                }
-            } else if (!opt.headless && win_h > 1200) {
-                const float dscale = SDL_GetWindowDisplayScale(window);
-                if (std::isfinite(dscale) && dscale >= 1.25f) {
-                    ui_state.graphics.ui_scale =
-                        std::clamp(std::round(dscale * 10.0f) / 10.0f, 1.0f, 2.0f);
-                }
-            }
+            ui_state.graphics.show_fps = saved("show_fps", ui_state.graphics.show_fps);
+            ui_state.graphics.log_gpu_times = saved("log_gpu_times", false);
+            ui_state.graphics.battery_saver = saved("battery_saver", false);
+            ui_state.graphics.vibration = saved("vibration", true);
         }
         (void)figures->set_ragdolls(ui_state.graphics.ragdolls, ui_state.graphics.blood);
     }
@@ -4155,7 +4673,11 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
             }
         }
     };
+#ifdef __ANDROID__
+    ui_state.game_source_choice = false; // the setup screen copies the files
+#else
     populate_detected_game_dirs();
+#endif
     ui_state.game_source_current_path =
         opened_game_source ? anno::app::to_utf8(opened_game_source->root) : std::string();
     ui_state.game_source_path_draft = ui_state.game_source_current_path;
@@ -4169,7 +4691,8 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
             anno::app::load_profile_value(driver.saves_dir(), "game_dir_confirmed")
                 .value_or("") == "1";
         const bool explicit_cli = opt.game_dir.has_value() && !opt.game_dir->empty();
-        if (!automated && (!opened_game_source.has_value() || (!explicit_cli && !confirmed))) {
+        if (ui_state.game_source_choice && !automated &&
+            (!opened_game_source.has_value() || (!explicit_cli && !confirmed))) {
             ui_state.game_source_prompt = true;
             ui_state.game_source_first_start = true;
             if (ui_state.game_source_path_draft.empty() && !ui_state.detected_game_dirs.empty()) {
@@ -4235,13 +4758,24 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                                            opened_game_source->texte_path());
     }
     anno::ui::set_active_language(ui_state.language);
+    const anno::ui::UiLanguage language_at_start = ui_state.language;
 
 #ifdef ANNO_VIEWER_GPU
     std::unique_ptr<WindowGpu> gpu =
         opt.headless ? create_headless_gpu(win_w, win_h, ui_state.graphics)
-                     : create_window_gpu(window, win_w, win_h, ui_state.graphics);
+                     : create_window_gpu(window, win_w, win_h, ui_state.graphics,
+                                         anno::app::load_profile_value(driver.saves_dir(),
+                                                                       "river_quality")
+                                             .value_or(""));
 #endif
     boot_mark("gpu");
+    menu_files.get();
+    if (!fire_sheet.pixels.empty() && !figures->set_building_fire(fire_sheet)) {
+        std::fprintf(stderr, "open1503: building_fire.png refused; drawing the original fire\n");
+    }
+    fire_sheet = {};
+    ui_state.use_he_hud = he_hud.ok;
+    boot_mark("assets");
     const bool use_gpu =
 #ifdef ANNO_VIEWER_GPU
         (gpu != nullptr);
@@ -4252,6 +4786,156 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
         sdl_ren = SDL_CreateRenderer(window, nullptr);
     }
 
+#ifdef ANNO_VIEWER_GPU
+    // Released after each use (end_movie), so they are gone before gpu.reset() and SDL_Quit().
+    std::shared_ptr<const anno::render::Scene> intro_scene;
+    std::unique_ptr<anno::render::FrameRenderer> intro_fr;
+#endif
+    auto present_intro_rgba = [&](const anno::assets::Rgba& img) {
+        if (img.width == 0 || img.height == 0 || img.pixels.empty()) {
+            return;
+        }
+        const std::uint64_t ts = SDL_GetTicks();
+#ifdef ANNO_VIEWER_GPU
+        if (use_gpu) {
+            const std::uint32_t sw_w = static_cast<std::uint32_t>(win_w);
+            const std::uint32_t sw_h = static_cast<std::uint32_t>(win_h);
+            if (gpu->width != sw_w || gpu->height != sw_h) {
+                gpu->configure(sw_w, sw_h);
+            }
+            WGPUSurfaceTexture stex{};
+            wgpuSurfaceGetCurrentTexture(gpu->surface.get(), &stex);
+            if ((stex.status == WGPUSurfaceGetCurrentTextureStatus_SuccessOptimal ||
+                 stex.status == WGPUSurfaceGetCurrentTextureStatus_SuccessSuboptimal) &&
+                stex.texture != nullptr) {
+                WGPUTextureViewDescriptor vd = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
+                vd.format = gpu->view_format;
+                vd.dimension = WGPUTextureViewDimension_2D;
+                anno::render::gpu::TextureView tview(wgpuTextureCreateView(stex.texture, &vd));
+                if (!intro_scene) {
+                    auto s = anno::render::Scene::create(
+                        "intro", {}, anno::assets::island::GroundTextures{},
+                        anno::formats::anlagen::AnlagenFile{}, anno::render::Lift{});
+                    intro_scene = std::shared_ptr<const anno::render::Scene>(std::move(s));
+                }
+                if (!intro_fr) {
+                    intro_fr = std::make_unique<anno::render::FrameRenderer>(1, false);
+                }
+                const anno::render::Rect mv{0, 0, static_cast<int>(sw_w),
+                                            static_cast<int>(sw_h)};
+                gpu->frame->set_world_size(0.0F, 0.0F);
+                (void)gpu->frame->render(*intro_fr, intro_scene, mv, 2, ts,
+                                         anno::render::WaterStyle::Original, tview.get(),
+                                         nullptr, {}, {}, &img);
+                wgpuSurfacePresent(gpu->surface.get());
+                wgpuTextureRelease(stex.texture);
+            }
+            return;
+        }
+#endif
+        if (sdl_ren != nullptr) {
+            if (tex_w != win_w || tex_h != win_h || sdl_tex == nullptr) {
+                if (sdl_tex != nullptr) {
+                    SDL_DestroyTexture(sdl_tex);
+                }
+                sdl_tex = SDL_CreateTexture(sdl_ren, SDL_PIXELFORMAT_XRGB8888,
+                                            SDL_TEXTUREACCESS_STREAMING, win_w, win_h);
+                tex_w = win_w;
+                tex_h = win_h;
+            }
+            std::vector<std::uint32_t> xrgb(
+                static_cast<std::size_t>(win_w) * static_cast<std::size_t>(win_h), 0u);
+            anno::ui::composite_rgba_over_xrgb(img, xrgb.data(), win_w, win_h);
+            SDL_UpdateTexture(sdl_tex, nullptr, xrgb.data(),
+                              win_w * static_cast<int>(sizeof(std::uint32_t)));
+            SDL_RenderClear(sdl_ren);
+            SDL_RenderTexture(sdl_ren, sdl_tex, nullptr, nullptr);
+            SDL_RenderPresent(sdl_ren);
+        }
+    };
+
+    auto poll_intro_skip = [&](bool& skipped, bool& quit_req) {
+        SDL_Event ev;
+        while (SDL_PollEvent(&ev)) {
+            if (ev.type == SDL_EVENT_QUIT) {
+                quit_req = true;
+                skipped = true;
+            } else if (ev.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) {
+                win_w = std::max(320, ev.window.data1);
+                win_h = std::max(240, ev.window.data2);
+            } else if (ev.type == SDL_EVENT_KEY_DOWN ||
+                       ev.type == SDL_EVENT_FINGER_DOWN ||
+                       ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
+                skipped = true;
+            }
+        }
+    };
+
+    auto end_movie = [&]() {
+#ifdef ANNO_VIEWER_GPU
+        if (gpu && gpu->frame) {
+            gpu->frame->wait();
+        }
+        intro_fr.reset();
+        intro_scene.reset();
+#endif
+    };
+    // Shows a movie over the whole window until it ends or the player skips it. False if it
+    // cannot be read.
+    auto play_movie = [&](const fs::path& file, float gain, bool& quit) -> bool {
+        const auto movie = file.empty() ? nullptr : anno::app::Movie::open(file);
+        if (!movie) {
+            return false;
+        }
+        SDL_AudioStream* sound = nullptr;
+        if (gain > 0.0F && movie->rate() > 0) {
+            const SDL_AudioSpec spec{SDL_AUDIO_S16, movie->channels(), movie->rate()};
+            sound = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, nullptr,
+                                              nullptr);
+            if (sound != nullptr) {
+                SDL_SetAudioStreamGain(sound, gain);
+                SDL_ResumeAudioStreamDevice(sound);
+            }
+        }
+        anno::assets::Rgba picture, screen;
+        double until = 0.0;
+        bool skipped = false;
+        const std::uint64_t t0 = SDL_GetTicks();
+        while (!skipped && movie->next(picture, until)) {
+            const auto samples = movie->take_sound();
+            if (sound != nullptr && !samples.empty()) {
+                SDL_PutAudioStreamData(sound, samples.data(),
+                                       static_cast<int>(samples.size() * sizeof(samples[0])));
+            }
+            const auto end = t0 + static_cast<std::uint64_t>(until * 1000.0);
+            if (SDL_GetTicks() > end) {
+                continue; // behind the sound: drop this picture
+            }
+            int shown_w = 0, shown_h = 0;
+            do {
+                poll_intro_skip(skipped, quit);
+                if (!skipped && (shown_w != win_w || shown_h != win_h)) {
+                    shown_w = win_w;
+                    shown_h = win_h;
+                    fit_movie_picture(picture, win_w, win_h, screen);
+                    anno::ui::UiCanvas vc(screen);
+                    const std::string_view label = anno::ui::tr("Click or press Esc to skip");
+                    const int label_w = anno::ui::UiCanvas::measure_text(label, 1);
+                    vc.draw_text(std::max(16, win_w - label_w - 20), win_h - 28, label,
+                                 anno::ui::Color{220, 210, 185, 220}, 1, true);
+                    present_intro_rgba(screen);
+                }
+                if (!skipped && SDL_GetTicks() < end) {
+                    SDL_Delay(2);
+                }
+            } while (!skipped && SDL_GetTicks() < end);
+        }
+        if (sound != nullptr) {
+            SDL_DestroyAudioStream(sound);
+        }
+        return true;
+    };
+
     // Skippable Health Notice + Original Anno 1503 Intro Video (1001.bik at 300% audio volume!)
     // Auto-skipped in automated smoke/self-test/direct-launch modes or with --skip-intro.
     bool intro_user_quit = false;
@@ -4260,91 +4944,6 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
         !opt.headless && !opt.start_endless && !opt.host_mp && opt.join_addr.empty() &&
         opened_game_source.has_value() && !ui_state.game_source_prompt;
     if (should_play_intro) {
-#ifdef ANNO_VIEWER_GPU
-        // Scoped to the intro block (never function-local static) so SceneReclaimer/FrameRenderer
-        // shut down cleanly before gpu.reset() and SDL_Quit().
-        std::shared_ptr<const anno::render::Scene> intro_scene;
-        std::unique_ptr<anno::render::FrameRenderer> intro_fr;
-#endif
-        auto present_intro_rgba = [&](const anno::assets::Rgba& img) {
-            if (img.width == 0 || img.height == 0 || img.pixels.empty()) {
-                return;
-            }
-            const std::uint64_t ts = SDL_GetTicks();
-#ifdef ANNO_VIEWER_GPU
-            if (use_gpu) {
-                const std::uint32_t sw_w = static_cast<std::uint32_t>(win_w);
-                const std::uint32_t sw_h = static_cast<std::uint32_t>(win_h);
-                if (gpu->width != sw_w || gpu->height != sw_h) {
-                    gpu->configure(sw_w, sw_h);
-                }
-                WGPUSurfaceTexture stex{};
-                wgpuSurfaceGetCurrentTexture(gpu->surface.get(), &stex);
-                if ((stex.status == WGPUSurfaceGetCurrentTextureStatus_SuccessOptimal ||
-                     stex.status == WGPUSurfaceGetCurrentTextureStatus_SuccessSuboptimal) &&
-                    stex.texture != nullptr) {
-                    WGPUTextureViewDescriptor vd = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
-                    vd.format = gpu->view_format;
-                    vd.dimension = WGPUTextureViewDimension_2D;
-                    anno::render::gpu::TextureView tview(wgpuTextureCreateView(stex.texture, &vd));
-                    if (!intro_scene) {
-                        auto s = anno::render::Scene::create(
-                            "intro", {}, anno::assets::island::GroundTextures{},
-                            anno::formats::anlagen::AnlagenFile{}, anno::render::Lift{});
-                        intro_scene = std::shared_ptr<const anno::render::Scene>(std::move(s));
-                    }
-                    if (!intro_fr) {
-                        intro_fr = std::make_unique<anno::render::FrameRenderer>(1, false);
-                    }
-                    const anno::render::Rect mv{0, 0, static_cast<int>(sw_w),
-                                                static_cast<int>(sw_h)};
-                    gpu->frame->set_world_size(0.0F, 0.0F);
-                    (void)gpu->frame->render(*intro_fr, intro_scene, mv, 2, ts,
-                                             anno::render::WaterStyle::Original, tview.get(),
-                                             nullptr, {}, {}, &img);
-                    wgpuSurfacePresent(gpu->surface.get());
-                    wgpuTextureRelease(stex.texture);
-                }
-                return;
-            }
-#endif
-            if (sdl_ren != nullptr) {
-                if (tex_w != win_w || tex_h != win_h || sdl_tex == nullptr) {
-                    if (sdl_tex != nullptr) {
-                        SDL_DestroyTexture(sdl_tex);
-                    }
-                    sdl_tex = SDL_CreateTexture(sdl_ren, SDL_PIXELFORMAT_XRGB8888,
-                                                SDL_TEXTUREACCESS_STREAMING, win_w, win_h);
-                    tex_w = win_w;
-                    tex_h = win_h;
-                }
-                std::vector<std::uint32_t> xrgb(
-                    static_cast<std::size_t>(win_w) * static_cast<std::size_t>(win_h), 0u);
-                anno::ui::composite_rgba_over_xrgb(img, xrgb.data(), win_w, win_h);
-                SDL_UpdateTexture(sdl_tex, nullptr, xrgb.data(),
-                                  win_w * static_cast<int>(sizeof(std::uint32_t)));
-                SDL_RenderClear(sdl_ren);
-                SDL_RenderTexture(sdl_ren, sdl_tex, nullptr, nullptr);
-                SDL_RenderPresent(sdl_ren);
-            }
-        };
-
-        auto poll_intro_skip = [&](bool& skipped, bool& quit_req) {
-            SDL_Event ev;
-            while (SDL_PollEvent(&ev)) {
-                if (ev.type == SDL_EVENT_QUIT) {
-                    quit_req = true;
-                    skipped = true;
-                } else if (ev.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) {
-                    win_w = std::max(320, ev.window.data1);
-                    win_h = std::max(240, ev.window.data2);
-                } else if (ev.type == SDL_EVENT_KEY_DOWN ||
-                           ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
-                    skipped = true;
-                }
-            }
-        };
-
         // 1. Brief skippable Health Notice splash (2.5s)
         {
             bool skipped = false;
@@ -4384,7 +4983,13 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
         const fs::path bik_path = opened_game_source->videos_root() / "1001.bik";
         std::error_code bik_ec;
         if (!intro_user_quit && fs::is_regular_file(bik_path, bik_ec)) {
+            const bool played = play_movie(
+                bik_path,
+                ui_state.audio.muted ? 0.0F : std::clamp(ui_state.audio.master, 0.0F, 1.0F),
+                intro_user_quit);
 #ifdef _WIN32
+            // The earlier way, through an installed ffmpeg, while the built-in reader is new here.
+            if (!played) {
             auto spawn_pipe_win = [](const std::wstring& cmd, HANDLE& out_read,
                                      PROCESS_INFORMATION& out_pi) -> bool {
                 SECURITY_ATTRIBUTES sa{};
@@ -4571,137 +5176,12 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                 CloseHandle(v_pi.hProcess);
                 CloseHandle(v_pi.hThread);
             }
+            }
 #else
-            // The same decoding as the Windows branch above, through posix_spawnp and pipes:
-            // ffmpeg turns the Bink file into native-level stereo PCM, then into 640x360 RGBA
-            // frames at 30 fps. Without ffmpeg in PATH the intro is skipped (logged once).
-            const std::string path_u8 = anno::app::to_utf8(bik_path);
-            std::vector<std::uint8_t> pcm_audio;
-            bool audio_skipped = false;
-            bool have_ffmpeg = true;
-            if (!ui_state.audio.muted) {
-                PipedChild a_child;
-                if (a_child.start({"ffmpeg", "-v", "error", "-i", path_u8, "-vn", "-f", "s16le",
-                                   "-ar", "44100", "-ac", "2", "pipe:1"})) {
-                    std::uint8_t chunk[16384];
-                    constexpr std::size_t kMaxPcm = 32u * 1024u * 1024u;
-                    while (!audio_skipped && pcm_audio.size() < kMaxPcm) {
-                        poll_intro_skip(audio_skipped, intro_user_quit);
-                        if (audio_skipped) {
-                            break;
-                        }
-                        const long got = a_child.read_some(chunk, sizeof(chunk), 2);
-                        if (got == 0) {
-                            break;
-                        }
-                        if (got > 0) {
-                            pcm_audio.insert(pcm_audio.end(), chunk,
-                                             chunk + static_cast<std::size_t>(got));
-                        }
-                    }
-                } else {
-                    have_ffmpeg = false;
-                }
-            }
-
-            constexpr int kVidW = 640;
-            constexpr int kVidH = 360;
-            constexpr std::size_t kFrameBytes =
-                static_cast<std::size_t>(kVidW) * static_cast<std::size_t>(kVidH) * 4u;
-            PipedChild v_child;
-            if (have_ffmpeg && !audio_skipped &&
-                !v_child.start({"ffmpeg", "-v", "error", "-i", path_u8, "-an", "-f", "rawvideo",
-                                "-pix_fmt", "rgba", "-s", "640x360", "-r", "30", "pipe:1"})) {
-                have_ffmpeg = false;
-            }
-            if (!have_ffmpeg) {
-                std::fprintf(stderr, "open1503: ffmpeg not found in PATH; skipping the intro video\n");
-            } else if (!audio_skipped) {
-                SDL_AudioStream* intro_aud = nullptr;
-                if (!pcm_audio.empty()) {
-                    SDL_AudioSpec aspec{};
-                    aspec.format = SDL_AUDIO_S16;
-                    aspec.channels = 2;
-                    aspec.freq = 44100;
-                    intro_aud = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &aspec,
-                                                          nullptr, nullptr);
-                    if (intro_aud != nullptr) {
-                        SDL_SetAudioStreamGain(intro_aud,
-                                               std::clamp(ui_state.audio.master, 0.0f, 1.0f));
-                        SDL_PutAudioStreamData(intro_aud, pcm_audio.data(),
-                                               static_cast<int>(pcm_audio.size()));
-                        SDL_ResumeAudioStreamDevice(intro_aud);
-                    }
-                }
-                std::vector<std::uint8_t> raw_frame(kFrameBytes);
-                anno::assets::Rgba out_img;
-                bool skipped = false;
-                const std::uint64_t vid_t0 = SDL_GetTicks();
-                std::uint64_t frame_idx = 0;
-                while (!skipped && v_child.read_exact(raw_frame.data(), kFrameBytes)) {
-                    poll_intro_skip(skipped, intro_user_quit);
-                    if (skipped) {
-                        break;
-                    }
-                    out_img.width = static_cast<std::uint16_t>(win_w);
-                    out_img.height = static_cast<std::uint16_t>(win_h);
-                    out_img.pixels.assign(
-                        static_cast<std::size_t>(win_w) * static_cast<std::size_t>(win_h) * 4u, 0u);
-                    for (std::size_t i = 3; i < out_img.pixels.size(); i += 4) {
-                        out_img.pixels[i] = 255u;
-                    }
-                    const double sx = static_cast<double>(win_w) / kVidW;
-                    const double sy = static_cast<double>(win_h) / kVidH;
-                    const double scale = std::min(sx, sy);
-                    const int dw = std::max(1, static_cast<int>(std::lround(kVidW * scale)));
-                    const int dh = std::max(1, static_cast<int>(std::lround(kVidH * scale)));
-                    const int ox = (win_w - dw) / 2;
-                    const int oy = (win_h - dh) / 2;
-                    for (int dy = 0; dy < dh; ++dy) {
-                        const int src_y = std::min(kVidH - 1, (dy * kVidH) / dh);
-                        const std::uint8_t* src_row =
-                            raw_frame.data() + static_cast<std::size_t>(src_y) * kVidW * 4u;
-                        std::uint8_t* dst_row =
-                            out_img.pixels.data() +
-                            (static_cast<std::size_t>(oy + dy) * static_cast<std::size_t>(win_w) +
-                             static_cast<std::size_t>(ox)) *
-                                4u;
-                        for (int dx = 0; dx < dw; ++dx) {
-                            const int src_x = std::min(kVidW - 1, (dx * kVidW) / dw);
-                            const std::uint8_t* sp = src_row + static_cast<std::size_t>(src_x) * 4u;
-                            std::uint8_t* dp = dst_row + static_cast<std::size_t>(dx) * 4u;
-                            dp[0] = sp[0];
-                            dp[1] = sp[1];
-                            dp[2] = sp[2];
-                            dp[3] = 255u;
-                        }
-                    }
-                    anno::ui::UiCanvas vc(out_img);
-                    const std::string_view skip_lbl = anno::ui::tr("Click or press Esc to skip");
-                    const int skip_w = anno::ui::UiCanvas::measure_text(skip_lbl, 1);
-                    vc.draw_text(std::max(16, win_w - skip_w - 20), win_h - 28, skip_lbl,
-                                 anno::ui::Color{220, 210, 185, 220}, 1, true);
-                    present_intro_rgba(out_img);
-                    ++frame_idx;
-                    const std::uint64_t target_ms = vid_t0 + (frame_idx * 1000u) / 30u;
-                    while (!skipped && SDL_GetTicks() < target_ms) {
-                        poll_intro_skip(skipped, intro_user_quit);
-                        if (!skipped) {
-                            SDL_Delay(2);
-                        }
-                    }
-                }
-                if (intro_aud != nullptr) {
-                    SDL_DestroyAudioStream(intro_aud);
-                }
-            }
+            static_cast<void>(played);
 #endif
         }
-#ifdef ANNO_VIEWER_GPU
-        if (gpu && gpu->frame) {
-            gpu->frame->wait();
-        }
-#endif
+        end_movie();
     }
     if (intro_user_quit) {
         audio.shutdown();
@@ -4864,6 +5344,15 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
         fv.view = rv.view;
         fv.resample = rv.resample;
         fv.resample.sharpen = (scale >= 0.78) ? 0.25f : 0.30f;
+#ifdef __ANDROID__
+        const bool cheap = true;
+#else
+        static const bool cheap = std::getenv("OPEN1503_DIRECT_ZOOM") != nullptr;
+#endif
+        if (cheap && scale < 0.78) {
+            fv.resample.direct = true;
+            fv.resample.sharpen = 0.0f; // sharpening takes five area samples per pixel, not one
+        }
         fv.exact_native = false;
         return fv;
     };
@@ -5637,9 +6126,12 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
         he_hud.mark_dirty();
     };
 
+    /// Marked for demolition by touch; the confirm button carries it out.
+    std::optional<std::pair<anno::sim::TileXY, anno::sim::TileXY>> touch_demolish;
     auto disarm_tools = [&]() {
         armed_build_type.reset();
         demolish_armed = false;
+        touch_demolish.reset();
         if (founding_armed_ship) {
             founding_armed_ship.reset();
             dismiss_founding_prompt_toasts();
@@ -5684,14 +6176,22 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
             }
 #ifdef ANNO_VIEWER_GPU
             if (gpu) {
-                // Keep compiled pipelines, atlases, and warm planes across world loads; only reset
-                // cached chunks when replacing an existing world.
-                if (!gpu->frame) {
+                // Keep the compiled pipelines, atlases and planes across worlds (the first frame has
+                // compiled them while the menu was shown); only the previous world's chunks go.
+                if (!gpu->frame || gpu->wave_simulation != ui_state.graphics.wave_simulation) {
                     gpu->recreate_frame(ui_state.graphics);
                 } else if (gpu_frame_has_world) {
                     gpu->frame->reset_chunks();
                 }
                 if (gpu->frame) {
+                    gpu->frame->ensure_ready();
+                    load_mark("GPU programs");
+                    if (std::string river = gpu->river_measured();
+                        !river.empty() && river != gpu->river_saved) {
+                        gpu->river_saved = std::move(river);
+                        (void)anno::app::save_profile_value(driver.saves_dir(), "river_quality",
+                                                            gpu->river_saved);
+                    }
                     gpu_frame_has_world = true;
                     gpu->frame->switch_rotation_slot(cam_rot & 3u);
                     gpu->frame->warm_zoom_targets(static_cast<std::uint32_t>(win_w),
@@ -5705,6 +6205,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
             // Build the active starting viewport synchronously when loading a new world so Frame 1
             // never renders animals floating over empty ocean placeholders.
             rebuild_chunk_renderer(/*sync_visible=*/center_cam);
+            load_mark("visible map");
             loaded_scene_gen = driver.scene_generation();
             rot_world_gen = loaded_scene_gen;
             if (center_cam) {
@@ -5784,7 +6285,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
     };
 
     // Apply CLI quick-launch options if provided
-    const auto t0 = Clock::now();
+    auto t0 = Clock::now(); // moved on by the length of each movie
     auto now_ms_fn = [&]() -> std::uint64_t {
         return static_cast<std::uint64_t>(
             std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count());
@@ -5819,8 +6320,9 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
         return now_ms_fn();
     });
     // The world asked for in the menu, and the frames until the message about it is on the screen.
-    std::optional<anno::sim::EndlessGenParams> new_world;
-    int new_world_frames = 0;
+    std::optional<anno::ui::UiAction> world_action;
+    int world_action_frames = 0;
+    bool loading_shown = true; // Android's loading picture, from the start of the app
 
     // --fast-forward: runs the world on without a picture and saves it. The hash tells whether two
     // builds took the same course; the times are the simulation's cost alone.
@@ -5952,6 +6454,61 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
     bool running = true;
     int mouse_x = -1, mouse_y = -1;
     bool prev_ui_captures_mouse = false;
+    anno::app::TouchInput touch;
+    int audio_focus = static_cast<int>(anno::app::AudioFocus::Full); // as the mixer has it
+#ifdef __ANDROID__
+    if (const char* v = std::getenv("OPEN1503_VIBRATOR"); v != nullptr) {
+        ui_state.can_vibrate = v[0] == '1';
+    }
+    // The gestures are shown once, over the first game.
+    bool touch_help_due =
+        !anno::app::load_profile_value(driver.saves_dir(), "touch_help_seen").has_value();
+#endif
+    std::string hud_tip;           // the explanation shown beside the sidebar
+    // A finger leaves the pointer where it was: explanations end a while after it is lifted, and
+    // what a button is called shows only by holding it. A mouse keeps them.
+    constexpr std::uint64_t kTouchTipMs = 4000;
+    std::uint64_t tip_until_ms = std::numeric_limits<std::uint64_t>::max();
+    bool tip_names_buttons = true;
+    bool touch_used = false;       // a finger has been seen: mouse play is left alone until then
+    // A short tick the finger feels. GameActivity knows the kinds by these numbers.
+    enum class Haptic : int { LongPress = 1, Confirm = 2, Reject = 3 };
+    const auto haptic = [&]([[maybe_unused]] Haptic kind) {
+#ifdef __ANDROID__
+        if (ui_state.can_vibrate && ui_state.graphics.vibration && touch_used) {
+            SDL_SendAndroidMessage(0x8005, static_cast<int>(kind));
+        }
+#endif
+    };
+    touch.on_long_press = [&](bool) { haptic(Haptic::LongPress); };
+    bool touch_demolish_go = false;
+    // Cancel, rotate and accept beside the preview, as last drawn, and the finger on one of them.
+    std::vector<anno::app::TouchToolButton> touch_tools;
+    std::optional<anno::ui::Rect> touch_grab; ///< where a finger takes the preview along
+    /// The preview's place on the ground, which it keeps while the map moves under it.
+    struct TouchSpot {
+        anno::app::PickedPoint pick;
+        std::pair<float, float> at; ///< the pointer there (TouchInput::hovered)
+        std::array<double, 5> camera;
+    };
+    std::optional<TouchSpot> touch_spot;
+    int touch_tools_gap = 0;
+    struct HeldTool {
+        SDL_FingerID finger;
+        anno::app::TouchTool tool;
+        std::uint64_t since;
+        bool explained = false;
+    };
+    std::optional<HeldTool> touch_tool_held;
+    bool touch_box_select = false; // the next one-finger drag on the map selects units
+    std::optional<std::uint32_t> touch_tool; // the tool whose preview `touch` holds
+#ifdef __ANDROID__
+    bool fire_asked = false; // the fire animation is being loaded, or was
+    std::future<std::optional<anno::app::FigureLayer::FireLoop>> fire_loop;
+    int render_percent_sent = 100;
+    int refresh_sent = 0;
+    [[maybe_unused]] bool gpu_passes_timed = false; // the last frame: read them after presenting
+#endif
     auto is_modal_overlay = [](anno::ui::InGameOverlay ov) {
         return ov != anno::ui::InGameOverlay::None &&
                ov != anno::ui::InGameOverlay::KontorPanel &&
@@ -5964,11 +6521,79 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
     double fps_span_s = 0.0;
     double fps_longest_s = 0.0;
     std::uint64_t own_commands_seen = 0;
+#ifdef __ANDROID__
+    std::int64_t paced_at = 0; // the refresh the last picture began at (g_vsync_ns)
+#endif
+    std::uint64_t active_ms = 0; // the last input or movement of the view
+    std::array<double, 5> active_view{};
     auto prev_frame_tp = Clock::now();
     std::uint64_t last_commit_bldg_gen = 0;
     anno::render::RiverClock river_clock;
     anno::render::RiverClock world_anim_clock;
     anno::render::RiverClock fluid_clock;
+
+    // Android may end an app in the background without another word, and SDL stops the event loop
+    // as soon as this event is queued: the game is saved from inside the event watch. It runs on
+    // this thread, from the event poll, where no simulation step is under way.
+    // Returns the reason when it failed.
+    const auto autosave = [&](const char* slot) -> std::optional<std::string> {
+        const auto t0 = Clock::now();
+        const auto sr = driver.save_game_file(slot);
+        if (!sr.ok()) {
+            std::fprintf(stderr, "open1503: autosave failed: %s\n", sr.error().c_str());
+            return sr.error();
+        }
+        refresh_saves();
+        std::fprintf(stderr, "open1503: autosaved in %.0f ms\n",
+                     std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+        return std::nullopt;
+    };
+    constexpr const char* kLeaveSlot = "Autosave_App"; // its own: switching apps is frequent
+    std::function<void()> save_on_leave = [&] {
+        if (ui_state.screen == anno::ui::AppScreen::InGame && driver.world() != nullptr &&
+            !driver.is_multiplayer() && !driver.has_sim_fault()) {
+            (void)autosave(kLeaveSlot);
+        }
+#if defined(__ANDROID__) && defined(ANNO_VIEWER_GPU)
+        // Android ends the largest apps in the background first.
+        if (gpu && gpu->frame && gpu->frame->fresh() == false) {
+            const auto t0 = Clock::now();
+            const std::uint64_t before = anno::render::gpu::vulkan_memory_bytes();
+            gpu->frame->trim_memory();
+            anno::render::gpu::release_vulkan_spare();
+            std::fprintf(stderr, "open1503: background: GPU memory %llu -> %llu MiB in %.0f ms\n",
+                         static_cast<unsigned long long>(before >> 20U),
+                         static_cast<unsigned long long>(
+                             anno::render::gpu::vulkan_memory_bytes() >> 20U),
+                         std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+        }
+#endif
+    };
+    // While playing, a save every five minutes. The two before it are kept as well.
+    constexpr double kAutosaveEveryMs = 5.0 * 60.0 * 1000.0;
+    double autosave_play_ms = 0.0;
+    const auto rotate_autosaves = [&] {
+        const auto slot = [&](const char* name) { return driver.saves_dir() / name; };
+        std::error_code ec; // a slot that does not exist yet is no error
+        fs::rename(slot("Autosave 2.o153save"), slot("Autosave 3.o153save"), ec);
+        fs::rename(slot("Autosave.o153save"), slot("Autosave 2.o153save"), ec);
+    };
+    const SDL_EventFilter leave_watch = [](void* user, SDL_Event* e) {
+#ifdef __ANDROID__
+        if (e->type == SDL_EVENT_WILL_ENTER_BACKGROUND) {
+            g_surface_stale = true;
+            g_in_background = true; // before saving, which takes a moment
+        } else if (e->type == SDL_EVENT_DID_ENTER_FOREGROUND) {
+            g_in_background = false;
+            g_saves_stale = true;
+        }
+#endif
+        if (e->type == SDL_EVENT_WILL_ENTER_BACKGROUND) {
+            (*static_cast<std::function<void()>*>(user))();
+        }
+        return true;
+    };
+    SDL_AddEventWatch(leave_watch, &save_on_leave);
 
     // Optional live SDL3 + WebGPU interactive mouse/keyboard smoke runner (--interactive-smoke)
     struct LiveSmokeState {
@@ -5983,6 +6608,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
         double saved_cam_cx = 0.0, saved_cam_cy = 0.0;
         double saved_tx = 0.0, saved_ty = 0.0;
         double saved_zoom = 0.0;
+        std::uint64_t saved_ms = 0;
         std::uint8_t saved_build_rot = 0;
         std::size_t saved_bldg_count = 0;
         anno::sim::TileXY kontor_tile{0, 0};
@@ -5996,6 +6622,9 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
         anno::sim::TileXY forest_end{0, 0};
         anno::sim::TileXY house_tile{0, 0};
         anno::sim::TileXY forester_tile{0, 0};
+        std::uint8_t saved_rot = 0;
+        std::pair<int, int> box_from{0, 0};
+        std::pair<double, double> saved_cam{0.0, 0.0};
         anno::sim::TileXY fortress_tile{0, 0};
         anno::sim::TileXY palace_tile{0, 0};
         anno::sim::TileXY battle_tile{0, 0};
@@ -6419,6 +7048,9 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
     } perf_ctx;
 
     while (running) {
+#ifdef __ANDROID__
+        perf.set_log(ui_state.graphics.log_gpu_times, std::chrono::seconds(20));
+#endif
         if (perf.begin_frame()) {
             const auto* pw = driver.world();
             const char* scr =
@@ -6972,6 +7604,11 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
         }
         win_w = std::max(320, win_w);
         win_h = std::max(240, win_h);
+#ifdef __ANDROID__
+        if (g_saves_stale.exchange(false)) {
+            refresh_saves();
+        }
+#endif
         if (!window_minimized && (static_cast<int>(ui_overlay.width) != win_w ||
                                   static_cast<int>(ui_overlay.height) != win_h)) {
             ui_overlay.width = static_cast<std::uint16_t>(win_w);
@@ -7081,9 +7718,296 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
             he_hud.mark_dirty();
         };
 
+        const auto on_top_row = [&](float x, float y) {
+            if (!he_hud.ok || he_hud.touch_dp <= 0.0f) {
+                return false;
+            }
+            const auto u = he_hud.transform(win_w, win_h, ui_state.graphics.ui_scale)
+                               .to_ui(to_px(x), to_px(y));
+            return u && u->first >= he_hud.row.stats.x - 3 &&
+                   u->first < he_hud.row.right() + 3 &&
+                   u->second < he_hud.row.stats.bottom() + 6;
+        };
+        const auto touch_tool_under = [&](const SDL_Event& e) {
+            const float x = e.tfinger.x * static_cast<float>(win_w);
+            const float y = e.tfinger.y * static_cast<float>(win_h);
+            auto tool = anno::app::touch_tool_at(touch_tools, touch_tools_gap, static_cast<int>(x),
+                                                 static_cast<int>(y));
+            if (const auto u = he_hud.transform(win_w, win_h, ui_state.graphics.ui_scale).to_ui(x, y);
+                !tool && he_hud.ok && u) {
+                tool = anno::app::touch_tool_at(he_hud.side, he_hud.side_gap(), u->first, u->second);
+            }
+            return tool;
+        };
+        const auto touch_on_map = [&](float x, float y) {
+            return !on_top_row(x, y) && ui_state.screen == anno::ui::AppScreen::InGame &&
+                   !is_modal_overlay(ui_state.overlay) && !prev_ui_captures_mouse &&
+                   !(he_hud.ok && he_hud
+                                      .hit_test(win_w, win_h, ui_state.graphics.ui_scale, to_px(x),
+                                                to_px(y), driver.is_paused())
+                                      .chrome);
+        };
+        // Buildings are positioned first and confirmed with a button; roads are drawn directly,
+        // fields can be dragged out as a block, and houses with the selection button on.
+        bool touch_single = founding_armed_ship.has_value(), touch_block = false;
+        bool touch_field = false; // one tile large: a drag there begins the block
+        if (armed_build_type && driver.registry() != nullptr) {
+            if (const auto* bt = driver.registry()->find(*armed_build_type)) {
+                touch_field = bt->prodtype == 226u;
+                touch_block = touch_field || bt->cls == anno::sim::RuntimeClass::House;
+                touch_single = !touch_block && (bt->flags_word & anno::sim::kRoadFlag) == 0u &&
+                               !anno::sim::is_road_family(*bt);
+            }
+        }
+        const bool touch_placing = (touch_single || touch_block) &&
+                                   ui_state.screen == anno::ui::AppScreen::InGame &&
+                                   !is_modal_overlay(ui_state.overlay) && !driver.is_paused();
+        touch.drag_at = [&](float x, float y) {
+            using Drag = anno::app::TouchInput::Drag;
+            if (!touch_on_map(x, y) || touch_box_select || demolish_armed || touch_field) {
+                return Drag::Left;
+            }
+            if (touch_placing && touch_grab && touch_grab->contains(to_px(x), to_px(y))) {
+                return Drag::Hover;
+            }
+            return armed_build_type && !touch_single && !touch_block ? Drag::Left : Drag::Pan;
+        };
+        // Without a mouse, holding a finger on the interface shows what a mouse would by hovering.
+        touch.explains_at = [&](float x, float y) { return !touch_on_map(x, y); };
+        touch.tap_hovers = [&](float x, float y) { return touch_placing && touch_on_map(x, y); };
+        g_render_share = static_cast<float>(ui_state.graphics.render_percent) / 100.0f;
+        // Window units per dp; a picture with fewer pixels than the screen has fewer of them.
+        float per_dp = std::max(1.0f, SDL_GetWindowDisplayScale(window)) / dpi
+#ifdef __ANDROID__
+                             * g_render_share
+#endif
+            ;
+        if (const char* dense = std::getenv("OPEN1503_TOUCH_SMOKE"); dense != nullptr && smoke.active) {
+            per_dp = std::max(1.0f, std::strtof(dense, nullptr)); // tests a phone's density on a PC
+        }
+        touch.slop = 10.0f * per_dp;
+#ifdef __ANDROID__
+        ui_state.max_zoom = per_dp; // menus at finger size
+        // Of the screen, not of a picture with fewer pixels: the setting means the same in both.
+        ui_state.max_ui_scale = anno::app::largest_ui_scale(
+            static_cast<int>(std::lround(static_cast<float>(win_w) / g_render_share)),
+            static_cast<int>(std::lround(static_cast<float>(win_h) / g_render_share)), kMaxUiScale);
+#else
+        ui_state.max_zoom = smoke.active ? per_dp : 1.0f;
+#endif
+#ifdef __ANDROID__
+        const bool finger_row = true;
+#else
+        const bool finger_row = smoke.active && std::getenv("OPEN1503_TOUCH_SMOKE") != nullptr;
+#endif
+        const auto hud_t = he_hud.transform(win_w, win_h, ui_state.graphics.ui_scale);
+        he_hud.touch_dp = finger_row && hud_t.k > 0.0 ? per_dp / static_cast<float>(hud_t.k) : 0.0f;
+        // The letters are 8 pixels high: about 12 dp of them read well at arm's length.
+        g_hint_scale =
+            touch_used ? std::clamp(static_cast<int>(std::lround(1.5f * per_dp)), 1, 4) : 1;
+        // Over the map about 9 dp, to cover less of it.
+        g_map_hint_scale =
+            touch_used ? std::clamp(static_cast<int>(std::lround(1.15f * per_dp)), 1, 4) : 1;
+        if (finger_row && he_hud.ok) {
+            using anno::app::TouchTool;
+            std::vector<TouchTool> tools;
+            if (ui_state.screen == anno::ui::AppScreen::InGame && !is_modal_overlay(ui_state.overlay) &&
+                !driver.is_paused() && !SDL_TextInputActive(window)) {
+                tools = {TouchTool::Select, TouchTool::NextShip};
+                if (selected_ship || !selected_units.empty()) {
+                    tools.push_back(TouchTool::Board);
+                }
+                if (!selected_units.empty()) {
+                    tools.push_back(TouchTool::Market);
+                }
+            }
+            SDL_Rect safe{};
+            float covered = 0.0f;
+            if (SDL_GetWindowSafeArea(window, &safe) && hud_t.k > 0.0f) {
+                covered = static_cast<float>(safe.x) * dpi * g_render_share / hud_t.k;
+            }
+            he_hud.set_side(std::move(tools), touch_box_select, static_cast<int>(std::lround(covered)));
+        }
+        // Holding a button at the left edge names it instead.
+        if (touch_tool_held && !touch_tool_held->explained &&
+            now_ms - touch_tool_held->since >= anno::app::TouchInput::kLongPressMs) {
+            using anno::app::TouchTool;
+            const bool de = anno::ui::is_german();
+            const TouchTool tool = touch_tool_held->tool;
+            const char* name =
+                tool == TouchTool::Select
+                    ? (de ? "Einheiten oder einen Block H\xC3\xA4user mit einem Rahmen ausw\xC3\xA4hlen"
+                          : "Drag a box: units, or a block of houses")
+                : tool == TouchTool::NextShip ? (de ? "N\xC3\xA4" "chstes Schiff" : "Next ship")
+                : tool == TouchTool::Board ? (de ? "An Land oder an Bord gehen" : "Land or board")
+                : tool == TouchTool::Market ? (de ? "Markthaus bauen" : "Build a market house")
+                                            : nullptr;
+            if (name != nullptr) {
+                touch_tool_held->explained = true;
+                haptic(Haptic::LongPress);
+                ui_state.push_toast(name, now_ms);
+            }
+        }
+        ui_state.touch_controls = finger_row;
+        if (ui_state.campaign_won.size() != driver.campaign_won().size()) {
+            ui_state.campaign_won = driver.campaign_won();
+        }
+        if (ui_state.screen == anno::ui::AppScreen::ScenarioBrowser && !scenario_check.started) {
+            scenario_check.started = true;
+            std::vector<std::filesystem::path> files;
+            for (const auto& s : ui_state.scenarios) {
+                files.push_back(s.path);
+            }
+            scenario_check.job =
+                std::async(std::launch::async, [&stop = scenario_check.stop, game_dir = driver.game_dir(),
+                                                files = std::move(files)] {
+                    return anno::app::scenario_start_errors(game_dir, files, stop);
+                });
+        }
+        if (scenario_check.job.valid() &&
+            scenario_check.job.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+            ui_state.scenario_errors = scenario_check.job.get();
+        }
+        if (const int focus = g_audio_focus; focus != audio_focus) {
+            audio_focus = focus;
+            std::fprintf(stderr, "open1503: audio focus %d\n", focus); // anno::app::AudioFocus
+            audio.set_settings(anno::app::with_focus(
+                anno::app::mixer_settings(ui_state.audio,
+                                          opt.interactive_smoke_dir.has_value() || opt.headless),
+                static_cast<anno::app::AudioFocus>(focus)));
+        }
+#ifdef __ANDROID__
+        if (touch_help_due && ui_state.screen == anno::ui::AppScreen::InGame && !loading_shown &&
+            ui_state.overlay == anno::ui::InGameOverlay::None && !driver.is_multiplayer()) {
+            touch_help_due = false;
+            ui_state.overlay = anno::ui::InGameOverlay::InGameMenu;
+            ui_state.menu_tab = anno::ui::InGameMenuTab::Controls;
+            ui_state.touch_help = true;
+            (void)anno::app::save_profile_value(driver.saves_dir(), "touch_help_seen", "1");
+        }
+#endif
+        touch.begin_frame(now_ms);
+        // Translated touch events come first, then SDL's own; fingers only feed the translator.
+        auto next_event = [&](SDL_Event& e) {
+            for (;;) {
+                if (auto t = touch.next()) {
+                    e = *t;
+                    return true;
+                }
+                if (!SDL_PollEvent(&e)) {
+                    return false;
+                }
+                active_ms = now_ms;
+                if (e.type == SDL_EVENT_WINDOW_FOCUS_LOST) {
+                    touch.cancel();
+                }
+                if (e.type == SDL_EVENT_KEY_DOWN && e.key.key == SDLK_AC_BACK) {
+                    e.key.key = SDLK_ESCAPE;
+                }
+                if (e.type == SDL_EVENT_FINGER_DOWN) { // a tap can begin and end in one frame
+                    touch_used = true;
+                    tip_until_ms = now_ms + kTouchTipMs;
+                    tip_names_buttons = false;
+                    if (const auto tool = touch_tool_under(e); tool && !touch.finger_down()) {
+                        touch_tool_held = HeldTool{e.tfinger.fingerID, *tool, now_ms};
+                        continue;
+                    }
+                }
+                if (touch_tool_held &&
+                    (e.type == SDL_EVENT_WINDOW_FOCUS_LOST || e.type == SDL_EVENT_FINGER_CANCELED)) {
+                    touch_tool_held.reset();
+                }
+                // A button acts when the finger leaves it, as the key a keyboard has for it.
+                if (touch_tool_held &&
+                    (e.type == SDL_EVENT_FINGER_MOTION || e.type == SDL_EVENT_FINGER_UP) &&
+                    e.tfinger.fingerID == touch_tool_held->finger) {
+                    if (e.type == SDL_EVENT_FINGER_MOTION) {
+                        continue;
+                    }
+                    const auto [finger, tool, since, explained] =
+                        *std::exchange(touch_tool_held, std::nullopt);
+                    if (explained || touch_tool_under(e) != tool) {
+                        continue;
+                    }
+                    e = SDL_Event{};
+                    e.type = SDL_EVENT_KEY_DOWN;
+                    e.key.down = true;
+                    using anno::app::TouchTool;
+                    e.key.key = tool == TouchTool::Cancel     ? SDLK_ESCAPE
+                                : tool == TouchTool::Rotate   ? SDLK_R
+                                : tool == TouchTool::Accept   ? SDLK_PAUSE
+                                : tool == TouchTool::Select   ? SDLK_SCROLLLOCK
+                                : tool == TouchTool::NextShip ? SDLK_F4
+                                : tool == TouchTool::Board    ? SDLK_G
+                                                              : SDLK_M;
+                }
+                // Accept, which no keyboard shortcut covers.
+                if (e.type == SDL_EVENT_KEY_DOWN && e.key.key == SDLK_PAUSE) {
+                    if (touch_demolish) {
+                        touch_demolish_go = true;
+                    } else if (touch_placing) {
+                        touch.confirm();
+                    }
+                    continue;
+                }
+                if (e.type == SDL_EVENT_KEY_DOWN && e.key.key == SDLK_SCROLLLOCK) {
+                    touch_box_select = !touch_box_select;
+                    continue;
+                }
+                if (!touch.handle(e, static_cast<float>(win_w) / dpi,
+                                  static_cast<float>(win_h) / dpi, now_ms)) {
+                    if (e.type == SDL_EVENT_MOUSE_MOTION) {
+                        tip_until_ms = std::numeric_limits<std::uint64_t>::max();
+                        tip_names_buttons = true;
+                    }
+                    return true;
+                }
+            }
+        };
+
+        // A new tool shows its preview in the middle of the map; after a tap on the interface or a
+        // pinch the preview returns to where it was put.
+        const std::optional<std::uint32_t> tool_now =
+            !touch_placing        ? std::nullopt
+            : founding_armed_ship ? std::optional<std::uint32_t>{0xffffffffu}
+                                  : std::optional<std::uint32_t>{armed_build_type->v};
+        if (tool_now != touch_tool) {
+            touch_tool = tool_now;
+            touch.forget_hover();
+        }
+        if (touch_used && touch_placing && touch.idle()) {
+            const auto at = touch.hovered().value_or(std::pair{
+                static_cast<float>(win_w) * 0.45f / dpi, static_cast<float>(win_h) * 0.5f / dpi});
+            if (!touch.hovered() || mouse_x != to_px(at.first) || mouse_y != to_px(at.second)) {
+                touch.hover(at.first, at.second);
+            }
+        }
+
+        if (ui_state.screen != anno::ui::AppScreen::InGame || driver.world() == nullptr ||
+            driver.is_multiplayer()) {
+            autosave_play_ms = 0.0;
+        } else if (!driver.is_paused() && !is_modal_overlay(ui_state.overlay) &&
+                   !driver.has_sim_fault() && !opt.perf_bench_out && !opt.screenshot_suite_dir &&
+                   (!opt.headless || smoke.active)) {
+            autosave_play_ms += dt_ms_d;
+            // Not in the middle of a drag: saving takes a moment.
+            if (autosave_play_ms >= kAutosaveEveryMs && touch.idle() && !left_down &&
+                !right_dragging) {
+                autosave_play_ms = 0.0;
+                rotate_autosaves();
+                if (const auto why = autosave("Autosave")) {
+                    ui_state.push_toast((anno::ui::is_german()
+                                             ? "Automatisches Speichern fehlgeschlagen: "
+                                             : "Autosave failed: ") +
+                                            *why,
+                                        now_ms, true);
+                }
+            }
+        }
+
         SDL_Event ev;
         modal_keepalive.in_event_poll = true;
-        while (SDL_PollEvent(&ev)) {
+        while (next_event(ev)) {
             if (ev.type == SDL_EVENT_QUIT) {
                 running = false;
             } else if (ev.type == SDL_EVENT_WINDOW_FOCUS_LOST ||
@@ -7524,6 +8448,11 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                         ui_state.overlay = anno::ui::InGameOverlay::None;
                         ui_state.save_name_focused = false;
                         ui_state.save_overwrite_pending.clear();
+                    } else if (ui_state.story_open()) {
+                        ui_state.mission_texts.erase(ui_state.mission_texts.begin());
+                        ui_state.mission_scroll = 0;
+                    } else if (touch_demolish) {
+                        touch_demolish.reset(); // the mark only; the tool stays
                     } else if (armed_build_type || demolish_armed) {
                         disarm_tools();
                     } else if (he_hud.ok && he_hud.construction_open) {
@@ -7700,8 +8629,9 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                             }
                         }
                         if (scout_selected) {
-                            // Scout builds Market House (Markthaus 1301) — matching !
-                            armed_build_type = anno::sim::TypeId{1301u};
+                            // The scout founds, or builds over an enemy's main market.
+                            founding_armed_ship = selected_units.front();
+                            armed_build_type.reset();
                             demolish_armed = false;
                             he_hud.placement_open = true;
                             ui_state.push_toast(
@@ -7735,9 +8665,6 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                             he_hud.mark_dirty();
                         }
                         cycle_select_ship();
-                    } else if (k == SDLK_J && !ev.key.repeat && hud_cache.valid &&
-                               hud_cache.view.is_scenario_mission) {
-                        ui_state.scenario_questlog_open = !ui_state.scenario_questlog_open;
                     } else if (k == SDLK_K && !ev.key.repeat) {
                         ui_state.overlay =
                             (ui_state.overlay == anno::ui::InGameOverlay::KontorPanel)
@@ -7758,6 +8685,12 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                             (ui_state.overlay == anno::ui::InGameOverlay::ChroniclePanel)
                                 ? anno::ui::InGameOverlay::None
                                 : anno::ui::InGameOverlay::ChroniclePanel;
+                    } else if (k == SDLK_J && !ev.key.repeat) {
+                        ui_state.overlay =
+                            (ui_state.overlay == anno::ui::InGameOverlay::MissionPanel)
+                                ? anno::ui::InGameOverlay::None
+                                : anno::ui::InGameOverlay::MissionPanel;
+                        ui_state.mission_scroll = 0;
                     } else if (k == SDLK_F11 && !ev.key.repeat) {
                         if (he_hud.ok && he_hud.tabs) {
                             he_hud.construction_open = false;
@@ -7875,6 +8808,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                             disarm_tools();
                             ui_state.build_drawer_open = false;
                             ui_state.match_result_dismissed = false;
+                            ui_state.mission_texts.clear();
                             sync_scene_renderer(true);
                             ui_state.push_toast(
                                 anno::ui::is_german() ? "Schnellspielstand geladen!"
@@ -7953,6 +8887,10 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                 return sc_now->sea_built(g);
             };
             const double min_tile = anno::app::zoom_min_tile_for_grid(win_w, win_h, zoom_levels);
+            if (touch.take_pinch_end()) {
+                zoom_target = std::min(anno::app::zoom_snap(zoom_target, zoom_levels),
+                                       zoom_max_tile_w());
+            }
             zoom_now = std::max(zoom_now, min_tile);
             zoom_target = std::max(zoom_target, min_tile);
             anno::app::ZoomState zs;
@@ -8026,7 +8964,8 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
         // 2. Pump Simulation, Multiplayer Networking, LAN Discovery, Incremental ScenePicture & Audio
         driver.set_menu_paused(!driver.is_multiplayer() &&
                                ui_state.screen == anno::ui::AppScreen::InGame &&
-                               ui_state.overlay == anno::ui::InGameOverlay::InGameMenu);
+                               (ui_state.overlay == anno::ui::InGameOverlay::InGameMenu ||
+                                ui_state.story_open()));
         std::string notice;
         driver.prepare_endless(ui_state.screen == anno::ui::AppScreen::SingleplayerSetup
                                    ? &ui_state.endless_params
@@ -8064,7 +9003,59 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
             ui_state.push_toast(notice, now_ms, false, 5000, gsec);
         }
         bool played_notice_sfx = false;
-        for (const auto& sn : driver.drain_sim_notices()) {
+        const auto sim_notices = driver.drain_sim_notices();
+        for (auto& event : driver.drain_mission_events()) {
+            if (!event.movie.empty()) {
+                // Everyone else's game goes on during a shared one: no movies there.
+                if (driver.is_multiplayer() || opt.headless || opt.interactive_smoke_dir ||
+                    opt.screenshot_suite_dir) {
+                    continue;
+                }
+                const auto movie_start = Clock::now();
+                const auto mixer = anno::app::mixer_settings(ui_state.audio, false);
+                auto quiet = mixer;
+                quiet.muted = true;
+                audio.set_settings(quiet);
+                bool quit = false;
+                (void)play_movie(event.movie,
+                           ui_state.audio.muted ? 0.0F
+                                                : std::clamp(ui_state.audio.master, 0.0F, 1.0F),
+                           quit);
+                end_movie();
+                audio.set_settings(mixer);
+                if (quit) {
+                    SDL_Event ask{};
+                    ask.type = SDL_EVENT_QUIT;
+                    SDL_PushEvent(&ask);
+                }
+                // The game's clock stood still meanwhile.
+                const auto lasted = Clock::now() - movie_start;
+                t0 += lasted;
+                prev_frame_tp += lasted;
+                left_down = false;
+                he_hud.mark_dirty();
+                continue;
+            }
+            if (event.camera || event.zoom != 0u) {
+                if (event.camera) {
+                    center_camera_on_tile(event.camera->x, event.camera->y);
+                }
+                if (event.zoom >= 1u && event.zoom <= 3u) { // the original's three levels
+                    zoom_anchor_x = zoom_anchor_y = 0.0;
+                    zoom_target = zoom_levels.tile_w(3u - event.zoom);
+                }
+            } else if (!event.story.empty()) {
+                ui_state.mission_texts.push_back(std::move(event.story));
+                ui_state.overlay = anno::ui::InGameOverlay::None; // the text shows at once
+                ui_state.save_name_focused = false;
+                ui_state.save_overwrite_pending.clear();
+                ui_state.mission_scroll = 0;
+            } else if (ui_state.mission_texts.empty()) {
+                ui_state.overlay = anno::ui::InGameOverlay::MissionPanel;
+                ui_state.mission_scroll = 0;
+            }
+        }
+        for (const auto& sn : sim_notices) {
             if (sn.code == 0xAE50u) {
                 // Auto-dismiss stale "Research started" toast once research finishes.
                 std::erase_if(ui_state.toasts, [](const anno::ui::ToastNotice& tn) {
@@ -8087,6 +9078,10 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                 // Enqueue every deposit discovery so back-to-back announcements finish in order (U-13).
                 audio.play_deposit_discovered_sound(okind);
                 continue;
+            }
+            const bool deployed = sn.code == 0x5111u; // a new unit: the message says where
+            if (sn.focus_tile && he_hud.ok && !deployed) {
+                he_hud.push_map_alert(sn.focus_tile->x, sn.focus_tile->y, sn.code != 0u, now_ms);
             }
             if (sn.code == 0xF1AEu || sn.code == 0xF1FEu) {
                 if (sn.focus_tile && he_hud.ok) {
@@ -8139,6 +9134,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
         }
         // Prune expired bottom-left discovery alert icons and detect automatic Kontor/Market ore claims.
         if (he_hud.ok && driver.has_world()) {
+            he_hud.blink_map_alerts(now_ms);
             const std::size_t prev_alerts = he_hud.alert_icons.size();
             std::erase_if(he_hud.alert_icons, [&](const auto& a) { return now_ms >= a.expires_ms; });
             if (he_hud.alert_icons.size() != prev_alerts) {
@@ -8187,7 +9183,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                 const std::string msg =
                     err.empty() ? "Disconnected from multiplayer session" : ("MP: " + err);
                 std::erase_if(ui_state.toasts, [](const anno::ui::ToastNotice& t) {
-                    return t.text == "Multiplayer match started!";
+                    return t.text == anno::ui::tr("Multiplayer match started!");
                 });
                 if (ui_state.screen == anno::ui::AppScreen::MultiplayerLobby ||
                     ui_state.screen == anno::ui::AppScreen::MultiplayerHome) {
@@ -8206,6 +9202,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                     disarm_tools();
                     ui_state.build_drawer_open = false;
                     ui_state.match_result_dismissed = false;
+                    ui_state.mission_texts.clear();
                     prev_own_city_init = false;
                     prev_own_city_count = 0;
                     he_hud.reset_for_new_world();
@@ -8390,6 +9387,42 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
 
         std::optional<anno::app::PointerFrame> frame_pf;
         std::optional<anno::app::PickedPoint> hover_pick;
+        // By touch the preview stays on its ground while the map moves: the pointer follows it.
+        const auto hold_touch_spot = [&]() {
+            if (!touch_used || !touch_placing || !frame_pf || !touch.hovered()) {
+                touch_spot.reset();
+                return;
+            }
+            const std::array<double, 5> camera{cam_cx, cam_cy, zoom_scale,
+                                               static_cast<double>(zoom_group),
+                                               static_cast<double>(cam_rot & 3u)};
+            if (!touch_spot || touch_spot->at != *touch.hovered()) { // put there by the player
+                const auto [x, y] = *touch.hovered();
+                const auto pick = pick_world_point(*frame_pf, to_px(x), to_px(y));
+                touch_spot = pick ? std::optional{TouchSpot{*pick, {x, y}, camera}} : std::nullopt;
+            } else if (touch_spot->camera != camera && touch.idle()) {
+                const auto proj = make_outline_projection(
+                    *frame_pf,
+                    anno::app::world_to_view_tile(touch_spot->pick.tile, world_w, world_h, cam_rot),
+                    !touch_spot->pick.ground);
+                const auto [vx, vy] = anno::app::world_to_view_pt(
+                    touch_spot->pick.tile.x + 0.5, touch_spot->pick.tile.y + 0.5, world_w, world_h,
+                    cam_rot);
+                const auto [px, py] = anno::app::project_corner(proj, vx, vy);
+                const auto x = static_cast<float>(px / dpi), y = static_cast<float>(py / dpi);
+                if (px >= 0.0 && py >= 0.0 && touch_on_map(x, y)) {
+                    touch.hover(x, y);
+                    touch_spot->at = {x, y};
+                    touch_spot->camera = camera;
+                } else { // out of sight: back to the middle
+                    touch.forget_hover();
+                    touch_spot.reset();
+                }
+            }
+            if (touch_spot && !left_down) {
+                hover_pick = touch_spot->pick;
+            }
+        };
         if (ui_state.screen == anno::ui::AppScreen::InGame && scene) {
             const auto fv = compute_frame_view(cam_cx, cam_cy, static_cast<std::uint32_t>(win_w),
                                                static_cast<std::uint32_t>(win_h), zoom_scale);
@@ -8400,6 +9433,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                 hover_pick = pick_world_point(*frame_pf, mouse_x, mouse_y);
             }
         }
+        hold_touch_spot();
 
         perf.mark(FramePerf::Figures);
         // Dispatch next Shift+Right-Click queued waypoint as soon as a ship or land unit becomes
@@ -8612,23 +9646,6 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
         }
         auto& game_hud = hud_cache.view;
         game_hud.fps_low = fps_low;
-        if (game_hud.is_scenario_mission) {
-            if (game_hud.scenario_goto_seq > ui_state.last_seen_scenario_goto_seq &&
-                game_hud.scenario_goto_x >= 0 && game_hud.scenario_goto_y >= 0) {
-                ui_state.last_seen_scenario_goto_seq = game_hud.scenario_goto_seq;
-                center_camera_on_tile(static_cast<float>(game_hud.scenario_goto_x),
-                                      static_cast<float>(game_hud.scenario_goto_y));
-            }
-            if (game_hud.scenario_alert_seq > ui_state.last_seen_scenario_alert_seq &&
-                game_hud.scenario_alert_x >= 0 && game_hud.scenario_alert_y >= 0) {
-                ui_state.last_seen_scenario_alert_seq = game_hud.scenario_alert_seq;
-                ui_state.push_toast(
-                    anno::ui::is_german()
-                        ? "Missionsziel auf der Karte markiert!"
-                        : "Mission objective marked on the map!",
-                    now_ms, false, 4500, game_hud.game_seconds);
-            }
-        }
         if (std::exchange(own_commands_seen, cur_own_cmds) != cur_own_cmds) {
             he_hud.mark_dirty(); // show what the player just did at once
         }
@@ -8928,8 +9945,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
             !in_game_he || ui_state.overlay != anno::ui::InGameOverlay::None ||
             ui_state.in_game_chat_open || mp_hud.active ||
             !ui_state.toasts.empty() ||
-            ((game_hud.local_player_victorious || game_hud.local_player_defeated) &&
-             !ui_state.match_result_dismissed);
+            ui_state.story_open() || ui_state.result_open(game_hud);
 
         // HUD at its own unscaled size, stretched on GPU (he_hud.gpu_stretch), until a frame draws
         // floating UI / build outlines onto a copy (ensure_overlay_copied takes he_hud.full()).
@@ -8951,6 +9967,25 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
         bool overlay_copied = false;
         std::optional<std::pair<std::uint32_t, std::uint32_t>> overlay_rows;
         [[maybe_unused]] std::uint64_t scaled_delta_from = 0;
+        // What is being placed or marked, in window pixels, for the buttons beside it.
+        std::optional<anno::ui::Rect> tool_target;
+        bool tool_able = true;
+        const auto target_tool = [&](const auto& vr, const anno::app::OutlineProjection& proj,
+                                     bool able) {
+            double x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
+            for (const int c : {0, 1, 2, 3}) {
+                const auto [px, py] = anno::app::project_corner(
+                    proj, static_cast<double>(vr.x) + ((c & 1) != 0 ? static_cast<double>(vr.w) : 0.0),
+                    static_cast<double>(vr.y) + ((c & 2) != 0 ? static_cast<double>(vr.h) : 0.0));
+                x0 = std::min(x0, px);
+                y0 = std::min(y0, py);
+                x1 = std::max(x1, px);
+                y1 = std::max(y1, py);
+            }
+            tool_target = anno::ui::Rect{static_cast<int>(x0), static_cast<int>(y0),
+                                         static_cast<int>(x1 - x0), static_cast<int>(y1 - y0)};
+            tool_able = able;
+        };
         auto ensure_overlay_copied = [&]() {
             // Any additional writer invalidates the toast-only bounds.
             overlay_rows.reset();
@@ -9014,7 +10049,8 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                 menu_overlay_rev == 0 || ui_state.screen != menu_last_screen ||
                 win_w != menu_last_w || win_h != menu_last_h || !ui_state.toasts.empty() ||
                 ui_state.screen == anno::ui::AppScreen::MultiplayerLobby ||
-                ui_state.screen == anno::ui::AppScreen::MultiplayerHome || new_world.has_value();
+                ui_state.screen == anno::ui::AppScreen::MultiplayerHome ||
+                world_action.has_value();
             // Redraw animated menu shimmer at 20 Hz when idle so Main Menu / Setup avoid copying
             // and uploading 14.7-33.2 MB over PCIe every frame.
             const bool shimmer_due = (now_ms - menu_last_draw_ms) >= 50u;
@@ -9134,6 +10170,70 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
             }
         }
         prev_ui_captures_mouse = ui_res.captures_mouse;
+#ifdef __ANDROID__
+        {
+            // The on-screen keyboard follows the focused text field; tapping it again reopens it.
+            const bool typing =
+                ui_state.save_name_focused || ui_state.mp_name_focused ||
+                ui_state.main_name_focused || ui_state.startup_name_focused ||
+                ui_state.mp_lobby_name_focused || ui_state.mp_ip_focused ||
+                ui_state.mp_chat_focused || ui_state.in_game_chat_open ||
+                he_hud.sel_state.rename_active || he_hud.sel_state.trade_draft.price_input_active;
+            // Closing for another field takes Android a moment; SDL opens nothing before that.
+            static std::uint64_t reopen_by_ms = 0;
+            const bool closing = now_ms < reopen_by_ms && SDL_ScreenKeyboardShown(window);
+            // Nor is a place known while the picture changes to another resolution.
+            static std::uint64_t sized_ms = now_ms;
+            static int sized_w = 0, sized_h = 0;
+            if (sized_w != win_w || sized_h != win_h ||
+                ui_state.graphics.render_percent != render_percent_sent) {
+                sized_ms = now_ms;
+                sized_w = win_w;
+                sized_h = win_h;
+            }
+            const bool settled = now_ms - sized_ms >= 400;
+            if (typing && settled && !closing && (!SDL_TextInputActive(window) || uin.mouse_clicked)) {
+                // Android moves the picture up until this place is above the keyboard. The side
+                // panel's fields are where the finger has just been.
+                const anno::ui::Rect at = ui_res.typing_at.value_or(
+                    anno::ui::Rect{mouse_x - 1, mouse_y - win_h / 40, 2, win_h / 20});
+                const auto screen = [](int v) {
+                    return static_cast<int>(std::lround(static_cast<float>(v) / g_render_share));
+                };
+                const SDL_Rect area{screen(at.x), screen(at.y), screen(at.w), screen(at.h)};
+                SDL_Rect before{};
+                (void)SDL_GetTextInputArea(window, &before, nullptr);
+                (void)SDL_SetTextInputArea(window, &area, 0);
+                if (SDL_ScreenKeyboardShown(window) && !SDL_RectsEqual(&before, &area)) {
+                    SDL_StopTextInput(window); // another field: SDL only tells Android on opening
+                    reopen_by_ms = now_ms + 1000;
+                } else {
+                    SDL_StartTextInput(window);
+                }
+            } else if (!typing && SDL_TextInputActive(window)) {
+                SDL_StopTextInput(window);
+            }
+            const int percent = ui_state.graphics.render_percent;
+            if (percent != render_percent_sent && SDL_SendAndroidMessage(0x8002, percent)) {
+                render_percent_sent = percent; // the window then changes size
+            }
+            // With a frame limit, a display rate it fits into: Android otherwise changes the rate
+            // with every touch, and the pictures come unevenly. 30 is every second one of 60.
+            const int fps = ui_state.graphics.fps_limit;
+            const int refresh = fps > 0 && 60 % fps == 0 ? 60 : fps;
+            if (refresh != refresh_sent && SDL_SendAndroidMessage(0x8004, refresh)) {
+                refresh_sent = refresh;
+            }
+        }
+#endif
+        if (static anno::ui::UiLanguage language_shown = language_at_start;
+            ui_state.language != language_shown) { // the button in the options
+            language_shown = ui_state.language;
+            (void)anno::app::save_profile_value(
+                driver.saves_dir(), "language",
+                language_shown == anno::ui::UiLanguage::German ? "de" : "en");
+            he_hud.mark_dirty();
+        }
         if (ui_res.stats_jump_tile.has_value()) {
             center_camera_on_tile(ui_res.stats_jump_tile->x, ui_res.stats_jump_tile->y);
             if (ui_res.stats_jump_building.has_value()) {
@@ -9155,6 +10255,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
             disarm_tools();
             ui_state.build_drawer_open = false;
             ui_state.match_result_dismissed = false;
+            ui_state.mission_texts.clear();
             prev_own_city_init = false;
             prev_own_city_count = 0;
         };
@@ -9162,10 +10263,6 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
         // the same frame so Step 6 never renders NEW_SCENE chunks against OLD_SCENE.frame_table.
         auto on_world_replaced = [&](bool center_cam) {
             reset_world_interaction();
-            ui_state.last_seen_scenario_text_seq = 0;
-            ui_state.last_seen_scenario_goto_seq = 0;
-            ui_state.last_seen_scenario_alert_seq = 0;
-            ui_state.scenario_briefing_open = false;
             ui_state.match_result_dismissed = false;
             sync_scene_renderer(center_cam);
             base_scene = driver.scene();
@@ -9179,29 +10276,11 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
             }
         };
 
-        if (new_world && --new_world_frames < 0) {
-            auto r = driver.start_endless(*new_world, true);
-            new_world.reset();
-            std::erase_if(ui_state.toasts, [](const anno::ui::ToastNotice& t) {
-                return t.text.rfind("Creating the archipelago", 0) == 0 ||
-                       t.text.rfind("Die Inselwelt entsteht", 0) == 0;
-            });
-            if (r) {
-                ui_state.screen = anno::ui::AppScreen::InGame;
-                ui_state.overlay = anno::ui::InGameOverlay::None;
-                audio.set_music_mood(anno::audio::MusicMood::Normal);
-                on_world_replaced(true);
-                ui_state.push_toast(
-                    anno::ui::is_german()
-                        ? "Inselwelt generiert! W\xC3\xA4hlt Euer Flaggschiff zum Siedeln."
-                        : "Archipelago generated! Select your flagship to settle.",
-                    now_ms_fn());
-            } else {
-                ui_state.push_toast(std::string(anno::ui::is_german() ? "Generierung fehlgeschlagen: "
-                                                                      : "Generation failed: ") +
-                                        r.error(),
-                                    now_ms_fn(), true);
-            }
+        // Loading a world stops everything for seconds: first the message about it is shown.
+        const bool world_due = world_action && --world_action_frames < 0;
+        if (world_due) {
+            ui_res.actions.push_back(std::move(*world_action));
+            world_action.reset();
         }
 
         // 4. Execute OPEN1503 UI Actions (Main Menu, Modals, Ship Panel, Kontor, Settings)
@@ -9211,13 +10290,54 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                 !std::holds_alternative<anno::ui::ActApplyGraphics>(act)) {
                 audio.play_ui_click();
             }
+            const bool loads_world = std::holds_alternative<anno::ui::ActStartEndless>(act) ||
+                                     std::holds_alternative<anno::ui::ActStartScenario>(act) ||
+                                     std::holds_alternative<anno::ui::ActLoadSave>(act) ||
+                                     std::holds_alternative<anno::ui::ActQuickLoad>(act);
+            if (loads_world && !(world_due && &act == &ui_res.actions.back())) {
+                if (world_due || world_action) {
+                    continue; // one is on its way
+                }
+                world_action = act;
+                world_action_frames = 3;
+#ifdef __ANDROID__
+                loading_shown = SDL_SendAndroidMessage(0x8003, anno::ui::is_german() ? 2 : 1);
+#endif
+                if (!loading_shown || std::holds_alternative<anno::ui::ActStartEndless>(act)) {
+                    const bool creates = std::holds_alternative<anno::ui::ActStartEndless>(act);
+                    ui_state.push_toast(
+                        anno::ui::is_german()
+                            ? (creates ? "Die Inselwelt entsteht. Einen Augenblick bitte..."
+                                       : "Das Spiel wird geladen. Einen Augenblick bitte...")
+                            : (creates ? "Creating the archipelago. One moment please..."
+                                       : "Loading the game. One moment please..."),
+                        now_ms);
+                }
+                continue;
+            }
             if (const auto* act_endless = std::get_if<anno::ui::ActStartEndless>(&act)) {
-                new_world = act_endless->params;
-                new_world_frames = 2;
-                ui_state.push_toast(anno::ui::is_german()
-                                        ? "Die Inselwelt entsteht. Einen Augenblick bitte..."
-                                        : "Creating the archipelago. One moment please...",
-                                    now_ms);
+                auto r = driver.start_endless(act_endless->params, true);
+                std::erase_if(ui_state.toasts, [](const anno::ui::ToastNotice& t) {
+                    return t.text.rfind("Creating the archipelago", 0) == 0 ||
+                           t.text.rfind("Die Inselwelt entsteht", 0) == 0;
+                });
+                if (r) {
+                    ui_state.screen = anno::ui::AppScreen::InGame;
+                    ui_state.overlay = anno::ui::InGameOverlay::None;
+                    audio.set_music_mood(anno::audio::MusicMood::Normal);
+                    on_world_replaced(true);
+                    ui_state.push_toast(
+                        anno::ui::is_german()
+                            ? "Inselwelt generiert! W\xC3\xA4hlt Euer Flaggschiff zum Siedeln."
+                            : "Archipelago generated! Select your flagship to settle.",
+                        now_ms_fn());
+                } else {
+                    ui_state.push_toast(
+                        std::string(anno::ui::is_german() ? "Generierung fehlgeschlagen: "
+                                                          : "Generation failed: ") +
+                            r.error(),
+                        now_ms_fn(), true);
+                }
             } else if (const auto* act_scen = std::get_if<anno::ui::ActStartScenario>(&act)) {
                 auto r = driver.start_scenario(act_scen->file, act_scen->enhanced_rules, true,
                                                false, 0u, act_scen->ai_mode, act_scen->ai_subsidy,
@@ -9227,11 +10347,6 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                 if (r) {
                     ui_state.screen = anno::ui::AppScreen::InGame;
                     ui_state.overlay = anno::ui::InGameOverlay::None;
-                    ui_state.scenario_questlog_open = true;
-                    ui_state.scenario_briefing_open = false;
-                    ui_state.last_seen_scenario_text_seq = 0;
-                    ui_state.last_seen_scenario_goto_seq = 0;
-                    ui_state.last_seen_scenario_alert_seq = 0;
                     ui_state.match_result_dismissed = false;
                     audio.set_music_mood(anno::audio::MusicMood::Normal);
                     on_world_replaced(true);
@@ -9243,7 +10358,9 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                         now_ms, true);
                 }
             } else if (const auto* act_load = std::get_if<anno::ui::ActLoadSave>(&act)) {
+                load_mark(nullptr);
                 auto r = driver.load_save_file(act_load->file, true);
+                load_mark("save and scene");
                 if (r) {
                     ui_state.screen = anno::ui::AppScreen::InGame;
                     ui_state.overlay = anno::ui::InGameOverlay::None;
@@ -9410,7 +10527,9 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                     if (changed) {
                         (void)driver.set_game_dir(new_dir);
                         figures = std::make_unique<anno::app::FigureLayer>(new_dir);
-                        load_building_fire(*figures);
+                        if (!figures->set_building_fire(read_building_fire())) {
+                            std::fprintf(stderr, "open1503: building_fire.png refused\n");
+                        }
                         figures->set_async_only(true);
                         (void)figures->set_ragdolls(ui_state.graphics.ragdolls,
                                                     ui_state.graphics.blood);
@@ -9421,6 +10540,15 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                             status_icons = std::move(sil).value();
                         }
                         ui_state.scenarios = driver.list_scenarios();
+                        ui_state.scenario_errors.clear();
+                        ui_state.scenario_selected = 0;
+                        ui_state.scenario_tab = -1;
+                        scenario_check.stop = true;
+                        if (scenario_check.job.valid()) {
+                            (void)scenario_check.job.get();
+                        }
+                        scenario_check.stop = false;
+                        scenario_check.started = false; // checks the new folder's scenarios
                         if (opt.lang.empty()) {
                             const char* env_l = std::getenv("OPEN1503_LANG");
                             if (env_l == nullptr || *env_l == '\0') {
@@ -9482,13 +10610,31 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                     (void)anno::app::save_profile_value(driver.saves_dir(), "fullscreen",
                                                         act_gfx->settings.fullscreen ? "1" : "0");
                 }
+                (void)anno::app::save_profile_value(driver.saves_dir(), "fps_limit",
+                                                    std::to_string(act_gfx->settings.fps_limit));
+                (void)anno::app::save_profile_value(
+                    driver.saves_dir(), "render_percent",
+                    std::to_string(act_gfx->settings.render_percent));
+                (void)anno::app::save_profile_value(driver.saves_dir(), "wave_simulation",
+                                                    act_gfx->settings.wave_simulation ? "1" : "0");
+                (void)anno::app::save_profile_value(
+                    driver.saves_dir(), "enhanced_water",
+                    act_gfx->settings.water_style == anno::render::WaterStyle::Enhanced ? "1" : "0");
+                (void)anno::app::save_profile_value(driver.saves_dir(), "show_fps",
+                                                    act_gfx->settings.show_fps ? "1" : "0");
+                (void)anno::app::save_profile_value(driver.saves_dir(), "battery_saver",
+                                                    act_gfx->settings.battery_saver ? "1" : "0");
+                (void)anno::app::save_profile_value(driver.saves_dir(), "vibration",
+                                                    act_gfx->settings.vibration ? "1" : "0");
+                (void)anno::app::save_profile_value(driver.saves_dir(), "log_gpu_times",
+                                                    act_gfx->settings.log_gpu_times ? "1" : "0");
                 (void)anno::app::save_profile_value(
                     driver.saves_dir(), "show_road_markers",
                     act_gfx->settings.show_road_markers ? "1" : "0");
                 {
                     char us_buf[16];
                     std::snprintf(us_buf, sizeof(us_buf), "%.2f",
-                                  std::clamp(act_gfx->settings.ui_scale, 1.0f, 2.0f));
+                                  std::clamp(act_gfx->settings.ui_scale, 1.0f, kMaxUiScale));
                     (void)anno::app::save_profile_value(driver.saves_dir(), "ui_scale", us_buf);
                 }
                 (void)anno::app::save_profile_value(
@@ -9552,8 +10698,10 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                 }
 #endif
             } else if (const auto* act_aud = std::get_if<anno::ui::ActApplyAudio>(&act)) {
-                audio.set_settings(anno::app::mixer_settings(
-                    act_aud->settings, opt.interactive_smoke_dir.has_value()));
+                audio.set_settings(anno::app::with_focus(
+                    anno::app::mixer_settings(act_aud->settings,
+                                              opt.interactive_smoke_dir.has_value()),
+                    static_cast<anno::app::AudioFocus>(audio_focus)));
                 audio_profile_dirty = true;
             } else if (const auto* act_cmd = std::get_if<anno::ui::ActSimCommand>(&act)) {
                 if (const auto* raw = std::get_if<anno::sim::LegacyRawCmd>(&act_cmd->body)) {
@@ -9636,10 +10784,6 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                 he_hud.mark_dirty();
             } else if (const auto* act_rot = std::get_if<anno::ui::ActRotateCamera>(&act)) {
                 request_rotate(act_rot->delta);
-            } else if (const auto* act_trib = std::get_if<anno::ui::ActPayTribute>(&act)) {
-                driver.submit_command(anno::sim::make_pay_tribute_cmd(act_trib->demander));
-                audio.play_trade_sound();
-                he_hud.mark_dirty();
             } else if (std::holds_alternative<anno::ui::ActReturnToMainMenu>(act)) {
                 cam_rot = 0;
                 clear_rot_cache();
@@ -9787,17 +10931,10 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                          ((game_hud.selected_building || game_hud.selected_ship) &&
                           !he_hud.construction_open)) &&
                         hu->first >= ht_tr.ui_w - 265 && hu->second >= 300 && hu->second < 674;
-                    const int qx = driver.is_multiplayer() ? (mp_hud.speed_governed ? 246 : 182)
-                                                           : 12;
-                    const int sw = std::max(
-                        96, anno::ui::UiCanvas::measure_text(anno::ui::tr("Stats (F2)")) + 18);
-                    const int pw = std::max(
-                        80, anno::ui::UiCanvas::measure_text(
-                                anno::ui::tr(driver.is_paused() ? "Paused" : "Pause (P)")) +
-                                18);
+                    const auto& row = he_hud.row;
                     const bool on_top_pills =
-                        hu->second >= 8 && hu->second < 34 && hu->first >= qx &&
-                        hu->first < qx + sw + 6 + pw;
+                        hu->second >= row.stats.y && hu->second < row.stats.bottom() &&
+                        hu->first >= row.stats.x && hu->first < row.pause.right();
                     hover_on_hud_seam = on_right_panel || on_tab_strip || on_top_pills;
                 }
             }
@@ -9824,29 +10961,48 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                 if (!in_game_he || is_modal_overlay(ui_state.overlay) || ui_res.captures_mouse) {
                     return false;
                 }
-                // Check top-left Stats (F2) & Pause (P) quick buttons drawn on HeHudShell base_canvas
+                // The row at the top left, drawn on HeHudShell's base_canvas
                 {
                     const auto ht = he_hud.transform(win_w, win_h, ui_state.graphics.ui_scale);
                     if (const auto hu = ht.to_ui(static_cast<double>(px), static_cast<double>(py))) {
-                        const int qx = driver.is_multiplayer()
-                                           ? (mp_hud.speed_governed ? 246 : 182)
-                                           : 12;
-                        const int sw = std::max(
-                            96, anno::ui::UiCanvas::measure_text(anno::ui::tr("Stats (F2)")) + 18);
-                        const int pw = std::max(
-                            80, anno::ui::UiCanvas::measure_text(
-                                    anno::ui::tr(driver.is_paused() ? "Paused" : "Pause (P)")) +
-                                    18);
-                        const anno::ui::Rect sb{qx, 8, sw, 26};
-                        const anno::ui::Rect pb{qx + sw + 6, 8, pw, 26};
-                        if (sb.contains(hu->first, hu->second)) {
+                        const auto& row = he_hud.row;
+                        const bool by_touch = he_hud.touch_dp > 0.0f;
+                        const auto on = [&](const anno::ui::Rect& r) {
+                            return by_touch ? he_hud.row.hit(r, hu->first, hu->second)
+                                            : r.contains(hu->first, hu->second);
+                        };
+                        if (on(row.stats)) {
                             he_ui_press = left_down;
                             left_release_map = false;
                             ui_state.overlay = anno::ui::InGameOverlay::StatisticsPanel;
                             audio.play_ui_click();
                             return true;
                         }
-                        if (pb.contains(hu->first, hu->second)) {
+                        if (row.fps && he_hud.row.hit(*row.fps, hu->first, hu->second)) {
+                            he_ui_press = left_down;
+                            left_release_map = false;
+                            ui_state.overlay = anno::ui::InGameOverlay::InGameMenu;
+                            ui_state.menu_tab = anno::ui::InGameMenuTab::GraphicsWater;
+                            audio.play_ui_click();
+                            return true;
+                        }
+                        if (by_touch && on(row.clock)) { // 1x, 2x, 4x, 8x (not in multiplayer)
+                            he_ui_press = left_down;
+                            left_release_map = false;
+                            const auto now = driver.speed_percent();
+                            const bool last = now >= (driver.is_multiplayer() ? 400u : 800u);
+                            SDL_Event key{};
+                            key.type = SDL_EVENT_KEY_DOWN;
+                            key.key.down = true;
+                            key.key.key = last || now < 100u ? SDLK_F5
+                                          : now < 200u       ? SDLK_F6
+                                          : now < 400u       ? SDLK_F7
+                                                             : SDLK_F8;
+                            SDL_PushEvent(&key);
+                            audio.play_ui_click();
+                            return true;
+                        }
+                        if (on(row.pause)) {
                             he_ui_press = left_down;
                             left_release_map = false;
                             if (!driver.is_multiplayer() || mp_hud.is_host) {
@@ -10223,8 +11379,14 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                         audio.play_ui_click();
                         ui_state.push_toast(std::string(anno::ui::tr("Unit dismissed.")), now_ms);
                         break;
+                    case anno::app::HePanelActionKind::UnitLoadCargo:
+                        driver.submit_command(
+                            anno::sim::make_scout_cargo_cmd(act.unit_id, act.int_arg == 1));
+                        audio.play_ui_click();
+                        break;
                     case anno::app::HePanelActionKind::UnitBuildMarkthaus:
-                        armed_build_type = anno::sim::TypeId{1301u};
+                        founding_armed_ship = act.unit_id;
+                        armed_build_type.reset();
                         demolish_armed = false;
                         he_hud.placement_open = true;
                         audio.play_ui_click();
@@ -10367,8 +11529,21 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                 // Construction Menu: 8 category tabs, 4x8 icon grid, pickaxe, info panel rotate/X
                 if (he_hud.construction_open && he_hud.menu) {
                     const auto elig = driver.construction_eligibility();
-                    const auto cres = he_hud.menu->click(rx, ry, he_hud.open_category,
-                                                         he_hud.placement_open, &elig);
+                    auto cres = he_hud.menu->click(rx, ry, he_hud.open_category,
+                                                   he_hud.placement_open, &elig);
+                    // A finger between two cells means the one before the gap.
+                    if (he_hud.touch_dp > 0.0f && !he_hud.placement_open &&
+                        cres.kind == anno::app::ConstructionClickKind::None) {
+                        const auto& g = he_hud.construction.grid;
+                        const double gap = g.cell_px - g.sprite;
+                        for (const auto& [gx, gy] : {std::pair{gap, 0.0}, {0.0, gap}, {gap, gap}}) {
+                            if (he_hud.menu->cell_at(rx - gx, ry - gy)) {
+                                cres = he_hud.menu->click(rx - gx, ry - gy, he_hud.open_category,
+                                                          false, &elig);
+                                break;
+                            }
+                        }
+                    }
                     switch (cres.kind) {
                     case anno::app::ConstructionClickKind::SwitchCategory: {
                         const auto prev_cat = he_hud.open_category;
@@ -10667,6 +11842,17 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                     founding_armed_ship.reset();
                                     dismiss_founding_prompt_toasts();
                                     he_hud.mark_dirty();
+                                } else if (fp.reject == anno::sim::Reject::OwnCityOnIsland &&
+                                           fp.placement.type.v == anno::sim::Founding::kScoutMarket) {
+                                    // On an island with an own city the market is an ordinary
+                                    // building, paid from the warehouse.
+                                    founding_armed_ship.reset();
+                                    armed_build_type = anno::sim::TypeId{anno::sim::Founding::kScoutMarket};
+                                    ui_state.push_toast(
+                                        anno::ui::is_german()
+                                            ? "Hier wird aus dem Lager der Stadt gebaut: Platz w\xC3\xA4hlen."
+                                              : "Built from the city's own stock here: pick the site.",
+                                        now_ms);
                                 } else {
                                     ui_state.push_toast(reject_reason_text(fp.reject), now_ms, true);
                                 }
@@ -10717,8 +11903,10 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                             bp.records[0], ch_ov, c_coastal, base_scene, now_ms});
                                         build_preview_cache.clear();
                                         audio.play_build_sound();
+                                        haptic(Haptic::Confirm);
                                         he_hud.mark_dirty();
                                     } else {
+                                        haptic(Haptic::Reject);
                                         ui_state.push_toast(
                                             std::string("Cannot build: ") +
                                                 field_reject_reason_text(bp.verdict, bp.dry_soil,
@@ -10729,6 +11917,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                             }
                         } else if (demolish_armed) {
                             if (click_pick) {
+                                touch_demolish.reset();
                                 demolish_dragging = true;
                                 demolish_drag_start = click_pick->tile;
                             }
@@ -10767,6 +11956,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                 if (left_release_map) {
                     if (box_dragging) {
                         box_dragging = false;
+                        touch_box_select = false;
                         const bool shift_held = (SDL_GetModState() & SDL_KMOD_SHIFT) != 0;
                         const auto own_ship = [&](anno::sim::FigureId id) {
                             const auto* f =
@@ -10840,7 +12030,9 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                 } else {
                                     ui_state.push_toast(
                                         std::to_string(selected_units.size()) +
-                                            " units selected — Right-click to move/attack/board ship, [G] Board ship.",
+                                            (anno::ui::is_german()
+                                                 ? " Einheit(en) gewählt — Rechtsklick: bewegen/angreifen/an Bord, [G] an Bord."
+                                                 : " units selected — Right-click to move/attack/board ship, [G] Board ship."),
                                         now_ms);
                                 }
                                 audio.play_ui_click();
@@ -10920,7 +12112,9 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                 } else if (!selected_units.empty()) {
                                     ui_state.push_toast(
                                         std::to_string(selected_units.size()) +
-                                            " unit(s) selected — Right-click to move/attack/board ship, [G] Board ship.",
+                                            (anno::ui::is_german()
+                                                 ? " Einheit(en) gewählt — Rechtsklick: bewegen/angreifen/an Bord, [G] an Bord."
+                                                 : " unit(s) selected — Right-click to move/attack/board ship, [G] Board ship."),
                                         now_ms);
                                 }
                                 audio.play_ui_click();
@@ -11012,8 +12206,10 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                             }
                             build_preview_cache.clear();
                             audio.play_build_sound();
+                            haptic(Haptic::Confirm);
                             he_hud.mark_dirty();
                         } else {
+                            haptic(Haptic::Reject);
                             ui_state.push_toast(
                                 std::string(anno::ui::is_german() ? "Feld nicht m\xC3\xB6glich: "
                                                                   : "Cannot plant field: ") +
@@ -11041,8 +12237,10 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                             }
                             build_preview_cache.clear();
                             audio.play_build_sound();
+                            haptic(Haptic::Confirm);
                             he_hud.mark_dirty();
                         } else {
+                            haptic(Haptic::Reject);
                             ui_state.push_toast(
                                 std::string("Cannot build: ") +
                                     reject_reason_text(hr.first_refusal),
@@ -11075,8 +12273,10 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                             road_deck.reroll();
                             build_preview_cache.clear();
                             audio.play_build_sound();
+                            haptic(Haptic::Confirm);
                             he_hud.mark_dirty();
                         } else {
+                            haptic(Haptic::Reject);
                             ui_state.push_toast(
                                 std::string("Cannot place road: ") +
                                     reject_reason_text(bp.verdict),
@@ -11085,11 +12285,30 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                     }
                 }
 
+                std::optional<anno::sim::TileXY> demolish_end;
                 if (left_release_map && demolish_dragging && demolish_armed && !driver.is_paused()) {
                     demolish_dragging = false;
                     if (auto end_pick = pick_world_point(pf, lr_x, lr_y)) {
+                        if (touch_used) {
+                            touch_demolish = std::pair{demolish_drag_start, end_pick->tile};
+                        } else {
+                            demolish_end = end_pick->tile;
+                        }
+                    }
+                }
+                if (!demolish_armed) {
+                    touch_demolish.reset();
+                }
+                if (touch_demolish_go && touch_demolish && !driver.is_paused()) {
+                    demolish_drag_start = touch_demolish->first;
+                    demolish_end = touch_demolish->second;
+                    touch_demolish.reset();
+                }
+                touch_demolish_go = false;
+                if (demolish_end) {
+                    {
                         const auto dr = anno::app::field_drag_rect(demolish_drag_start,
-                                                                   end_pick->tile, 24u);
+                                                                   *demolish_end, 24u);
                         const bool single_click = (dr.w == 1u && dr.h == 1u);
                         std::map<anno::sim::CityRef, std::vector<anno::sim::TileXY>> by_city;
                         std::size_t unowned_count = 0;
@@ -11150,8 +12369,10 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                             } else {
                                 audio.play_demolish_sound();
                             }
+                            haptic(Haptic::Confirm);
                             he_hud.mark_dirty();
                         } else if (unowned_count == dr.tiles.size()) {
+                            haptic(Haptic::Reject);
                             ui_state.push_toast(
                                 anno::ui::is_german()
                                     ? "Nichts im eigenen Gebiet zum Abrei\xC3\x9F" "en"
@@ -11610,6 +12831,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                     hover_pick = (mouse_x >= 0 && mouse_y >= 0)
                                      ? pick_world_point(pf, mouse_x, mouse_y)
                                      : std::nullopt;
+                    hold_touch_spot();
                 }
                 frame_start_rot = cam_rot;
             }
@@ -11779,16 +13001,16 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                             for (int tries = 0; tries < 5; ++tries) {
                                 bool collides = false;
                                 for (const auto& prev : placed_ore_badges) {
-                                    if (std::abs(pos->first - prev.first) < 104 &&
-                                        std::abs(pos->second - prev.second) < 28) {
+                                    if (std::abs(pos->first - prev.first) < 104 * g_map_hint_scale &&
+                                        std::abs(pos->second - prev.second) < 28 * g_map_hint_scale) {
                                         collides = true;
                                         break;
                                     }
                                 }
-                                if (!collides || pos->second <= 48) {
+                                if (!collides || pos->second <= 48 * g_map_hint_scale) {
                                     break;
                                 }
-                                pos->second -= 28;
+                                pos->second -= 28 * g_map_hint_scale;
                             }
                             placed_ore_badges.push_back(*pos);
                             anno::app::UiTexCache* tex =
@@ -11947,7 +13169,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                 // Real building/road/Kontor sprite ghosts + authentic outlines (paused during active
                 // right-drag/keyboard scrolling so panning never triggers 14.7 MB overlay uploads or
                 // synchronous CPU tree-suppression patches, matching HE right-drag scroll feel).
-                if (!pointer_on_ui && hover_pick && !actively_panning) {
+                if (!pointer_on_ui && hover_pick && (!actively_panning || touch_spot)) {
                     const anno::sim::TileXY ht = hover_pick->tile;
                     const anno::sim::TileXY vht = to_view_tile_xy(ht);
                     // Use the live, uncached hover preview so changing the target cannot leave a
@@ -11982,22 +13204,26 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                             }
                         }
                         const auto ton = anno::sim::kTon;
-                        std::string label = "Cap " + std::to_string(city->stock.capacity / ton) +
-                                            " -> " + std::to_string(after / ton) + " t per good";
+                        const bool label_de = anno::ui::is_german();
+                        std::string label = (label_de ? "Lager " : "Cap ") +
+                                            std::to_string(city->stock.capacity / ton) + " -> " +
+                                            std::to_string(after / ton) +
+                                            (label_de ? " t je Ware" : " t per good");
                         if (lost > 0) {
-                            label += "  |  Stock loss ";
+                            label += label_de ? "  |  Warenverlust " : "  |  Stock loss ";
                             label += lost < ton ? "<1" : std::to_string(lost / ton);
                             label += " t";
                         }
                         ensure_overlay_copied();
                         anno::ui::UiCanvas preview(ui_overlay);
-                        const int width = preview.measure_text(label) + 18;
+                        const int hs = hint_scale_for(label, win_w);
+                        const int width = preview.measure_text(label, hs) + 18 * hs;
                         const anno::ui::Rect area{
                             std::clamp(mouse_x + 16, 0, std::max(0, win_w - width)),
-                            std::max(0, mouse_y - 40), width, 24};
+                            std::max(0, mouse_y - 16 - 24 * hs), width, 24 * hs};
                         preview.fill_rect(area, lost ? anno::ui::Color{123, 36, 24, 244}
                                                      : anno::ui::Color{44, 34, 24, 230});
-                        preview.draw_text_centered(area, label, {255, 236, 196, 255}, 1, true);
+                        preview.draw_text_centered(area, label, {255, 236, 196, 255}, hs, true);
                     };
                     if (founding_armed_ship) {
                         const auto& fp =
@@ -12008,6 +13234,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                                    fp.footprint_h);
                         const auto proj =
                             make_outline_projection(pf, vht, !hover_pick->ground);
+                        target_tool(vr, proj, fp.valid);
                         ensure_overlay_copied();
                         if (fp.valid) {
                             emit_view_ghost(fp.placement.type, fp.resolved_rotation,
@@ -12035,12 +13262,13 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                 fp_edges, proj, ui_overlay, anno::app::kGhostOutlineRgb);
                             anno::ui::UiCanvas preview(ui_overlay);
                             const std::string rlabel = reject_reason_text(fp.reject);
-                            const int rw = preview.measure_text(rlabel) + 18;
+                            const int hs = hint_scale_for(rlabel, win_w);
+                            const int rw = preview.measure_text(rlabel, hs) + 18 * hs;
                             const anno::ui::Rect rarea{
                                 std::clamp(mouse_x + 16, 0, std::max(0, win_w - rw)),
-                                std::max(0, mouse_y - 40), rw, 24};
+                                std::max(0, mouse_y - 16 - 24 * hs), rw, 24 * hs};
                             preview.fill_rect(rarea, anno::ui::Color{123, 36, 24, 244});
-                            preview.draw_text_centered(rarea, rlabel, {255, 236, 196, 255}, 1,
+                            preview.draw_text_centered(rarea, rlabel, {255, 236, 196, 255}, hs,
                                                        true);
                         }
                     } else if (armed_build_type) {
@@ -12284,14 +13512,15 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                     }
                                 }
                                 anno::ui::UiCanvas dc(ui_overlay);
-                                const int dw = dc.measure_text(dlbl) + 16;
+                                const int hs = hint_scale_for(dlbl, win_w);
+                                const int dw = dc.measure_text(dlbl, hs) + 16 * hs;
                                 const anno::ui::Rect drect{
                                     std::clamp(mouse_x + 18, 0, std::max(0, win_w - dw)),
-                                    std::max(0, mouse_y - 34), dw, 22};
+                                    std::max(0, mouse_y - 12 - 22 * hs), dw, 22 * hs};
                                 dc.fill_rect(drect, !fr.valid_records.empty()
                                                         ? anno::ui::Color{32, 46, 30, 228}
                                                         : anno::ui::Color{96, 32, 24, 232});
-                                dc.draw_text_centered(drect, dlbl, {255, 244, 214, 255}, 1, true);
+                                dc.draw_text_centered(drect, dlbl, {255, 244, 214, 255}, hs, true);
                             }
                         } else if (house_dragging && left_down) {
                             // 1:1 Anno 1503 HE multi-house click-and-drag preview (reuses pre-HUD result)
@@ -12487,25 +13716,8 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                     }
                                     if (rej_txt != nullptr) {
                                         ensure_overlay_copied();
-                                        anno::ui::UiCanvas rc(ui_overlay);
-                                        const int rw = rc.measure_text(rej_txt, 1) + 16;
-                                        const anno::ui::Rect rbox{
-                                            std::clamp(mouse_x + 16, 8, std::max(8, win_w - rw - 8)),
-                                            std::clamp(mouse_y - 34, 8, std::max(8, win_h - 32)),
-                                            rw, 22};
-                                        rc.fill_rect(rbox, unaff_road
-                                                               ? anno::ui::Color{78, 52, 14, 240}
-                                                               : anno::ui::Color{76, 22, 18, 236});
-                                        rc.stroke_rect(rbox,
-                                                       unaff_road
-                                                           ? anno::ui::Color{246, 194, 58, 255}
-                                                           : anno::ui::Color{235, 96, 84, 255},
-                                                       1);
-                                        rc.draw_text_centered(
-                                            rbox, rej_txt,
-                                            unaff_road ? anno::ui::Color{255, 242, 196, 255}
-                                                       : anno::ui::Color{255, 224, 214, 255},
-                                            1, true);
+                                        draw_refusal_hint(ui_overlay, rej_txt, mouse_x, mouse_y,
+                                                          unaff_road);
                                     }
                                 } else {
                                         const std::size_t draw_n =
@@ -12688,6 +13900,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                 gi.pointer_on_chrome = false;
                                 gi.verdict = bp.verdict;
                                 const auto gs = anno::app::ghost_state(gi, prev_ghost_state);
+                                target_tool(vr, proj, gs == anno::app::GhostState::Valid);
                                 prev_ghost_state = gs;
                                 const auto* rbt = driver.registry()
                                                       ? driver.registry()->find(rec.type)
@@ -12752,16 +13965,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                     }
                                     if (rej_txt != nullptr) {
                                         ensure_overlay_copied();
-                                        anno::ui::UiCanvas rc(ui_overlay);
-                                        const int rw = rc.measure_text(rej_txt, 1) + 16;
-                                        const anno::ui::Rect rbox{
-                                            std::clamp(mouse_x + 16, 8, std::max(8, win_w - rw - 8)),
-                                            std::clamp(mouse_y - 34, 8, std::max(8, win_h - 32)),
-                                            rw, 22};
-                                        rc.fill_rect(rbox, anno::ui::Color{76, 22, 18, 236});
-                                        rc.stroke_rect(rbox, anno::ui::Color{235, 96, 84, 255}, 1);
-                                        rc.draw_text_centered(rbox, rej_txt, {255, 224, 214, 255},
-                                                              1, true);
+                                        draw_refusal_hint(ui_overlay, rej_txt, mouse_x, mouse_y);
                                     }
                                 } else if (gs == anno::app::GhostState::Valid ||
                                            gs == anno::app::GhostState::Unaffordable) {
@@ -12817,22 +14021,8 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                                                 : "Insufficient materials")
                                                         : ((de_u ? "Fehlt: " : "Need: ") + miss);
                                                 ensure_overlay_copied();
-                                                anno::ui::UiCanvas rc(ui_overlay);
-                                                const int rw = rc.measure_text(umsg, 1) + 16;
-                                                const anno::ui::Rect rbox{
-                                                    std::clamp(mouse_x + 16, 8,
-                                                               std::max(8, win_w - rw - 8)),
-                                                    std::clamp(mouse_y - 34, 8,
-                                                               std::max(8, win_h - 32)),
-                                                    rw, 22};
-                                                rc.fill_rect(rbox,
-                                                             anno::ui::Color{78, 52, 14, 240});
-                                                rc.stroke_rect(rbox,
-                                                               anno::ui::Color{246, 194, 58, 255},
-                                                               1);
-                                                rc.draw_text_centered(rbox, umsg,
-                                                                      {255, 242, 196, 255}, 1,
-                                                                      true);
+                                                draw_refusal_hint(ui_overlay, umsg, mouse_x, mouse_y,
+                                                                  true);
                                             }
                                         }
                                     } else {
@@ -12958,8 +14148,14 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                         // Always use per-corner terrain elevation with sea fallback so a drag
                         // starting or ending on water never projects underground beneath land.
                         const auto proj = make_outline_projection(pf, vht, false);
-                        if (demolish_dragging && left_down) {
-                            const auto dr = anno::app::field_drag_rect(demolish_drag_start, ht, 24u);
+                        if (demolish_dragging && !left_down) {
+                            // Released off the map: nothing to show.
+                        } else if (demolish_dragging || touch_demolish) {
+                            const auto mark = touch_demolish.value_or(
+                                std::pair{demolish_drag_start, ht});
+                            const auto dr =
+                                anno::app::field_drag_rect(mark.first, mark.second, 24u);
+                            target_tool(to_view_fp(dr.x0, dr.y0, dr.w, dr.h), proj, true);
                             const bool single_click = (dr.w == 1u && dr.h == 1u);
                             bool any_in_range = false;
                             std::vector<anno::sim::TileXY> preview_vtiles;
@@ -12974,7 +14170,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                 }
                             }
                             if (single_click) {
-                                if (const auto bfp = driver.demolishable_building_footprint(ht)) {
+                                if (const auto bfp = driver.demolishable_building_footprint(mark.second)) {
                                     any_in_range = true;
                                     const auto bvr = to_view_fp(bfp->x0, bfp->y0, bfp->w, bfp->h);
                                     const auto bedges = anno::app::footprint_outline(
@@ -13201,10 +14397,16 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                         he_hud.dirty = true;
                     }
                 }
+                hud_tip.clear();
+                if (touch.finger_down()) {
+                    tip_until_ms = now_ms + kTouchTipMs;
+                    tip_names_buttons = touch.explaining();
+                }
                 // Live hover tooltip for House need/service gauges, Ship slots/cannons, Market
                 // Stands, Production inputs/outputs, and Construction Grid cells (U7: kept beside
                 // the sidebar on all resolutions, surviving stationary sidebar hover during pan).
-                if (in_game_he && hover_hit.chrome && hover_hit.ref && !ui_res.captures_mouse) {
+                if (in_game_he && hover_hit.chrome && hover_hit.ref && !ui_res.captures_mouse &&
+                    now_ms < tip_until_ms) {
                     std::optional<std::string> tip;
                     {
                         const auto ht_tf =
@@ -13263,7 +14465,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                             }
                         }
                     }
-                    if (!tip && hover_hit.ref) {
+                    if (!tip && hover_hit.ref && tip_names_buttons) {
                         const double hrx = hover_hit.ref->first;
                         const double hry = hover_hit.ref->second;
                         const bool de = anno::ui::is_german();
@@ -13322,8 +14524,12 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                     he_hud.sidebar_collapsed, game_hud, ui_state, hrx, hry);
                             }
                         }
+                        if (tip && he_hud.touch_dp > 0.0f) { // without the key
+                            tip->resize(std::min(tip->size(), tip->find(" (")));
+                        }
                     }
-                    if (!tip && he_hud.construction_open && he_hud.menu && hover_hit.ref) {
+                    if (!tip && he_hud.construction_open && he_hud.menu && hover_hit.ref &&
+                        tip_names_buttons) {
                         if (const auto cat_name =
                                 he_hud.menu->category_at(hover_hit.ref->first, hover_hit.ref->second)) {
                             const bool de = anno::ui::is_german();
@@ -13399,6 +14605,9 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                         }
                     }
                     if (tip && !tip->empty()) {
+                        hud_tip = *tip;
+                        // By touch the text keeps a readable size on a dense screen.
+                        const int ts = g_hint_scale;
                         ensure_overlay_copied();
                         anno::ui::UiCanvas tc(ui_overlay);
                         // Anchor right-sidebar tooltips cleanly to the left of the entire right
@@ -13410,11 +14619,11 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                             win_w - static_cast<int>(std::lround(268.0 * ht_tf.k));
                         const bool bottom_bar_tip = (mouse_y >= win_h - 64 && mouse_x < panel_left);
                         const int max_box_w =
-                            std::max(160, bottom_bar_tip ? std::min(win_w - 16, 480)
-                                                         : std::min(panel_left - 16, 440));
-                        const int max_text_w = std::max(80, max_box_w - 18);
+                            std::max(160, bottom_bar_tip ? std::min(win_w - 16, 480 * ts)
+                                                         : std::min(panel_left - 16, 440 * ts));
+                        const int max_text_w = std::max(80, max_box_w - 18 * ts);
                         std::vector<std::string> tip_lines;
-                        if (anno::ui::UiCanvas::measure_text(*tip, 1) <= max_text_w) {
+                        if (anno::ui::UiCanvas::measure_text(*tip, ts) <= max_text_w) {
                             tip_lines.push_back(*tip);
                         } else {
                             std::string cur;
@@ -13426,7 +14635,7 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                                              : tip->substr(pos, next_sp - pos);
                                 const std::string cand = cur.empty() ? word : (cur + " " + word);
                                 if (!cur.empty() &&
-                                    anno::ui::UiCanvas::measure_text(cand, 1) > max_text_w) {
+                                    anno::ui::UiCanvas::measure_text(cand, ts) > max_text_w) {
                                     tip_lines.push_back(cur);
                                     cur = word;
                                 } else {
@@ -13441,10 +14650,10 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                         }
                         int max_lw = 0;
                         for (const auto& ln : tip_lines) {
-                            max_lw = std::max(max_lw, anno::ui::UiCanvas::measure_text(ln, 1));
+                            max_lw = std::max(max_lw, anno::ui::UiCanvas::measure_text(ln, ts));
                         }
-                        const int tw = std::min(max_box_w, max_lw + 18);
-                        const int th = 10 + static_cast<int>(tip_lines.size()) * 16;
+                        const int tw = std::min(max_box_w, max_lw + 18 * ts);
+                        const int th = (10 + static_cast<int>(tip_lines.size()) * 16) * ts;
                         const int tx = bottom_bar_tip
                                            ? std::clamp(mouse_x - tw / 2, 8,
                                                         std::max(8, panel_left - tw - 8))
@@ -13460,8 +14669,8 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                         tc.fill_rect(tr, anno::ui::Color{28, 22, 16, 238});
                         tc.stroke_rect(tr, anno::ui::theme::kGoldBorder, 1);
                         for (std::size_t li = 0; li < tip_lines.size(); ++li) {
-                            tc.draw_text(tx + 9, ty + 5 + static_cast<int>(li) * 16, tip_lines[li],
-                                         anno::ui::theme::kGoldBright, 1, true);
+                            tc.draw_text(tx + 9 * ts, ty + (5 + static_cast<int>(li) * 16) * ts, tip_lines[li],
+                                         anno::ui::theme::kGoldBright, ts, true);
                         }
                     }
                 } else if (in_game_he && !pointer_on_ui && !actively_panning &&
@@ -13543,8 +14752,9 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                             }
                             ensure_overlay_copied();
                             anno::ui::UiCanvas tc(ui_overlay);
-                            const int tw = anno::ui::UiCanvas::measure_text(line, 1) + 18;
-                            const int th = 24;
+                            const int ts = hint_scale_for(line, win_w);
+                            const int tw = anno::ui::UiCanvas::measure_text(line, ts) + 18 * ts;
+                            const int th = 24 * ts;
                             const int tx = std::clamp(mouse_x + 14, 8, std::max(8, win_w - tw - 8));
                             const int ty = std::clamp(mouse_y - th - 10, 8, std::max(8, win_h - th - 8));
                             tc.fill_rect({tx, ty, tw, th},
@@ -13554,14 +14764,60 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                            at_war ? anno::ui::theme::kAccentRed
                                                   : anno::ui::theme::kGoldBorder,
                                            1);
-                            tc.draw_text(tx + 9, ty + 5, line, anno::ui::theme::kGoldBright, 1,
-                                         true);
+                            tc.draw_text(tx + 9 * ts, ty + 5 * ts, line,
+                                         anno::ui::theme::kGoldBright, ts, true);
                         }
                     }
                 }
             }
         }
 
+        // Not while a finger moves something: it is where they would be.
+        touch_tools.clear();
+        if (!touch_placing) {
+            touch_grab.reset();
+        } else if (tool_target) { // the building stands on its ground, so upwards there is more of it
+            const int m = static_cast<int>(std::lround(16.0f * per_dp * dpi));
+            const int up = std::max(3 * m, tool_target->w / 2);
+            touch_grab = anno::ui::Rect{tool_target->x - m, tool_target->y - up,
+                                        tool_target->w + 2 * m, tool_target->h + up + m};
+        }
+        if (finger_row && touch_used && ui_state.screen == anno::ui::AppScreen::InGame &&
+            !is_modal_overlay(ui_state.overlay) && !driver.is_paused() && !touch.moving() &&
+            (armed_build_type || demolish_armed || founding_armed_ship)) {
+            using anno::app::TouchTool;
+            std::vector<TouchTool> tools{TouchTool::Cancel};
+            if (touch_placing) {
+                tools.push_back(TouchTool::Rotate);
+            }
+            if (touch_placing || touch_demolish) {
+                tools.push_back(TouchTool::Accept);
+            } else {
+                tool_target.reset();
+            }
+            const auto px = [](float v) { return static_cast<int>(std::lround(v)); };
+            if (touch_placing && !tool_target) { // nothing can stand there, not even refused
+                const int r = px(24.0f * per_dp * dpi);
+                tool_target = anno::ui::Rect{mouse_x - r, mouse_y - r, 2 * r, 2 * r};
+                tool_able = false;
+            }
+            const auto ht = he_hud.transform(win_w, win_h, ui_state.graphics.ui_scale);
+            const float hud = he_hud.ok ? ht.k : 0.0f, dp = per_dp * dpi;
+            touch_tools_gap = px(8.0f * dp);
+            // The map without the row above, the buttons at the left, the sidebar and the bottom bar.
+            const int left = px(60.0f * dp + static_cast<float>(he_hud.safe_left) * hud);
+            const int top = px(static_cast<float>(he_hud.row.stats.bottom() + 6) * hud);
+            const anno::ui::Rect map{left, top, win_w - px(268.0f * hud) - touch_tools_gap - left,
+                                     win_h - px(38.0f * hud) - touch_tools_gap - top};
+            touch_tools = anno::app::place_touch_tools(tools, tool_target, map, px(48.0f * dp),
+                                                       touch_tools_gap);
+            ensure_overlay_copied();
+            anno::ui::UiCanvas canvas(ui_overlay);
+            for (const auto& b : touch_tools) {
+                anno::app::draw_touch_tool(canvas, b, b.tool != TouchTool::Accept || tool_able,
+                                           touch_tool_held && touch_tool_held->tool == b.tool);
+            }
+        }
         perf.mark(FramePerf::Overlays);
         // Final rotation consistency guard before objects patch / Present (covers any late rot).
         if (cam_rot != frame_start_rot) {
@@ -13760,7 +15016,13 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                     suppressed_anim_tiles.emplace_back(v.x, v.y);
                 }
                 const auto placed = anno::app::place_status_icons(views, *scene);
-                auto icons = status_icons->units(placed, now_ms);
+                // By touch at least 54 dp high on the screen, at any zoom that leaves room for it.
+                const float icon_scale =
+                    use_gpu && touch_used
+                        ? anno::app::status_icon_scale(status_icons->height(), zoom_now,
+                                                       zoom_levels.tile_w(0), 54.0f * per_dp)
+                        : 1.0f;
+                auto icons = status_icons->units(placed, now_ms, icon_scale);
                 sprites.insert(sprites.end(), std::make_move_iterator(icons.begin()),
                                std::make_move_iterator(icons.end()));
             }
@@ -14081,9 +15343,11 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
             if (!gpu->headless && gpu->ctx.device_lost &&
                 gpu->ctx.device_lost->load(std::memory_order_acquire)) {
                 std::fprintf(stderr, "GPU device lost detected; attempting recovery...\n");
+                std::string river = gpu->river_saved;
                 gpu.reset();
-                gpu = create_window_gpu(window, win_w, win_h, ui_state.graphics);
+                gpu = create_window_gpu(window, win_w, win_h, ui_state.graphics, std::move(river));
                 if (gpu && gpu->frame) {
+                    gpu->frame->ensure_ready();
                     gpu->frame->reset_chunks();
                     ovl_cpu_rev = 0;
                     he_hud.mark_dirty();
@@ -14108,6 +15372,10 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                 acquired = (raw_tview != nullptr);
                 perf.wait_for_display();
                 perf.mark(FramePerf::Acquire);
+#ifdef __ANDROID__
+            } else if (!gpu->surface_ready(window)) {
+                SDL_Delay(10);
+#endif
             } else {
                 wgpuSurfaceGetCurrentTexture(gpu->surface.get(), &stex);
                 perf.mark(FramePerf::Acquire);
@@ -14189,6 +15457,10 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                 gpu->frame->set_ui_overlay_rows(y0, y1);
                             }
                         }
+                    } else if (final_overlay == base_overlay && hud_small && gpu_ovl_was_small &&
+                               he_hud.partial_from != 0 && gpu_ovl_rev == he_hud.partial_from &&
+                               overlay_rev == he_hud.revision) {
+                        gpu->frame->set_ui_overlay_rows(0u, he_hud.partial_rows);
                     } else if (final_overlay == base_overlay && !hud_small && !gpu_ovl_was_small &&
                                gpu_ovl_rev != 0) {
                         // A disappearing toast still needs its previous rows restored,
@@ -14262,12 +15534,79 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                     // Leave the last ~7 ms of a 60 Hz frame for sprites, water,
                     // UI composition and submission, including on cold jumps.
                     gpu->frame->set_chunk_deadline(perf.frame_start + std::chrono::milliseconds(9));
+#ifdef __ANDROID__
+                    // How long each pass takes, for the log: one frame per picture size and zoom,
+                    // once the view has kept them for two seconds (the reading waits for the GPU).
+                    static std::set<std::array<int, 4>> timed_views;
+                    static std::array<int, 4> timing_view{};
+                    static std::uint64_t timing_since = 0;
+                    const std::array<int, 4> timing_now{
+                        win_w, static_cast<int>(zoom_group),
+                        static_cast<int>(std::lround(zoom_scale * 10.0)),
+                        ui_state.graphics.water_style == anno::render::WaterStyle::Enhanced};
+                    if (timing_now != timing_view) {
+                        timing_view = timing_now;
+                        timing_since = now_ms;
+                    }
+                    const bool time_passes =
+                        ui_state.graphics.log_gpu_times && now_ms > timing_since + 2000u &&
+                        !timed_views.contains(timing_now);
+                    gpu->frame->set_gpu_timing(time_passes);
+                    if (time_passes) {
+                        timed_views.insert(timing_now);
+                        gpu_passes_timed = true;
+                    }
+#endif
                     const auto rs = gpu->frame->render(*frames, scene, fv.view, zoom_group,
                                                        world_anim_ms,
                                                        ui_state.graphics.water_style, raw_tview,
                                                        fv.resample_ptr(), ghost_sprites,
                                                        unit_sprites, final_overlay, false,
                                                        overlay_rev, nullptr);
+#ifdef __ANDROID__
+                    if (figures->wants_building_fire() && !fire_asked) {
+                        fire_asked = true;
+                        fire_loop = std::async(std::launch::async, [] {
+                            return anno::app::FigureLayer::cut_building_fire(read_building_fire());
+                        });
+                    }
+                    if (fire_loop.valid() &&
+                        fire_loop.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+                        if (auto loop = fire_loop.get()) {
+                            figures->set_building_fire(std::move(*loop));
+                        }
+                    }
+                    if (static std::uint64_t said_ms = 0; perf.log && now_ms > said_ms + 5000u) {
+                        said_ms = now_ms;
+                        const auto mb = [](std::uint64_t b) { return static_cast<int>(b >> 20U); };
+                        const auto kept = [&](std::size_t r) {
+                            return rot_frames[r] ? mb(rot_frames[r]->cache_bytes()) : 0;
+                        };
+                        const struct mallinfo heap = mallinfo();
+                        std::fprintf(stderr,
+                                     "memory: GPU %d MiB (chunks %zu shown, %zu parked, %zu idle "
+                                     "planes, atlases %.0f + %.0f), heap %d MiB (chunks %d shown, "
+                                     "%d %d %d %d other rotations)\n",
+                                     mb(anno::render::gpu::vulkan_memory_bytes()), rs.active_chunks,
+                                     rs.parked_chunks, rs.idle_planes, rs.chunk_atlas_committed_mb,
+                                     rs.unit_atlas_committed_mb,
+                                     mb(static_cast<std::uint64_t>(heap.uordblks)),
+                                     mb(frames->cache_bytes()), kept(0), kept(1), kept(2), kept(3));
+                    }
+#endif
+                    if (perf.log && rs.total_ms > 15.0) {
+                        char b[96];
+                        for (const auto& [name, ms] : rs.steps()) {
+                            if (ms >= 2.0) {
+                                std::snprintf(b, sizeof(b), "%s%s=%.1f", perf.note.empty() ? " | " : " ",
+                                              std::string(name).c_str(), ms);
+                                perf.note += b;
+                            }
+                        }
+                        std::snprintf(b, sizeof(b), " chunks=%zu new_sprites=%zu warm=%zu zoom=%zu",
+                                      rs.chunks_uploaded, rs.sprites_new, rs.planes_warm, zoom_group);
+                        perf.note += b;
+                    }
                     if (bench.active || perf.log) {
                         bench.gpu_last = {rs.total_ms,
                                           rs.chunks_ms,
@@ -14531,14 +15870,41 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                         headless_flight = 0u;
                     }
                 }
+#ifdef __ANDROID__
+                if (gpu_passes_timed) {
+                    gpu_passes_timed = false;
+                    (void)gpu->frame->sea_pass_ms();
+                    const auto p = gpu->frame->pass_gpu_ms().value_or(anno::render::gpu::GpuPassTimes{});
+                    const auto ms = [](const std::optional<double>& v) { return v.value_or(0.0); };
+                    std::fprintf(stderr,
+                                 "gpu passes: %dx%d zoom %zu x %.2f %s water, %.0f fps: frame %.1f "
+                                 "terrain %.1f ground %.1f sea %.1f objects %.1f resample %.1f "
+                                 "waves %.1f ms\n",
+                                 win_w, win_h, zoom_group, zoom_scale,
+                                 ui_state.graphics.water_style == anno::render::WaterStyle::Enhanced
+                                     ? "enhanced"
+                                     : "original",
+                                 fps_smooth, ms(p.frame), ms(p.terrain), ms(p.under), ms(p.sea),
+                                 ms(p.objects), ms(p.resample), ms(p.fluid));
+                }
+#endif
                 perf.mark(FramePerf::Present);
                 if (static bool first_frame = true; first_frame) {
                     first_frame = false;
                     boot_mark("first frame");
                 }
+#ifdef __ANDROID__
+                if (loading_shown && !world_action) {
+                    loading_shown = !SDL_SendAndroidMessage(0x8003, 0); // away with the picture
+                }
+#endif
             } else if (!gpu->headless &&
                        (stex.status == WGPUSurfaceGetCurrentTextureStatus_Outdated ||
                         stex.status == WGPUSurfaceGetCurrentTextureStatus_Lost)) {
+#ifdef __ANDROID__
+                g_surface_stale =
+                    g_surface_stale || stex.status == WGPUSurfaceGetCurrentTextureStatus_Lost;
+#endif
                 if (!window_minimized) {
                     gpu->configure(static_cast<std::uint32_t>(win_w),
                                    static_cast<std::uint32_t>(win_h));
@@ -14581,6 +15947,89 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
             SDL_RenderPresent(sdl_ren);
         }
 
+        int fps_limit = ui_state.graphics.fps_limit;
+#ifdef __ANDROID__
+        // GraphicsSettings::battery_saver: half the pictures after ten seconds without a touch or
+        // a movement of the view; the next one brings them back.
+        if (ui_state.graphics.battery_saver && fps_limit == 60 && !smoke.active &&
+            now_ms > active_ms + 10000u) {
+            fps_limit = 30;
+        }
+#endif
+        bool paced = false;
+#ifdef __ANDROID__
+        // Whole refreshes of the display, which Huawei switches between 60 and 90 Hz with every
+        // touch: 60 pictures a second come unevenly at 90 Hz. The limit gives way to 90 then, and
+        // with the battery saver to 45.
+        if (const std::int64_t refresh = g_vsync_period_ns; fps_limit > 0 && refresh > 0) {
+            const double per_picture = 1e9 / static_cast<double>(refresh) / fps_limit;
+            const auto n = std::max<std::int64_t>(
+                1, static_cast<std::int64_t>(ui_state.graphics.battery_saver
+                                                 ? std::ceil(per_picture - 0.1)
+                                                 : std::floor(per_picture + 0.1)));
+            paced = true;
+            if (n > 1) { // with one, presenting waits for the display
+                const std::int64_t at = g_vsync_ns;
+                const std::int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                             Clock::now().time_since_epoch())
+                                             .count();
+                const auto on_grid = [&](std::int64_t t) {
+                    return at + std::llround(static_cast<double>(t - at) /
+                                             static_cast<double>(refresh)) *
+                                    refresh;
+                };
+                paced_at = on_grid(paced_at + n * refresh);
+                if (paced_at < now - refresh || paced_at > now + n * refresh) {
+                    paced_at = on_grid(now); // too late, or the rate has changed
+                }
+                perf.mark(FramePerf::Other);
+                std::this_thread::sleep_until(
+                    Clock::time_point(std::chrono::nanoseconds(paced_at + 1'000'000)));
+                perf.mark(FramePerf::Limit);
+            }
+        }
+#endif
+        if (!paced && fps_limit > 0 && (!opt.headless || smoke.active) && !opt.perf_bench_out) {
+            const auto period = std::chrono::duration_cast<Clock::duration>(
+                std::chrono::duration<double>(1.0 / fps_limit));
+            // One millisecond early: the display's own wait then lands on the wanted refresh.
+            perf.mark(FramePerf::Other);
+            std::this_thread::sleep_until(frame_tp + period - std::chrono::milliseconds(1));
+            perf.mark(FramePerf::Limit);
+        }
+#ifdef __ANDROID__
+        // Paused and left alone, the picture stands still: ten frames a second save the battery,
+        // and any input ends the wait. Not in multiplayer, whose messages need every frame.
+        {
+            const std::array<double, 5> view_now{cam_cx, cam_cy, zoom_now, zoom_target,
+                                                 static_cast<double>(cam_rot)};
+            const bool loading = (frames && frames->busy())
+#ifdef ANNO_VIEWER_GPU
+                                 || (gpu && gpu->frame && gpu->frame->work_pending())
+#endif
+                ;
+            if (view_now != active_view || loading || !touch.idle() || left_down ||
+                right_dragging) {
+                active_view = view_now;
+                active_ms = now_ms;
+            }
+            if (ui_state.screen == anno::ui::AppScreen::InGame && driver.is_paused() &&
+                !driver.is_multiplayer() && !smoke.active && !opt.perf_bench_out &&
+                now_ms > active_ms + 1000u) {
+                driver.join_steps(); // the events may save the game (see `autosave`)
+                perf.resting = true;
+                const auto until = frame_tp + std::chrono::milliseconds(100);
+                while (Clock::now() < until) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                    SDL_PumpEvents();
+                    if (SDL_HasEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST)) {
+                        break;
+                    }
+                }
+            }
+        }
+#endif
+
         // 7. Live Interactive Smoke Driver (real SDL_PushEvent mouse/keyboard through SDL_PollEvent)
         if (smoke.active) {
             driver.join_steps();
@@ -14614,6 +16063,47 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                 push_move(px, py);
                 push_btn(btn, true, px, py);
                 push_btn(btn, false, px, py);
+            };
+            constexpr std::uint32_t kTouchSmokeType = 801u; // forester
+            auto push_finger = [&](Uint32 type, SDL_FingerID id, int px, int py) {
+                SDL_Event e{};
+                e.type = type;
+                e.tfinger.fingerID = id;
+                e.tfinger.x = static_cast<float>(px) / static_cast<float>(win_w);
+                e.tfinger.y = static_cast<float>(py) / static_cast<float>(win_h);
+                SDL_PushEvent(&e);
+            };
+            auto tap_tool = [&](anno::app::TouchTool tool) {
+                for (const auto& b : touch_tools) {
+                    if (b.tool == tool) {
+                        const int x = b.rect.x + b.rect.w / 2, y = b.rect.y + b.rect.h / 2;
+                        push_finger(SDL_EVENT_FINGER_DOWN, 1, x, y);
+                        push_finger(SDL_EVENT_FINGER_UP, 1, x, y);
+                        return true;
+                    }
+                }
+                return false;
+            };
+            auto side_at = [&](anno::app::TouchTool tool) -> std::optional<std::pair<int, int>> {
+                const auto ht = he_hud.transform(win_w, win_h, ui_state.graphics.ui_scale);
+                for (const auto& b : he_hud.side) {
+                    if (b.tool == tool) {
+                        return std::pair{
+                            static_cast<int>(static_cast<float>(ht.off_x) +
+                                             static_cast<float>(b.rect.x + b.rect.w / 2) * ht.k),
+                            static_cast<int>(static_cast<float>(ht.off_y) +
+                                             static_cast<float>(b.rect.y + b.rect.h / 2) * ht.k)};
+                    }
+                }
+                return std::nullopt;
+            };
+            auto tap_side = [&](anno::app::TouchTool tool) {
+                const auto at = side_at(tool);
+                if (at) {
+                    push_finger(SDL_EVENT_FINGER_DOWN, 1, at->first, at->second);
+                    push_finger(SDL_EVENT_FINGER_UP, 1, at->first, at->second);
+                }
+                return at.has_value();
             };
             auto push_wheel = [&](float wy) {
                 SDL_Event e{};
@@ -15516,6 +17006,10 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                                 "Live road drag committed in cam_rot=1 (" +
                                     std::to_string(smoke.saved_bldg_count) + " -> " +
                                     std::to_string(now_n) + " road tiles)");
+                    if (std::getenv("OPEN1503_TOUCH_SMOKE") != nullptr) {
+                        smoke.phase = 8998; // the finger test instead of the rest
+                        break;
+                    }
                     // Hover Pioneer House (501) over dense forest right next to our road to verify
                     // 2-tile building tree-hiding in live_02c_building_forest_hide.png!
                     armed_build_type = anno::sim::TypeId{501u};
@@ -15527,6 +17021,602 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
                     smoke.phase = 2005;
                     break;
                 }
+                case 8998: { // Touch: the frame rate opens the graphics options
+                    disarm_tools();
+                    const auto& pill = he_hud.row.fps;
+                    smoke.check(pill.has_value(), "Touch: the frame rate is shown");
+                    if (pill) {
+                        const auto ht = he_hud.transform(win_w, win_h, ui_state.graphics.ui_scale);
+                        const double x = ht.off_x + ht.k * (pill->x + pill->w / 2);
+                        const double y = ht.off_y + ht.k * (pill->y + pill->h / 2);
+                        push_finger(SDL_EVENT_FINGER_DOWN, 1, x, y);
+                        push_finger(SDL_EVENT_FINGER_UP, 1, x, y);
+                    }
+                    smoke.wait_frames = 10;
+                    smoke.phase = 8999;
+                    break;
+                }
+                case 8999: {
+                    smoke.check(ui_state.overlay == anno::ui::InGameOverlay::InGameMenu &&
+                                    ui_state.menu_tab == anno::ui::InGameMenuTab::GraphicsWater,
+                                "Touch: tapping the frame rate opens the graphics options");
+                    ui_state.overlay = anno::ui::InGameOverlay::None;
+                    smoke.wait_frames = 5;
+                    smoke.phase = 9030;
+                    break;
+                }
+                case 9030: { // Touch: the speed goes 1x, 2x, 4x, 8x, 1x; also with a building in hand
+                    static constexpr std::array<std::uint32_t, 5> kSpeeds{100u, 200u, 400u, 800u,
+                                                                          100u};
+                    static std::size_t taps = 0;
+                    if (taps == 0) {
+                        driver.set_speed(100);
+                        armed_build_type = anno::sim::TypeId{kTouchSmokeType};
+                    }
+                    smoke.check(driver.speed_percent() == kSpeeds[taps],
+                                "Touch: speed " + std::to_string(kSpeeds[taps]) + " after " +
+                                    std::to_string(taps) + " taps");
+                    if (taps == 1) {
+                        smoke.pending_shot = "touch_05_top_row.png";
+                    }
+                    smoke.check(armed_build_type.has_value(), "Touch: the row keeps the tool");
+                    const bool done = ++taps == kSpeeds.size();
+                    const auto& pill = done ? he_hud.row.pause : he_hud.row.clock;
+                    const auto ht = he_hud.transform(win_w, win_h, ui_state.graphics.ui_scale);
+                    const double x = ht.off_x + ht.k * (pill.x + pill.w / 2);
+                    const double y = ht.off_y + ht.k * (pill.y + pill.h / 2);
+                    push_finger(SDL_EVENT_FINGER_DOWN, 1, x, y);
+                    push_finger(SDL_EVENT_FINGER_UP, 1, x, y);
+                    smoke.wait_frames = 10;
+                    smoke.phase = done ? 9031 : 9030;
+                    break;
+                }
+                case 9031: {
+                    smoke.check(driver.is_paused(), "Touch: the row pauses");
+                    smoke.pending_shot = "touch_06_paused.png";
+                    smoke.wait_frames = 5;
+                    smoke.phase = 9032;
+                    break;
+                }
+                case 9032: {
+                    driver.set_paused(false);
+                    disarm_tools();
+                    he_hud.mark_dirty();
+                    smoke.wait_frames = 5;
+                    smoke.phase = 9000;
+                    break;
+                }
+                case 9000: { // Touch: mark the road for demolition with one finger
+                    disarm_tools();
+                    demolish_armed = true;
+                    he_hud.mark_dirty();
+                    smoke.saved_bldg_count = count_own_tile_objects(2500u, 2535u);
+                    const auto a = tile_to_win(smoke.road_start), b = tile_to_win(smoke.road_end);
+                    smoke.check(a && b, "Touch: road is in view");
+                    if (a && b) {
+                        push_finger(SDL_EVENT_FINGER_DOWN, 1, a->first, a->second);
+                        push_finger(SDL_EVENT_FINGER_MOTION, 1, b->first, b->second);
+                        push_finger(SDL_EVENT_FINGER_UP, 1, b->first, b->second);
+                    }
+                    smoke.wait_frames = 20;
+                    smoke.phase = 9001;
+                    break;
+                }
+                case 9001: { // Marked, not demolished; confirm
+                    smoke.check(touch_demolish.has_value(), "Touch: demolition is marked");
+                    smoke.check(count_own_tile_objects(2500u, 2535u) == smoke.saved_bldg_count,
+                                "Touch: nothing is demolished before confirming");
+                    smoke.pending_shot = "touch_01_demolish_mark.png";
+                    smoke.wait_frames = 3;
+                    smoke.phase = 9002;
+                    break;
+                }
+                case 9002: {
+                    smoke.check(tap_tool(anno::app::TouchTool::Accept),
+                                "Touch: the mark has an accept button");
+                    smoke.wait_frames = 25;
+                    smoke.phase = 9003;
+                    break;
+                }
+                case 9003: { // Demolished; then place a forester with preview and confirm
+                    smoke.check(count_own_tile_objects(2500u, 2535u) < smoke.saved_bldg_count,
+                                "Touch: confirming demolishes");
+                    disarm_tools();
+                    const anno::sim::TypeId type{kTouchSmokeType};
+                    bool found = false;
+                    for (int r = 1; r < 14 && !found; ++r) {
+                        for (int dy = -r; dy <= r && !found; ++dy) {
+                            for (int dx = -r; dx <= r && !found; ++dx) {
+                                if (std::max(std::abs(dx), std::abs(dy)) != r) {
+                                    continue;
+                                }
+                                const anno::sim::TileXY t{smoke.road_start.x + dx,
+                                                          smoke.road_start.y + dy};
+                                const auto px = tile_to_win(t);
+                                if (!px) {
+                                    continue;
+                                }
+                                const auto pick = pick_world_point(*frame_pf, px->first, px->second);
+                                if (!pick) {
+                                    continue;
+                                }
+                                const auto bp = driver.evaluate_build_preview(
+                                    type, pick->tile, pick->tile, build_rot, &road_deck);
+                                if (bp.city && bp.valid_count > 0 &&
+                                    bp.verdict == anno::sim::Reject::None) {
+                                    smoke.forester_tile = t;
+                                    found = true;
+                                }
+                            }
+                        }
+                    }
+                    smoke.check(found, "Touch: a building site is in view");
+                    armed_build_type = type;
+                    he_hud.mark_dirty();
+                    smoke.saved_bldg_count = count_own_tile_objects(kTouchSmokeType, kTouchSmokeType);
+                    smoke.wait_frames = 5;
+                    smoke.phase = 9004;
+                    break;
+                }
+                case 9004: {
+                    if (const auto p = tile_to_win(smoke.forester_tile)) {
+                        push_finger(SDL_EVENT_FINGER_DOWN, 1, p->first, p->second);
+                        push_finger(SDL_EVENT_FINGER_UP, 1, p->first, p->second);
+                    }
+                    smoke.wait_frames = 20;
+                    smoke.phase = 9005;
+                    break;
+                }
+                case 9005: {
+                    smoke.check(count_own_tile_objects(kTouchSmokeType, kTouchSmokeType) ==
+                                    smoke.saved_bldg_count,
+                                "Touch: a tap only shows the preview");
+                    const auto p = tile_to_win(smoke.forester_tile);
+                    smoke.check(p && std::abs(mouse_x - p->first) <= 2 &&
+                                    std::abs(mouse_y - p->second) <= 2,
+                                "Touch: the preview is where the finger was");
+                    smoke.pending_shot = "touch_02_preview.png";
+                    smoke.wait_frames = 3;
+                    smoke.phase = 9012;
+                    break;
+                }
+                case 9012: { // Take it along by its edge and bring it back: it keeps its offset
+                    if (const auto p = tile_to_win(smoke.forester_tile)) {
+                        const int x = p->first + 14, y = p->second + 6;
+                        push_finger(SDL_EVENT_FINGER_DOWN, 1, x, y);
+                        push_finger(SDL_EVENT_FINGER_MOTION, 1, x - 60, y - 50);
+                        push_finger(SDL_EVENT_FINGER_MOTION, 1, x - 120, y - 70);
+                        push_finger(SDL_EVENT_FINGER_UP, 1, x - 120, y - 70);
+                    }
+                    smoke.wait_frames = 20;
+                    smoke.phase = 9096;
+                    break;
+                }
+                case 9096: { // Then hold it for longer than a long press, and only then move
+                    const auto p = tile_to_win(smoke.forester_tile);
+                    smoke.check(p && std::abs(mouse_x - (p->first - 120)) <= 2 &&
+                                    std::abs(mouse_y - (p->second - 70)) <= 2,
+                                "Touch: the preview is taken along without a jump");
+                    push_finger(SDL_EVENT_FINGER_DOWN, 1, mouse_x + 10, mouse_y);
+                    smoke.saved_ms = now_ms;
+                    smoke.phase = 9097;
+                    break;
+                }
+                case 9097: {
+                    if (now_ms - smoke.saved_ms < anno::app::TouchInput::kLongPressMs + 200) {
+                        break;
+                    }
+                    smoke.check(armed_build_type.has_value(),
+                                "Touch: a finger at rest on the preview keeps the tool");
+                    if (const auto p = tile_to_win(smoke.forester_tile)) {
+                        push_finger(SDL_EVENT_FINGER_MOTION, 1, p->first + 10, p->second);
+                        push_finger(SDL_EVENT_FINGER_UP, 1, p->first + 10, p->second);
+                    }
+                    smoke.wait_frames = 20;
+                    smoke.phase = 9098;
+                    break;
+                }
+                case 9098: { // Beside it the finger moves the map, and the preview stays on its ground
+                    const auto p = tile_to_win(smoke.forester_tile);
+                    smoke.check(p && std::abs(mouse_x - p->first) <= 2 &&
+                                    std::abs(mouse_y - p->second) <= 2,
+                                "Touch: the preview is back");
+                    smoke.saved_cam_cx = cam_cx;
+                    const int x = win_w / 5, y = win_h * 7 / 10;
+                    push_finger(SDL_EVENT_FINGER_DOWN, 1, x, y);
+                    push_finger(SDL_EVENT_FINGER_MOTION, 1, x + 60, y);
+                    push_finger(SDL_EVENT_FINGER_MOTION, 1, x + 100, y);
+                    smoke.pending_shot = "touch_10_pan_placing.png";
+                    smoke.wait_frames = 10;
+                    smoke.phase = 9099;
+                    break;
+                }
+                case 9099: {
+                    smoke.check(cam_cx != smoke.saved_cam_cx, "Touch: beside the preview the map moves");
+                    smoke.check(hover_pick && hover_pick->tile.x == smoke.forester_tile.x &&
+                                    hover_pick->tile.y == smoke.forester_tile.y && tool_target,
+                                "Touch: the preview stays on its ground while the map moves");
+                    push_finger(SDL_EVENT_FINGER_UP, 1, win_w / 5 + 100, win_h * 7 / 10);
+                    smoke.wait_frames = 40;
+                    smoke.phase = 9013;
+                    break;
+                }
+                case 9013: {
+                    const auto p = tile_to_win(smoke.forester_tile);
+                    smoke.check(p && std::abs(mouse_x - p->first) <= 2 &&
+                                    std::abs(mouse_y - p->second) <= 2,
+                                "Touch: after moving the map the preview is still there");
+                    const bool clear =
+                        tool_target && touch_tools.size() == 3 &&
+                        std::all_of(touch_tools.begin(), touch_tools.end(), [&](const auto& b) {
+                            const auto& r = b.rect;
+                            const auto& t = *tool_target;
+                            const bool apart = r.x >= t.right() || r.right() <= t.x ||
+                                               r.y >= t.bottom() || r.bottom() <= t.y;
+                            return apart && touch_on_map(static_cast<float>(r.x) / dpi,
+                                                         static_cast<float>(r.bottom()) / dpi) &&
+                                   touch_on_map(static_cast<float>(r.right()) / dpi,
+                                                static_cast<float>(r.y) / dpi);
+                        });
+                    smoke.check(clear, "Touch: the buttons are beside the preview, on the map");
+                    smoke.saved_rot = build_rot;
+                    (void)tap_tool(anno::app::TouchTool::Rotate);
+                    smoke.wait_frames = 10;
+                    smoke.phase = 9094;
+                    break;
+                }
+                case 9094: {
+                    smoke.check(build_rot != smoke.saved_rot, "Touch: the rotate button turns it");
+                    const auto p = tile_to_win(smoke.forester_tile);
+                    smoke.check(p && std::abs(mouse_x - p->first) <= 2 &&
+                                    std::abs(mouse_y - p->second) <= 2,
+                                "Touch: a button leaves the preview where it is");
+                    build_rot = smoke.saved_rot;
+                    smoke.wait_frames = 5;
+                    smoke.phase = 9006;
+                    break;
+                }
+                case 9006: {
+                    (void)tap_tool(anno::app::TouchTool::Accept);
+                    smoke.wait_frames = 25;
+                    smoke.phase = 9007;
+                    break;
+                }
+                case 9007: { // Built; then a centred pinch with a ship selected
+                    smoke.check(count_own_tile_objects(kTouchSmokeType, kTouchSmokeType) >
+                                    smoke.saved_bldg_count,
+                                "Touch: confirming builds");
+                    smoke.check(tap_tool(anno::app::TouchTool::Cancel),
+                                "Touch: the tool has a cancel button");
+                    smoke.wait_frames = 10;
+                    smoke.phase = 9095;
+                    break;
+                }
+                case 9095: {
+                    smoke.check(!armed_build_type, "Touch: the cancel button puts the tool away");
+                    for (std::uint32_t id = 1; id < 4000 && !armed_build_type; ++id) {
+                        const auto* bt = driver.registry()->find(anno::sim::TypeId{id});
+                        if (bt != nullptr && bt->cls == anno::sim::RuntimeClass::House) {
+                            armed_build_type = anno::sim::TypeId{id};
+                        }
+                    }
+                    smoke.saved_bldg_count = count_own_buildings();
+                    smoke.wait_frames = 10;
+                    smoke.phase = 9100;
+                    break;
+                }
+                case 9100: { // A house is taken along as well, instead of drawing out a block
+                    smoke.check(armed_build_type && tool_target, "Touch: a house has a preview");
+                    smoke.box_from = {mouse_x, mouse_y};
+                    push_finger(SDL_EVENT_FINGER_DOWN, 1, mouse_x + 6, mouse_y);
+                    push_finger(SDL_EVENT_FINGER_MOTION, 1, mouse_x - 74, mouse_y - 40);
+                    push_finger(SDL_EVENT_FINGER_UP, 1, mouse_x - 74, mouse_y - 40);
+                    smoke.wait_frames = 20;
+                    smoke.phase = 9101;
+                    break;
+                }
+                case 9101: {
+                    smoke.check(std::abs(mouse_x - (smoke.box_from.first - 80)) <= 2 &&
+                                    std::abs(mouse_y - (smoke.box_from.second - 40)) <= 2 &&
+                                    count_own_buildings() == smoke.saved_bldg_count,
+                                "Touch: a house is taken along, and none is built");
+                    smoke.saved_cam_cx = cam_cx;
+                    push_finger(SDL_EVENT_FINGER_DOWN, 1, win_w / 5, win_h * 7 / 10);
+                    push_finger(SDL_EVENT_FINGER_MOTION, 1, win_w / 5 + 60, win_h * 7 / 10);
+                    push_finger(SDL_EVENT_FINGER_MOTION, 1, win_w / 5 + 90, win_h * 7 / 10);
+                    push_finger(SDL_EVENT_FINGER_UP, 1, win_w / 5 + 90, win_h * 7 / 10);
+                    smoke.wait_frames = 30;
+                    smoke.phase = 9102;
+                    break;
+                }
+                case 9102: { // With the selection button on, the same drag draws out a block
+                    smoke.check(cam_cx != smoke.saved_cam_cx &&
+                                    count_own_buildings() == smoke.saved_bldg_count,
+                                "Touch: beside a house the map moves");
+                    smoke.saved_cam_cx = cam_cx;
+                    smoke.check(tap_side(anno::app::TouchTool::Select), "Touch: the selection button is there");
+                    push_finger(SDL_EVENT_FINGER_DOWN, 1, win_w / 5, win_h * 7 / 10);
+                    push_finger(SDL_EVENT_FINGER_MOTION, 1, win_w / 5 + 60, win_h * 7 / 10);
+                    push_finger(SDL_EVENT_FINGER_MOTION, 1, win_w / 5 + 90, win_h * 7 / 10);
+                    smoke.wait_frames = 15;
+                    smoke.phase = 9103;
+                    break;
+                }
+                case 9103: {
+                    smoke.check(house_dragging && cam_cx == smoke.saved_cam_cx,
+                                "Touch: with the selection button a block of houses is drawn out");
+                    smoke.check(he_hud.side_selecting, "Touch: the selection button shows it is on");
+                    disarm_tools(); // before the finger lifts: nothing is built
+                    push_finger(SDL_EVENT_FINGER_UP, 1, win_w / 5 + 90, win_h * 7 / 10);
+                    (void)tap_side(anno::app::TouchTool::Select);
+                    smoke.wait_frames = 15;
+                    smoke.phase = 9104;
+                    break;
+                }
+                case 9104: {
+                    smoke.check(!touch_box_select && !house_dragging, "Touch: the block is put away");
+                    selected_ship.reset();
+                    if (const auto at = side_at(anno::app::TouchTool::NextShip)) {
+                        push_finger(SDL_EVENT_FINGER_DOWN, 1, at->first, at->second);
+                    }
+                    smoke.saved_ms = now_ms;
+                    smoke.phase = 9105;
+                    break;
+                }
+                case 9105: { // Held, a button at the left edge says what it does
+                    if (now_ms - smoke.saved_ms < anno::app::TouchInput::kLongPressMs + 200) {
+                        break;
+                    }
+                    smoke.check(touch_tool_held && touch_tool_held->explained,
+                                "Touch: holding a button names it");
+                    if (const auto at = side_at(anno::app::TouchTool::NextShip)) {
+                        push_finger(SDL_EVENT_FINGER_UP, 1, at->first, at->second);
+                    }
+                    smoke.wait_frames = 10;
+                    smoke.phase = 9106;
+                    break;
+                }
+                case 9106: {
+                    smoke.check(!selected_ship, "Touch: and then does nothing");
+                    smoke.saved_cam = {cam_cx, cam_cy};
+                    (void)tap_side(anno::app::TouchTool::NextShip);
+                    smoke.wait_frames = 40;
+                    smoke.phase = 9107;
+                    break;
+                }
+                case 9107: {
+                    smoke.check(selected_ship.has_value() &&
+                                    side_at(anno::app::TouchTool::Board).has_value(),
+                                "Touch: the ship button selects one, which can then land units");
+                    smoke.pending_shot = "touch_11_side.png";
+                    smoke.wait_frames = 5;
+                    smoke.phase = 9108;
+                    break;
+                }
+                case 9108: {
+                    selected_ship.reset();
+                    std::tie(cam_cx, cam_cy) = smoke.saved_cam; // the ship button showed the ship
+                    he_hud.construction_open = false;
+                    smoke.saved_zoom = zoom_target;
+                    smoke.saved_cam_cx = cam_cx;
+                    const int cx = win_w * 2 / 5, cy = win_h / 2;
+                    push_finger(SDL_EVENT_FINGER_DOWN, 1, cx - 60, cy);
+                    push_finger(SDL_EVENT_FINGER_DOWN, 2, cx + 60, cy);
+                    for (int i = 1; i <= 8; ++i) {
+                        push_finger(SDL_EVENT_FINGER_MOTION, 1, cx - 60 + 5 * i, cy);
+                        push_finger(SDL_EVENT_FINGER_MOTION, 2, cx + 60 - 5 * i, cy);
+                    }
+                    push_finger(SDL_EVENT_FINGER_UP, 1, cx - 20, cy);
+                    push_finger(SDL_EVENT_FINGER_UP, 2, cx + 20, cy);
+                    smoke.wait_frames = 30;
+                    smoke.phase = 9008;
+                    break;
+                }
+                case 9008: { // Zoomed; then drag the map with one finger
+                    smoke.check(zoom_target < smoke.saved_zoom * 0.8, "Touch: pinching zooms out");
+                    smoke.saved_cam_cx = cam_cx;
+                    push_finger(SDL_EVENT_FINGER_DOWN, 1, win_w / 2, win_h / 2);
+                    push_finger(SDL_EVENT_FINGER_MOTION, 1, win_w / 2 - 150, win_h / 2);
+                    push_finger(SDL_EVENT_FINGER_UP, 1, win_w / 2 - 150, win_h / 2);
+                    smoke.wait_frames = 20;
+                    smoke.phase = 9009;
+                    break;
+                }
+                case 9009: { // Panned; then leave the app
+                    smoke.check(std::abs(cam_cx - smoke.saved_cam_cx) > 50.0,
+                                "Touch: one finger pans the map");
+                    std::error_code ec;
+                    const auto regular = driver.saves_dir() / "Autosave.o153save";
+                    const auto on_leave = driver.saves_dir() / (std::string(kLeaveSlot) + ".o153save");
+                    fs::remove(regular, ec);
+                    fs::remove(on_leave, ec);
+                    SDL_Event e{};
+                    e.type = SDL_EVENT_WILL_ENTER_BACKGROUND;
+                    const auto t0 = Clock::now();
+                    SDL_PushEvent(&e);
+                    smoke.log("autosave took " +
+                              std::to_string(std::chrono::duration<double, std::milli>(
+                                                 Clock::now() - t0)
+                                                 .count()) +
+                              " ms");
+                    smoke.check(fs::file_size(on_leave, ec) > 1000 && !ec &&
+                                    !fs::exists(fs::path(on_leave) += ".part") &&
+                                    !fs::exists(regular),
+                                "Leaving the app writes a complete save of its own");
+                    const std::size_t before = count_own_tile_objects(1u, 9999u);
+                    const auto lr = driver.load_save_file(on_leave);
+                    smoke.check(lr.ok() && count_own_tile_objects(1u, 9999u) == before,
+                                "The autosave loads with the same buildings");
+                    sync_scene_renderer(true);
+                    smoke.check(std::any_of(ui_state.saves.begin(), ui_state.saves.end(),
+                                            [&](const auto& s) { return s.name == kLeaveSlot; }),
+                                "The autosave is in the list of saves");
+                    fs::copy_file(on_leave, regular, ec); // the autosave before the next one
+                    for (const char* old : {"Autosave 2.o153save", "Autosave 3.o153save"}) {
+                        fs::remove(driver.saves_dir() / old, ec);
+                    }
+                    autosave_play_ms = kAutosaveEveryMs; // due now
+                    smoke.wait_frames = 10;
+                    smoke.phase = 9014;
+                    break;
+                }
+                case 9014: {
+                    smoke.check(fs::exists(driver.saves_dir() / "Autosave.o153save") &&
+                                    fs::exists(driver.saves_dir() / "Autosave 2.o153save") &&
+                                    autosave_play_ms < kAutosaveEveryMs / 2,
+                                "Playing autosaves and keeps the one before");
+                    autosave_play_ms = kAutosaveEveryMs;
+                    push_key(SDLK_F8);
+                    smoke.wait_frames = 10;
+                    smoke.phase = 9015;
+                    break;
+                }
+                case 9015: {
+                    smoke.check(fs::exists(driver.saves_dir() / "Autosave 3.o153save"),
+                                "Three autosaves are kept");
+                    smoke.check(driver.speed_percent() == 800u, "The speed key sets 8x");
+                    push_key(SDLK_P);
+                    smoke.wait_frames = 5;
+                    smoke.phase = 9017;
+                    break;
+                }
+                case 9017: { // Paused by now: a save that falls due has to wait
+                    autosave_play_ms = kAutosaveEveryMs;
+                    smoke.wait_frames = 10;
+                    smoke.phase = 9016;
+                    break;
+                }
+                case 9016: {
+                    smoke.check(driver.is_paused() && autosave_play_ms == kAutosaveEveryMs,
+                                "Paused: no autosave");
+                    autosave_play_ms = 0.0;
+                    push_key(SDLK_P);
+                    push_key(SDLK_F5);
+                    he_hud.construction_open = false;
+                    he_hud.mark_dirty();
+                    push_key(SDLK_B);
+                    smoke.wait_frames = 8;
+                    smoke.phase = 9020;
+                    break;
+                }
+                case 9020: { // Hold a finger on a category of the build menu
+                    const auto cr = find_cat_ref("farms");
+                    smoke.check(he_hud.construction_open && cr, "Touch: the build menu is open");
+                    if (cr) {
+                        const auto [px, py] = ref_to_win(cr->first, cr->second);
+                        push_finger(SDL_EVENT_FINGER_DOWN, 1, px, py);
+                    }
+                    smoke.saved_ms = now_ms;
+                    smoke.wait_frames = 2;
+                    smoke.phase = 9021;
+                    break;
+                }
+                case 9021: {
+                    if (now_ms - smoke.saved_ms < 700) {
+                        break; // a long press takes time, not frames
+                    }
+                    smoke.check(!hud_tip.empty(), "Touch: holding explains (" + hud_tip + ")");
+                    smoke.check(he_hud.construction_open, "Touch: holding keeps the menu open");
+                    smoke.pending_shot = "touch_04_explain.png";
+                    if (const auto cr = find_cat_ref("farms")) {
+                        const auto [px, py] = ref_to_win(cr->first, cr->second);
+                        push_finger(SDL_EVENT_FINGER_UP, 1, px, py);
+                    }
+                    smoke.wait_frames = 8;
+                    smoke.phase = 9040;
+                    break;
+                }
+                case 9040: { // Tap the category
+                    smoke.check(!hud_tip.empty(), "Touch: the explanation outlasts the finger");
+                    if (const auto cr = find_cat_ref("farms")) {
+                        const auto [px, py] = ref_to_win(cr->first, cr->second);
+                        push_finger(SDL_EVENT_FINGER_DOWN, 1, px, py);
+                        push_finger(SDL_EVENT_FINGER_UP, 1, px, py);
+                    }
+                    smoke.wait_frames = 10;
+                    smoke.phase = 9041;
+                    break;
+                }
+                case 9041: { // Tap a locked building
+                    smoke.check(he_hud.open_category == "farms", "Touch: a tap opens the category");
+                    smoke.check(hud_tip.empty(), "Touch: a tapped category is not explained");
+                    smoke.pending_shot = "touch_07_category.png";
+                    const auto elig = driver.construction_eligibility();
+                    const auto& g = he_hud.construction.grid;
+                    bool found = false;
+                    for (int cell = 0; cell < g.cols * g.rows && !found; ++cell) {
+                        const double x = g.origin_x + (cell % g.cols) * g.cell_px + g.sprite / 2;
+                        const double y = g.origin_y + (cell / g.cols) * g.cell_px + g.sprite / 2;
+                        found = he_hud.menu->click(x, y, "farms", false, &elig).kind ==
+                                anno::app::ConstructionClickKind::Locked;
+                        if (found) {
+                            const auto [px, py] = ref_to_win(x, y);
+                            push_finger(SDL_EVENT_FINGER_DOWN, 1, px, py);
+                            push_finger(SDL_EVENT_FINGER_UP, 1, px, py);
+                        }
+                    }
+                    smoke.check(found, "Touch: a building is locked");
+                    smoke.wait_frames = 10;
+                    smoke.phase = 9042;
+                    break;
+                }
+                case 9042: {
+                    smoke.check(!armed_build_type && !hud_tip.empty(),
+                                "Touch: a locked building shows its costs (" + hud_tip + ")");
+                    smoke.pending_shot = "touch_08_locked.png";
+                    smoke.saved_ms = now_ms;
+                    smoke.wait_frames = 5;
+                    smoke.phase = 9043;
+                    break;
+                }
+                case 9043: { // Then tap the gap right of a building that can be built
+                    if (now_ms - smoke.saved_ms < kTouchTipMs + 200) {
+                        break;
+                    }
+                    smoke.check(hud_tip.empty(), "Touch: the explanation ends by itself");
+                    const auto& g = he_hud.construction.grid;
+                    const auto cell = find_cell_ref(kTouchSmokeType);
+                    const auto at = cell ? he_hud.menu->cell_at(cell->first, cell->second)
+                                         : std::nullopt;
+                    smoke.check(at.has_value(), "Touch: the building is in the menu");
+                    if (at) {
+                        const auto [px, py] = ref_to_win(
+                            g.origin_x + at->first * g.cell_px + (g.cell_px + g.sprite) / 2.0,
+                            cell->second);
+                        push_finger(SDL_EVENT_FINGER_DOWN, 1, px, py);
+                        push_finger(SDL_EVENT_FINGER_UP, 1, px, py);
+                    }
+                    smoke.wait_frames = 12;
+                    smoke.phase = 9044;
+                    break;
+                }
+                case 9044: {
+                    smoke.check(armed_build_type == anno::sim::TypeId{kTouchSmokeType},
+                                "Touch: a tap beside the picture takes the building");
+                    smoke.pending_shot = "touch_09_chosen.png";
+                    smoke.wait_frames = 5;
+                    smoke.phase = 9045;
+                    break;
+                }
+                case 9045: {
+                    disarm_tools();
+                    ui_state.graphics.fps_limit = 30;
+                    smoke.wait_frames = 90;
+                    smoke.phase = 9010;
+                    break;
+                }
+                case 9010: {
+                    smoke.log("frame rate with the 30 limit: " + std::to_string(fps_smooth));
+                    smoke.check(fps_smooth > 26.0 && fps_smooth < 33.0, "The frame limit holds");
+                    smoke.pending_shot = "touch_03_after_load.png";
+                    smoke.wait_frames = 3;
+                    smoke.phase = 9011;
+                    break;
+                }
+                case 9011:
+                    smoke.exit_code = smoke.failures.empty() ? 0 : 1;
+                    running = false;
+                    break;
                 case 2005: { // Capture armed-building dense-forest tree-hiding shot, then center on Kontor for pier!
                     smoke.pending_shot = "live_02c_building_forest_hide.png";
                     smoke.wait_frames = 2;
@@ -17056,6 +19146,10 @@ int run_interactive_app(const LaunchOptions& opt, const fs::path& game_dir) {
     // surface/device WHILE the SDL window & X11/Wayland display are still alive (prevents Linux
     // SIGSEGV inside wgpuSurfaceUnconfigure/wgpuSurfaceRelease), and finally SDL window + SDL_Quit.
     SDL_RemoveEventWatch(modal_keepalive_watch, &modal_keepalive);
+    SDL_RemoveEventWatch(leave_watch, &save_on_leave);
+#ifdef __ANDROID__
+    g_in_background = true; // nothing is drawn any more: closing need not wait
+#endif
     driver.join_steps();
     clear_rot_cache();
     frames.reset();
@@ -17127,7 +19221,49 @@ int wmain(int argc, wchar_t** argv) {
     return run_interactive_app(opt, game_dir);
 }
 #else
-int main(int argc, char** argv) {
+#ifdef __ANDROID__
+/// The game reports to stderr, which Android discards: it goes to logcat and to a file that the
+/// start screen can share.
+static void start_android_log() {
+    const auto echo = [](const char* line) {
+        __android_log_write(ANDROID_LOG_INFO, "open1503", line);
+    };
+    if (const char* log = std::getenv("OPEN1503_LOG"); log != nullptr) {
+        (void)anno::app::crash_log::start(log, echo);
+    }
+}
+
+/// Called on Android's own thread when the window is about to go: returns once the game has stopped
+/// drawing on it, or after a second.
+extern "C" JNIEXPORT void JNICALL
+Java_org_open1503_android_GameActivity_displayRefresh(JNIEnv*, jclass, jlong at, jlong period) {
+    g_vsync_ns = at;
+    g_vsync_period_ns = period;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_org_open1503_android_GameActivity_audioFocus(JNIEnv*, jclass, jint focus) {
+    g_audio_focus = focus;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_org_open1503_android_GameActivity_waitUntilStopped(JNIEnv*, jclass) {
+#ifdef ANNO_VIEWER_GPU
+    for (int i = 0; i < 200 && !g_in_background; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+#endif
+}
+#endif
+
+static int run_app(int argc, char** argv) {
+#ifdef __ANDROID__
+    start_android_log();
+    // GameActivity unpacks data/ui here; relative paths are looked up from the working folder.
+    if (const char* dir = std::getenv("OPEN1503_APP_DIR"); dir != nullptr && ::chdir(dir) != 0) {
+        std::fprintf(stderr, "open1503: cannot enter %s\n", dir);
+    }
+#endif
     std::vector<std::string> raw(argv + 1, argv + argc);
     const LaunchOptions opt = parse_launch_options(raw);
     if (opt.players < 1u || opt.players > anno::sim::kMaxEndlessPlayers) {
@@ -17151,5 +19287,13 @@ int main(int argc, char** argv) {
     }
 #endif
     return run_interactive_app(opt, game_dir);
+}
+
+int main(int argc, char** argv) {
+    const int code = run_app(argc, argv);
+#ifdef __ANDROID__
+    anno::app::crash_log::finish(code);
+#endif
+    return code;
 }
 #endif

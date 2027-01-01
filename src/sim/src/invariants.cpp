@@ -16,6 +16,7 @@
 #include <anno/sim/freight.hpp>
 #include <anno/sim/house_tick.hpp>
 #include <anno/sim/ship.hpp>
+#include <anno/sim/state_fields.hpp>
 #include <anno/sim/world.hpp>
 
 namespace anno::sim {

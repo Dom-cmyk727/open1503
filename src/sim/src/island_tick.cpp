@@ -260,7 +260,7 @@ void event_300s(const TickContext& ctx, Island& island, Effects& /*fx*/) {
         return; // the stamp stays
     }
     const auto stamp = static_cast<std::uint16_t>(seconds);
-    if (ctx.settings.drought_off()) {
+    if (ctx.settings.drought_off() || ctx.gameplay.droughts == 0u) {
         island.event300_stamp = stamp; // no draw at all
         return;
     }

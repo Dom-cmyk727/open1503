@@ -1033,7 +1033,7 @@ CARGO_CUSTOM = ([35, 36, 40], [3, 3, 3, 2])
 
 
 def cargo_rules_fixture_text():
-    lines = ['# Rules bytes of stream version %d with the CargoRules of MAP-CARGO-1 (docs/sim/ship-cargo.md section 5).' % STATE_HASH_VERSION,
+    lines = ['# Rules bytes of stream version %d with the CargoRules of MAP-CARGO-1.' % STATE_HASH_VERSION,
              '# Written by tools/sim_stream.py --write-cargo-rules from the spec alone (no C++). Columns: name hex.',
              '# cargo_* is the CargoRules part alone; rules_* is the whole Rules scope of a default world.',
              '# Stream 125 (MAP-ROAD-CLOSE-1): the Rules scope ends with the two road booleans; rules_roads has both on.',

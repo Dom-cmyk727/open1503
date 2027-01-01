@@ -156,7 +156,7 @@ TEST_CASE("SCRIPT1 missing context and unsupported program cannot authorize cons
           sim::Reject::PermissionContext);
     CHECK(w.state_hash() == hash);
     spec.script_context = sim::ScriptContext::Pending;
-    spec.script_source = script_test::source("INITBLOCK(){ PLAYVIDEO(\"x\"); }");
+    spec.script_source = script_test::source("INITBLOCK(){ CAMERA_MEMORY(\"x\"); }");
     auto refused = sim::World::create(spec, types.registry);
     REQUIRE_FALSE(refused);
     CHECK(refused.error().find("unsupported action") != std::string::npos);
@@ -209,7 +209,7 @@ TEST_CASE(
     auto types = command_test::build_types();
     auto spec = command_test::two_city_spec(types);
     spec.script_context = sim::ScriptContext::Pending;
-    spec.script_source = script_test::source("INITBLOCK(){ PLAYVIDEO(\"x\"); }");
+    spec.script_source = script_test::source("INITBLOCK(){ CAMERA_MEMORY(\"x\"); }");
     auto original = sim::World::create(spec, types.registry);
     REQUIRE_FALSE(original);
     auto component = original_component::import_only(spec, types.registry);

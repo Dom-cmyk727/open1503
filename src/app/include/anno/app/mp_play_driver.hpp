@@ -21,6 +21,7 @@
 #include <thread>
 #include <vector>
 
+#include <anno/app/mission_text.hpp>
 #include <anno/app/balance_rows.hpp>
 #include <anno/app/building_delta.hpp>
 #include <anno/app/figure_layer.hpp>
@@ -73,6 +74,8 @@ class GameSessionDriver {
     [[nodiscard]] const std::filesystem::path& game_dir() const { return game_dir_; }
     [[nodiscard]] bool set_game_dir(std::filesystem::path new_dir);
     [[nodiscard]] const std::filesystem::path& saves_dir() const { return saves_dir_; }
+    /// The campaign missions won so far.
+    [[nodiscard]] const std::vector<std::string>& campaign_won() const { return campaign_won_; }
     [[nodiscard]] std::string edition_label() const;
     [[nodiscard]] std::vector<formats::ScenarioEntry> list_scenarios() const;
 
@@ -96,7 +99,8 @@ class GameSessionDriver {
                    std::uint32_t mp_human_seat_mask = 0, std::uint8_t ai_mode = 0,
                    bool ai_subsidy = false, bool any_side_road_access = false,
                    bool allow_golondrina = false,
-                   std::uint8_t wildlife_density = sim::kWildlifeDensityFaithful);
+                   std::uint8_t wildlife_density = sim::kWildlifeDensityFaithful,
+                   const sim::GameplayRules& gameplay = {});
 
     [[nodiscard]] formats::Result<bool, std::string>
     load_save_file(const std::filesystem::path& save_path, bool with_scene = true);
@@ -338,6 +342,7 @@ class GameSessionDriver {
         sim::PlacementWire placement;
         sim::TileXY click_tile{0, 0};
         bool valid = false;
+        bool takeover = false; ///< replaces the warehouse or main market of an enemy
         sim::Reject reject = sim::Reject::TerrainRefused;
         std::uint8_t resolved_rotation = 0;
         std::uint8_t height_byte = 32u;
@@ -387,6 +392,14 @@ class GameSessionDriver {
     };
     [[nodiscard]] std::vector<SimNoticeItem> drain_sim_notices();
     [[nodiscard]] std::vector<sim::CombatVfxEvent> drain_combat_vfx();
+    /// What the scenario's script wants shown; filled by drain_sim_notices.
+    struct MissionEvent {
+        std::string story;                 ///< a story text, else empty
+        std::optional<sim::TileXY> camera; ///< the camera goes there
+        std::uint32_t zoom = 0; ///< 1 far, 2 middle, 3 near, 0 as it is. None: the quest log opens
+        std::filesystem::path movie{}; ///< a movie to play first
+    };
+    [[nodiscard]] std::vector<MissionEvent> drain_mission_events();
 
     /// Populates read-only UI view structs for `anno::ui::render_and_handle_ui`.
     [[nodiscard]] ui::GameHudView
@@ -467,8 +480,13 @@ class GameSessionDriver {
 
     std::filesystem::path game_dir_;
     std::filesystem::path saves_dir_;
+    std::vector<std::string> campaign_won_;
     std::optional<formats::GameSource> source_;
-    std::map<std::uint32_t, std::string> building_names_;
+    /// In English and in German.
+    std::array<std::map<std::uint32_t, std::string>, 2> building_names_;
+    [[nodiscard]] const std::map<std::uint32_t, std::string>& building_names() const {
+        return building_names_[ui::is_german() ? 1 : 0];
+    }
     std::vector<std::pair<std::uint8_t, std::uint32_t>> catalog_entries_; // (category 0..7, TypeId)
 
     std::shared_ptr<const sim::TypeRegistry> registry_;
@@ -656,6 +674,10 @@ class GameSessionDriver {
     std::string sim_fault_;
     std::vector<SimNoticeItem> pending_driver_notices_;
     std::vector<sim::CombatVfxEvent> pending_combat_vfx_;
+    std::vector<MissionEvent> pending_mission_events_;
+    bool outcome_seen_ = false; ///< the movie after a won mission is played once
+    std::vector<MissionTextEntry> quest_log_; ///< of the scenario being played
+    void load_quest_log_texts();
     std::uint64_t last_naval_toast_tick_ = 0;
     std::chrono::steady_clock::time_point last_naval_toast_wall_{};
     std::chrono::steady_clock::time_point last_unlock_toast_wall_{};
@@ -673,24 +695,6 @@ class GameSessionDriver {
     };
     mutable std::vector<PendingAutoPlant> pending_auto_plants_;
     void prune_pending_auto_plants() const;
-
-    // Parsed scenario HTML questlog & briefing presentation cache (never sim state).
-    struct ScenarioQuestHtmlRow {
-        std::string key;
-        std::string text;
-        bool is_done_icon = false;
-        bool default_hidden = false;
-    };
-    std::string scenario_display_name_;
-    std::string scenario_briefing_htm_;
-    std::string scenario_quest_htm_;
-    std::string scenario_briefing_text_;
-    std::vector<ScenarioQuestHtmlRow> scenario_quest_rows_;
-    mutable std::uint32_t cached_script_text_seq_ = 0;
-    mutable std::string cached_script_text_body_;
-    void load_scenario_htm_assets(const std::filesystem::path& scenario_file,
-                                  const std::string& display_name,
-                                  const std::string& briefing_htm, const std::string& quest_htm);
 };
 
 } // namespace anno::app

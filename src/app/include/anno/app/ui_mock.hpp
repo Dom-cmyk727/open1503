@@ -12,11 +12,13 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include <anno/app/minimap.hpp>
+#include <anno/formats/game_source.hpp>
 #include <anno/app/ui_layout.hpp>
 #include <anno/assets/texture.hpp>
 #include <anno/formats/anlagen.hpp>
@@ -30,6 +32,18 @@ namespace anno::app {
 /// (1301/1303/1305) & Kontor (1302/1304/1306) tiers with I / II / III suffixes.
 [[nodiscard]] std::string format_building_display_name(std::uint32_t id, std::string name,
                                                        bool is_german);
+
+/// The original's Texte.dat for a language, whatever language the game is installed in.
+struct OriginalTexte {
+    std::filesystem::path path;
+    bool translate = false; ///< German is wanted, but the file is English: ui::original_text()
+    bool german = false;    ///< the texts are German in the end
+};
+[[nodiscard]] OriginalTexte original_texte(const std::optional<formats::GameSource>& source,
+                                           const std::filesystem::path& game_dir, bool german);
+
+/// The `[ANLAGEN]` names of that file by building id, for display.
+[[nodiscard]] std::map<std::uint32_t, std::string> original_building_names(const OriginalTexte& texte);
 
 /// Caches every `.tex` file `draw_live_screen_xrgb` has decoded so far, across frames (ADR 0004
 /// "Atlases": "textures are uploaded once... no upload per frame" - the first H1/C1 drawing slice
@@ -315,6 +329,12 @@ draw_live_screen_rgba(int w, int h, const HudLayout& hud, const ConstructionLayo
 /// `draw_live_screen_rgba` into a caller-owned `canvas`, whose pixel storage is reused between
 /// calls (UI-WINDOW-1 fix round R1: the window's GPU path no longer allocates a window-sized image
 /// every frame). Returns an empty string, or the error (`canvas` is then unspecified).
+/// With `only` (rectangles that do not overlap), nothing outside them is touched: a canvas of the
+/// same size that holds an earlier drawing then shows the new state inside them.
+struct UiClip {
+    int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+    [[nodiscard]] bool has(int x, int y) const { return x >= x0 && x < x1 && y >= y0 && y < y1; }
+};
 [[nodiscard]] std::string draw_live_screen_rgba_into(
     assets::Rgba& canvas, int w, int h, const HudLayout& hud,
     const ConstructionLayout& construction, const MaskLayout& masks, const UiMockSpec& screen,
@@ -322,7 +342,7 @@ draw_live_screen_rgba(int w, int h, const HudLayout& hud, const ConstructionLayo
     const HudCounters& counters = {}, bool placement_open = false, bool demolish_mode = false,
     bool paused = false, bool selected_house = false, const InfoPanelContent* info = nullptr,
     const formats::anlagen::AnlagenFile* anlagen = nullptr,
-    const MinimapOverlay* minimap = nullptr);
+    const MinimapOverlay* minimap = nullptr, std::span<const UiClip> only = {});
 
 /// Shared HE RGBA compositing helpers built on UiTexCache's decoded fonts, sprites & Anlagen previews.
 void blit_ui_rgba_over(assets::Rgba& dst, const assets::Rgba& src, int x, int y);

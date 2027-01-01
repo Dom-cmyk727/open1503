@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <cmath>
 #include <climits>
 #include <queue>
 #include <type_traits>
@@ -1136,11 +1137,27 @@ std::shared_ptr<const StatusIconLayer>
 StatusIconLayer::from_prepared(std::map<StatusIcon, std::vector<render::UnitSprite>> sets) {
     auto layer = std::make_shared<StatusIconLayer>();
     layer->sets_ = std::move(sets);
+    for (const auto& [code, frames] : layer->sets_) {
+        for (const render::UnitSprite& s : frames) {
+            if (!s.frames.empty() && s.frames[0] && s.frames[0]->image) {
+                layer->height_ =
+                    std::max(layer->height_, static_cast<int>(s.frames[0]->image->height));
+            }
+        }
+    }
     return layer;
 }
 
+float status_icon_scale(int height, double tile_px, double tile0_px, float min_px) {
+    if (height <= 0 || tile_px <= 0.0 || tile0_px <= 0.0) {
+        return 1.0F;
+    }
+    return std::clamp(static_cast<float>(min_px * tile0_px / (height * tile_px)), 1.0F, 2.0F);
+}
+
 std::vector<render::UnitSprite> StatusIconLayer::units(std::span<const PlacedStatusIcon> placed,
-                                                       std::uint64_t time_ms) const {
+                                                       std::uint64_t time_ms,
+                                                       float scale) const {
     std::vector<render::UnitSprite> out;
     out.reserve(placed.size());
     for (const PlacedStatusIcon& p : placed) {
@@ -1154,12 +1171,18 @@ std::vector<render::UnitSprite> StatusIconLayer::units(std::span<const PlacedSta
         sprite.decorative = false;
         sprite.x = p.x;
         sprite.y = p.y;
+        sprite.scale = scale;
         for (std::size_t g = 0; g < sprite.frames.size() && g < render::kGroups; ++g) {
             if (sprite.frames[g]) {
                 // The frame keeps its image and identity; only this instance's anchor moves up.
-                const int ay = sprite.frames[g]->frame.anchor_y + p.raise[g];
-                sprite.frames[g]->frame.anchor_y =
-                    static_cast<std::int16_t>(std::clamp(ay, int{INT16_MIN}, int{INT16_MAX}));
+                auto& frame = sprite.frames[g]->frame;
+                const auto anchor = [](float own, int raise) {
+                    return static_cast<std::int16_t>(
+                        std::clamp(static_cast<int>(std::lround(own)) + raise, int{INT16_MIN},
+                                   int{INT16_MAX}));
+                };
+                frame.anchor_x = anchor(static_cast<float>(frame.anchor_x) * scale, 0);
+                frame.anchor_y = anchor(static_cast<float>(frame.anchor_y) * scale, p.raise[g]);
             }
         }
         out.push_back(std::move(sprite));

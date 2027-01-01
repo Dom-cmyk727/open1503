@@ -71,6 +71,10 @@ struct Resample {
     /// Optional contrast-adaptive sharpening strength (0 = disabled / bit-exact CPU parity;
     /// 0.6..1.0 restores pixel-art crispness at fractional zoom scales).
     float sharpen = 0.0f;
+    /// Shrinking in the original water style: draw at the output's size at once, four scene
+    /// pixels averaged per output pixel, instead of composing the larger grid and reducing it.
+    /// Much cheaper on phones and tablets, close to Area but not equal (GpuFrame only).
+    bool direct = false;
     [[nodiscard]] bool identity() const {
         return scale == 1.0 && offset_x == 0.0 && offset_y == 0.0 && sharpen == 0.0f;
     }

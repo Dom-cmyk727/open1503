@@ -41,11 +41,17 @@ struct Frame {
     // (width <= 0 when inactive).
     patch_origin: vec2<i32>,
     patch_size: vec2<i32>,
-    // First array layer of the pre-smoothed sea steps (0 = none: smooth here).
+    // First array layer of the pre-smoothed sea steps (0 = none: smooth here);
+    // bit 31: SEA_SMOOTH_ORIGINAL.
     sea_smooth_layer: u32,
     river_time_ms: f32,
     // View-space world tile dimensions (0, 0 = unbounded); sea outside [0, world_size) is black.
     world_size: vec2<f32>,
+    // Resample::direct: scene pixels per target pixel (1 = the target is the scene grid) and
+    // the scene position of the target's corner from view_origin; view_size is the target's.
+    grid_offset: vec2<f32>,
+    grid_step: f32,
+    _pad: f32,
 }
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -184,6 +190,9 @@ fn tile_pos(p: vec2<f32>) -> vec2<f32> {
 // The texel of the chunk's textures that scene pixel `px` shows.
 fn chunk_local(px: vec2<i32>) -> vec2<i32> {
     if piece.kind == 0u {
+        if frame.grid_step != 1.0 {
+            return clamp(px - chunk.origin, vec2<i32>(0), vec2<i32>(chunk.size - 1));
+        }
         return px - chunk.origin;
     }
     let src = vec2<i32>(
@@ -196,7 +205,11 @@ fn chunk_local(px: vec2<i32>) -> vec2<i32> {
 // Scene pixel rectangle → clip space.
 fn to_clip(p: vec2<f32>) -> vec4<f32> {
     let size = vec2<f32>(frame.view_size);
-    let rel = (p - vec2<f32>(frame.view_origin)) / size;
+    var rel = p - vec2<f32>(frame.view_origin);
+    if frame.grid_step != 1.0 {
+        rel = (rel - frame.grid_offset) / frame.grid_step;
+    }
+    rel = rel / size;
     return vec4<f32>(rel.x * 2.0 - 1.0, 1.0 - rel.y * 2.0, 0.0, 1.0);
 }
 
@@ -223,13 +236,36 @@ fn chunk_vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
 
 // Scene pixel of a fragment.
 fn scene_px(pos: vec4<f32>) -> vec2<i32> {
-    return frame.view_origin + vec2<i32>(floor(pos.xy));
+    return frame.view_origin + vec2<i32>(floor(grid_pos(pos.xy)));
+}
+
+// Position in the scene grid, from view_origin, of a target position.
+fn grid_pos(p: vec2<f32>) -> vec2<f32> {
+    if frame.grid_step == 1.0 {
+        return p;
+    }
+    return frame.grid_offset + p * frame.grid_step;
+}
+
+// Resample::direct: the scene pixel `i` of the 2 x 2 around the target pixel's centre. Always
+// neighbours: the water sprites are checkerboards, and samples further apart hit only their gaps
+// in some pixels.
+fn scene_sample(pos: vec4<f32>, i: i32) -> vec2<i32> {
+    return frame.view_origin + vec2<i32>(floor(grid_pos(pos.xy) - vec2<f32>(0.5))) +
+           vec2<i32>(i & 1, i >> 1u);
 }
 
 @fragment
 fn ground_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     if (chunk.flags & 1u) == 0u {
         discard;
+    }
+    if frame.grid_step != 1.0 {
+        var sum = vec3<f32>(0.0);
+        for (var i = 0; i < 4; i = i + 1) {
+            sum = sum + textureLoad(ground_tex, chunk_local(scene_sample(pos, i)), 0).rgb;
+        }
+        return vec4<f32>(sum * 0.25, 1.0 - piece.transparent);
     }
     let local = chunk_local(scene_px(pos));
     return vec4<f32>(textureLoad(ground_tex, local, 0).rgb, 1.0 - piece.transparent);
@@ -277,7 +313,16 @@ fn objects_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         discard;
     }
     let local = chunk_local(px);
-    var c = textureLoad(objects_tex, local, 0);
+    var c: vec4<f32>;
+    if frame.grid_step != 1.0 {
+        var sum = vec4<f32>(0.0);
+        for (var i = 0; i < 4; i = i + 1) {
+            sum = sum + premul(textureLoad(objects_tex, chunk_local(scene_sample(pos, i)), 0));
+        }
+        c = unpremultiply(sum * 0.25);
+    } else {
+        c = textureLoad(objects_tex, local, 0);
+    }
     if c.a == 0.0 {
         discard;
     }
@@ -1313,6 +1358,26 @@ fn unpremultiply(p: vec4<f32>) -> vec4<f32> {
     return vec4<f32>(p.rgb / p.a, p.a);
 }
 
+// Bit 31 of sea_smooth_layer: the original water is smoothed too (GpuLimits::smooth_original_sea).
+const SEA_SMOOTH_ORIGINAL: u32 = 0x80000000u;
+// Bit 30: the arrays hold the smoothed steps alone, from layer 0 on (GpuLimits::release_sea).
+const SEA_SMOOTHED_ONLY: u32 = 0x40000000u;
+
+// The original water's sea sprite at a scene pixel: as it is, or smoothed and blended.
+fn original_sprite(px: vec2<i32>) -> vec4<f32> {
+    let pi = pattern_px(px);
+    if (frame.sea_smooth_layer & SEA_SMOOTH_ORIGINAL) == 0u {
+        return textureLoad(sea_sprite, pi, frame.steps.x, 0);
+    }
+    let n = frame.sea_smooth_layer & ~(SEA_SMOOTH_ORIGINAL | SEA_SMOOTHED_ONLY);
+    if n != 0u || (frame.sea_smooth_layer & SEA_SMOOTHED_ONLY) != 0u {
+        return unpremultiply(mix(textureLoad(sea_sprite, pi, frame.steps.x + n, 0),
+                                 textureLoad(sea_sprite, pi, frame.steps.y + n, 0), frame.frac));
+    }
+    return unpremultiply(mix(smoothed_sprite(px, frame.steps.x),
+                             smoothed_sprite(px, frame.steps.y), frame.frac));
+}
+
 // The sea over the pass-1 result: sea::shade_sea. After a wave window switch the sea is
 // shaded twice for GpuLimits::wave_fade_ms, with the analytic waves and with the simulated
 // ones, and the two colours are mixed by the weight of the simulation: the waves never
@@ -1548,13 +1613,13 @@ fn sea_shade(pos: vec4<f32>, allow_fluid: bool) -> vec4<f32> {
     let pi = vec2<i32>(wrap(px.x, frame.pattern_size.x), wrap(px.y, frame.pattern_size.y));
     var sprite = textureLoad(sea_sprite, pi, frame.steps.x, 0);
     var filled = textureLoad(sea_filled, pi, frame.steps.x, 0);
-    if enhanced {
+    if enhanced || (frame.sea_smooth_layer & SEA_SMOOTH_ORIGINAL) != 0u {
         // sea::SeaPattern::smoothed: 2 x 2 premultiplied average (removes the
         // checkerboard), blended into the next step. Made at upload when the arrays
         // have room (sea_smooth_layer): one load per step instead of four.
         var s: vec4<f32>;
         var f: vec4<f32>;
-        let n = frame.sea_smooth_layer;
+        let n = frame.sea_smooth_layer & ~SEA_SMOOTH_ORIGINAL;
         if n != 0u {
             s = mix(textureLoad(sea_sprite, pi, frame.steps.x + n, 0),
                     textureLoad(sea_sprite, pi, frame.steps.y + n, 0), frame.frac);
@@ -1787,8 +1852,158 @@ fn sea_submerged_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32>
         let shaded = sea_shade(pos, true);
         return vec4<f32>(shaded.rgb, 0.7 * (1.0 - piece.transparent));
     }
-    let pi = vec2<i32>(wrap(px.x, frame.pattern_size.x), wrap(px.y, frame.pattern_size.y));
-    let sprite = textureLoad(sea_sprite, pi, frame.steps.x, 0);
+    let sprite = original_sprite(px);
+    if sprite.a == 0.0 {
+        discard;
+    }
+    return vec4<f32>(sprite.rgb, sprite.a * (1.0 - piece.transparent));
+}
+
+// ---- The original water's own programs (GpuLimits::original_programs) ----
+// sea_fs, objects_fs and sea_submerged_fs carry the whole wave and river simulation, and mobile
+// GPUs pay for its size (registers, threads) even when a uniform switches it off. These draw the
+// same picture as they do with frame.enhanced == 0 and never reach sea_shade.
+fn original_filled(px: vec2<i32>) -> vec3<f32> {
+    let pi = pattern_px(px);
+    if (frame.sea_smooth_layer & SEA_SMOOTH_ORIGINAL) == 0u {
+        return textureLoad(sea_filled, pi, frame.steps.x, 0).rgb;
+    }
+    let n = frame.sea_smooth_layer & ~(SEA_SMOOTH_ORIGINAL | SEA_SMOOTHED_ONLY);
+    if n != 0u || (frame.sea_smooth_layer & SEA_SMOOTHED_ONLY) != 0u {
+        return unpremultiply(mix(textureLoad(sea_filled, pi, frame.steps.x + n, 0),
+                                 textureLoad(sea_filled, pi, frame.steps.y + n, 0), frame.frac)).rgb;
+    }
+    return unpremultiply(mix(smoothed_filled(px, frame.steps.x),
+                             smoothed_filled(px, frame.steps.y), frame.frac)).rgb;
+}
+
+@fragment
+fn sea_original_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let px = scene_px(pos);
+    var cover = 255u;
+    if (chunk.flags & 4u) != 0u {
+        let f = textureLoad(field_tex, chunk_local(px), 0);
+        cover = select(0u, f.r, (f.a & 1u) != 0u);
+    }
+    let opacity = 1.0 - piece.transparent;
+    if cover == 255u {
+        return vec4<f32>(original_filled(px), opacity); // open sea hides what lies under it
+    }
+    let under = textureLoad(under_tex, vec2<i32>(floor(pos.xy)), 0).rgb;
+    if cover == 0u {
+        return vec4<f32>(under, opacity);
+    }
+    let sprite = original_sprite(px);
+    let c = under * (1.0 - sprite.a) + sprite.rgb * sprite.a;
+    return vec4<f32>(mix(c, original_filled(px), f32(cover - 1u) / 254.0), opacity);
+}
+
+// sea_original_fs for a pass that already holds the ground (GpuLimits::tile_gpu): the same mix as a
+// premultiplied colour, so that blending does what reading under_tex did. No fading chunks.
+@fragment
+fn sea_original_over_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let px = scene_px(pos);
+    var cover = 255u;
+    if (chunk.flags & 4u) != 0u {
+        let f = textureLoad(field_tex, chunk_local(px), 0);
+        cover = select(0u, f.r, (f.a & 1u) != 0u);
+    }
+    if cover == 0u {
+        return vec4<f32>(0.0);
+    }
+    let filled = original_filled(px);
+    if cover == 255u {
+        return vec4<f32>(filled, 1.0);
+    }
+    let sprite = original_sprite(px);
+    let k = f32(cover - 1u) / 254.0;
+    return vec4<f32>(sprite.rgb * (sprite.a * (1.0 - k)) + filled * k,
+                     1.0 - (1.0 - sprite.a) * (1.0 - k));
+}
+
+// GpuLimits::bake_sea: the pattern's two pictures of this frame, made once for one period of the
+// pattern, so that a pixel of the sea is one read (two along a coast) without any blending of steps.
+@group(3) @binding(12) var baked_sprite: texture_2d<f32>; // premultiplied
+@group(3) @binding(13) var baked_filled: texture_2d<f32>;
+@group(3) @binding(14) var baked_smp: sampler; // nearest, repeating
+
+struct BakedSea {
+    @location(0) sprite: vec4<f32>,
+    @location(1) filled: vec4<f32>,
+}
+
+@fragment
+fn sea_bake_fs(@builtin(position) pos: vec4<f32>) -> BakedSea {
+    let px = vec2<i32>(floor(pos.xy));
+    return BakedSea(premul(original_sprite(px)), vec4<f32>(original_filled(px), 1.0));
+}
+
+fn baked_uv(px: vec2<i32>) -> vec2<f32> {
+    return (vec2<f32>(px) + 0.5) / vec2<f32>(frame.pattern_size);
+}
+
+// Water without any land in the chunk: opaque.
+@fragment
+fn sea_baked_open_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    return vec4<f32>(textureSampleLevel(baked_filled, baked_smp, baked_uv(scene_px(pos)), 0.0).rgb, 1.0);
+}
+
+// sea_original_over_fs from the baked pictures, for a chunk with a sea field.
+@fragment
+fn sea_baked_over_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let px = scene_px(pos);
+    let f = textureLoad(field_tex, chunk_local(px), 0);
+    let cover = select(0u, f.r, (f.a & 1u) != 0u);
+    if cover == 0u {
+        return vec4<f32>(0.0);
+    }
+    let uv = baked_uv(px);
+    let filled = textureSampleLevel(baked_filled, baked_smp, uv, 0.0).rgb;
+    if cover == 255u {
+        return vec4<f32>(filled, 1.0);
+    }
+    let sprite = textureSampleLevel(baked_sprite, baked_smp, uv, 0.0);
+    let k = f32(cover - 1u) / 254.0;
+    return vec4<f32>(sprite.rgb * (1.0 - k) + filled * k, 1.0 - (1.0 - sprite.a) * (1.0 - k));
+}
+
+@fragment
+fn objects_original_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let px = scene_px(pos);
+    if piece.kind == 0u && in_patch_rect(px) {
+        discard;
+    }
+    var c: vec4<f32>;
+    if frame.grid_step != 1.0 {
+        var sum = vec4<f32>(0.0);
+        for (var i = 0; i < 4; i = i + 1) {
+            sum = sum + premul(textureLoad(objects_tex, chunk_local(scene_sample(pos, i)), 0));
+        }
+        c = unpremultiply(sum * 0.25);
+    } else {
+        c = textureLoad(objects_tex, chunk_local(px), 0);
+    }
+    if c.a == 0.0 {
+        discard;
+    }
+    return vec4<f32>(c.rgb, c.a * (1.0 - piece.transparent));
+}
+
+@fragment
+fn sea_submerged_original_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    if (chunk.flags & 68u) != 68u || piece.kind != 0u {
+        discard;
+    }
+    let px = scene_px(pos);
+    let local = chunk_local(px);
+    if textureLoad(submerged_tex, local, 0).r == 0u || in_patch_rect(px) {
+        discard;
+    }
+    let f = textureLoad(field_tex, local, 0);
+    if f.r == 0u || (f.a & 1u) == 0u {
+        discard;
+    }
+    let sprite = original_sprite(px);
     if sprite.a == 0.0 {
         discard;
     }
@@ -1830,7 +2045,18 @@ fn patch_objects_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32>
     if p_local.x < 0 || p_local.y < 0 || p_local.x >= patch_u.size.x || p_local.y >= patch_u.size.y {
         discard;
     }
-    let c = textureLoad(patch_objects, p_local, 0);
+    var c: vec4<f32>;
+    if frame.grid_step != 1.0 {
+        var sum = vec4<f32>(0.0);
+        for (var i = 0; i < 4; i = i + 1) {
+            let q = clamp(scene_sample(pos, i) - patch_u.origin, vec2<i32>(0),
+                          patch_u.size - vec2<i32>(1));
+            sum = sum + premul(textureLoad(patch_objects, q, 0));
+        }
+        c = unpremultiply(sum * 0.25);
+    } else {
+        c = textureLoad(patch_objects, p_local, 0);
+    }
     if c.a == 0.0 {
         discard;
     }
@@ -1877,8 +2103,7 @@ fn patch_submerged_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f3
     if f.r == 0u || (f.a & 1u) == 0u {
         discard;
     }
-    let pi = vec2<i32>(wrap(px.x, frame.pattern_size.x), wrap(px.y, frame.pattern_size.y));
-    let sprite = textureLoad(sea_sprite, pi, frame.steps.x, 0);
+    let sprite = original_sprite(px);
     if sprite.a == 0.0 {
         discard;
     }
@@ -2154,6 +2379,7 @@ fn sprite_fs(in: SpriteOut) -> @location(0) vec4<f32> {
     let flags = in.layer_shadow.y;
     var fig_h64_override = -1;
     var ghost_shade = 1.0;
+    var covered = 1.0; // share of the pixel, for shadows
     var c: vec4<f32>;
     if (flags & 32u) != 0u {
         let vp = vec2<i32>(floor(in.pos.xy));
@@ -2185,8 +2411,9 @@ fn sprite_fs(in: SpriteOut) -> @location(0) vec4<f32> {
                             i32(tr) - i32(tl), hl && hr);
             let gy = select(select(select(0, 2 * (ti32 - i32(tu)), hu), 2 * (i32(td) - ti32), hd),
                             i32(td) - i32(tu), hu && hd);
-            let sx_q4 = (clamp(gx, -16384, 16384) * lq8) >> 10u;
-            let sy_q4 = (clamp(gy, -16384, 16384) * lq8) >> 10u;
+            let step = max(i32(round(frame.grid_step * 256.0)), 1);
+            let sx_q4 = ((clamp(gx, -16384, 16384) * 256 / step) * lq8) >> 10u;
+            let sy_q4 = ((clamp(gy, -16384, 16384) * 256 / step) * lq8) >> 10u;
             let delta = clamp((-(sx_q4 + 2 * sy_q4)) >> 1u, -60, 20);
             ghost_shade = f32(256 + delta) / 256.0;
         }
@@ -2208,10 +2435,23 @@ fn sprite_fs(in: SpriteOut) -> @location(0) vec4<f32> {
         c = vec4<f32>(min(c.rgb * ghost_shade, vec3<f32>(1.0)), c.a);
     } else if in.scaled != 0u {
         c = sprite_scaled(in, local);
+    } else if frame.grid_step != 1.0 {
+        let hi = vec2<i32>(in.size) - vec2<i32>(1);
+        var sum = vec4<f32>(0.0);
+        covered = 0.0;
+        for (var i = 0; i < 4; i = i + 1) {
+            let q = clamp(scene_sample(in.pos, i) - in.dst, vec2<i32>(0), hi);
+            let s = textureLoad(atlas, in.src + q, in.layer_shadow.x, 0);
+            sum = sum + premul(s);
+            covered = covered + select(0.0, 0.25, s.a > 0.0);
+        }
+        c = unpremultiply(sum * 0.25);
+        local = clamp(local, vec2<i32>(0), hi);
     } else {
         c = textureLoad(atlas, in.src + local, in.layer_shadow.x, 0);
     }
-    if (flags & 0x20000u) != 0u && frame.enhanced != 0u && frame.ship_water != 0.0 {
+    // With bit 1 it is a building ghost, where 0x20000 means amber.
+    if (flags & 0x20002u) == 0x20000u && frame.enhanced != 0u && frame.ship_water != 0.0 {
         // Ships & boats in enhanced water: also adds translucent foam under the keel;
         // fall through so depth-tested water units still occlude against obj_depth_view.
         c = ship_in_water(c, in, local);
@@ -2312,7 +2552,7 @@ fn sprite_fs(in: SpriteOut) -> @location(0) vec4<f32> {
     }
     if (flags & 1u) != 0u {
         // iso::SHADOW: 37.5 % black.
-        return vec4<f32>(0.0, 0.0, 0.0, 96.0 / 255.0 * in.opacity);
+        return vec4<f32>(0.0, 0.0, 0.0, 96.0 / 255.0 * in.opacity * covered);
     }
     if (flags & 2u) != 0u {
         // Placement preview ghost: bit 1 = valid translucent ghost (72% alpha; 90% for draped
@@ -2502,12 +2742,57 @@ fn scale_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     return vec4<f32>(sharp, col.a);
 }
 
+// scale_bicubic for phones and tablets (GpuLimits::tile_gpu): the same Catmull-Rom curve from five
+// filtered samples. The two middle weights of an axis fall into one sample between their pixels; the
+// four corners, which have the smallest weights, are left out.
+@group(3) @binding(2) var scale_smp: sampler;
+
+@fragment
+fn scale_fast_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let src = vec2<f32>(scale_u.off_x, scale_u.off_y) + pos.xy / scale_u.scale;
+    let c = floor(src - vec2<f32>(0.5)) + vec2<f32>(0.5); // centre of the upper left middle pixel
+    let t = src - c;
+    let w0 = t * (vec2<f32>(-0.5) + t * (vec2<f32>(1.0) - 0.5 * t));
+    let w1 = vec2<f32>(1.0) + t * t * (vec2<f32>(-2.5) + 1.5 * t);
+    let w2 = t * (vec2<f32>(0.5) + t * (vec2<f32>(2.0) - 1.5 * t));
+    let w3 = t * t * (vec2<f32>(-0.5) + 0.5 * t);
+    let wm = w1 + w2;
+    let hi = vec2<f32>(f32(scale_u.src_w), f32(scale_u.src_h)) - vec2<f32>(0.5);
+    let px = vec2<f32>(1.0) / vec2<f32>(textureDimensions(scale_src));
+    let p0 = max(c - vec2<f32>(1.0), vec2<f32>(0.5)) * px;
+    let pm = clamp(c + w2 / wm, vec2<f32>(0.5), hi) * px;
+    let p3 = min(c + vec2<f32>(2.0), hi) * px;
+    let mid = textureSampleLevel(scale_src, scale_smp, pm, 0.0).rgb;
+    let n = textureSampleLevel(scale_src, scale_smp, vec2<f32>(pm.x, p0.y), 0.0).rgb;
+    let s = textureSampleLevel(scale_src, scale_smp, vec2<f32>(pm.x, p3.y), 0.0).rgb;
+    let w = textureSampleLevel(scale_src, scale_smp, vec2<f32>(p0.x, pm.y), 0.0).rgb;
+    let e = textureSampleLevel(scale_src, scale_smp, vec2<f32>(p3.x, pm.y), 0.0).rgb;
+    let km = wm.x * wm.y;
+    let kn = wm.x * w0.y;
+    let ks = wm.x * w3.y;
+    let kw = w0.x * wm.y;
+    let ke = w3.x * wm.y;
+    let sum = (mid * km + n * kn + s * ks + w * kw + e * ke) / (km + kn + ks + kw + ke);
+    // Against halos, as scale_bicubic does.
+    let lo = min(mid, min(min(n, s), min(w, e))) - vec3<f32>(0.04);
+    let up = max(mid, max(max(n, s), max(w, e))) + vec3<f32>(0.04);
+    return vec4<f32>(clamp(clamp(sum, lo, up), vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+}
+
 // ---- UI overlay (ADR 0004 R1, the GPU path): one straight-alpha RGBA image, exactly the
 // target's own size, alpha-blended over the whole frame as a single full-screen quad - the GPU
 // counterpart of app::draw_live_screen_rgba. Reuses scale_vs's own full-screen triangle; its own
 // pipeline's group 3 holds only the texture (no uniform - a straight 1:1 pixel sample, never
 // resampled, matching the CPU path's own exact-size gate, R3 still open).
 @group(3) @binding(0) var ui_overlay_src: texture_2d<f32>;
+
+// The blocks of the overlay that hold something (GpuLimits::tile_gpu), one instance each.
+@vertex
+fn ui_block_vs(@builtin(vertex_index) i: u32,
+               @location(0) ndc: vec4<f32>) -> @builtin(position) vec4<f32> {
+    return vec4<f32>(select(ndc.x, ndc.z, i == 1u || i >= 4u),
+                     select(ndc.y, ndc.w, i == 2u || i == 3u || i == 5u), 0.0, 1.0);
+}
 
 @fragment
 fn ui_overlay_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
@@ -2738,7 +3023,7 @@ fn range_is_lit(t: vec2<i32>) -> bool {
 
 fn range_tile_from_th(th: u32, pos_xy: vec2<f32>) -> vec4<f32> {
     let z = select(max(f32(th) / 64.0, 32.0), 32.0, th == 0xFFFFu);
-    let sp = vec2<f32>(frame.view_origin) + pos_xy;
+    let sp = vec2<f32>(frame.view_origin) + grid_pos(pos_xy);
     let p0 = vec2<f32>(sp.x, sp.y + z * frame.river_lambda);
     let ft = tile_pos(p0);
     let fl = floor(ft);
@@ -2966,7 +3251,8 @@ fn building_hl_fs(in: BuildingHlOut) -> @location(0) vec4<f32> {
         let th = textureLoad(terrain_view, vp, 0).r;
         let front = textureLoad(obj_depth_view, vp, 0).r;
         let ref_h = select(i32(th), 0, th == 0xFFFFu);
-        let scene_dz = range_depth_at_f(vp.y, ref_h) - f32(front) * 16.0;
+        let gy = i32(floor(grid_pos(in.pos.xy).y));
+        let scene_dz = range_depth_at_f(gy, ref_h) - f32(front) * 16.0;
         var pd = f32(in.depth_meta.x);
         if cls == 1u {
             let zb = textureLoad(hl_atlas_z, ac, layer, 0).r;
@@ -2977,7 +3263,7 @@ fn building_hl_fs(in: BuildingHlOut) -> @location(0) vec4<f32> {
         } else {
             let draped = (flags & 64u) != 0u;
             let h64 = select(i32(64u * ((flags >> 8u) & 0xFFu)), i32(th), draped && th != 0xFFFFu);
-            pd = range_depth_at_f(vp.y, h64);
+            pd = range_depth_at_f(gy, h64);
         }
         if pd > scene_dz + 384.0 {
             discard;

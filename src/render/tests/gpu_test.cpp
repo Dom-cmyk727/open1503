@@ -1,6 +1,7 @@
 // GPU device, shaders and compositor (wgpu-native). Skips when the machine
 // has no GPU adapter (e.g. CI runners without one) and, for the frame
 // comparison, without the game files (ANNO1503_GAME_DIR).
+#include <fstream>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -252,8 +253,10 @@ TEST_CASE("the frame uniform matches struct Frame in gpu.wgsl") {
     f.patch_origin = {12, -4};
     f.patch_size = {64, 48};
     f.world_size = {500.0F, 350.0F};
+    f.grid_offset = {0.25F, 0.75F};
+    f.grid_step = 1.75F;
     const auto b = gpu::frame_uniform_bytes(f);
-    REQUIRE(b.size() == 128);
+    REQUIRE(b.size() == 144);
     auto u32_at = [&](std::size_t o) {
         return std::uint32_t{b[o]} | std::uint32_t{b[o + 1]} << 8 | std::uint32_t{b[o + 2]} << 16 |
                std::uint32_t{b[o + 3]} << 24;
@@ -297,6 +300,9 @@ TEST_CASE("the frame uniform matches struct Frame in gpu.wgsl") {
     CHECK(f32_at(116) == 3125.0F); // independent river phase
     CHECK(f32_at(120) == 500.0F); // world_size.x
     CHECK(f32_at(124) == 350.0F); // world_size.y
+    CHECK(f32_at(128) == 0.25F); // grid_offset.x
+    CHECK(f32_at(132) == 0.75F); // grid_offset.y
+    CHECK(f32_at(136) == 1.75F); // grid_step
     f.sea_smooth_layer = 9;
     CHECK(gpu::frame_uniform_bytes(f)[112] == 9);
     f.river_flow = false;
@@ -450,6 +456,9 @@ TEST_CASE("enhanced water without the wave simulation stays close to the CPU pat
     gpu::GpuLimits limits;
     limits.uploads_per_frame = SIZE_MAX;
     limits.wave_simulation = false;
+    // The CPU path's tier: otherwise an integrated GPU picks one by a timing that varies from run
+    // to run.
+    limits.river_quality = render::RiverQuality::High;
     constexpr int kW = 1280, kH = 720;
     for (const char* name : {"Single_01.sze", "Single_24.sze"}) {
         const Loaded loaded = load_scene(*dir, name);
@@ -597,6 +606,338 @@ TEST_CASE("set_prewarm_chunks starts and changes the pre-creation of planes") {
     CHECK(g.errors() == 0);
 }
 
+TEST_CASE("Resample::direct: the zoomed-out picture is close to the reduced scene grid, without "
+          "seams (game files)") {
+    const auto dir = anno::test::game_dir();
+    if (!dir) {
+        MESSAGE("skipping: ANNO1503_GAME_DIR not set");
+        return;
+    }
+    auto ctx = device_or_skip();
+    if (!ctx) {
+        return;
+    }
+    constexpr int kW = 1000, kH = 640;
+    const char* name = "Single_24.sze";
+    const Loaded loaded = load_scene(*dir, name);
+    const render::Rect at = digest_view(*loaded.scene, name, 2, kW, kH);
+    for (const double scale : {0.55, 0.71}) {
+        CAPTURE(scale);
+        auto rv = gpu::resampled_view(at.x + at.w / 2 + 0.3, at.y + at.h / 2 + 0.6, kW, kH, scale,
+                                      gpu::ResampleFilter::Area);
+        const auto shoot = [&](bool direct) {
+            gpu::GpuLimits limits;
+            limits.uploads_per_frame = SIZE_MAX;
+            limits.smooth_original_sea = true;
+            auto g = gpu::GpuFrame::create(*ctx, WGPUTextureFormat_RGBA8Unorm, limits);
+            REQUIRE(g);
+            const auto target = g.value()->offscreen_target(kW, kH);
+            render::FrameRenderer frames(4, false);
+            rv.resample.direct = direct;
+            g.value()->render(frames, *loaded.scene, rv.view, 2, 1000,
+                              render::WaterStyle::Original, target.second.get(),
+                              &rv.resample);
+            CHECK(g.value()->errors() == 0);
+            return g.value()->read_back(target.first.get(), kW, kH);
+        };
+        const auto grid = shoot(false), direct = shoot(true);
+        REQUIRE(grid.size() == direct.size());
+        REQUIRE(grid.size() == std::size_t{kW} * kH * 4);
+        if (const char* out = std::getenv("ANNO_DIRECT_ZOOM_OUT"); out != nullptr) {
+            const std::string base = std::string(out) + "/" + std::to_string(scale);
+            std::ofstream(base + "_grid.rgba", std::ios::binary)
+                .write(reinterpret_cast<const char*>(grid.data()),
+                       static_cast<std::streamsize>(grid.size()));
+            std::ofstream(base + "_direct.rgba", std::ios::binary)
+                .write(reinterpret_cast<const char*>(direct.data()),
+                       static_cast<std::streamsize>(direct.size()));
+        }
+        // Over the picture, and per row and column: a chunk's seam would stand out in one.
+        double sum = 0;
+        std::vector<double> rows(kH), cols(kW);
+        for (int y = 0; y < kH; ++y) {
+            for (int x = 0; x < kW; ++x) {
+                for (int c = 0; c < 3; ++c) {
+                    const std::size_t i = (std::size_t(y) * kW + std::size_t(x)) * 4 + std::size_t(c);
+                    const double d = std::abs(int{grid[i]} - int{direct[i]}) / 3.0;
+                    sum += d;
+                    rows[std::size_t(y)] += d / kW;
+                    cols[std::size_t(x)] += d / kH;
+                }
+            }
+        }
+        const double mean = sum / (double{kW} * kH);
+        const double row = *std::max_element(rows.begin(), rows.end());
+        const double col = *std::max_element(cols.begin(), cols.end());
+        MESSAGE("mean difference ", mean, ", worst row ", row, ", worst column ", col);
+        CHECK(mean < 8.0);
+        CHECK(row < 20.0);
+        CHECK(col < 20.0);
+    }
+}
+
+TEST_CASE("original_programs: the original water's own programs draw the same picture (game files)") {
+    const auto dir = anno::test::game_dir();
+    if (!dir) {
+        MESSAGE("skipping: ANNO1503_GAME_DIR not set");
+        return;
+    }
+    auto ctx = device_or_skip();
+    if (!ctx) {
+        return;
+    }
+    constexpr int kW = 1000, kH = 640;
+    const char* name = "Single_24.sze";
+    const Loaded loaded = load_scene(*dir, name);
+    for (const std::size_t group : {std::size_t{0}, std::size_t{1}, std::size_t{2}}) {
+        for (const bool smooth : {false, true}) {
+            for (const bool direct : {false, true}) {
+                CAPTURE(group);
+                CAPTURE(smooth);
+                CAPTURE(direct);
+                const render::Rect at = digest_view(*loaded.scene, name, group, kW, kH);
+                auto rv = gpu::resampled_view(at.x + at.w / 2 + 0.3, at.y + at.h / 2 + 0.6, kW, kH,
+                                              0.6, gpu::ResampleFilter::Area);
+                rv.resample.direct = true;
+                const auto shoot = [&](bool own, bool baked = false) {
+                    gpu::GpuLimits limits;
+                    limits.uploads_per_frame = SIZE_MAX;
+                    limits.smooth_original_sea = smooth;
+                    limits.original_programs = own;
+                    limits.tile_gpu = limits.bake_sea = baked;
+                    auto g = gpu::GpuFrame::create(*ctx, WGPUTextureFormat_RGBA8Unorm, limits);
+                    REQUIRE(g);
+                    const auto target = g.value()->offscreen_target(kW, kH);
+                    render::FrameRenderer frames(4, false);
+                    g.value()->render(frames, *loaded.scene, direct ? rv.view : at, group, 1010,
+                                      render::WaterStyle::Original, target.second.get(),
+                                      direct ? &rv.resample : nullptr);
+                    CHECK(g.value()->errors() == 0);
+                    return g.value()->read_back(target.first.get(), kW, kH);
+                };
+                const auto shared = shoot(false), own = shoot(true);
+                REQUIRE(shared.size() == std::size_t{kW} * kH * 4);
+                REQUIRE(own.size() == shared.size());
+                int worst = 0;
+                for (std::size_t i = 0; i < own.size(); ++i) {
+                    worst = std::max(worst, std::abs(int{own[i]} - int{shared[i]}));
+                }
+                CHECK(worst <= 1); // rounding
+                // The sea's steps blended beforehand, rounded once more (GpuLimits::bake_sea).
+                const auto baked = shoot(true, true);
+                REQUIRE(baked.size() == own.size());
+                worst = 0;
+                for (std::size_t i = 0; i < own.size(); ++i) {
+                    worst = std::max(worst, std::abs(int{baked[i]} - int{own[i]}));
+                }
+                CHECK(worst <= 2);
+            }
+        }
+    }
+}
+
+TEST_CASE("release_sea: freeing the sea patterns changes no picture, nor does a change of the water "
+          "style after it (game files)") {
+    const auto dir = anno::test::game_dir();
+    if (!dir) {
+        MESSAGE("skipping: ANNO1503_GAME_DIR not set");
+        return;
+    }
+    auto ctx = device_or_skip();
+    if (!ctx) {
+        return;
+    }
+    constexpr int kW = 1000, kH = 640;
+    const char* name = "Single_24.sze";
+    const auto shoot = [&](bool release) {
+        Loaded loaded = load_scene(*dir, name);
+        // Shared, as in the game: the patterns are made again in the background.
+        const std::shared_ptr<render::Scene> scene = std::move(loaded.scene);
+        gpu::GpuLimits limits;
+        limits.uploads_per_frame = SIZE_MAX;
+        limits.smooth_original_sea = true;
+        limits.original_programs = true;
+        limits.release_sea = release;
+        limits.sea_steps_per_frame = 2; // of the groups not shown
+        auto g = gpu::GpuFrame::create(*ctx, WGPUTextureFormat_RGBA8Unorm, limits);
+        REQUIRE(g);
+        const auto target = g.value()->offscreen_target(kW, kH);
+        render::FrameRenderer frames(4, false);
+        const auto draw = [&](std::size_t group, render::WaterStyle style) {
+            g.value()->render(frames, *scene, digest_view(*scene, name, group, kW, kH),
+                              group, 1010, style, target.second.get());
+        };
+        const auto built = [&] {
+            bool any = false;
+            for (std::size_t i = 0; i < scene->levels().size(); ++i) {
+                any = any || scene->sea_if_ready(i) != nullptr;
+            }
+            return any;
+        };
+        std::vector<std::vector<std::uint8_t>> pictures;
+        for (const auto style : {render::WaterStyle::Original, render::WaterStyle::Enhanced,
+                                 render::WaterStyle::Original}) {
+            for (const std::size_t group : {std::size_t{1}, std::size_t{0}}) {
+                CAPTURE(group);
+                draw(group, style);
+                pictures.push_back(g.value()->read_back(target.first.get(), kW, kH));
+            }
+            // The other groups are made in the background, uploaded a few steps a frame, and freed.
+            for (int i = 0; release && built() && i < 2000; ++i) {
+                draw(0, style);
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            CHECK(built() != release);
+        }
+        CHECK(g.value()->errors() == 0);
+        return pictures;
+    };
+    const auto kept = shoot(false), freed = shoot(true);
+    REQUIRE(kept.size() == freed.size());
+    for (std::size_t i = 0; i < kept.size(); ++i) {
+        CAPTURE(i);
+        CHECK(kept[i] == freed[i]);
+    }
+}
+
+TEST_CASE("trim_memory and the sea blended every 28 ms: later pictures are those of a new frame "
+          "(game files)") {
+    const auto dir = anno::test::game_dir();
+    if (!dir) {
+        MESSAGE("skipping: ANNO1503_GAME_DIR not set");
+        return;
+    }
+    auto ctx = device_or_skip();
+    if (!ctx) {
+        return;
+    }
+    constexpr int kW = 1000, kH = 640;
+    const char* name = "Single_24.sze";
+    const Loaded loaded = load_scene(*dir, name);
+    const render::Rect at = digest_view(*loaded.scene, name, 1, kW, kH);
+    struct Drawer {
+        std::unique_ptr<gpu::GpuFrame> gpu;
+        render::FrameRenderer frames{4, false};
+    };
+    const auto make = [&] {
+        gpu::GpuLimits limits;
+        limits.uploads_per_frame = SIZE_MAX;
+        limits.smooth_original_sea = true;
+        limits.original_programs = true;
+        limits.tile_gpu = true;
+        limits.bake_sea = true;
+        limits.pool_planes = 160;
+        auto g = gpu::GpuFrame::create(*ctx, WGPUTextureFormat_RGBA8Unorm, limits);
+        REQUIRE(g);
+        auto d = std::make_unique<Drawer>();
+        d->gpu = std::move(g).value();
+        return d;
+    };
+    const auto draw = [&](Drawer& d, std::uint64_t time) {
+        const auto target = d.gpu->offscreen_target(kW, kH);
+        d.gpu->render(d.frames, *loaded.scene, at, 1, time, render::WaterStyle::Original,
+                      target.second.get());
+        CHECK(d.gpu->errors() == 0);
+        return d.gpu->read_back(target.first.get(), kW, kH);
+    };
+    const auto fresh = make(), used = make();
+    const auto first = draw(*used, 1010);
+    used->gpu->switch_rotation_slot(1); // parks the chunks
+    CHECK(draw(*used, 1010) == first);
+    CHECK(used->gpu->parked_cache_stats().chunks > 0);
+    used->gpu->trim_memory();
+    CHECK(used->gpu->parked_cache_stats().chunks == 0);
+    CHECK(draw(*used, 1010) == first); // the shown chunks are still there
+    used->gpu->switch_rotation_slot(0);
+    CHECK(draw(*used, 1010) == first); // the parked ones are made again
+    (void)draw(*used, 1020);           // with the sea of 1010
+    const auto later = draw(*used, 1040);
+    CHECK(later == draw(*fresh, 1040));
+    CHECK(later != first);
+}
+
+TEST_CASE("smooth_original_sea: the original water loses its checkerboard and its jumps between "
+          "steps, and the land stays (game files)") {
+    const auto dir = anno::test::game_dir();
+    if (!dir) {
+        MESSAGE("skipping: ANNO1503_GAME_DIR not set");
+        return;
+    }
+    auto ctx = device_or_skip();
+    if (!ctx) {
+        return;
+    }
+    constexpr int kW = 1280, kH = 720;
+    const char* name = "Single_24.sze";
+    const Loaded loaded = load_scene(*dir, name);
+    const render::Rect view = digest_view(*loaded.scene, name, 1, kW, kH);
+    struct Shot {
+        std::vector<std::uint8_t> px;                 // the last picture
+        std::vector<std::vector<std::uint8_t>> before; // the ones before it, 33 ms apart
+    };
+    const auto shoot = [&](bool smooth) {
+        gpu::GpuLimits limits;
+        limits.uploads_per_frame = SIZE_MAX;
+        limits.smooth_original_sea = smooth;
+        auto g = gpu::GpuFrame::create(*ctx, WGPUTextureFormat_RGBA8Unorm, limits);
+        REQUIRE(g);
+        const auto target = g.value()->offscreen_target(kW, kH);
+        render::FrameRenderer frames(4, false);
+        Shot shot;
+        for (std::uint64_t t = 1000; t < 1000 + 33 * 12; t += 33) {
+            g.value()->render(frames, *loaded.scene, view, 1, t, render::WaterStyle::Original,
+                              target.second.get());
+            if (!shot.px.empty()) {
+                shot.before.push_back(std::move(shot.px));
+            }
+            shot.px = g.value()->read_back(target.first.get(), kW, kH);
+        }
+        return shot;
+    };
+    const Shot plain = shoot(false), smooth = shoot(true);
+    REQUIRE(plain.px.size() == smooth.px.size());
+    // Over the water: how much neighbours in a row alternate, and the change from one picture to
+    // the next.
+    double rough_plain = 0, rough_smooth = 0;
+    std::vector<double> change_plain(plain.before.size()), change_smooth(plain.before.size());
+    std::size_t water = 0;
+    for (std::size_t i = 4; i + 4 < plain.px.size(); i += 4) {
+        if (std::equal(&plain.px[i], &plain.px[i] + 3, &smooth.px[i])) {
+            continue; // land, objects
+        }
+        ++water;
+        const auto rough = [i](const std::vector<std::uint8_t>& p) {
+            return std::abs(2 * p[i] - p[i - 4] - p[i + 4]);
+        };
+        rough_plain += rough(plain.px);
+        rough_smooth += rough(smooth.px);
+        const auto add = [i](const Shot& shot, std::vector<double>& change) {
+            for (std::size_t k = 0; k < change.size(); ++k) {
+                const auto& next = k + 1 < change.size() ? shot.before[k + 1] : shot.px;
+                change[k] += std::abs(next[i] - shot.before[k][i]);
+            }
+        };
+        add(plain, change_plain);
+        add(smooth, change_smooth);
+    }
+    const double jump_plain = *std::max_element(change_plain.begin(), change_plain.end());
+    const double jump_smooth = *std::max_element(change_smooth.begin(), change_smooth.end());
+    MESSAGE("water pixels " << water << ", roughness " << rough_plain << " -> " << rough_smooth
+                            << ", largest change between frames " << jump_plain << " -> "
+                            << jump_smooth);
+    CHECK(water > 10000);
+    CHECK(water < plain.px.size() / 4);
+    CHECK(rough_smooth < 0.5 * rough_plain);
+    CHECK(jump_smooth < 0.75 * jump_plain);
+    if (const char* out = std::getenv("ANNO_SHOT_DIR")) {
+        for (const auto& [file, shot] : {std::pair{"plain.rgba", &plain}, {"smooth.rgba", &smooth}}) {
+            std::ofstream(std::filesystem::path(out) / file, std::ios::binary)
+                .write(reinterpret_cast<const char*>(shot->px.data()),
+                       static_cast<std::streamsize>(shot->px.size()));
+        }
+    }
+}
+
 TEST_CASE("the wave simulation fades in over wave_fade_ms: the sea is the mix of the analytic and "
           "the simulated frame (game files)") {
     const auto dir = anno::test::game_dir();
@@ -637,8 +978,9 @@ TEST_CASE("the wave simulation fades in over wave_fade_ms: the sea is the mix of
     for (std::uint64_t t = 1000; t <= kEnd; t += 33) {
         s.value()->render(fs, *scene, view, 1, t, render::WaterStyle::Enhanced, ts.second.get());
         f.value()->render(ff, *scene, view, 1, t, render::WaterStyle::Enhanced, tf.second.get());
+        // A runs them too: the rivers remember the frames before, whatever the sea does.
+        a.value()->render(fa, *scene, view, 1, t, render::WaterStyle::Enhanced, ta.second.get());
     }
-    a.value()->render(fa, *scene, view, 1, kEnd, render::WaterStyle::Enhanced, ta.second.get());
     const auto ps = s.value()->read_back(ts.first.get(), kW, kH);
     const auto pa = a.value()->read_back(ta.first.get(), kW, kH);
     REQUIRE(ps.size() == pa.size());
@@ -6780,6 +7122,308 @@ TEST_CASE("offscreen targets shrink after the views have been small for offscree
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
     CHECK(k.offscreen_bytes() == kept_bytes);
+}
+
+TEST_CASE("tile_gpu: the same picture with targets of the window's size and one last pass") {
+    auto ctx = device_or_skip();
+    if (!ctx) {
+        return;
+    }
+    constexpr std::uint32_t kW = 300, kH = 200;
+    const EmptyScene es = empty_scene();
+    std::vector<std::uint8_t> mask(std::size_t{kW / 4} * (kH / 4));
+    for (std::size_t i = 0; i < mask.size(); ++i) {
+        mask[i] = i % (kW / 4) < kW / 8 ? 0 : 255;
+    }
+    const gpu::TerritoryVeil veil{mask.data(), kW / 4, kH / 4, 1u};
+    anno::assets::Rgba ui;
+    ui.width = static_cast<std::uint16_t>(kW);
+    ui.height = static_cast<std::uint16_t>(kH);
+    ui.pixels.assign(std::size_t{kW} * kH * 4, 0);
+    for (std::size_t i = 0; i < std::size_t{kW} * 40; ++i) { // a half transparent bar on top
+        ui.pixels[i * 4] = 220;
+        ui.pixels[i * 4 + 1] = static_cast<std::uint8_t>(i % 200);
+        ui.pixels[i * 4 + 3] = static_cast<std::uint8_t>(i % kW < 100 ? 255 : 128);
+    }
+    // 1:1, a grid larger than the window (reduced), one drawn at the window's size, a smaller one.
+    struct Case {
+        double scale;
+        bool direct;
+    };
+    for (const Case c : {Case{1.0, false}, Case{0.85, false}, Case{0.6, true}, Case{1.4, false}}) {
+        CAPTURE(c.scale);
+        auto rv = gpu::resampled_view(400.0, 300.0, kW, kH, c.scale, gpu::ResampleFilter::Area);
+        rv.resample.direct = c.direct;
+        const auto shoot = [&](bool tile) {
+            gpu::GpuLimits limits;
+            limits.uploads_per_frame = SIZE_MAX;
+            limits.tile_gpu = tile;
+            auto g = gpu::GpuFrame::create(*ctx, WGPUTextureFormat_RGBA8Unorm, limits);
+            REQUIRE(g);
+            render::FrameRenderer fr(1, false);
+            for (int cy = 0; cy * render::kChunk < 1000; ++cy) {
+                for (int cx = 0; cx * render::kChunk < 1000; ++cx) {
+                    render::Chunk ch; // land in stripes
+                    const std::size_t n = std::size_t{render::kChunk} * render::kChunk;
+                    ch.ground.resize(n);
+                    for (std::size_t i = 0; i < n; ++i) {
+                        ch.ground[i] = 0x008060A0u + static_cast<std::uint32_t>(i % 7) * 0x030201u;
+                    }
+                    ch.field.assign(n * 4, 0u);
+                    fr.insert_chunk({2, cx, cy}, std::move(ch));
+                }
+            }
+            const auto target = g.value()->offscreen_target(kW, kH);
+            const render::Rect plain{250, 200, static_cast<int>(kW), static_cast<int>(kH)};
+            render::Marker mk;
+            mk.x = 60;
+            mk.y = 90;
+            mk.w = 50;
+            mk.h = 30;
+            mk.colour = {255, 40, 20, 255};
+            g.value()->set_markers({mk});
+            (void)g.value()->render(fr, *es.scene, c.scale == 1.0 ? plain : rv.view, 2, 1000,
+                                    render::WaterStyle::Original, target.second.get(),
+                                    c.scale == 1.0 ? nullptr : &rv.resample, {}, {}, &ui, false, 0u,
+                                    &veil);
+            CHECK(g.value()->errors() == 0);
+            return g.value()->read_back(target.first.get(), kW, kH);
+        };
+        const auto apart = shoot(false), together = shoot(true);
+        REQUIRE(apart.size() == std::size_t{kW} * kH * 4);
+        CHECK(apart == together);
+        const auto px = [&](std::size_t x, std::size_t y) { return apart[(y * kW + x) * 4]; };
+        CHECK(px(10, 10) == 220);            // the interface
+        CHECK(px(60, 100) == 255);           // the marker's edge
+        CHECK(apart[(150 * kW + 20) * 4 + 2] < apart[(150 * kW + 280) * 4 + 2]); // the veil
+    }
+
+    // The targets: the window's size, a quarter more than a larger grid, and back a second later.
+    gpu::GpuLimits limits;
+    limits.tile_gpu = true;
+    auto made = gpu::GpuFrame::create(*ctx, WGPUTextureFormat_RGBA8Unorm, limits);
+    REQUIRE(made);
+    gpu::GpuFrame& g = *made.value();
+    render::FrameRenderer fr(1, false);
+    constexpr std::uint32_t kBigW = 1200, kBigH = 800;
+    const auto target = g.offscreen_target(kBigW, kBigH);
+    const auto draw = [&](double scale) {
+        const auto rv =
+            gpu::resampled_view(400.0, 300.0, kBigW, kBigH, scale, gpu::ResampleFilter::Area);
+        const render::Rect plain{0, 0, static_cast<int>(kBigW), static_cast<int>(kBigH)};
+        (void)g.render(fr, *es.scene, scale == 1.0 ? plain : rv.view, 2, 0,
+                       render::WaterStyle::Original, target.second.get(),
+                       scale == 1.0 ? nullptr : &rv.resample);
+    };
+    g.warm_zoom_targets(kBigW, kBigH);
+    // A river cost measurement may have made larger ones, which wait for their second.
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    draw(1.0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    draw(1.0);
+    CHECK(g.offscreen_bytes() == std::size_t{kBigW} * kBigH * (8 + 4));
+    draw(0.85);
+    const std::size_t zoomed = g.offscreen_bytes();
+    CHECK(zoomed > std::size_t{kBigW} * kBigH * (8 + 4));
+    draw(0.86); // the next step of a zoom fits
+    CHECK(g.offscreen_bytes() == zoomed);
+    draw(1.4);
+    CHECK(g.offscreen_bytes() == zoomed);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    draw(1.4);
+    CHECK(g.offscreen_bytes() == std::size_t{kBigW} * kBigH * (8 + 4));
+    CHECK(g.errors() == 0);
+}
+
+TEST_CASE("tile_gpu: a zoom between two levels looks nearly the same with five samples (game files)") {
+    const auto dir = anno::test::game_dir();
+    if (!dir) {
+        MESSAGE("skipping: ANNO1503_GAME_DIR not set");
+        return;
+    }
+    auto ctx = device_or_skip();
+    if (!ctx) {
+        return;
+    }
+    constexpr int kW = 1000, kH = 640;
+    const char* name = "Single_24.sze";
+    const Loaded loaded = load_scene(*dir, name);
+    const render::Rect at = digest_view(*loaded.scene, name, 1, kW, kH);
+    for (const double scale : {0.8, 0.89, 1.11, 1.5}) {
+        CAPTURE(scale);
+        auto rv = gpu::resampled_view(at.x + at.w / 2 + 0.3, at.y + at.h / 2 + 0.6, kW, kH, scale,
+                                      gpu::ResampleFilter::Area);
+        const auto shoot = [&](bool tile, float sharpen) {
+            gpu::GpuLimits limits;
+            limits.uploads_per_frame = SIZE_MAX;
+            limits.smooth_original_sea = true;
+            limits.tile_gpu = tile;
+            auto g = gpu::GpuFrame::create(*ctx, WGPUTextureFormat_RGBA8Unorm, limits);
+            REQUIRE(g);
+            const auto target = g.value()->offscreen_target(kW, kH);
+            render::FrameRenderer frames(4, false);
+            rv.resample.sharpen = sharpen;
+            g.value()->render(frames, *loaded.scene, rv.view, 1, 1000, render::WaterStyle::Original,
+                              target.second.get(), &rv.resample);
+            CHECK(g.value()->errors() == 0);
+            return g.value()->read_back(target.first.get(), kW, kH);
+        };
+        const auto full = shoot(false, 0.25F), fast = shoot(true, 0.25F), area = shoot(false, 0.0F);
+        REQUIRE(full.size() == std::size_t{kW} * kH * 4);
+        REQUIRE(fast.size() == full.size());
+        if (const char* out = std::getenv("ANNO_FAST_SCALE_OUT"); out != nullptr) {
+            const std::string base = std::string(out) + "/" + std::to_string(scale);
+            for (const auto& [suffix, px] : {std::pair{"_full.rgba", &full}, {"_fast.rgba", &fast}}) {
+                std::ofstream(base + suffix, std::ios::binary)
+                    .write(reinterpret_cast<const char*>(px->data()),
+                           static_cast<std::streamsize>(px->size()));
+            }
+        }
+        const auto mean = [&](const std::vector<std::uint8_t>& other) {
+            double sum = 0;
+            for (std::size_t i = 0; i < full.size(); ++i) {
+                sum += std::abs(int{full[i]} - int{other[i]});
+            }
+            return sum / (3.0 * kW * kH); // alpha is equal
+        };
+        MESSAGE("mean difference: five samples ", mean(fast), ", area filter ", mean(area));
+        CHECK(mean(fast) < 2.5);
+        CHECK(mean(fast) < mean(area));
+    }
+}
+
+TEST_CASE("tile_gpu: ground and original sea in one pass draw the same picture (game files)") {
+    const auto dir = anno::test::game_dir();
+    if (!dir) {
+        MESSAGE("skipping: ANNO1503_GAME_DIR not set");
+        return;
+    }
+    auto ctx = device_or_skip();
+    if (!ctx) {
+        return;
+    }
+    constexpr int kW = 1000, kH = 640;
+    const char* name = "Single_24.sze";
+    const Loaded loaded = load_scene(*dir, name);
+    // The interface at half size, stretched: a block in the middle and a pixel at a block's corner.
+    anno::assets::Rgba ui;
+    ui.width = kW / 2;
+    ui.height = kH / 2;
+    ui.pixels.assign(std::size_t{ui.width} * ui.height * 4, 0);
+    const auto dot = [&](std::size_t x, std::size_t y, std::uint8_t a) {
+        const std::size_t i = (y * ui.width + x) * 4;
+        ui.pixels[i] = 250;
+        ui.pixels[i + 1] = static_cast<std::uint8_t>(x);
+        ui.pixels[i + 3] = a;
+    };
+    for (std::size_t y = 100; y < 150; ++y) {
+        for (std::size_t x = 90; x < 300; ++x) {
+            dot(x, y, static_cast<std::uint8_t>(100 + x / 2));
+        }
+    }
+    dot(64, 32, 255);
+    dot(383, 255, 200);
+    std::size_t coast = 0;
+    for (const std::size_t group : {std::size_t{0}, std::size_t{1}, std::size_t{2}}) {
+        for (const bool smooth : {false, true}) {
+            for (const bool direct : {false, true}) {
+                CAPTURE(group);
+                CAPTURE(smooth);
+                CAPTURE(direct);
+                const render::Rect at = digest_view(*loaded.scene, name, group, kW, kH);
+                auto rv = gpu::resampled_view(at.x + at.w / 2 + 0.3, at.y + at.h / 2 + 0.6, kW, kH,
+                                              0.6, gpu::ResampleFilter::Area);
+                rv.resample.direct = true;
+                const auto shoot = [&](bool tile, const anno::assets::Rgba* overlay) {
+                    gpu::GpuLimits limits;
+                    limits.uploads_per_frame = SIZE_MAX;
+                    limits.smooth_original_sea = smooth;
+                    limits.original_programs = true;
+                    limits.tile_gpu = tile;
+                    auto g = gpu::GpuFrame::create(*ctx, WGPUTextureFormat_RGBA8Unorm, limits);
+                    REQUIRE(g);
+                    const auto target = g.value()->offscreen_target(kW, kH);
+                    render::FrameRenderer frames(4, false);
+                    if (overlay != nullptr) {
+                        g.value()->set_ui_overlay_rect(0, 0, kW, kH);
+                    }
+                    g.value()->render(frames, *loaded.scene, direct ? rv.view : at, group, 1010,
+                                      render::WaterStyle::Original, target.second.get(),
+                                      direct ? &rv.resample : nullptr, {}, {}, overlay);
+                    CHECK(g.value()->errors() == 0);
+                    return g.value()->read_back(target.first.get(), kW, kH);
+                };
+                const auto two = shoot(false, &ui), one = shoot(true, &ui), bare = shoot(true, nullptr);
+                REQUIRE(two.size() == std::size_t{kW} * kH * 4);
+                REQUIRE(one.size() == two.size());
+                int worst = 0;
+                for (std::size_t i = 0; i < one.size(); ++i) {
+                    worst = std::max(worst, std::abs(int{one[i]} - int{two[i]}));
+                }
+                CHECK(worst <= 2); // rounding, once more than with a texture between
+                CHECK(one != bare);
+                for (std::size_t i = 0; i < bare.size(); i += 4) {
+                    coast += bare[i + 2] > bare[i + 1] ? 1 : 0; // bluish: the sea is in the picture
+                }
+            }
+        }
+    }
+    MESSAGE("bluish pixels ", coast);
+    CHECK(coast > 10000);
+}
+
+TEST_CASE("compile_in_background: the interface draws at once, the map as without it (game files)") {
+    const auto dir = anno::test::game_dir();
+    if (!dir) {
+        MESSAGE("skipping: ANNO1503_GAME_DIR not set");
+        return;
+    }
+    auto ctx = device_or_skip();
+    if (!ctx) {
+        return;
+    }
+    constexpr int kW = 640, kH = 480;
+    const char* name = "Single_24.sze";
+    const Loaded loaded = load_scene(*dir, name);
+    const render::Rect at = digest_view(*loaded.scene, name, 1, kW, kH);
+    anno::assets::Rgba ui;
+    ui.width = kW;
+    ui.height = kH;
+    for (int i = 0; i < kW * kH; ++i) {
+        ui.pixels.insert(ui.pixels.end(), {200, 100, 50, 255});
+    }
+    const auto create = [&](bool background) {
+        gpu::GpuLimits limits;
+        limits.uploads_per_frame = SIZE_MAX;
+        limits.original_programs = true;
+        limits.compile_in_background = background;
+        auto g = gpu::GpuFrame::create(*ctx, WGPUTextureFormat_RGBA8Unorm, limits);
+        REQUIRE(g);
+        return std::move(g).value();
+    };
+    { // closed again before the map's pipelines are done
+        const auto g = create(true);
+    }
+    const auto shoot = [&](bool background) {
+        const auto g = create(background);
+        const auto target = g->offscreen_target(kW, kH);
+        g->present_overlay(target.second.get(), ui);
+        const auto menu = g->read_back(target.first.get(), kW, kH);
+        REQUIRE(menu.size() == ui.pixels.size());
+        CHECK(menu == ui.pixels);
+        CHECK(g->fresh());
+        render::FrameRenderer frames(4, false);
+        g->render(frames, *loaded.scene, at, 1, 1000, render::WaterStyle::Enhanced,
+                  target.second.get());
+        CHECK_FALSE(g->fresh());
+        g->render(frames, *loaded.scene, at, 1, 1000, render::WaterStyle::Original,
+                  target.second.get());
+        CHECK(g->errors() == 0);
+        return g->read_back(target.first.get(), kW, kH);
+    };
+    const auto before = shoot(false), after = shoot(true);
+    REQUIRE(before.size() == std::size_t{kW} * kH * 4);
+    CHECK(before == after);
 }
 
 TEST_CASE("the scene grid is kept at the window floor when idle, never dropped") {

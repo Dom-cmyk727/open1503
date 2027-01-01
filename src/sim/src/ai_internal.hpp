@@ -37,6 +37,8 @@
 #include "ai_engine.hpp"
 #include "ai_tuning.hpp"
 
+#include <anno/sim/mission_state.hpp>
+
 namespace anno::sim::ai_detail {
 
 enum : std::uint32_t {
@@ -399,6 +401,14 @@ std::vector<const Island*> collect_island_ptrs(const TickContext& tc, const Seri
 bool ship_in_warehouse_dock_range(const Island& island, const City& city, const Building& wh,
                                   const BuildingType& wht, const CargoRules& cargo,
                                   FixedPos ship_pos);
+std::optional<TileXY> find_kontor_water_dock(const Island& island, const City& city,
+                                             const Building& wh, const BuildingType& wht,
+                                             const WorldTileSource& wts, const TypeRegistry& types,
+                                             const CargoRules& cargo,
+                                             const WorldSettings& settings, FixedPos prefer_near,
+                                             bool use_prefer, const FigureRegistry* figures,
+                                             FigureId ignore_ship,
+                                             const std::vector<TileXY>* extra_occupied);
 std::optional<TileXY> find_kontor_water_dock(const Island& island, const City& city,
                                              const Building& wh, const BuildingType& wht,
                                              const WorldTileSource& wts, const TickContext& tc,

@@ -1,3 +1,4 @@
+#include <cstring>
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -20,6 +21,7 @@
 #include <anno/formats/zei.hpp>
 #include <anno/render/iso.hpp>
 #include <anno/ui/canvas.hpp>
+#include <anno/ui/i18n.hpp>
 
 namespace anno::app {
 
@@ -72,6 +74,45 @@ std::string format_building_display_name(std::uint32_t id, std::string name, boo
         break;
     }
     return name;
+}
+
+OriginalTexte original_texte(const std::optional<formats::GameSource>& source,
+                             const std::filesystem::path& game_dir, bool german) {
+    OriginalTexte out;
+    out.path = source ? source->texte_path() : game_dir / "Texte.dat";
+    if (source && source->is_history_edition()) { // it has a folder per language
+        formats::GameSource other = *source;
+        other.language = german ? "Ger" : "Eng";
+        std::error_code ec;
+        if (const auto p = other.texte_path(); std::filesystem::is_regular_file(p, ec)) {
+            out.path = p;
+        }
+    }
+    const bool file_german = ui::detect_game_language({}, out.path) == ui::UiLanguage::German;
+    out.translate = german && !file_german;
+    out.german = german || file_german;
+    return out;
+}
+
+std::map<std::uint32_t, std::string> original_building_names(const OriginalTexte& from) {
+    std::map<std::uint32_t, std::string> out;
+    std::ifstream in(from.path, std::ios::binary);
+    const std::vector<std::uint8_t> bytes{std::istreambuf_iterator<char>(in), {}};
+    const auto texte = formats::text::Texte::parse(bytes);
+    if (const auto* section = texte.section("ANLAGEN")) {
+        for (const auto& line : section->lines) {
+            if (const auto entry = formats::text::id_text(line)) {
+                std::string raw(reinterpret_cast<const char*>(entry->second.data()),
+                                entry->second.size());
+                if (from.translate) {
+                    raw = ui::original_text(raw);
+                }
+                out.try_emplace(entry->first, format_building_display_name(
+                                                  entry->first, std::move(raw), from.german));
+            }
+        }
+    }
+    return out;
 }
 
 namespace {
@@ -216,46 +257,34 @@ class TexCache {
     /// or the id is missing. Texte.dat is read once and kept (raw Windows-1252 bytes, the
     /// encoding `.zei` codes use).
     const std::string* anlagen_name(std::uint32_t id) {
-        if (!names_loaded_) {
-            names_loaded_ = true;
-            const std::filesystem::path tp = gs_ ? gs_->texte_path() : (game_dir_ / "Texte.dat");
-            const bool de = gs_ ? (gs_->language == "Ger") : false;
-            if (auto bytes = read_binary(tp)) {
-                const auto texte = formats::text::Texte::parse(*bytes);
-                if (const auto* section = texte.section("ANLAGEN")) {
-                    for (const auto& line : section->lines) {
-                        if (const auto entry = formats::text::id_text(line)) {
-                            std::string raw(reinterpret_cast<const char*>(entry->second.data()),
-                                            entry->second.size());
-                            names_.try_emplace(
-                                entry->first,
-                                format_building_display_name(entry->first, std::move(raw), de));
-                        }
-                    }
-                }
-            }
+        const bool de = ui::is_german();
+        auto& names = names_[de ? 1 : 0];
+        if (!names) {
+            names = original_building_names(original_texte(gs_, game_dir_, de));
         }
-        const auto it = names_.find(id);
-        return it != names_.end() ? &it->second : nullptr;
+        const auto it = names->find(id);
+        return it != names->end() ? &it->second : nullptr;
     }
 
     /// UI-PLANK-1: line `index` (0-based) of `Texte.dat` section `section` (raw Windows-1252
     /// bytes, as `.zei` codes use them), or nullptr when the file, the section or the line is
     /// missing. Each section is read once and kept.
     const std::string* text_line(const std::string& section, std::size_t index) {
-        auto it = sections_.find(section);
+        const auto key = std::pair{section, ui::is_german()};
+        auto it = sections_.find(key);
         if (it == sections_.end()) {
             std::vector<std::string> lines;
-            const std::filesystem::path tp = gs_ ? gs_->texte_path() : (game_dir_ / "Texte.dat");
-            if (auto bytes = read_binary(tp)) {
+            const OriginalTexte from = original_texte(gs_, game_dir_, key.second);
+            if (auto bytes = read_binary(from.path)) {
                 const auto texte = formats::text::Texte::parse(*bytes);
                 if (const auto* s = texte.section(section)) {
                     for (const auto& line : s->lines) {
-                        lines.emplace_back(reinterpret_cast<const char*>(line.data()), line.size());
+                        std::string text(reinterpret_cast<const char*>(line.data()), line.size());
+                        lines.push_back(from.translate ? ui::original_text(text) : std::move(text));
                     }
                 }
             }
-            it = sections_.emplace(section, std::move(lines)).first;
+            it = sections_.emplace(key, std::move(lines)).first;
         }
         return index < it->second.size() ? &it->second[index] : nullptr;
     }
@@ -487,9 +516,9 @@ class TexCache {
     std::map<std::string, std::optional<LoadedTex>> files_;
     std::map<std::string, std::future<std::optional<LoadedTex>>> file_jobs_;
     std::map<std::string, std::optional<LoadedFont>> fonts_;
-    bool names_loaded_ = false;
-    std::map<std::uint32_t, std::string> names_;
-    std::map<std::string, std::vector<std::string>> sections_;
+    /// In English and in German.
+    std::array<std::optional<std::map<std::uint32_t, std::string>>, 2> names_;
+    std::map<std::pair<std::string, bool>, std::vector<std::string>> sections_;
     std::map<std::tuple<std::uint32_t, std::uint8_t, std::size_t>, std::optional<DecodedSprite>>
         previews_;
     std::optional<assets::figure::Rgb> player_rgb_;
@@ -535,39 +564,53 @@ void blit(assets::Rgba& dst, const assets::Rgba& sprite, int x, int y) {
 /// partial alpha (a glyph's own anti-aliased edge, `assets::render_text`) composites with the
 /// standard Porter-Duff "over" against whatever (if anything) is already there, so two adjacent
 /// partially-transparent writes blend correctly instead of one silently overwriting the other.
-void blit_rgba_over(assets::Rgba& dst, const assets::Rgba& sprite, int x, int y) {
-    for (int sy = 0; sy < sprite.height; ++sy) {
-        const int dy = y + sy;
-        if (dy < 0 || dy >= dst.height)
-            continue;
-        const std::size_t srow = static_cast<std::size_t>(sy) * sprite.width * 4;
-        const std::size_t drow = static_cast<std::size_t>(dy) * dst.width * 4;
-        for (int sx = 0; sx < sprite.width; ++sx) {
-            const std::size_t so = srow + static_cast<std::size_t>(sx) * 4;
-            const unsigned sa = sprite.pixels[so + 3];
+/// draw_live_screen_rgba_into's `only`, for the drawing below it; empty = the whole canvas.
+thread_local std::span<const UiClip> t_clips;
+
+bool clipped_out(int x, int y) {
+    return !t_clips.empty() &&
+           std::none_of(t_clips.begin(), t_clips.end(), [&](const UiClip& c) { return c.has(x, y); });
+}
+
+void blit_rgba_over_within(assets::Rgba& dst, const assets::Rgba& sprite, int x, int y,
+                           const UiClip& clip) {
+    const int sx0 = std::max(0, std::max(clip.x0, 0) - x);
+    const int sx1 = std::min(int{sprite.width}, std::min(clip.x1, int{dst.width}) - x);
+    const int sy0 = std::max(0, std::max(clip.y0, 0) - y);
+    const int sy1 = std::min(int{sprite.height}, std::min(clip.y1, int{dst.height}) - y);
+    for (int sy = sy0; sy < sy1; ++sy) {
+        const std::uint8_t* s = sprite.pixels.data() +
+                                (static_cast<std::size_t>(sy) * sprite.width +
+                                 static_cast<std::size_t>(sx0)) * 4;
+        std::uint8_t* d = dst.pixels.data() + (static_cast<std::size_t>(y + sy) * dst.width +
+                                               static_cast<std::size_t>(x + sx0)) * 4;
+        for (int sx = sx0; sx < sx1; ++sx, s += 4, d += 4) {
+            const unsigned sa = s[3];
             if (sa == 0)
                 continue;
-            const int dx = x + sx;
-            if (dx < 0 || dx >= dst.width)
-                continue;
-            const std::size_t d = drow + static_cast<std::size_t>(dx) * 4;
-            const unsigned da = dst.pixels[d + 3];
+            const unsigned da = d[3];
             if (sa == 255 || da == 0) {
-                dst.pixels[d] = sprite.pixels[so];
-                dst.pixels[d + 1] = sprite.pixels[so + 1];
-                dst.pixels[d + 2] = sprite.pixels[so + 2];
-                dst.pixels[d + 3] = static_cast<std::uint8_t>(sa);
+                std::memcpy(d, s, 4);
                 continue;
             }
             const unsigned out_a = sa + da * (255 - sa) / 255;
             for (std::size_t c = 0; c < 3; ++c) {
                 const unsigned v =
-                    (sprite.pixels[so + c] * sa + dst.pixels[d + c] * da * (255 - sa) / 255) /
-                    std::max(out_a, 1U);
-                dst.pixels[d + c] = static_cast<std::uint8_t>(v);
+                    (s[c] * sa + d[c] * da * (255 - sa) / 255) / std::max(out_a, 1U);
+                d[c] = static_cast<std::uint8_t>(v);
             }
-            dst.pixels[d + 3] = static_cast<std::uint8_t>(out_a);
+            d[3] = static_cast<std::uint8_t>(out_a);
         }
+    }
+}
+
+void blit_rgba_over(assets::Rgba& dst, const assets::Rgba& sprite, int x, int y) {
+    if (t_clips.empty()) {
+        blit_rgba_over_within(dst, sprite, x, y, {0, 0, dst.width, dst.height});
+        return;
+    }
+    for (const UiClip& clip : t_clips) {
+        blit_rgba_over_within(dst, sprite, x, y, clip);
     }
 }
 
@@ -1644,7 +1687,7 @@ std::string draw_live_screen_rgba_into(
     UiTexCache& cache_wrapper, const std::vector<std::pair<sim::TypeId, bool>>* eligibility,
     const HudCounters& counters, bool placement_open, bool demolish_mode, bool paused,
     bool selected_house, const InfoPanelContent* info, const formats::anlagen::AnlagenFile* anlagen,
-    const MinimapOverlay* minimap) {
+    const MinimapOverlay* minimap, std::span<const UiClip> only) {
     if (w < hud.resolution_w || h < hud.resolution_h || w > 0xFFFF || h > 0xFFFF)
         return std::string("draw_live_screen_rgba: destination smaller than the layout's "
                            "resolution, or larger than an assets::Rgba holds");
@@ -1671,9 +1714,28 @@ std::string draw_live_screen_rgba_into(
         counters.tools || counters.wood || counters.bricks || counters.marble;
     const bool residents_shown = counters.residents.has_value();
 
-    canvas.width = static_cast<std::uint16_t>(w);
-    canvas.height = static_cast<std::uint16_t>(h);
-    canvas.pixels.assign(static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 4, 0);
+    if (!only.empty() && (canvas.width != w || canvas.height != h))
+        return std::string("draw_live_screen_rgba: a part of a canvas of another size");
+    struct ClipScope {
+        explicit ClipScope(std::span<const UiClip> clips) { t_clips = clips; }
+        ClipScope(const ClipScope&) = delete;
+        ClipScope& operator=(const ClipScope&) = delete;
+        ~ClipScope() { t_clips = {}; }
+    } const clip_scope(only);
+    if (only.empty()) {
+        canvas.width = static_cast<std::uint16_t>(w);
+        canvas.height = static_cast<std::uint16_t>(h);
+        canvas.pixels.assign(static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 4, 0);
+    }
+    for (const UiClip& c : only) {
+        const int x0 = std::clamp(c.x0, 0, w), x1 = std::clamp(c.x1, x0, w);
+        for (int y = std::max(0, c.y0); y < std::min(h, c.y1); ++y) {
+            std::memset(canvas.pixels.data() + (static_cast<std::size_t>(y) *
+                                                    static_cast<std::size_t>(w) +
+                                                static_cast<std::size_t>(x0)) * 4,
+                        0, static_cast<std::size_t>(x1 - x0) * 4);
+        }
+    }
 
     auto blit_el = [&](const std::string& name, std::optional<int> tex_id_override = std::nullopt) {
         const UiElement* el = hud.element(name);
@@ -1699,7 +1761,7 @@ std::string draw_live_screen_rgba_into(
         if (minimap->raster != nullptr)
             blit_image(*minimap->raster, minimap->x, minimap->y);
         for (const auto& [x, y] : minimap->box) {
-            if (x < 0 || y < 0 || x >= w || y >= h)
+            if (x < 0 || y < 0 || x >= w || y >= h || clipped_out(x, y))
                 continue;
             const std::size_t d = (static_cast<std::size_t>(y) * static_cast<std::size_t>(w) +
                                    static_cast<std::size_t>(x)) *
@@ -1711,7 +1773,7 @@ std::string draw_live_screen_rgba_into(
         }
         // B2: the markers over the box.
         for (const MinimapPixel& m : minimap->marks) {
-            if (m.x < 0 || m.y < 0 || m.x >= w || m.y >= h)
+            if (m.x < 0 || m.y < 0 || m.x >= w || m.y >= h || clipped_out(m.x, m.y))
                 continue;
             const std::size_t d = (static_cast<std::size_t>(m.y) * static_cast<std::size_t>(w) +
                                    static_cast<std::size_t>(m.x)) *
@@ -1789,6 +1851,8 @@ std::string draw_live_screen_rgba_into(
         const int y1 = std::min(static_cast<int>(canvas.height), py + ph);
         for (int y = y0; y < y1; ++y) {
             for (int x = x0; x < x1; ++x) {
+                if (clipped_out(x, y))
+                    continue;
                 const bool border = (x == px || x == px + pw - 1 || y == py || y == py + ph - 1);
                 const std::size_t off =
                     (static_cast<std::size_t>(y) * canvas.width + static_cast<std::size_t>(x)) * 4u;
@@ -1933,7 +1997,8 @@ std::string draw_live_screen_rgba_into(
             const int fill_h = (bh - 2) * std::clamp(pct, 0, 100) / 100;
             for (int py = by; py < by + bh; ++py) {
                 for (int px = bx; px < bx + bw; ++px) {
-                    if (px < 0 || py < 0 || px >= canvas.width || py >= canvas.height) {
+                    if (px < 0 || py < 0 || px >= canvas.width || py >= canvas.height ||
+                        clipped_out(px, py)) {
                         continue;
                     }
                     const bool border = (px == bx || px == bx + bw - 1 || py == by || py == by + bh - 1);

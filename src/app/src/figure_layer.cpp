@@ -2346,7 +2346,8 @@ void FigureLayer::ensure_combat_vfx_sprites() {
     }
 }
 
-bool FigureLayer::set_building_fire(const assets::Rgba& sheet) {
+std::optional<FigureLayer::FireLoop> FigureLayer::cut_building_fire(const assets::Rgba& sheet) {
+    FireLoop out;
     const auto scaled = [](int px, int tile) { return px * tile / 84; };
     const auto scaled_round = [](int px, int tile) {
         return static_cast<int>(std::lround(static_cast<double>(px) * tile / 84.0));
@@ -2375,18 +2376,18 @@ bool FigureLayer::set_building_fire(const assets::Rgba& sheet) {
         tiles = kFireTiles60;
         is_60fps = true;
     } else if (!match_layout(kFireTilesLegacy, rows)) {
-        return false;
+        return std::nullopt;
     }
     const int nframes = rows * kFireColumns;
-    fire_frames_ = static_cast<std::size_t>(nframes);
-    fire_fps_ = is_60fps ? 60.0 : 20.0;
-    fire_scale_ = is_60fps ? static_cast<float>(render::kTile[0].w) / static_cast<float>(tiles[0])
+    out.frames = static_cast<std::size_t>(nframes);
+    out.fps = is_60fps ? 60.0 : 20.0;
+    out.scale = is_60fps ? static_cast<float>(render::kTile[0].w) / static_cast<float>(tiles[0])
                            : 1.0f;
     const std::size_t stride = std::size_t{sheet.width} * 4u;
-    for (auto& set : building_fire_) {
-        set.assign(fire_frames_, {});
+    for (auto& set : out.pictures) {
+        set.assign(out.frames, {});
     }
-    std::vector<double> glare(fire_frames_, 0.0);
+    std::vector<double> glare(out.frames, 0.0);
     int top = 0;
     for (std::size_t size = 0; size < tiles.size(); ++size) {
         const int tile = tiles[size];
@@ -2471,12 +2472,12 @@ bool FigureLayer::set_building_fire(const assets::Rgba& sheet) {
                 }
                 images = {std::move(img), std::move(clear)};
             }
-            for (std::uint32_t set = 0; set < building_fire_.size(); ++set) {
+            for (std::uint32_t set = 0; set < out.pictures.size(); ++set) {
                 // Half-size flames are the pictures of the next size.
                 if (size < set / 2 || size - set / 2 >= render::kGroups) {
                     continue;
                 }
-                auto& f = building_fire_[set][static_cast<std::size_t>(i)].frames.emplace_back();
+                auto& f = out.pictures[set][static_cast<std::size_t>(i)].frames.emplace_back();
                 if (images[set % 2]) {
                     f = render::UnitFrame{
                         frames[set % 2], images[set % 2],
@@ -2491,29 +2492,37 @@ bool FigureLayer::set_building_fire(const assets::Rgba& sheet) {
     }
     // The house flickers with its flames, evenly spread between weak and strong light, gently
     // smoothed around the loop so wall glow never jumps sharply between adjacent frames.
-    std::vector<std::size_t> by_glare(fire_frames_);
+    std::vector<std::size_t> by_glare(out.frames);
     std::iota(by_glare.begin(), by_glare.end(), std::size_t{0});
     std::stable_sort(by_glare.begin(), by_glare.end(),
                      [&](std::size_t a, std::size_t b) { return glare[a] < glare[b]; });
-    fire_light_.resize(fire_frames_);
-    const float denom = static_cast<float>(std::max<std::size_t>(fire_frames_ - 1u, 1u));
+    out.light.resize(out.frames);
+    const float denom = static_cast<float>(std::max<std::size_t>(out.frames - 1u, 1u));
     for (std::size_t rank = 0; rank < by_glare.size(); ++rank) {
-        fire_light_[by_glare[rank]] = static_cast<float>(rank) / denom;
+        out.light[by_glare[rank]] = static_cast<float>(rank) / denom;
     }
-    if (fire_frames_ >= 3u) {
+    if (out.frames >= 3u) {
         const int passes = is_60fps ? 2 : 1;
-        std::vector<float> smooth(fire_frames_);
+        std::vector<float> smooth(out.frames);
         for (int p = 0; p < passes; ++p) {
-            for (std::size_t i = 0; i < fire_frames_; ++i) {
-                const std::size_t prev = (i + fire_frames_ - 1u) % fire_frames_;
-                const std::size_t next = (i + 1u) % fire_frames_;
+            for (std::size_t i = 0; i < out.frames; ++i) {
+                const std::size_t prev = (i + out.frames - 1u) % out.frames;
+                const std::size_t next = (i + 1u) % out.frames;
                 smooth[i] =
-                    0.2f * fire_light_[prev] + 0.6f * fire_light_[i] + 0.2f * fire_light_[next];
+                    0.2f * out.light[prev] + 0.6f * out.light[i] + 0.2f * out.light[next];
             }
-            fire_light_.swap(smooth);
+            out.light.swap(smooth);
         }
     }
-    return true;
+    return out;
+}
+
+bool FigureLayer::set_building_fire(const assets::Rgba& sheet) {
+    auto loop = cut_building_fire(sheet);
+    if (loop) {
+        set_building_fire(std::move(*loop));
+    }
+    return loop.has_value();
 }
 
 namespace {
@@ -2713,18 +2722,18 @@ void FigureLayer::append_burning_buildings(std::vector<render::UnitSprite>& out,
 
         // Each building starts at its own sub-frame phase in the loop, so neighbours never step
         // in lockstep and wall glow interpolates continuously between adjacent frames.
-        const double frames_d = static_cast<double>(fire_frames_);
-        const double step_f = static_cast<double>(ambient_ms) * fire_fps_ / 1000.0;
+        const double frames_d = static_cast<double>(fire_.frames);
+        const double step_f = static_cast<double>(ambient_ms) * fire_.fps / 1000.0;
         const std::uint32_t seed = burning_seed(e.x, e.y);
         const double offset_f =
-            fire_fps_ > 25.0
+            fire_.fps > 25.0
                 ? static_cast<double>(seed % 10007u) * frames_d / 10007.0
-                : static_cast<double>(seed % static_cast<std::uint32_t>(fire_frames_));
+                : static_cast<double>(seed % static_cast<std::uint32_t>(fire_.frames));
         const double loop_f = std::fmod(step_f + offset_f, frames_d);
-        const std::size_t frame = static_cast<std::size_t>(loop_f) % fire_frames_;
-        const std::size_t next_frame = (frame + 1u) % fire_frames_;
+        const std::size_t frame = static_cast<std::size_t>(loop_f) % fire_.frames;
+        const std::size_t next_frame = (frame + 1u) % fire_.frames;
         const float frac = static_cast<float>(loop_f - std::floor(loop_f));
-        const float flicker = std::lerp(fire_light_[frame], fire_light_[next_frame], frac);
+        const float flicker = std::lerp(fire_.light[frame], fire_.light[next_frame], frac);
         ++fires_in_view_;
         const float strong = (many ? 1.0f : flicker) * e.flames.now * e.glow.now;
         const std::array<float, kFireLights> light{1.0f - e.glow.now, e.glow.now - strong, strong};
@@ -2749,18 +2758,18 @@ void FigureLayer::append_burning_buildings(std::vector<render::UnitSprite>& out,
             // first hole.
             const bool half = size <= 0.5f;
             const std::size_t seat_frame =
-                (fire_fps_ > 25.0)
+                (fire_.fps > 25.0)
                     ? static_cast<std::size_t>(
                           std::fmod(loop_f + static_cast<double>(i) * 47.37, frames_d)) %
-                          fire_frames_
-                    : (frame + i * 23u) % fire_frames_;
+                          fire_.frames
+                    : (frame + i * 23u) % fire_.frames;
             render::UnitSprite flames =
-                building_fire_[(half ? 2u : 0u) + (i == 0u ? 0u : 1u)][seat_frame];
+                fire_.pictures[(half ? 2u : 0u) + (i == 0u ? 0u : 1u)][seat_frame];
             flames.x = seat.x;
             flames.y = seat.y;
             flames.z = seat.z;
             flames.depth_test = true;
-            flames.scale = fire_scale_ * (half ? 2.0f * size : size);
+            flames.scale = fire_.scale * (half ? 2.0f * size : size);
             flames.opacity = std::min(size / 0.1f, 1.0f);
             for (std::size_t g = 0; g < render::kGroups; ++g) {
                 if (flames.frames[g]) {
@@ -4684,6 +4693,8 @@ FigureLayer::build_sprites(const std::vector<LiveFigureSnapshot>& figs,
     }
     append_ambient_marine_wildlife(out, scene, world, ambient_ms, cam_rot);
     append_ambient_birds(out, scene, world, ambient_ms, cam_rot);
+    fire_wanted_ = world != nullptr && !has_building_fire() &&
+                   !world->extension_rules().fires.fires.empty();
     // Mark ONLY ambient wildlife/birds as decorative (droppable under hot-atlas pressure);
     // burning buildings, water jets, ragdolls, sea battles, and combat VFX stay non-decorative.
     for (auto i = first_ambient; i < out.size(); ++i) {

@@ -35,6 +35,7 @@
 #include <anno/sim/wildlife_index.hpp>
 #include <anno/sim/world.hpp>
 
+#include "mission.hpp"
 #include "scheduler_internal.hpp"
 
 namespace anno::sim {
@@ -147,28 +148,27 @@ void Scheduler::merge(World& w, Effects& fx, std::uint64_t tick, std::uint32_t t
             const std::int32_t y0 = hb->y;
             const std::int32_t x1 = hb->x + std::max<std::int32_t>(1, static_cast<std::int32_t>(fw)) - 1;
             const std::int32_t y1 = hb->y + std::max<std::int32_t>(1, static_cast<std::int32_t>(fh)) - 1;
-            std::optional<TileXY> door;
-            for (std::int32_t dy = y0 - 1; dy <= y1 + 1 && !door; ++dy) {
-                for (std::int32_t dx = x0 - 1; dx <= x1 + 1; ++dx) {
-                    if ((dx < x0 || dx > x1 || dy < y0 || dy > y1) &&
-                        wildlife_tile_walkable(*hi, *w.types_, w.config_, dx, dy, false)) {
-                        door = TileXY{dx, dy};
-                        break;
-                    }
-                }
-            }
-            const TileXY start_tile = door.value_or(TileXY{tile_of_q8(s.pos.x), tile_of_q8(s.pos.y)});
+            const auto doors = lodge_doorsteps(*hi, *w.types_, w.config_, x0, y0, x1, y1);
             const FixedPos center{(x0 + x1 + 1) * 128, (y0 + y1 + 1) * 128};
             const std::int32_t rad = bt->action_radius > 0u ? static_cast<std::int32_t>(bt->action_radius) : 12;
-            trapper_prey = find_nearest_huntable_prey(*hi, *w.types_, w.config_, w.figures_,
-                                                      w.extensions_.wildlife, center, start_tile, rad,
-                                                      kGoodsPelztier, &w.wildlife_index_);
+            const auto prey_from = [&](TileXY start) {
+                return find_nearest_huntable_prey(*hi, *w.types_, w.config_, w.figures_,
+                                                  w.extensions_.wildlife, center, start, rad,
+                                                  kGoodsPelztier, &w.wildlife_index_);
+            };
+            if (doors.empty()) {
+                trapper_prey = prey_from(TileXY{tile_of_q8(s.pos.x), tile_of_q8(s.pos.y)});
+            }
+            for (const TileXY door : doors) {
+                trapper_prey = prey_from(door);
+                if (trapper_prey) {
+                    spawn_pos = FixedPos{door.x * 256 + 128, door.y * 256 + 128};
+                    break;
+                }
+            }
             if (!trapper_prey) {
                 release_counter(w, s.home, s.home_counter);
                 continue;
-            }
-            if (door) {
-                spawn_pos = FixedPos{door->x * 256 + 128, door->y * 256 + 128};
             }
         }
         // An id space that is used up (next_figure at the invalid id, a state the
@@ -605,10 +605,23 @@ void Scheduler::merge(World& w, Effects& fx, std::uint64_t tick, std::uint32_t t
             const auto [fw, fh] = footprint(*bt, b->rotation);
             const FixedPos center{(b->x * 2 + static_cast<std::int32_t>(std::max<std::uint32_t>(1u, fw))) * 128,
                                   (b->y * 2 + static_cast<std::int32_t>(std::max<std::uint32_t>(1u, fh))) * 128};
-            const TileXY start_tile{tile_of_q8(op.pos.x), tile_of_q8(op.pos.y)};
-            const auto prey = find_nearest_huntable_prey(
-                *isl, *w.types_, w.config_, w.figures_, ws, center, start_tile, op.radius,
-                kGoodsFleischtier, &w.wildlife_index_);
+            FixedPos start = op.pos;
+            const auto prey_from = [&](TileXY at) {
+                return find_nearest_huntable_prey(*isl, *w.types_, w.config_, w.figures_, ws, center,
+                                                  at, op.radius, kGoodsFleischtier,
+                                                  &w.wildlife_index_);
+            };
+            auto prey = prey_from(TileXY{tile_of_q8(start.x), tile_of_q8(start.y)});
+            if (!prey) {
+                const auto doors = lodge_doorsteps(
+                    *isl, *w.types_, w.config_, b->x, b->y,
+                    b->x + static_cast<std::int32_t>(std::max<std::uint32_t>(1u, fw)) - 1,
+                    b->y + static_cast<std::int32_t>(std::max<std::uint32_t>(1u, fh)) - 1);
+                for (std::size_t i = 1; i < doors.size() && !prey; ++i) { // op.pos is the first
+                    prey = prey_from(doors[i]);
+                    start = FixedPos{doors[i].x * 256 + 128, doors[i].y * 256 + 128};
+                }
+            }
             if (!prey) {
                 break;
             }
@@ -618,7 +631,7 @@ void Scheduler::merge(World& w, Effects& fx, std::uint64_t tick, std::uint32_t t
             f.owner = op.owner;
             f.job = kJobHunterBow;
             f.transport.target = op.lodge;
-            f.pos = op.pos;
+            f.pos = start;
             f.born = t;
             f.stamp = static_cast<std::uint16_t>(t);
             if (add_figure(w.figures_, f, w.config_, w.rules_) == kNoSlot) {
@@ -634,8 +647,8 @@ void Scheduler::merge(World& w, Effects& fx, std::uint64_t tick, std::uint32_t t
             ev.building = op.lodge;
             ev.figure = f.id;
             ev.code = op.figure_kind;
-            ev.x = op.pos.x / 256;
-            ev.y = op.pos.y / 256;
+            ev.x = start.x / 256;
+            ev.y = start.y / 256;
             fx.ui.push_back(ev);
             break;
         }
@@ -1208,7 +1221,9 @@ void Scheduler::merge(World& w, Effects& fx, std::uint64_t tick, std::uint32_t t
             if (!sf->nav->health.has_value()) {
                 sf->nav->health = smax;
             }
-            if (*sf->nav->health <= ce.amount) {
+            const std::uint32_t left = w.extensions_.mission.health_after(
+                sf->id, *sf->nav->health, ce.amount);
+            if (left == 0u) {
                 *sf->nav->health = 0u;
                 if (w.ai_improved() && ce.attacker.valid() && ce.attacker != sf->owner) {
                     record_war_ship_loss(sf->owner, ce.attacker);
@@ -1218,6 +1233,8 @@ void Scheduler::merge(World& w, Effects& fx, std::uint64_t tick, std::uint32_t t
                 nev.tick = tick;
                 nev.player = sf->owner;
                 nev.code = 0x514Bu;
+                nev.x = sf->pos.x >> 8;
+                nev.y = sf->pos.y >> 8;
                 SimEvent sev;
                 sev.kind = SimEventKind::CombatVfx;
                 sev.tick = tick;
@@ -1238,7 +1255,7 @@ void Scheduler::merge(World& w, Effects& fx, std::uint64_t tick, std::uint32_t t
                     merge(w, end_fx, tick, t);
                 }
             } else {
-                *sf->nav->health -= ce.amount;
+                *sf->nav->health = left;
             }
         } else if (ce.kind == CombatEffect::Kind::DamageBuilding) {
             if (!ce.target_building.valid() || ce.amount == 0u) {
@@ -1580,8 +1597,8 @@ void Scheduler::run_figures(World& w, const TickContext& ctx, CountingDraw& draw
                         const FigureId sid = live_ship.id;
                         const FigureIndexKey idx_before = capture_figure_index_key(live_ship);
                         const bool had_stamp = live_ship.expiry_stamp.has_value();
-                        const auto ticket_before =
-                            live_ship.nav ? live_ship.nav->ticket : std::nullopt;
+                        const auto ticket =
+                            live_ship.nav.has_value() ? live_ship.nav->ticket : std::nullopt;
                         scratch_fx.clear();
                         {
                             SerialWorld serial(w.islands_, w.config_.layout, reg, w.players_,
@@ -1591,11 +1608,18 @@ void Scheduler::run_figures(World& w, const TickContext& ctx, CountingDraw& draw
                             scratch_fx.draws = draw_records_between(before, draw.counts);
                         }
                         live_ship.id = sid;
-                        if (live_ship.nav) {
-                            note_ticket(reg, ticket_before, live_ship.nav->ticket);
-                        }
                         sync_figure_lists(reg, live_ship, had_stamp, scratch_fx);
                         sync_figure_index(reg, live_ship, idx_before);
+                        // A ship pushed off its way plans again: it queues for that.
+                        if (live_ship.nav && live_ship.nav->order &&
+                            !live_ship.nav->order->routed && !live_ship.nav->ticket) {
+                            live_ship.nav->ticket = w.ids_.next_ticket++;
+                        }
+                        // A ship that settles beside an occupied berth drops its order; a ticket
+                        // left behind would keep every other ship waiting for its route.
+                        note_ticket(reg, ticket,
+                                    live_ship.nav.has_value() ? live_ship.nav->ticket
+                                                              : std::nullopt);
                         merge(w, scratch_fx, ctx.tick, t);
                     }
                 } else if (seam.fn != nullptr && ctx.wildlife != nullptr &&
@@ -1826,6 +1850,11 @@ void Scheduler::run_ai(void* raw) {
     merge(w, fx, c.ctx->tick, c.ctx->t);
     const InAdvance in_advance{c.ctx, c.draws, true};
     for (const Command& command : commands) {
+        const auto* move = std::get_if<MoveCmd>(&command.body);
+        const auto* stop = std::get_if<StopCmd>(&command.body);
+        if ((move && w.extensions_.mission.leads(move->ship)) ||
+            (stop && w.extensions_.mission.leads(stop->ship)))
+            continue; // the scenario's script steers this ship
         static_cast<void>(Commands::apply(w, command, &in_advance));
     }
 }
@@ -1845,28 +1874,12 @@ std::uint64_t Scheduler::advance(World& w, std::uint32_t game_ms) {
         return w.clock_.tick();
     }
     std::vector<SimEvent> script_events;
-    std::vector<Command> script_cmds;
-    ScriptWorldContext script_ext{&w.figures_,
-                                  &w.islands_,
-                                  &w.extensions_.scenario_script,
-                                  &w.extensions_.ai_profiles,
-                                  &w.extensions_.fires,
-                                  &w.config_,
-                                  &w.rules_,
-                                  &w.ids_,
-                                  &script_cmds};
-    if (!advance_script(w.script_, w.players_, w.timers_, *w.types_,
-                        static_cast<std::uint32_t>(w.clock_.tick()), &w.figures_, &w.settings_,
-                        &script_events, w.clock_.tick(), w.islands_,
-                        w.extensions_.scenario_script.extended != 0u ? &script_ext : nullptr)) {
+    if (!MissionOps::run_script(w, static_cast<std::uint32_t>(w.clock_.tick()), script_events)) {
         w.faulted_ = true;
         w.fault_message_ = "script runtime fault";
         w.out_ = SimOutput{};
         w.out_.rng_cursor_before = w.out_.rng_cursor_after = w.rng_.cursor();
         return w.clock_.tick();
-    }
-    for (const Command& scmd : script_cmds) {
-        static_cast<void>(Commands::apply(w, scmd, nullptr));
     }
     phase(1);
     w.route_cache_.begin_advance(); // derived index: compare again before the first plan
@@ -1983,6 +1996,8 @@ std::uint64_t Scheduler::advance(World& w, std::uint32_t game_ms) {
                           &w.extensions_.fires,
                           w.any_side_road_access(),
                           w.wildlife_density(),
+                          w.gameplay_rules(),
+                          &w.extensions_.mission,
                           &w.extensions_.scenario_script};
     // 1. The islands, in table order (nulls skipped): aura sync + growth sweep
     // + pure enhanced fauna sweep run in parallel across islands on ctx.executor, then the
@@ -2137,25 +2152,10 @@ std::string World::initialize_scripts() {
     if (clock_.ms != 0 || clock_.last_tick != 0)
         return "script startup requires a fresh zero clock";
     std::vector<SimEvent> script_events;
-    std::vector<Command> script_cmds;
-    ScriptWorldContext script_ext{&figures_,
-                                  &islands_,
-                                  &extensions_.scenario_script,
-                                  &extensions_.ai_profiles,
-                                  &extensions_.fires,
-                                  &config_,
-                                  &rules_,
-                                  &ids_,
-                                  &script_cmds};
-    if (!advance_script(script_, players_, timers_, *types_, 0, &figures_, &settings_,
-                        &script_events, clock_.tick(), islands_,
-                        extensions_.scenario_script.extended != 0u ? &script_ext : nullptr)) {
+    if (!MissionOps::run_script(*this, 0, script_events)) {
         faulted_ = true;
         fault_message_ = "script runtime fault";
         return fault_message_;
-    }
-    for (const Command& scmd : script_cmds) {
-        static_cast<void>(Commands::apply(*this, scmd, nullptr));
     }
     for (const auto& e : script_events) {
         out_.events.push_back(e);

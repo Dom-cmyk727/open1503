@@ -1014,6 +1014,9 @@ bool run_ai_fleet_and_colonies(const TickContext& tc, const SerialWorld& sw,
             !sl->nav.has_value() || sl->owner != pl.index) {
             continue;
         }
+        if (tc.mission != nullptr && tc.mission->leads(sl->id)) {
+            continue; // the scenario's script steers it
+        }
         if ((sl->state_word & tc.rules.nav.move_blocked_mask) != 0u) {
             // A ship on the stocks counts for the fleet, but cannot sail yet.
             if ((sl->state_word & kShipOnStocksState) != 0u) {
@@ -1150,6 +1153,17 @@ bool run_ai_fleet_and_colonies(const TickContext& tc, const SerialWorld& sw,
     std::vector<const Figure*> free_traders;
     const Figure* free_colony_ship = nullptr;
     std::uint32_t warship_ord = 0u;
+    // A scenario's ATTACK_AREA names the target; until the script allows sea fights (the low two bits
+    // of KAMPFTYP) the fleet with such an order only defends its own cities.
+    const MissionAttack* attack = tc.mission != nullptr ? tc.mission->attack_of(pl.index) : nullptr;
+    const bool hold_fire = attack != nullptr && (prof.kampftyp & 3u) == 0u;
+    const auto near_own_city = [&](const Figure& f) {
+        return std::any_of(cities.begin(), cities.end(), [&](const CityCensus& cc) {
+            const std::int64_t dx = (f.pos.x >> kAiFixedPosTileShift) - cc.hub.x;
+            const std::int64_t dy = (f.pos.y >> kAiFixedPosTileShift) - cc.hub.y;
+            return dx * dx + dy * dy <= kAiHoldFireRadiusTiles * kAiHoldFireRadiusTiles;
+        });
+    };
     for (const Figure* ship : ships) {
         // B1. Damaged ship repair at home harbor!
         const FigureType* ft = tc.types.find_figure_type(ship->kind);
@@ -1247,6 +1261,9 @@ bool run_ai_fleet_and_colonies(const TickContext& tc, const SerialWorld& sw,
                 if (tc.ai_improved && !ship_sighted_by(sw, pl.index, cities, *osl)) {
                     continue;
                 }
+                if (hold_fire && !near_own_city(*osl)) {
+                    continue;
+                }
                 const std::int64_t dx = static_cast<std::int64_t>(osl->pos.x) - ship->pos.x;
                 const std::int64_t dy = static_cast<std::int64_t>(osl->pos.y) - ship->pos.y;
                 const std::int64_t d2 = dx * dx + dy * dy;
@@ -1287,14 +1304,25 @@ bool run_ai_fleet_and_colonies(const TickContext& tc, const SerialWorld& sw,
             // warships to blockade/bombard a seen enemy harbour; keep the first warship on home
             // defence or escorting an active trade route.
             if (tc.ai_improved && armed && !ship->nav->order.has_value()) {
-                if (war_ships >= kAiBlockadeMinFleet && my_war_idx > 0u) {
+                if (war_ships >= kAiBlockadeMinFleet && my_war_idx > 0u && !hold_fire) {
                     const Building* enemy_kontor = nullptr;
+                    bool found_ordered = false;
                     std::int64_t best_kd2 = std::numeric_limits<std::int64_t>::max();
                     for (std::uint32_t ii = 0u; ii < tc.islands.count(); ++ii) {
                         const Island* isl = sw.island(IslandId{ii});
-                        if (isl == nullptr ||
-                            !std::binary_search(isl->players_present.begin(),
-                                                isl->players_present.end(), pl.index)) {
+                        if (isl == nullptr) {
+                            continue;
+                        }
+                        const TileRect ir = isl->rect();
+                        const bool ordered =
+                            attack != nullptr && attack->x0 < ir.x0 + static_cast<std::int32_t>(ir.w) &&
+                            attack->x1 >= ir.x0 &&
+                            attack->y0 < ir.y0 + static_cast<std::int32_t>(ir.h) &&
+                            attack->y1 >= ir.y0;
+                        if ((found_ordered && !ordered) ||
+                            (!ordered && !std::binary_search(isl->players_present.begin(),
+                                                             isl->players_present.end(),
+                                                             pl.index))) {
                             continue;
                         }
                         for (const auto& copt : isl->cities) {
@@ -1321,8 +1349,9 @@ bool run_ai_fleet_and_colonies(const TickContext& tc, const SerialWorld& sw,
                                         static_cast<std::int64_t>(bsl->y) -
                                         (ship->pos.y >> kAiFixedPosTileShift);
                                     const std::int64_t kd2 = dx * dx + dy * dy;
-                                    if (kd2 < best_kd2) {
+                                    if (kd2 < best_kd2 || (ordered && !found_ordered)) {
                                         best_kd2 = kd2;
+                                        found_ordered = ordered;
                                         enemy_kontor = &*bsl;
                                     }
                                 }

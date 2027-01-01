@@ -273,7 +273,7 @@ TEST_CASE("SCRIPT1 generated adapter contract validates an inert base before cle
     }
     for (const auto& source : {text("") + "[UNKNOWN]\n", std::string("malformed"),
                                std::string("[OBJECT_DEFINE]\nOBJECT_FIGUR \"X\" "
-                                           "1\n[AREA_DEFINE]\n[PLAYERMAPPER_DEFINE]\n[SCRIPT_"
+                                           "1,2\n[AREA_DEFINE]\n[PLAYERMAPPER_DEFINE]\n[SCRIPT_"
                                            "KERNEL]\n[SIGNALS]\n[CAMARAPOS]\n0,0\n")}) {
         ScenarioSpec bad;
         bad.script_context = ScriptContext::Pending;

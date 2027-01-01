@@ -43,6 +43,7 @@ enum class InGameOverlay : std::uint8_t {
     TradeRoutePanel = 6,
     ResearchPanel = 7,
     ChroniclePanel = 8,
+    MissionPanel = 9,
 };
 
 enum class InGameMenuTab : std::uint8_t {
@@ -66,6 +67,11 @@ struct GraphicsSettings {
     bool any_side_road_access = false;
     bool ragdolls = true; ///< the hit throws a killed soldier down, and smashes ships
     bool blood = false;   ///< and the soldier bleeds and loses limbs; needs `ragdolls`
+    int fps_limit = 0;    ///< frames per second at most; 0 = as fast as the display
+    bool battery_saver = false; ///< Android, with a limit of 60: 30 while nobody touches the screen
+    bool log_gpu_times = false; ///< Android: GPU time per drawing step and CPU time per stage in the log
+    bool vibration = true; ///< Android: a short tick when a long press, a building or a demolition takes effect
+    int render_percent = 100; ///< Android: the picture's size as a share of the screen's pixels
     /// 4-stage wildlife population setting (0=Less, 1=Faithful default, 2=More, 3=Very High).
     /// Editable only outside an active game (Main Menu / Settings / Endless Setup).
     std::uint8_t wildlife_density = 1u;
@@ -85,6 +91,7 @@ struct SaveSlotInfo {
     std::string name;
     std::uint64_t bytes = 0;
     std::string modified_label;
+    std::filesystem::file_time_type modified{};
 };
 
 struct ToastNotice {
@@ -409,6 +416,8 @@ struct DiplomacyPlayerRow {
     std::uint8_t attitude = 50;        // 0..100 target standing toward local player
     std::uint8_t outgoing_offers = 0;  // bitmask: 1=Peace, 2=Trade, 4=Alliance
     std::uint8_t incoming_offers = 0;  // bitmask: 1=Peace, 2=Trade, 4=Alliance
+    std::string tribute;               // what a mission asks the local player to pay them, or empty
+    bool can_pay_tribute = false;
 };
 
 struct MpHudView {
@@ -601,17 +610,11 @@ struct LandUnitHudInfo {
     std::string status_text;
 };
 
-struct QuestObjectiveHud {
+/// A line of the quest log, in the order of the game's own text file.
+struct MissionLine {
+    enum class Mark : std::uint8_t { Text, Open, Done };
     std::string text;
-    bool completed = false;
-};
-
-struct TributeOfferHud {
-    sim::PlayerId demander;
-    std::string demander_name;
-    std::uint32_t gold = 0;
-    std::string goods_label;
-    bool can_afford = false;
+    Mark mark = Mark::Text;
 };
 
 struct GameHudView {
@@ -636,6 +639,7 @@ struct GameHudView {
 
     std::vector<CityHudInfo> own_cities;
     std::vector<std::pair<sim::BuildingId, std::string>> trade_partner_ports;
+    std::vector<std::pair<sim::GoodsId, std::string>> trade_goods; ///< names in the game's language
     std::vector<OwnShipSummary> own_ships;
     std::vector<OwnShipSummary> own_units;
     std::size_t selected_city_idx = 0;
@@ -658,6 +662,9 @@ struct GameHudView {
     bool local_player_defeated = false;
     bool local_player_bankrupt = false;
     bool local_player_victorious = false;
+    std::vector<MissionLine> mission_lines; ///< empty without a quest log
+    std::string campaign_mission; ///< the name of the campaign mission being played
+    bool mission_over = false; ///< the scenario's script declared the victory or defeat
     bool at_war_any = false;
 
     // Bottom status bar & interactive construction / minimap state
@@ -675,21 +682,6 @@ struct GameHudView {
     MinimapHudView minimap;
     std::optional<sim::TileXY> flagship_tile;
     StatisticsHudView stats;
-    // Active scripted scenario mission HUD state (Campaign / Singleplayer / Tutorial)
-    bool is_scenario_mission = false;
-    std::string scenario_title;
-    std::vector<QuestObjectiveHud> scenario_objectives;
-    std::vector<TributeOfferHud> scenario_tributes;
-    std::string scenario_briefing_title;
-    std::string scenario_briefing_text;
-    std::uint32_t scenario_text_seq = 0;
-    std::uint8_t scenario_outcome = 0; // 0=active, 1=Won, 2=Lost
-    std::int32_t scenario_alert_x = -1;
-    std::int32_t scenario_alert_y = -1;
-    std::uint32_t scenario_alert_seq = 0;
-    std::int32_t scenario_goto_x = -1;
-    std::int32_t scenario_goto_y = -1;
-    std::uint32_t scenario_goto_seq = 0;
 };
 
 // --- Actions emitted by the UI to the application shell ---
@@ -800,9 +792,6 @@ struct ActSmartAutoFillRoute {
 struct ActRotateCamera {
     int delta = 1;
 };
-struct ActPayTribute {
-    sim::PlayerId demander;
-};
 struct ActReturnToMainMenu {};
 struct ActQuit {};
 
@@ -814,8 +803,14 @@ using UiAction =
                  ActLobbyStart, ActSendChat, ActSetPause, ActSetSpeed, ActApplyGraphics,
                  ActApplyAudio, ActSimCommand, ActArmFounding, ActArmBuild, ActCancelTool,
                  ActToggleDemolish, ActMinimapPan, ActZoomStep, ActJumpToShip, ActJumpToCity,
-                 ActToggleAutoFreight, ActSmartAutoFillRoute, ActRotateCamera, ActPayTribute,
+                 ActToggleAutoFreight, ActSmartAutoFillRoute, ActRotateCamera,
                  ActReturnToMainMenu, ActQuit>;
+
+/// A list being dragged: where it was taken, how far it was scrolled then, and whether by its bar.
+struct ListGrab {
+    int y = 0, scroll = 0;
+    bool bar = false;
+};
 
 /// Mutable interactive UI state owned by the application shell.
 struct UiState {
@@ -823,13 +818,16 @@ struct UiState {
     InGameOverlay overlay = InGameOverlay::None;
     InGameMenuTab menu_tab = InGameMenuTab::Game;
     std::uint8_t controls_category = 0; // 0=Camera, 1=Build/Econ, 2=Units/Ships, 3=Game/Speed
+    bool touch_controls = false; ///< the controls page then begins with the gestures
+    bool touch_help = true;      ///< that page is shown instead of controls_category
+    bool can_vibrate = false;    ///< the device can: the setting is offered
     // Floating windows remember their last moved position for the session. Untouched
     // windows keep their resolution-dependent defaults.
     struct PanelPosition {
         int x = 0, y = 0;
     };
     std::array<std::optional<PanelPosition>,
-               static_cast<std::size_t>(InGameOverlay::ChroniclePanel) + 1> panel_positions{};
+               static_cast<std::size_t>(InGameOverlay::MissionPanel) + 1> panel_positions{};
     /// Normalized [0, 1] position of the Kontor panel across available screen travel; persisted
     /// locally in user_profile.cfg on drag end and re-clamped across resizes and DPI changes.
     std::optional<std::pair<float, float>> kontor_norm_pos;
@@ -859,8 +857,15 @@ struct UiState {
 
     // Scenario Browser fields
     std::vector<formats::ScenarioEntry> scenarios;
+    /// Beside each scenario why it does not start, "" if it does; empty until that is known.
+    std::vector<std::string> scenario_errors;
     int scenario_scroll = 0;
+    int scenario_tab = -1; // which kind of scenario the list shows; -1 = the first there is
+    std::optional<ListGrab> scenario_grab; // the list of scenarios is being dragged
     int scenario_selected = 0;
+    std::vector<std::string> campaign_won; // names of the missions
+    /// The first campaign mission not won yet, or the one after `after`; none at the end.
+    [[nodiscard]] std::optional<std::size_t> next_mission(std::string_view after = {}) const;
     bool scenario_enhanced_rules = true;
     std::uint8_t scenario_ai_mode = 1;
     bool scenario_ai_subsidy = false;
@@ -871,7 +876,11 @@ struct UiState {
     std::string save_name_input = "Colony_1";
     bool save_name_focused = false;
     int save_scroll = 0;
-    int load_screen_scroll = 0;
+    std::optional<ListGrab> save_grab; // the list of saves is being dragged
+    /// Largest enlargement of menus and panels, for touch screens; each uses what fits it.
+    float max_zoom = 1.0f;
+    /// Upper end of the interface scale slider (the History Edition's 2.0; Android: what fits).
+    float max_ui_scale = 2.0f;
     std::string save_overwrite_pending;
     int diplomacy_scroll = 0;
 
@@ -887,6 +896,7 @@ struct UiState {
         std::string label;
     };
     bool game_source_prompt = false;
+    bool game_source_choice = true; ///< the menu offers to choose the game folder
     bool game_source_first_start = false;
     bool game_source_path_focused = false;
     bool game_source_draft_valid = false;
@@ -897,7 +907,8 @@ struct UiState {
     std::string mp_lobby_name_draft;
     bool mp_lobby_name_focused = false;
     bool mp_colour_picker_open = false;
-    std::uint8_t mp_lobby_settings_tab = 0; // 0 = World & Map, 1 = Rules & Gameplay
+    bool sp_setup_rules = false; ///< endless setup: the second page
+    std::uint8_t mp_lobby_settings_tab = 0; // 0 = World & Map, 1 = Rules & Gameplay, 2 = More Rules
     std::uint8_t mp_host_max_players = 5; // 5-player LAN ready by default
     std::string mp_join_ip = "127.0.0.1";
     bool mp_ip_focused = false;
@@ -923,19 +934,27 @@ struct UiState {
     // Trade Route Editor, Research & Chronicle Log state (H1, H2, H4)
     std::optional<sim::FigureId> route_draft_ship;
     std::vector<sim::FreightStop> route_draft_stops;
-    std::size_t route_good_idx = 0;
+    sim::GoodsId route_good = 31; // spices
     std::uint32_t route_tons = 10;
+    int route_scroll = 0;
+    std::optional<ListGrab> route_grab; // the list of stops is being dragged
+    bool route_good_open = false;       // the goods are shown to choose from
     std::uint8_t research_category = 0;
     int chronicle_scroll = 0;
     std::deque<EventLogEntry> event_log;
     bool match_result_dismissed = false;
-    // Scenario Browser category filter & in-game Mission Objectives / Briefing state
-    int scenario_category_filter = 0; // 0=All, 1=Campaign, 2=Single, 3=Tutorial, 4=Endless, 5=MP
-    bool scenario_questlog_open = true;
-    bool scenario_briefing_open = false;
-    std::uint32_t last_seen_scenario_text_seq = 0;
-    std::uint32_t last_seen_scenario_goto_seq = 0;
-    std::uint32_t last_seen_scenario_alert_seq = 0;
+    std::vector<std::string> mission_texts; ///< story texts still to be read, the first is open
+    int mission_scroll = 0;
+    std::optional<ListGrab> mission_grab;
+    /// The first story text is on the screen (panels cover it).
+    [[nodiscard]] bool story_open() const {
+        return !mission_texts.empty() && overlay == InGameOverlay::None;
+    }
+    /// The result of the match is on the screen, after the last story text.
+    [[nodiscard]] bool result_open(const GameHudView& game) const {
+        return (game.local_player_victorious || game.local_player_defeated) &&
+               !match_result_dismissed && mission_texts.empty() && overlay == InGameOverlay::None;
+    }
 
     // Detailed In-Game Statistics Menu state (F2 / Tab)
     std::uint8_t stats_tab = 0; // 0=Goods & Forecast, 1=Finances, 2=Population, 3=Chains, 4=Fleet
@@ -966,6 +985,7 @@ struct UiState {
 
     void push_toast(std::string text, std::uint64_t now_ms, bool is_error = false,
                     std::uint64_t duration_ms = 5000, std::uint64_t game_sec = 0) {
+        text = tr_message(std::move(text));
         if (event_log.empty() || event_log.front().text != text ||
             event_log.front().game_seconds != game_sec) {
             push_log(game_sec, text, is_error);

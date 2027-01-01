@@ -49,7 +49,7 @@ constexpr std::uint64_t kInstanceBytes = 32;
 /// the frame (a few hundred pixels) is under one pixel. The shift is a 4-bit field.
 constexpr unsigned kMaxShipShift = 10;
 /// Bytes of the frame uniform (see Frame in gpu.wgsl).
-constexpr std::uint64_t kFrameUniformBytes = 128;
+constexpr std::uint64_t kFrameUniformBytes = 144;
 /// Bytes of the patch uniform (see PatchU in gpu.wgsl).
 constexpr std::uint64_t kPatchUniformBytes = 32;
 
@@ -266,6 +266,10 @@ std::vector<std::uint8_t> frame_uniform_bytes(const FrameUniform& f) {
     u.f32(f.river_time_ms);
     u.f32(f.world_size.first);
     u.f32(f.world_size.second);
+    u.f32(f.grid_offset.first);
+    u.f32(f.grid_offset.second);
+    u.f32(f.grid_step);
+    u.f32(0.0F);
     return std::move(u.b);
 }
 
@@ -355,6 +359,11 @@ struct GpuFrame::Impl {
     /// Own references to the device (the Context may move or go away).
     std::unique_ptr<DeviceRef> ref;
     GpuLimits limits;
+    std::string adapter_name;
+    bool set_up = false; ///< ensure_ready() has run
+    bool rendered = false; ///< render() has run
+    void compile_pipelines(bool ui, bool world);
+    void finish_setup(GpuFrame& f);
     std::size_t empty_history_allowance = 0;
     std::optional<Clock::time_point> chunk_deadline;
     /// The device's maxTextureArrayLayers (atlas growth stops there).
@@ -388,6 +397,12 @@ struct GpuFrame::Impl {
         std::uint64_t scene_gen = 0;
         BindGroup bind;
     } scale_bind_cache;
+    /// scale_fast_fs (GpuLimits::tile_gpu): the same uniform and grid, read through a filter.
+    BindGroupLayout scale_fast_layout;
+    PipelineLayout scale_fast_pl;
+    RenderPipeline scale_fast_pipe;
+    Sampler scale_sampler;
+    CachedScaleBind scale_fast_bind_cache;
     struct FrameBindKey {
         WGPUBuffer frame_u = nullptr;
         WGPUTextureView under = nullptr;
@@ -442,6 +457,7 @@ struct GpuFrame::Impl {
         scale_bind_cache.uniform = nullptr;
         scale_bind_cache.scene = nullptr;
         scale_bind_cache.scene_gen = 0;
+        scale_fast_bind_cache = {};
     }
     struct FrameDraw {
         WGPUBindGroup bind;
@@ -503,6 +519,107 @@ struct GpuFrame::Impl {
         ui_float_src = &overlay;
     }
 
+    /// GpuLimits::tile_gpu: which blocks of the overlay hold a visible pixel, row by row.
+    static constexpr std::uint32_t kUiBlockW = 64, kUiBlockH = 32;
+    std::vector<std::uint8_t> ui_blocks;
+    std::uint32_t ui_blocks_x = 0, ui_blocks_y = 0;
+    Buffer ui_block_buf;
+    std::uint64_t ui_block_cap = 0;
+
+    /// Looks for visible pixels in the blocks that touch the rows [first, end).
+    void scan_ui_blocks(const assets::Rgba& overlay, std::uint32_t first, std::uint32_t end) {
+        const std::uint32_t w = overlay.width, h = overlay.height;
+        const std::uint32_t nx = (w + kUiBlockW - 1) / kUiBlockW;
+        const std::uint32_t ny = (h + kUiBlockH - 1) / kUiBlockH;
+        if (nx != ui_blocks_x || ny != ui_blocks_y) {
+            ui_blocks_x = nx;
+            ui_blocks_y = ny;
+            ui_blocks.assign(std::size_t{nx} * ny, 0);
+            first = 0;
+            end = h;
+        }
+        for (std::uint32_t by = first / kUiBlockH; by < ny && by * kUiBlockH < end; ++by) {
+            std::uint8_t* const row = ui_blocks.data() + std::size_t{by} * nx;
+            std::fill_n(row, nx, std::uint8_t{0});
+            const std::uint32_t y1 = std::min(h, (by + 1) * kUiBlockH);
+            for (std::uint32_t y = by * kUiBlockH; y < y1; ++y) {
+                const std::uint8_t* const line =
+                    overlay.pixels.data() + std::size_t{y} * w * 4;
+                for (std::uint32_t bx = 0; bx < nx; ++bx) {
+                    if (row[bx] != 0) {
+                        continue;
+                    }
+                    const std::uint32_t x1 = std::min(w, (bx + 1) * kUiBlockW);
+                    std::uint8_t any = 0;
+                    for (std::uint32_t x = bx * kUiBlockW; x < x1; ++x) {
+                        any = static_cast<std::uint8_t>(any | line[std::size_t{x} * 4 + 3]);
+                    }
+                    row[bx] = any != 0 ? 1 : 0;
+                }
+            }
+        }
+    }
+
+    /// Uploads a rectangle per run of blocks to draw on a `tw` x `th` target; returns their number.
+    /// `rect` (x0, y0, x1, y1): the overlay is stretched onto it, and the filter reaches one pixel
+    /// into the neighbours, whose blocks are then drawn too.
+    std::uint32_t upload_ui_blocks(std::uint32_t w, std::uint32_t h, std::uint32_t tw,
+                                   std::uint32_t th, const std::optional<std::array<int, 4>>& rect) {
+        const auto shown = [&](std::uint32_t bx, std::uint32_t by) {
+            if (!rect) {
+                return ui_blocks[std::size_t{by} * ui_blocks_x + bx] != 0;
+            }
+            for (std::uint32_t y = by > 0 ? by - 1 : 0; y < std::min(ui_blocks_y, by + 2); ++y) {
+                for (std::uint32_t x = bx > 0 ? bx - 1 : 0; x < std::min(ui_blocks_x, bx + 2); ++x) {
+                    if (ui_blocks[std::size_t{y} * ui_blocks_x + x] != 0) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        };
+        // An edge shared by two blocks has the same value in both: no gap and no overlap.
+        const std::array<float, 4> on =
+            rect ? std::array{static_cast<float>((*rect)[0]), static_cast<float>((*rect)[1]),
+                              static_cast<float>((*rect)[2]), static_cast<float>((*rect)[3])}
+                 : std::array{0.0F, 0.0F, static_cast<float>(w), static_cast<float>(h)};
+        const auto ndc_x = [&](std::uint32_t bx) {
+            const float share = static_cast<float>(std::min(w, bx * kUiBlockW)) / static_cast<float>(w);
+            return (on[0] + (on[2] - on[0]) * share) / static_cast<float>(tw) * 2.0F - 1.0F;
+        };
+        const auto ndc_y = [&](std::uint32_t by) {
+            const float share = static_cast<float>(std::min(h, by * kUiBlockH)) / static_cast<float>(h);
+            return 1.0F - (on[1] + (on[3] - on[1]) * share) / static_cast<float>(th) * 2.0F;
+        };
+        Bytes u;
+        std::uint32_t n = 0;
+        for (std::uint32_t by = 0; by < ui_blocks_y; ++by) {
+            for (std::uint32_t bx = 0; bx < ui_blocks_x; ++bx) {
+                if (!shown(bx, by)) {
+                    continue;
+                }
+                const std::uint32_t from = bx;
+                while (bx + 1 < ui_blocks_x && shown(bx + 1, by)) {
+                    ++bx;
+                }
+                u.f32(ndc_x(from));
+                u.f32(ndc_y(by));
+                u.f32(ndc_x(bx + 1));
+                u.f32(ndc_y(by + 1));
+                ++n;
+            }
+        }
+        if (n > 0) {
+            if (!ui_block_buf || ui_block_cap < u.b.size()) {
+                ui_block_cap = std::max<std::uint64_t>(2 * u.b.size(), 4096);
+                ui_block_buf = make_buffer(dev(), "ui blocks", ui_block_cap,
+                                           WGPUBufferUsage_Vertex | WGPUBufferUsage_CopyDst);
+            }
+            wgpuQueueWriteBuffer(queue(), ui_block_buf.get(), 0, u.b.data(), u.b.size());
+        }
+        return n;
+    }
+
     void upload_overlay(const assets::Rgba& overlay, std::uint64_t revision, bool recreated) {
         const bool partial = std::exchange(ui_partial, false);
         if (!recreated && revision != 0 && revision == ui_overlay_rev && ui_overlay_src == &overlay) {
@@ -511,6 +628,9 @@ struct GpuFrame::Impl {
         if (!partial || recreated) {
             write_layer(queue(), ui_overlay_tex.get(), 0, 0, 0, overlay.width, overlay.height, 4,
                         overlay.pixels.data(), overlay.pixels.size());
+            if (limits.tile_gpu) {
+                scan_ui_blocks(overlay, 0, overlay.height);
+            }
         } else {
             const std::size_t stride = std::size_t{overlay.width} * 4;
             for (const auto& [first, end] : ui_overlay_rows) {
@@ -518,6 +638,9 @@ struct GpuFrame::Impl {
                 if (first < y1) {
                     write_layer(queue(), ui_overlay_tex.get(), 0, 0, first, overlay.width, y1 - first,
                                 4, overlay.pixels.data() + first * stride, (y1 - first) * stride);
+                    if (limits.tile_gpu) {
+                        scan_ui_blocks(overlay, first, y1);
+                    }
                 }
             }
         }
@@ -689,6 +812,24 @@ struct GpuFrame::Impl {
     bool direct_prev_had_patch = false;
     /// Ground and sea with blending, for the draws of chunks fading in.
     RenderPipeline ground_fade_pipe, sea_fade_pipe;
+    /// The original water's own programs (GpuLimits::original_programs; else empty).
+    /// GpuLimits::bake_sea.
+    RenderPipeline sea_bake_pipe, sea_baked_open_pipe, sea_baked_over_pipe;
+    PipelineLayout sea_bake_pl, sea_baked_pl;
+    BindGroupLayout sea_baked_layout;
+    Sampler sea_baked_sampler;
+    Texture baked_sprite_t, baked_filled_t;
+    TextureView baked_sprite_v, baked_filled_v;
+    BindGroup sea_baked_bind;
+    std::pair<int, int> baked_size{0, 0};
+    /// What the baked pictures show: the sea's texture, its steps there, and the time.
+    WGPUTextureView baked_from = nullptr;
+    std::size_t baked_steps = 0;
+    std::uint64_t baked_time = 0;
+    static constexpr std::uint64_t kBakeEveryMs = 28; // every second picture of 60 a second
+    RenderPipeline sea_original_over_pipe, ui_block_pipe, ui_block_scaled_pipe; ///< tile_gpu
+    RenderPipeline sea_original_pipe, sea_original_fade_pipe, objects_original_pipe,
+        sea_over_original_pipe;
     Buffer frame_uniform;
     /// What each draw of a chunk shows (struct Piece in gpu.wgsl): slot 0 is the
     /// chunk itself (kind 0), the others are the parts of stand-ins drawn this
@@ -741,11 +882,15 @@ struct GpuFrame::Impl {
         std::uint64_t step_ms = 0;
         /// Layers steps .. 2 steps - 1 hold the smoothed steps (FrameUniform::sea_smooth_layer).
         bool smoothed = false;
+        /// The smoothed steps alone, from layer 0 on.
+        bool only_smoothed = false;
         Texture sprite_t, filled_t;
         TextureView sprite_v, filled_v;
     };
     std::map<std::size_t, Sea> seas;
     std::optional<std::size_t> sea_group;
+    /// GpuLimits::release_sea: makes patterns that were freed and are needed again.
+    std::future<void> sea_maker;
     /// The zoom levels of the FrameRenderer being drawn (set at the start of render()).
     const ZoomLevels* levels = &ZoomLevels::original();
 
@@ -865,7 +1010,7 @@ struct GpuFrame::Impl {
             if (reduce_plane_pool.size() < kReducePoolPlanes) {
                 reduce_plane_pool.push_back(std::move(p));
             }
-        } else if (plane_pool.size() < kPoolPlanes) {
+        } else if (plane_pool.size() < pool_cap()) {
             plane_pool.push_back(std::move(p));
         }
     }
@@ -979,6 +1124,9 @@ struct GpuFrame::Impl {
     /// so even a full view of new placeholders needs just one immutable binding.
     Chunk open_sea;
     static constexpr std::size_t kPoolPlanes = 8 * 32;
+    [[nodiscard]] std::size_t pool_cap() const {
+        return limits.pool_planes != 0 ? limits.pool_planes : kPoolPlanes;
+    }
     std::atomic<bool> warm_creating{false};
     Clock::time_point last_poll{};
     /// plane_pool.size(), readable from the pre-creation thread (which keeps
@@ -1697,20 +1845,58 @@ struct GpuFrame::Impl {
         return ms_since(*small) >= static_cast<double>(limits.offscreen_shrink_ms);
     }
 
-    void ensure_under(std::uint32_t w, std::uint32_t h) {
+    /// GpuLimits::tile_gpu: the size an offscreen target of size `have` is to be made at for a pass
+    /// of w x h, or nothing to keep it. The window's size is exact; a pass beyond it (a zoom
+    /// between two levels) gets a quarter more. A target larger than that is replaced once it has
+    /// been so for kTightAfterMs, not in the middle of a zoom.
+    std::optional<std::pair<std::uint32_t, std::uint32_t>>
+    tight_size(std::pair<std::uint32_t, std::uint32_t> have, std::uint32_t w, std::uint32_t h,
+               std::uint32_t win_w, std::uint32_t win_h, std::optional<Clock::time_point>& large) const {
+        constexpr double kTightAfterMs = 1000.0;
+        const auto axis = [max_axis = max_tex_2d](std::uint32_t need, std::uint32_t win) {
+            return std::min(max_axis, need > win ? need + need / 4 : win);
+        };
+        const std::pair want{axis(w, win_w), axis(h, win_h)};
+        if (have.first >= w && have.second >= h) {
+            if (have.first <= want.first && have.second <= want.second) {
+                large.reset();
+                return std::nullopt;
+            }
+            if (!large) {
+                large = Clock::now();
+            }
+            if (ms_since(*large) < kTightAfterMs) {
+                return std::nullopt;
+            }
+        }
+        large.reset();
+        return want;
+    }
+
+    /// `win_w` x `win_h`: the window's output size (GpuLimits::tile_gpu).
+    void ensure_under(std::uint32_t w, std::uint32_t h, std::uint32_t win_w, std::uint32_t win_h) {
         w = std::min<std::uint32_t>(max_tex_2d, std::max<std::uint32_t>(1u, w));
         h = std::min<std::uint32_t>(max_tex_2d, std::max<std::uint32_t>(1u, h));
+        if (limits.tile_gpu) {
+            if (const auto size = tight_size(under_size, w, h, win_w, win_h, under_small)) {
+                make_under(size->first, size->second);
+            }
+            return;
+        }
         if (under_t && fits(under_size, w, h) && !shrink_due(under_size, w, h, under_small)) {
             return;
         }
         under_small.reset();
-        invalidate_frame_bind_caches();
         // Room to grow: a quarter more than asked; in direct mode also round width to a multiple
         // of 128 so CopyBufferToTexture into R16Uint terrain satisfies 256-byte bytesPerRow.
         const std::uint32_t grown_w =
             limits.direct_render ? (((w + w / 4 + 127u) / 128u) * 128u) : (w + w / 4);
-        w = std::min<std::uint32_t>(max_tex_2d, grown_w);
-        h = std::min<std::uint32_t>(max_tex_2d, h + h / 4);
+        make_under(std::min<std::uint32_t>(max_tex_2d, grown_w),
+                   std::min<std::uint32_t>(max_tex_2d, h + h / 4));
+    }
+
+    void make_under(std::uint32_t w, std::uint32_t h) {
+        invalidate_frame_bind_caches();
         under_t = make_texture(dev(), "under", format, w, h, 1,
                                WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding);
         under_v = make_view(under_t.get(), false);
@@ -1742,6 +1928,22 @@ struct GpuFrame::Impl {
         need_h = std::min<std::uint32_t>(max_tex_2d, need_h);
         win_w = std::min<std::uint32_t>(max_tex_2d, std::max<std::uint32_t>(1u, win_w));
         win_h = std::min<std::uint32_t>(max_tex_2d, std::max<std::uint32_t>(1u, win_h));
+        if (limits.tile_gpu) {
+            if (need_w == 0 || need_h == 0) {
+                return; // no pass writes it in this frame
+            }
+            if (const auto size =
+                    tight_size(scene_size, need_w, need_h, win_w, win_h, scene_small)) {
+                invalidate_frame_bind_caches();
+                scene_t = make_texture(
+                    dev(), "scene grid", format, size->first, size->second, 1,
+                    WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding);
+                scene_v = make_view(scene_t.get(), false);
+                scene_size = *size;
+                scene_gen = ++next_res_gen;
+            }
+            return;
+        }
         if (need_w > scene_size.first || need_h > scene_size.second) {
             // Too small for this frame's grid: grow now (a quarter more, room for a wider zoom).
             scene_small.reset();
@@ -1780,8 +1982,8 @@ struct GpuFrame::Impl {
     /// Uploads up to `max` missing animation steps of `p` as the pattern of
     /// `group` (stopping once `budget_ms` > 0 are spent, after at least one
     /// step); returns the number uploaded.
-    std::size_t upload_sea_steps(std::size_t group, const sea::SeaPattern& p, std::size_t max,
-                                 double budget_ms = 0.0) {
+    std::size_t upload_sea_steps(std::size_t group, const sea::SeaPattern& p, bool only_smoothed,
+                                 std::size_t max, double budget_ms = 0.0) {
         const auto begin = Clock::now();
         const auto w = static_cast<std::uint32_t>(p.width),
                    h = static_cast<std::uint32_t>(p.height);
@@ -1794,8 +1996,9 @@ struct GpuFrame::Impl {
             // The enhanced sea's 2 x 2 smoothing is a function of the pattern alone: made once
             // here, behind the plain steps, it costs the sea pass 4 loads per pixel, not 16.
             s.smoothed = 2 * p.step_count() <= max_layers;
-            const auto layers = array_layers(
-                static_cast<std::uint32_t>(p.step_count() * (s.smoothed ? 2 : 1)));
+            s.only_smoothed = only_smoothed;
+            const auto layers = array_layers(static_cast<std::uint32_t>(
+                p.step_count() * (s.smoothed && !only_smoothed ? 2 : 1)));
             const auto usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst;
             s.sprite_t =
                 make_texture(dev(), "sea", WGPUTextureFormat_RGBA8Unorm, w, h, layers, usage);
@@ -1814,12 +2017,14 @@ struct GpuFrame::Impl {
             }
             const auto k = s.uploaded;
             const auto [sprite, filled] = p.step_images(k);
-            write_layer(queue(), s.sprite_t.get(), static_cast<std::uint32_t>(k), 0, 0, w, h, 4,
-                        sprite.data(), sprite.size() * 4);
-            write_layer(queue(), s.filled_t.get(), static_cast<std::uint32_t>(k), 0, 0, w, h, 4,
-                        filled.data(), filled.size() * 4);
-            if (s.smoothed) {
-                const auto layer = static_cast<std::uint32_t>(s.steps + k);
+            if (!s.only_smoothed) {
+                write_layer(queue(), s.sprite_t.get(), static_cast<std::uint32_t>(k), 0, 0, w, h, 4,
+                            sprite.data(), sprite.size() * 4);
+                write_layer(queue(), s.filled_t.get(), static_cast<std::uint32_t>(k), 0, 0, w, h, 4,
+                            filled.data(), filled.size() * 4);
+            }
+            if (s.smoothed || s.only_smoothed) {
+                const auto layer = static_cast<std::uint32_t>(s.only_smoothed ? k : s.steps + k);
                 const auto sm_sprite = p.smoothed_image(sprite);
                 const auto sm_filled = p.smoothed_image(filled);
                 write_layer(queue(), s.sprite_t.get(), layer, 0, 0, w, h, 4, sm_sprite.data(),
@@ -1837,8 +2042,16 @@ struct GpuFrame::Impl {
     /// blocking) and uploads a few steps of the other groups' patterns that
     /// are already rendered (within the frame's upload time budget), so a
     /// zoom change finds them on the GPU.
-    void ensure_sea(const Scene& scene, std::size_t group) {
+    void ensure_sea(const Scene& scene, std::size_t group, WaterStyle style) {
         sea_group.reset();
+        const bool only_smoothed = limits.release_sea && limits.smooth_original_sea &&
+                                   limits.original_programs && style == WaterStyle::Original;
+        if (!only_smoothed && std::any_of(seas.begin(), seas.end(), [](const auto& s) {
+                return s.second.only_smoothed;
+            })) {
+            seas.clear();
+            baked_from = nullptr;
+        }
         std::size_t budget = limits.sea_steps_per_frame;
         const auto begin = Clock::now();
         if (const auto it = seas.find(group);
@@ -1849,10 +2062,10 @@ struct GpuFrame::Impl {
                 // Interactive mode: upload at most 1 step of the active group per frame (and defer
                 // background zoom groups until the active group finishes) so sea streaming stays
                 // smooth instead of stacking multi-group staging uploads in a single frame.
-                (void)upload_sea_steps(group, *p, 1U, limits.upload_budget_ms);
+                (void)upload_sea_steps(group, *p, only_smoothed, 1U, limits.upload_budget_ms);
                 budget = 0;
             } else {
-                upload_sea_steps(group, *p, SIZE_MAX);
+                upload_sea_steps(group, *p, only_smoothed, SIZE_MAX);
             }
             sea_group = group;
         }
@@ -1869,7 +2082,37 @@ struct GpuFrame::Impl {
                     }
                     left = std::max(left, 1e-6);
                 }
-                budget -= upload_sea_steps(g, *p, budget, left);
+                budget -= upload_sea_steps(g, *p, only_smoothed, budget, left);
+            }
+        }
+        if (limits.release_sea) {
+            const auto uploaded = [&](std::size_t g) {
+                const auto it = seas.find(g);
+                return it != seas.end() ? it->second.uploaded >= it->second.steps
+                                        : scene.sea_built(g) && scene.sea_if_ready(g) == nullptr;
+            };
+            bool all = true; // a derived level may still need its source
+            for (std::size_t g = 0; g < scene.levels().size() && all; ++g) {
+                all = uploaded(g);
+            }
+            for (std::size_t g = 0; g < scene.levels().size() && all; ++g) {
+                scene.release_sea(g);
+            }
+            if (!all && (!sea_maker.valid() || sea_maker.wait_for(std::chrono::seconds(0)) ==
+                                                   std::future_status::ready)) {
+                std::vector<std::size_t> missing;
+                for (std::size_t g = 0; g < scene.levels().size(); ++g) {
+                    if (!uploaded(g) && !scene.sea_built(g)) {
+                        missing.push_back(g);
+                    }
+                }
+                if (const auto kept = scene.weak_from_this().lock(); kept && !missing.empty()) {
+                    sea_maker = std::async(std::launch::async, [kept, missing] {
+                        for (const std::size_t g : missing) {
+                            (void)kept->sea(g);
+                        }
+                    });
+                }
             }
         }
     }
@@ -6514,9 +6757,17 @@ struct GpuFrame::Impl {
 
     void write_frame_uniform(Rect view, std::size_t group, std::uint64_t time_ms, WaterStyle style,
                              const Scene& scene, bool fluid_on, bool river_flow,
-                             const ObjectsPatch* patch, std::uint64_t river_time_ms) {
+                             const ObjectsPatch* patch, std::uint64_t river_time_ms,
+                             const Resample* direct = nullptr) {
         FrameUniform f;
         f.view = view;
+        if (direct != nullptr) {
+            f.view.w = static_cast<int>(direct->out_w);
+            f.view.h = static_cast<int>(direct->out_h);
+            f.grid_offset = {static_cast<float>(direct->offset_x),
+                             static_cast<float>(direct->offset_y)};
+            f.grid_step = static_cast<float>(1.0 / direct->scale);
+        }
         if (const Sea* s = current_sea()) {
             std::size_t k0 = 0, k1 = 0;
             const std::size_t avail = std::max<std::size_t>(1U, std::min(s->steps, s->uploaded));
@@ -6524,7 +6775,12 @@ struct GpuFrame::Impl {
             f.step0 = static_cast<std::uint32_t>(k0);
             f.step1 = static_cast<std::uint32_t>(k1);
             f.pattern_size = s->size;
-            f.sea_smooth_layer = s->smoothed ? static_cast<std::uint32_t>(s->steps) : 0U;
+            f.sea_smooth_layer = s->only_smoothed ? 0x40000000U // SEA_SMOOTHED_ONLY in gpu.wgsl
+                                 : s->smoothed    ? static_cast<std::uint32_t>(s->steps)
+                                                  : 0U;
+            if (limits.smooth_original_sea) {
+                f.sea_smooth_layer |= 0x80000000U; // SEA_SMOOTH_ORIGINAL in gpu.wgsl
+            }
         }
         f.tile_w = static_cast<float>(levels->tile_w(group));
         f.tile_h = static_cast<float>(levels->tile_h(group));
@@ -6981,6 +7237,55 @@ struct GpuFrame::Impl {
         return patch_frame_bind_cache.bind.get();
     }
 
+    /// The two baked pictures at the size of the current pattern.
+    void ensure_baked(std::pair<int, int> size) {
+        if (baked_size == size) {
+            return;
+        }
+        const auto w = static_cast<std::uint32_t>(size.first),
+                   h = static_cast<std::uint32_t>(size.second);
+        const auto usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding;
+        baked_sprite_t =
+            make_texture(dev(), "baked sea", WGPUTextureFormat_RGBA8Unorm, w, h, 1, usage);
+        baked_filled_t =
+            make_texture(dev(), "baked sea", WGPUTextureFormat_RGBA8Unorm, w, h, 1, usage);
+        baked_sprite_v = make_view(baked_sprite_t.get(), false);
+        baked_filled_v = make_view(baked_filled_t.get(), false);
+        WGPUBindGroupEntry smp = WGPU_BIND_GROUP_ENTRY_INIT;
+        smp.binding = 14;
+        smp.sampler = sea_baked_sampler.get();
+        const std::array entries = {view_entry(12, baked_sprite_v.get()),
+                                    view_entry(13, baked_filled_v.get()), smp};
+        WGPUBindGroupDescriptor bd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+        bd.label = sv("baked sea");
+        bd.layout = sea_baked_layout.get();
+        bd.entryCount = entries.size();
+        bd.entries = entries.data();
+        sea_baked_bind = BindGroup(wgpuDeviceCreateBindGroup(dev(), &bd));
+        baked_size = size;
+        baked_from = nullptr;
+    }
+
+    WGPUBindGroup scale_fast_bind_cached() {
+        CachedScaleBind& c = scale_fast_bind_cache;
+        if (!c.bind || c.uniform != scale_uniform.get() || c.scene != scene_v.get()) {
+            WGPUBindGroupEntry smp = WGPU_BIND_GROUP_ENTRY_INIT;
+            smp.binding = 2;
+            smp.sampler = scale_sampler.get();
+            const std::array entries = {buffer_entry(0, scale_uniform.get(), kScaleBytes),
+                                        view_entry(1, scene_v.get()), smp};
+            WGPUBindGroupDescriptor bd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+            bd.label = sv("scale fast");
+            bd.layout = scale_fast_layout.get();
+            bd.entryCount = entries.size();
+            bd.entries = entries.data();
+            c.bind = BindGroup(wgpuDeviceCreateBindGroup(dev(), &bd));
+            c.uniform = scale_uniform.get();
+            c.scene = scene_v.get();
+        }
+        return c.bind.get();
+    }
+
     WGPUBindGroup scale_bind_cached() {
         if (!scale_bind_cache.bind || scale_bind_cache.uniform != scale_uniform.get() ||
             scale_bind_cache.scene != scene_v.get() || scale_bind_cache.scene_gen != scene_gen) {
@@ -7087,6 +7392,10 @@ struct GpuFrame::Impl {
             patch_serial = patch.serial;
         }
     }
+
+    /// compile_in_background. The last member: its thread uses the others, so it is waited for
+    /// before they go.
+    std::future<void> background;
 };
 
 namespace {
@@ -7109,6 +7418,359 @@ WGPURenderPassEncoder begin(WGPUCommandEncoder enc, WGPUTextureView view, WGPUCo
 }
 
 } // namespace
+
+/// Makes the pipelines of the interface alone (`ui`: all a menu needs) and those of the map
+/// (`world`); returns when they are ready.
+void GpuFrame::Impl::compile_pipelines(bool ui, bool world) {
+    Impl& m = *this;
+    const WGPUDevice d = dev();
+    WGPUBlendState alpha{};
+    alpha.color = {WGPUBlendOperation_Add, WGPUBlendFactor_SrcAlpha,
+                   WGPUBlendFactor_OneMinusSrcAlpha};
+    alpha.alpha = {WGPUBlendOperation_Add, WGPUBlendFactor_One, WGPUBlendFactor_OneMinusSrcAlpha};
+    const std::array attrs = {
+        WGPUVertexAttribute{nullptr, WGPUVertexFormat_Sint32x2, 0, 0},
+        WGPUVertexAttribute{nullptr, WGPUVertexFormat_Uint32x2, 8, 1},
+        WGPUVertexAttribute{nullptr, WGPUVertexFormat_Uint32x2, 16, 2},
+        WGPUVertexAttribute{nullptr, WGPUVertexFormat_Uint32x2, 24, 3},
+    };
+    WGPUVertexBufferLayout vbl = WGPU_VERTEX_BUFFER_LAYOUT_INIT;
+    vbl.stepMode = WGPUVertexStepMode_Instance;
+    vbl.arrayStride = kInstanceBytes;
+    vbl.attributeCount = attrs.size();
+    vbl.attributes = attrs.data();
+    // The driver compiles each pipeline on its first start after an update (seconds in all), so
+    // they are made side by side.
+    std::vector<std::future<void>> compiling;
+    const auto compile = [&](auto make) {
+        compiling.push_back(std::async(std::launch::async, std::move(make)));
+    };
+    if (ui) {
+        // Alpha-blended (the CPU path's own straight-alpha convention, gpu.wgsl's ui_overlay_fs):
+        // reuses scale_vs's full-screen triangle, never clears, draws over whatever is already there.
+        compile([&] {
+            m.ui_overlay_pipe = m.pipeline("ui overlay", m.ui_overlay_pl.get(), "scale_vs",
+                                           "ui_overlay_fs", nullptr, 0, format, &alpha);
+        });
+        compile([&] {
+            m.ui_scaled_pipe = m.pipeline("ui overlay scaled", m.scale_pl.get(), "scale_vs",
+                                          "ui_scaled_fs", nullptr, 0, format, &alpha);
+        });
+    }
+    if (!world) {
+        return; // the futures wait for their threads
+    }
+    // Ground and sea are opaque; their variants for a chunk fading in blend by
+    // the draw's opacity (piece.transparent) over what it replaces. Only the
+    // fading draws use them: blending every draw would add two full-screen
+    // read-modify-write passes for a few chunks a second.
+    compile([&] {
+        m.ground_pipe = m.pipeline("ground", m.chunk_pl.get(), "chunk_vs", "ground_fs", nullptr, 0,
+                                   format, nullptr);
+    });
+    compile([&] {
+        m.ground_fade_pipe = m.pipeline("ground fade", m.chunk_pl.get(), "chunk_vs", "ground_fs",
+                                        nullptr, 0, format, &alpha);
+    });
+    compile([&] {
+        // Two R16Uint targets: terrain height (location 0) and upright static object depth
+        // (location 1).
+        std::array<WGPUColorTargetState, 2> ct;
+        for (std::size_t i = 0; i < ct.size(); ++i) {
+            ct[i] = WGPU_COLOR_TARGET_STATE_INIT;
+            ct[i].format = kTerrainFormat;
+            ct[i].writeMask = WGPUColorWriteMask_All;
+        }
+        WGPUFragmentState frag = WGPU_FRAGMENT_STATE_INIT;
+        frag.module = m.module.get();
+        frag.entryPoint = sv("terrain_fs");
+        frag.targetCount = ct.size();
+        frag.targets = ct.data();
+        WGPURenderPipelineDescriptor rdesc = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+        rdesc.label = sv("terrain");
+        rdesc.layout = m.chunk_pl.get();
+        rdesc.vertex.module = m.module.get();
+        rdesc.vertex.entryPoint = sv("chunk_vs");
+        rdesc.primitive.topology = WGPUPrimitiveTopology_TriangleList;
+        rdesc.multisample.count = 1;
+        rdesc.multisample.mask = 0xFFFFFFFFU;
+        rdesc.fragment = &frag;
+        m.terrain_pipe = RenderPipeline(wgpuDeviceCreateRenderPipeline(d, &rdesc));
+        // The ghost patch's obj_depth over the chunks' (terrain target left untouched).
+        ct[0].writeMask = WGPUColorWriteMask_None;
+        frag.entryPoint = sv("patch_depth_fs");
+        rdesc.label = sv("patch depth");
+        rdesc.layout = m.patch_depth_pl.get();
+        rdesc.vertex.entryPoint = sv("patch_vs");
+        m.patch_depth_pipe = RenderPipeline(wgpuDeviceCreateRenderPipeline(d, &rdesc));
+    });
+    compile([&] {
+        m.sea_pipe =
+            m.pipeline("sea", m.chunk_pl.get(), "chunk_vs", "sea_fs", nullptr, 0, format, nullptr);
+    });
+    compile([&] {
+        m.sea_fade_pipe = m.pipeline("sea fade", m.chunk_pl.get(), "chunk_vs", "sea_fs", nullptr, 0,
+                                     format, &alpha);
+    });
+    compile([&] {
+        m.objects_pipe = m.pipeline("objects", m.chunk_pl.get(), "chunk_vs", "objects_fs", nullptr,
+                                    0, format, &alpha);
+    });
+    compile([&] {
+        m.sea_over_pipe = m.pipeline("sea over objects", m.chunk_pl.get(), "chunk_vs",
+                                     "sea_submerged_fs", nullptr, 0, format, &alpha);
+    });
+    if (m.limits.original_programs) {
+        compile([&] {
+            m.sea_original_pipe = m.pipeline("sea original", m.chunk_pl.get(), "chunk_vs",
+                                             "sea_original_fs", nullptr, 0, format, nullptr);
+        });
+        compile([&] {
+            m.sea_original_fade_pipe =
+                m.pipeline("sea original fade", m.chunk_pl.get(), "chunk_vs", "sea_original_fs",
+                           nullptr, 0, format, &alpha);
+        });
+        compile([&] {
+            m.objects_original_pipe =
+                m.pipeline("objects original", m.chunk_pl.get(), "chunk_vs", "objects_original_fs",
+                           nullptr, 0, format, &alpha);
+        });
+        compile([&] {
+            m.sea_over_original_pipe =
+                m.pipeline("sea over objects original", m.chunk_pl.get(), "chunk_vs",
+                           "sea_submerged_original_fs", nullptr, 0, format, &alpha);
+        });
+    }
+    compile([&] {
+        m.patch_objects_pipe = m.pipeline("patch objects", m.patch_pl.get(), "patch_vs",
+                                          "patch_objects_fs", nullptr, 0, format, &alpha);
+    });
+    compile([&] {
+        m.patch_submerged_pipe = m.pipeline("patch submerged", m.patch_pl.get(), "patch_vs",
+                                            "patch_submerged_fs", nullptr, 0, format, &alpha);
+    });
+    compile([&] {
+        if (m.limits.tile_gpu && m.limits.original_programs) {
+            WGPUBlendState over{};
+            over.color = {WGPUBlendOperation_Add, WGPUBlendFactor_One,
+                          WGPUBlendFactor_OneMinusSrcAlpha};
+            over.alpha = over.color;
+            m.sea_original_over_pipe =
+                m.pipeline("sea original over", m.chunk_pl.get(), "chunk_vs",
+                           "sea_original_over_fs", nullptr, 0, format, &over);
+        }
+        if (m.sea_baked_pl) {
+            WGPUBlendState over{};
+            over.color = {WGPUBlendOperation_Add, WGPUBlendFactor_One,
+                          WGPUBlendFactor_OneMinusSrcAlpha};
+            over.alpha = over.color;
+            m.sea_baked_over_pipe =
+                m.pipeline("sea baked over", m.sea_baked_pl.get(), "chunk_vs", "sea_baked_over_fs",
+                           nullptr, 0, format, &over);
+            m.sea_baked_open_pipe =
+                m.pipeline("sea baked open", m.sea_baked_pl.get(), "chunk_vs", "sea_baked_open_fs",
+                           nullptr, 0, format, nullptr);
+            std::array<WGPUColorTargetState, 2> ct;
+            for (auto& c : ct) {
+                c = WGPU_COLOR_TARGET_STATE_INIT;
+                c.format = WGPUTextureFormat_RGBA8Unorm;
+                c.writeMask = WGPUColorWriteMask_All;
+            }
+            WGPUFragmentState frag = WGPU_FRAGMENT_STATE_INIT;
+            frag.module = m.module.get();
+            frag.entryPoint = sv("sea_bake_fs");
+            frag.targetCount = ct.size();
+            frag.targets = ct.data();
+            WGPURenderPipelineDescriptor rdesc = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+            rdesc.label = sv("sea bake");
+            rdesc.layout = m.sea_bake_pl.get();
+            rdesc.vertex.module = m.module.get();
+            rdesc.vertex.entryPoint = sv("scale_vs");
+            rdesc.primitive.topology = WGPUPrimitiveTopology_TriangleList;
+            rdesc.multisample.count = 1;
+            rdesc.multisample.mask = 0xFFFFFFFFU;
+            rdesc.fragment = &frag;
+            m.sea_bake_pipe = RenderPipeline(wgpuDeviceCreateRenderPipeline(d, &rdesc));
+        }
+        m.sprite_pipe = m.pipeline("sprite", m.sprite_pl.get(), "sprite_vs", "sprite_fs", &vbl, 1,
+                                   format, &alpha);
+    });
+    compile([&] {
+        m.scale_pipe = m.pipeline("scale", m.scale_pl.get(), "scale_vs", "scale_fs", nullptr, 0,
+                                  format, nullptr);
+    });
+    if (m.limits.tile_gpu) {
+        compile([&] {
+            m.scale_fast_pipe = m.pipeline("scale fast", m.scale_fast_pl.get(), "scale_vs",
+                                           "scale_fast_fs", nullptr, 0, format, nullptr);
+        });
+    }
+    if (m.limits.tile_gpu) {
+        compile([&] {
+            WGPUVertexAttribute at = WGPU_VERTEX_ATTRIBUTE_INIT;
+            at.format = WGPUVertexFormat_Float32x4;
+            at.offset = 0;
+            at.shaderLocation = 0;
+            WGPUVertexBufferLayout vb = WGPU_VERTEX_BUFFER_LAYOUT_INIT;
+            vb.arrayStride = 16;
+            vb.stepMode = WGPUVertexStepMode_Instance;
+            vb.attributeCount = 1;
+            vb.attributes = &at;
+            m.ui_block_pipe = m.pipeline("ui blocks", m.ui_overlay_pl.get(), "ui_block_vs",
+                                         "ui_overlay_fs", &vb, 1, format, &alpha);
+            m.ui_block_scaled_pipe = m.pipeline("ui blocks scaled", m.scale_pl.get(), "ui_block_vs",
+                                                "ui_scaled_fs", &vb, 1, format, &alpha);
+        });
+    }
+    compile([&] {
+        m.dim_veil_pipe = m.pipeline("dim veil", m.ui_overlay_pl.get(), "scale_vs", "dim_veil_fs",
+                                     nullptr, 0, format, &alpha);
+    });
+    compile([&] {
+        const std::array mk_attrs = {
+            WGPUVertexAttribute{nullptr, WGPUVertexFormat_Float32x4, 0, 0},
+            WGPUVertexAttribute{nullptr, WGPUVertexFormat_Float32x2, 16, 1},
+            WGPUVertexAttribute{nullptr, WGPUVertexFormat_Sint32, 24, 2},
+            WGPUVertexAttribute{nullptr, WGPUVertexFormat_Unorm8x4, 28, 3},
+        };
+        WGPUVertexBufferLayout mk_vbl = WGPU_VERTEX_BUFFER_LAYOUT_INIT;
+        mk_vbl.stepMode = WGPUVertexStepMode_Instance;
+        mk_vbl.arrayStride = 32;
+        mk_vbl.attributeCount = mk_attrs.size();
+        mk_vbl.attributes = mk_attrs.data();
+        m.marker_pipe = m.pipeline("markers", m.ui_overlay_pl.get(), "marker_vs", "marker_fs",
+                                   &mk_vbl, 1, format, &alpha);
+    });
+    compile([&] {
+        const WGPUVertexAttribute wh_attr{nullptr, WGPUVertexFormat_Float32x2, 0, 0};
+        WGPUVertexBufferLayout wh_vbl = WGPU_VERTEX_BUFFER_LAYOUT_INIT;
+        wh_vbl.stepMode = WGPUVertexStepMode_Instance;
+        wh_vbl.arrayStride = 8;
+        wh_vbl.attributeCount = 1;
+        wh_vbl.attributes = &wh_attr;
+        m.water_hl_pipe = m.pipeline("water highlight", m.water_hl_pl.get(), "water_highlight_vs",
+                                     "water_highlight_fs", &wh_vbl, 1, format, &alpha);
+    });
+    compile([&] {
+        m.range_veil_pipe = m.pipeline("range veil", m.range_veil_pl.get(), "scale_vs",
+                                       "range_veil_fs", nullptr, 0, format, &alpha);
+    });
+    compile([&] {
+        const std::array hl_attrs = {
+            WGPUVertexAttribute{nullptr, WGPUVertexFormat_Sint32x2, 0, 0},
+            WGPUVertexAttribute{nullptr, WGPUVertexFormat_Uint32x2, 8, 1},
+            WGPUVertexAttribute{nullptr, WGPUVertexFormat_Uint32x2, 16, 2},
+            WGPUVertexAttribute{nullptr, WGPUVertexFormat_Uint32x2, 24, 3},
+            WGPUVertexAttribute{nullptr, WGPUVertexFormat_Sint32x4, 32, 4},
+        };
+        WGPUVertexBufferLayout hl_vbl = WGPU_VERTEX_BUFFER_LAYOUT_INIT;
+        hl_vbl.stepMode = WGPUVertexStepMode_Instance;
+        hl_vbl.arrayStride = Impl::kHlInstanceBytes;
+        hl_vbl.attributeCount = hl_attrs.size();
+        hl_vbl.attributes = hl_attrs.data();
+        m.building_hl_pipe =
+            m.pipeline("building highlight", m.building_hl_pl.get(), "building_hl_vs",
+                       "building_hl_fs", &hl_vbl, 1, format, &alpha);
+    });
+    compile([&] {
+        // Five render targets (ground, objects, field, terrain, obj_depth), no blending (U-05).
+        const std::array formats = {WGPUTextureFormat_BGRA8Unorm, WGPUTextureFormat_RGBA8Unorm,
+                                    WGPUTextureFormat_RGBA8Uint, kTerrainFormat, kTerrainFormat};
+        std::array<WGPUColorTargetState, 5> ct;
+        for (std::size_t i = 0; i < ct.size(); ++i) {
+            ct[i] = WGPU_COLOR_TARGET_STATE_INIT;
+            ct[i].format = formats[i];
+            ct[i].writeMask = WGPUColorWriteMask_All;
+        }
+        WGPUFragmentState frag = WGPU_FRAGMENT_STATE_INIT;
+        frag.module = m.module.get();
+        frag.entryPoint = sv("reduce_fs");
+        frag.targetCount = ct.size();
+        frag.targets = ct.data();
+        WGPURenderPipelineDescriptor rdesc = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+        rdesc.label = sv("reduce");
+        rdesc.layout = m.reduce_pl.get();
+        rdesc.vertex.module = m.module.get();
+        rdesc.vertex.entryPoint = sv("scale_vs");
+        rdesc.primitive.topology = WGPUPrimitiveTopology_TriangleList;
+        rdesc.multisample.count = 1;
+        rdesc.multisample.mask = 0xFFFFFFFFU;
+        rdesc.fragment = &frag;
+        m.reduce_pipe = RenderPipeline(wgpuDeviceCreateRenderPipeline(d, &rdesc));
+    });
+}
+
+#ifdef __ANDROID__
+void keep_vulkan_programs(); // vulkan_android.cpp
+#endif
+
+/// What create() leaves out with GpuLimits::compile_in_background; needs every pipeline.
+void GpuFrame::Impl::finish_setup(GpuFrame& f) {
+    Impl& m = *this;
+    // The tier of the river flow shading: given, or the highest the adapter
+    // affords (rivers.md 16: discrete adapters are High unmeasured, software
+    // adapters Low unmeasured, the rest measured against the gate).
+    if (m.limits.river_quality) {
+        m.quality = *m.limits.river_quality;
+    } else if (m.adapter_type == WGPUAdapterType_DiscreteGPU) {
+        m.quality = RiverQuality::High;
+    } else if (m.adapter_type == WGPUAdapterType_CPU) {
+        m.quality = RiverQuality::Low;
+    } else {
+        m.costs =
+            f.measure_river_cost(3, m.limits.river_gate_ms_per_mpx, m.limits.river_measure_budget_ms);
+        m.quality = choose_river_quality(m.costs, m.limits.river_gate_ms_per_mpx);
+        const auto tier_name = [](RiverQuality tier) {
+            return tier == RiverQuality::High     ? "high"
+                   : tier == RiverQuality::Medium ? "medium"
+                                                  : "low";
+        };
+        double legacy_ms = 0.0;
+        for (const RiverCost& rc : m.costs) {
+            if (!rc.quality && rc.measured()) {
+                legacy_ms = rc.ms_per_mpx;
+            }
+        }
+        m.tier_note = "river shading tier on " + m.adapter_name + ": " + tier_name(m.quality) + " (gate " +
+                      std::to_string(m.limits.river_gate_ms_per_mpx) + " ms per million river pixels";
+        bool unmeasured = legacy_ms <= 0.0;
+        for (const RiverCost& rc : m.costs) {
+            if (rc.quality && rc.measured() && legacy_ms > 0.0) {
+                char buf[64];
+                std::snprintf(buf, sizeof buf, "; %s +%.2f", tier_name(*rc.quality),
+                              rc.ms_per_mpx - legacy_ms);
+                m.tier_note += buf;
+            } else if (rc.quality) {
+                unmeasured = true;
+            }
+        }
+        if (unmeasured || m.costs.size() < 2) {
+            m.tier_note += "; not (fully) measured: budget spent or no time reported";
+        }
+        m.tier_note += ")";
+    }
+    // GPU-built chunks (T11 stage 2a, gpu-chunks.md 6): create the compute
+    // pipeline and the first atlas layer here, as the other pipelines are, not
+    // lazily on the first GpuList frame (that spiked ~55 ms on the window
+    // thread). A device without compute sets cb.failed and GpuList falls back to
+    // the CPU builder, which is not an error for a Cpu-only renderer.
+    if (m.cb_init()) {
+        // A tour across zoom levels crosses eight static layers and four
+        // dynamic ones. Avoid copying both atlases on a first visit. Only
+        // reserve when both fit the combined budget, including depth.
+        const std::uint32_t hot_reserve = std::min<std::uint32_t>(8u, m.hot_atlas_max_layers());
+        const bool reserve = m.limits.prewarm_world && m.adapter_type == WGPUAdapterType_DiscreteGPU &&
+                             m.cb.residency->max_layers() >= 16 && m.max_layers >= 16 &&
+                             hot_reserve >= 4u &&
+                             16 * m.cb_layer_bytes() + hot_reserve * m.hot_layer_bytes() <=
+                                 m.cb_atlas_budget_bytes();
+        m.cb_grow_atlas(reserve ? 16u : 1u);
+        if (reserve) {
+            m.atlas = m.new_atlas(hot_reserve, std::nullopt);
+        }
+    }
+    m.open_sea = m.upload_chunk({0, 0, 0}, nullptr);
+}
 
 formats::Result<std::unique_ptr<GpuFrame>, std::string>
 GpuFrame::create(const Context& c, WGPUTextureFormat format, GpuLimits limits) {
@@ -7134,7 +7796,7 @@ GpuFrame::create(const Context& c, WGPUTextureFormat format, GpuLimits limits) {
         return "GPU adapter supports only " + std::to_string(device_limits.maxBindGroups) +
                " bind groups (need at least 4)";
     }
-    if (device_limits.maxColorAttachments < 5u) {
+    if (limits.direct_render && device_limits.maxColorAttachments < 5u) {
         return "GPU adapter supports only " + std::to_string(device_limits.maxColorAttachments) +
                " color attachments (need at least 5)";
     }
@@ -7147,6 +7809,7 @@ GpuFrame::create(const Context& c, WGPUTextureFormat format, GpuLimits limits) {
     m.ref = std::make_unique<DeviceRef>(c);
     m.limits = limits;
     m.adapter_type = c.adapter_type;
+    m.adapter_name = c.name;
     m.max_tex_2d = std::max<std::uint32_t>(device_limits.maxTextureDimension2D, 1u);
     if (m.limits.active_chunk_limit == 0) {
         // Bounded VRAM footprint: ~1.6 GiB active on discrete (4-8 GB safe), ~864 MiB on iGPU.
@@ -7218,6 +7881,29 @@ GpuFrame::create(const Context& c, WGPUTextureFormat format, GpuLimits limits) {
         pd.bindGroupLayoutCount = layouts.size();
         pd.bindGroupLayouts = layouts.data();
         m.chunk_pl = PipelineLayout(wgpuDeviceCreatePipelineLayout(d, &pd));
+        if (m.limits.bake_sea && m.limits.tile_gpu && m.limits.original_programs) {
+            WGPUBindGroupLayoutEntry smp = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+            smp.binding = 14;
+            smp.visibility = WGPUShaderStage_Fragment;
+            smp.sampler.type = WGPUSamplerBindingType_NonFiltering;
+            m.sea_baked_layout =
+                layout(d, "baked sea",
+                       {texture_entry(12, kFloat, WGPUTextureViewDimension_2D),
+                        texture_entry(13, kFloat, WGPUTextureViewDimension_2D), smp});
+            const std::array baked = {m.frame_layout.get(), m.chunk_layout.get(),
+                                      m.piece_layout.get(), m.sea_baked_layout.get()};
+            pd.label = sv("baked sea");
+            pd.bindGroupLayoutCount = baked.size();
+            pd.bindGroupLayouts = baked.data();
+            m.sea_baked_pl = PipelineLayout(wgpuDeviceCreatePipelineLayout(d, &pd));
+            pd.label = sv("sea bake");
+            pd.bindGroupLayoutCount = 1;
+            m.sea_bake_pl = PipelineLayout(wgpuDeviceCreatePipelineLayout(d, &pd));
+            WGPUSamplerDescriptor sd = WGPU_SAMPLER_DESCRIPTOR_INIT;
+            sd.label = sv("baked sea");
+            sd.addressModeU = sd.addressModeV = WGPUAddressMode_Repeat;
+            m.sea_baked_sampler = Sampler(wgpuDeviceCreateSampler(d, &sd));
+        }
         // Group 1 is unused by the sprite shaders. Rust passes None there;
         // wgpu-native v29 aborts on a NULL layout, so it gets an empty one
         // (and an empty bind group at draw time).
@@ -7240,6 +7926,28 @@ GpuFrame::create(const Context& c, WGPUTextureFormat format, GpuLimits limits) {
         pd.bindGroupLayoutCount = scl.size();
         pd.bindGroupLayouts = scl.data();
         m.scale_pl = PipelineLayout(wgpuDeviceCreatePipelineLayout(d, &pd));
+        if (m.limits.tile_gpu) {
+            WGPUBindGroupLayoutEntry smp = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+            smp.binding = 2;
+            smp.visibility = WGPUShaderStage_Fragment;
+            smp.sampler.type = WGPUSamplerBindingType_Filtering;
+            m.scale_fast_layout =
+                layout(d, "scale fast",
+                       {uniform_entry(0),
+                        texture_entry(1, WGPUTextureSampleType_Float, WGPUTextureViewDimension_2D),
+                        smp});
+            const std::array fast = {m.empty_layout.get(), m.empty_layout.get(),
+                                     m.empty_layout.get(), m.scale_fast_layout.get()};
+            pd.label = sv("scale fast");
+            pd.bindGroupLayoutCount = fast.size();
+            pd.bindGroupLayouts = fast.data();
+            m.scale_fast_pl = PipelineLayout(wgpuDeviceCreatePipelineLayout(d, &pd));
+            WGPUSamplerDescriptor sd = WGPU_SAMPLER_DESCRIPTOR_INIT;
+            sd.label = sv("scale");
+            sd.magFilter = WGPUFilterMode_Linear;
+            sd.minFilter = WGPUFilterMode_Linear;
+            m.scale_sampler = Sampler(wgpuDeviceCreateSampler(d, &sd));
+        }
         // The UI overlay pass (group 3 of the module, its own layout - gpu.wgsl's own comment):
         // one texture, no uniform.
         m.ui_overlay_layout =
@@ -7317,194 +8025,9 @@ GpuFrame::create(const Context& c, WGPUTextureFormat format, GpuLimits limits) {
         pd.bindGroupLayouts = pl_patch_depth.data();
         m.patch_depth_pl = PipelineLayout(wgpuDeviceCreatePipelineLayout(d, &pd));
     }
-    WGPUBlendState alpha{};
-    alpha.color = {WGPUBlendOperation_Add, WGPUBlendFactor_SrcAlpha,
-                   WGPUBlendFactor_OneMinusSrcAlpha};
-    alpha.alpha = {WGPUBlendOperation_Add, WGPUBlendFactor_One, WGPUBlendFactor_OneMinusSrcAlpha};
-    const std::array attrs = {
-        WGPUVertexAttribute{nullptr, WGPUVertexFormat_Sint32x2, 0, 0},
-        WGPUVertexAttribute{nullptr, WGPUVertexFormat_Uint32x2, 8, 1},
-        WGPUVertexAttribute{nullptr, WGPUVertexFormat_Uint32x2, 16, 2},
-        WGPUVertexAttribute{nullptr, WGPUVertexFormat_Uint32x2, 24, 3},
-    };
-    WGPUVertexBufferLayout vbl = WGPU_VERTEX_BUFFER_LAYOUT_INIT;
-    vbl.stepMode = WGPUVertexStepMode_Instance;
-    vbl.arrayStride = kInstanceBytes;
-    vbl.attributeCount = attrs.size();
-    vbl.attributes = attrs.data();
-    wgpuDevicePushErrorScope(d, WGPUErrorFilter_Validation);
-    // The driver compiles each pipeline on its first start after an update (seconds in all), so
-    // they are made side by side.
     const std::uint64_t errors_before = m.ref->errors->load();
-    std::vector<std::future<void>> compiling;
-    const auto compile = [&](auto make) {
-        compiling.push_back(std::async(std::launch::async, std::move(make)));
-    };
-    // Ground and sea are opaque; their variants for a chunk fading in blend by
-    // the draw's opacity (piece.transparent) over what it replaces. Only the
-    // fading draws use them: blending every draw would add two full-screen
-    // read-modify-write passes for a few chunks a second.
-    compile([&] {
-        m.ground_pipe = m.pipeline("ground", m.chunk_pl.get(), "chunk_vs", "ground_fs", nullptr, 0,
-                                   format, nullptr);
-    });
-    compile([&] {
-        m.ground_fade_pipe = m.pipeline("ground fade", m.chunk_pl.get(), "chunk_vs", "ground_fs",
-                                        nullptr, 0, format, &alpha);
-    });
-    compile([&] {
-        // Two R16Uint targets: terrain height (location 0) and upright static object depth
-        // (location 1).
-        std::array<WGPUColorTargetState, 2> ct;
-        for (std::size_t i = 0; i < ct.size(); ++i) {
-            ct[i] = WGPU_COLOR_TARGET_STATE_INIT;
-            ct[i].format = kTerrainFormat;
-            ct[i].writeMask = WGPUColorWriteMask_All;
-        }
-        WGPUFragmentState frag = WGPU_FRAGMENT_STATE_INIT;
-        frag.module = m.module.get();
-        frag.entryPoint = sv("terrain_fs");
-        frag.targetCount = ct.size();
-        frag.targets = ct.data();
-        WGPURenderPipelineDescriptor rdesc = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
-        rdesc.label = sv("terrain");
-        rdesc.layout = m.chunk_pl.get();
-        rdesc.vertex.module = m.module.get();
-        rdesc.vertex.entryPoint = sv("chunk_vs");
-        rdesc.primitive.topology = WGPUPrimitiveTopology_TriangleList;
-        rdesc.multisample.count = 1;
-        rdesc.multisample.mask = 0xFFFFFFFFU;
-        rdesc.fragment = &frag;
-        m.terrain_pipe = RenderPipeline(wgpuDeviceCreateRenderPipeline(d, &rdesc));
-        // The ghost patch's obj_depth over the chunks' (terrain target left untouched).
-        ct[0].writeMask = WGPUColorWriteMask_None;
-        frag.entryPoint = sv("patch_depth_fs");
-        rdesc.label = sv("patch depth");
-        rdesc.layout = m.patch_depth_pl.get();
-        rdesc.vertex.entryPoint = sv("patch_vs");
-        m.patch_depth_pipe = RenderPipeline(wgpuDeviceCreateRenderPipeline(d, &rdesc));
-    });
-    compile([&] {
-        m.sea_pipe =
-            m.pipeline("sea", m.chunk_pl.get(), "chunk_vs", "sea_fs", nullptr, 0, format, nullptr);
-    });
-    compile([&] {
-        m.sea_fade_pipe = m.pipeline("sea fade", m.chunk_pl.get(), "chunk_vs", "sea_fs", nullptr, 0,
-                                     format, &alpha);
-    });
-    compile([&] {
-        m.objects_pipe = m.pipeline("objects", m.chunk_pl.get(), "chunk_vs", "objects_fs", nullptr,
-                                    0, format, &alpha);
-    });
-    compile([&] {
-        m.sea_over_pipe = m.pipeline("sea over objects", m.chunk_pl.get(), "chunk_vs",
-                                     "sea_submerged_fs", nullptr, 0, format, &alpha);
-    });
-    compile([&] {
-        m.patch_objects_pipe = m.pipeline("patch objects", m.patch_pl.get(), "patch_vs",
-                                          "patch_objects_fs", nullptr, 0, format, &alpha);
-    });
-    compile([&] {
-        m.patch_submerged_pipe = m.pipeline("patch submerged", m.patch_pl.get(), "patch_vs",
-                                            "patch_submerged_fs", nullptr, 0, format, &alpha);
-    });
-    compile([&] {
-        m.sprite_pipe = m.pipeline("sprite", m.sprite_pl.get(), "sprite_vs", "sprite_fs", &vbl, 1,
-                                   format, &alpha);
-    });
-    compile([&] {
-        m.scale_pipe = m.pipeline("scale", m.scale_pl.get(), "scale_vs", "scale_fs", nullptr, 0,
-                                  format, nullptr);
-    });
-    // Alpha-blended (the CPU path's own straight-alpha convention, gpu.wgsl's ui_overlay_fs):
-    // reuses scale_vs's full-screen triangle, never clears, draws over whatever is already there.
-    compile([&] {
-        m.ui_overlay_pipe = m.pipeline("ui overlay", m.ui_overlay_pl.get(), "scale_vs",
-                                       "ui_overlay_fs", nullptr, 0, format, &alpha);
-    });
-    compile([&] {
-        m.ui_scaled_pipe = m.pipeline("ui overlay scaled", m.scale_pl.get(), "scale_vs",
-                                      "ui_scaled_fs", nullptr, 0, format, &alpha);
-    });
-    compile([&] {
-        m.dim_veil_pipe = m.pipeline("dim veil", m.ui_overlay_pl.get(), "scale_vs", "dim_veil_fs",
-                                     nullptr, 0, format, &alpha);
-    });
-    compile([&] {
-        const std::array mk_attrs = {
-            WGPUVertexAttribute{nullptr, WGPUVertexFormat_Float32x4, 0, 0},
-            WGPUVertexAttribute{nullptr, WGPUVertexFormat_Float32x2, 16, 1},
-            WGPUVertexAttribute{nullptr, WGPUVertexFormat_Sint32, 24, 2},
-            WGPUVertexAttribute{nullptr, WGPUVertexFormat_Unorm8x4, 28, 3},
-        };
-        WGPUVertexBufferLayout mk_vbl = WGPU_VERTEX_BUFFER_LAYOUT_INIT;
-        mk_vbl.stepMode = WGPUVertexStepMode_Instance;
-        mk_vbl.arrayStride = 32;
-        mk_vbl.attributeCount = mk_attrs.size();
-        mk_vbl.attributes = mk_attrs.data();
-        m.marker_pipe = m.pipeline("markers", m.ui_overlay_pl.get(), "marker_vs", "marker_fs",
-                                   &mk_vbl, 1, format, &alpha);
-    });
-    compile([&] {
-        const WGPUVertexAttribute wh_attr{nullptr, WGPUVertexFormat_Float32x2, 0, 0};
-        WGPUVertexBufferLayout wh_vbl = WGPU_VERTEX_BUFFER_LAYOUT_INIT;
-        wh_vbl.stepMode = WGPUVertexStepMode_Instance;
-        wh_vbl.arrayStride = 8;
-        wh_vbl.attributeCount = 1;
-        wh_vbl.attributes = &wh_attr;
-        m.water_hl_pipe = m.pipeline("water highlight", m.water_hl_pl.get(), "water_highlight_vs",
-                                     "water_highlight_fs", &wh_vbl, 1, format, &alpha);
-    });
-    compile([&] {
-        m.range_veil_pipe = m.pipeline("range veil", m.range_veil_pl.get(), "scale_vs",
-                                       "range_veil_fs", nullptr, 0, format, &alpha);
-    });
-    compile([&] {
-        const std::array hl_attrs = {
-            WGPUVertexAttribute{nullptr, WGPUVertexFormat_Sint32x2, 0, 0},
-            WGPUVertexAttribute{nullptr, WGPUVertexFormat_Uint32x2, 8, 1},
-            WGPUVertexAttribute{nullptr, WGPUVertexFormat_Uint32x2, 16, 2},
-            WGPUVertexAttribute{nullptr, WGPUVertexFormat_Uint32x2, 24, 3},
-            WGPUVertexAttribute{nullptr, WGPUVertexFormat_Sint32x4, 32, 4},
-        };
-        WGPUVertexBufferLayout hl_vbl = WGPU_VERTEX_BUFFER_LAYOUT_INIT;
-        hl_vbl.stepMode = WGPUVertexStepMode_Instance;
-        hl_vbl.arrayStride = Impl::kHlInstanceBytes;
-        hl_vbl.attributeCount = hl_attrs.size();
-        hl_vbl.attributes = hl_attrs.data();
-        m.building_hl_pipe =
-            m.pipeline("building highlight", m.building_hl_pl.get(), "building_hl_vs",
-                       "building_hl_fs", &hl_vbl, 1, format, &alpha);
-    });
-    compile([&] {
-        // Five render targets (ground, objects, field, terrain, obj_depth), no blending (U-05).
-        const std::array formats = {WGPUTextureFormat_BGRA8Unorm, WGPUTextureFormat_RGBA8Unorm,
-                                    WGPUTextureFormat_RGBA8Uint, kTerrainFormat, kTerrainFormat};
-        std::array<WGPUColorTargetState, 5> ct;
-        for (std::size_t i = 0; i < ct.size(); ++i) {
-            ct[i] = WGPU_COLOR_TARGET_STATE_INIT;
-            ct[i].format = formats[i];
-            ct[i].writeMask = WGPUColorWriteMask_All;
-        }
-        WGPUFragmentState frag = WGPU_FRAGMENT_STATE_INIT;
-        frag.module = m.module.get();
-        frag.entryPoint = sv("reduce_fs");
-        frag.targetCount = ct.size();
-        frag.targets = ct.data();
-        WGPURenderPipelineDescriptor rdesc = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
-        rdesc.label = sv("reduce");
-        rdesc.layout = m.reduce_pl.get();
-        rdesc.vertex.module = m.module.get();
-        rdesc.vertex.entryPoint = sv("scale_vs");
-        rdesc.primitive.topology = WGPUPrimitiveTopology_TriangleList;
-        rdesc.multisample.count = 1;
-        rdesc.multisample.mask = 0xFFFFFFFFU;
-        rdesc.fragment = &frag;
-        m.reduce_pipe = RenderPipeline(wgpuDeviceCreateRenderPipeline(d, &rdesc));
-    });
-    for (auto& f1 : compiling) {
-        f1.get();
-    }
+    wgpuDevicePushErrorScope(d, WGPUErrorFilter_Validation);
+    m.compile_pipelines(true, !limits.compile_in_background);
     if (const std::string err = pop_error_scope(c.instance.get(), d); !err.empty()) {
         return "pipelines: " + err;
     }
@@ -7552,7 +8075,7 @@ GpuFrame::create(const Context& c, WGPUTextureFormat format, GpuLimits limits) {
     m.write_pieces(std::vector<std::uint8_t>(kPieceStride, 0));
     // Zero-initialized header plus one dummy cell for the runtime array binding.
     m.dry_river = make_buffer(d, "inactive river", 48, WGPUBufferUsage_Storage);
-    if (limits.wave_simulation) {
+    if (limits.wave_simulation && !limits.compile_in_background) {
         m.dynamics.emplace(*m.ref);
     }
     m.river_uniform = make_buffer(d, "river", kRiverParamsBytes,
@@ -7583,69 +8106,20 @@ GpuFrame::create(const Context& c, WGPUTextureFormat format, GpuLimits limits) {
         const auto fill = river_params_bytes(RiverParams{}, 0.02F);
         wgpuQueueWriteBuffer(q, m.river_uniform.get(), 0, fill.data(), fill.size());
     }
-    // The tier of the river flow shading: given, or the highest the adapter
-    // affords (rivers.md 16: discrete adapters are High unmeasured, software
-    // adapters Low unmeasured, the rest measured against the gate).
-    if (limits.river_quality) {
-        m.quality = *limits.river_quality;
-    } else if (c.adapter_type == WGPUAdapterType_DiscreteGPU) {
-        m.quality = RiverQuality::High;
-    } else if (c.adapter_type == WGPUAdapterType_CPU) {
-        m.quality = RiverQuality::Low;
+    if (limits.compile_in_background) {
+        m.background = std::async(std::launch::async, [&m] {
+            m.compile_pipelines(false, true);
+            if (m.limits.wave_simulation) {
+                m.dynamics.emplace(*m.ref);
+            }
+            (void)m.cb_init();
+#ifdef __ANDROID__
+            keep_vulkan_programs();
+#endif
+        });
     } else {
-        m.costs =
-            f->measure_river_cost(3, limits.river_gate_ms_per_mpx, limits.river_measure_budget_ms);
-        m.quality = choose_river_quality(m.costs, limits.river_gate_ms_per_mpx);
-        const auto tier_name = [](RiverQuality tier) {
-            return tier == RiverQuality::High     ? "high"
-                   : tier == RiverQuality::Medium ? "medium"
-                                                  : "low";
-        };
-        double legacy_ms = 0.0;
-        for (const RiverCost& rc : m.costs) {
-            if (!rc.quality && rc.measured()) {
-                legacy_ms = rc.ms_per_mpx;
-            }
-        }
-        m.tier_note = "river shading tier on " + c.name + ": " + tier_name(m.quality) + " (gate " +
-                      std::to_string(limits.river_gate_ms_per_mpx) + " ms per million river pixels";
-        bool unmeasured = legacy_ms <= 0.0;
-        for (const RiverCost& rc : m.costs) {
-            if (rc.quality && rc.measured() && legacy_ms > 0.0) {
-                char buf[64];
-                std::snprintf(buf, sizeof buf, "; %s +%.2f", tier_name(*rc.quality),
-                              rc.ms_per_mpx - legacy_ms);
-                m.tier_note += buf;
-            } else if (rc.quality) {
-                unmeasured = true;
-            }
-        }
-        if (unmeasured || m.costs.size() < 2) {
-            m.tier_note += "; not (fully) measured: budget spent or no time reported";
-        }
-        m.tier_note += ")";
+        f->ensure_ready();
     }
-    // GPU-built chunks (T11 stage 2a, gpu-chunks.md 6): create the compute
-    // pipeline and the first atlas layer here, as the other pipelines are, not
-    // lazily on the first GpuList frame (that spiked ~55 ms on the window
-    // thread). A device without compute sets cb.failed and GpuList falls back to
-    // the CPU builder, which is not an error for a Cpu-only renderer.
-    if (m.cb_init()) {
-        // A tour across zoom levels crosses eight static layers and four
-        // dynamic ones. Avoid copying both atlases on a first visit. Only
-        // reserve when both fit the combined budget, including depth.
-        const std::uint32_t hot_reserve = std::min<std::uint32_t>(8u, m.hot_atlas_max_layers());
-        const bool reserve = m.limits.prewarm_world && m.adapter_type == WGPUAdapterType_DiscreteGPU &&
-                             m.cb.residency->max_layers() >= 16 && m.max_layers >= 16 &&
-                             hot_reserve >= 4u &&
-                             16 * m.cb_layer_bytes() + hot_reserve * m.hot_layer_bytes() <=
-                                 m.cb_atlas_budget_bytes();
-        m.cb_grow_atlas(reserve ? 16u : 1u);
-        if (reserve) {
-            m.atlas = m.new_atlas(hot_reserve, std::nullopt);
-        }
-    }
-    m.open_sea = m.upload_chunk({0, 0, 0}, nullptr);
     if (!m.limits.direct_render) {
         m.prewarm_target.store(m.limits.prewarm_chunks);
         m.start_prewarm();
@@ -7654,6 +8128,22 @@ GpuFrame::create(const Context& c, WGPUTextureFormat format, GpuLimits limits) {
 }
 
 GpuFrame::~GpuFrame() = default;
+
+void GpuFrame::ensure_ready() {
+    Impl& m = *impl_;
+    if (m.set_up) {
+        return;
+    }
+    m.set_up = true; // finish_setup draws
+    if (m.background.valid()) {
+        m.background.get();
+    }
+    m.finish_setup(*this);
+}
+
+bool GpuFrame::fresh() const {
+    return !impl_->rendered;
+}
 
 void GpuFrame::set_fade_clock(std::function<std::uint64_t()> clock) {
     impl_->fade_clock = std::move(clock);
@@ -7676,6 +8166,10 @@ void GpuFrame::set_view_size(std::uint32_t width, std::uint32_t height) {
                  "gpu: %ux%u view, %zu chunks per rotation with margin; parked rotations hold up "
                  "to %zu chunks (about %zu MiB of device memory)\n",
                  width, height, chunks, cap, cap * kChunkByteEstimate >> 20);
+}
+
+void GpuFrame::set_gpu_timing(bool on) {
+    impl_->limits.gpu_timing = on;
 }
 
 void GpuFrame::set_prewarm_chunks(std::size_t chunks) {
@@ -7805,7 +8299,9 @@ GpuStats GpuFrame::render(FrameRenderer& frames, const Scene& scene, Rect view, 
                           std::span<const UnitSprite> live_units, const assets::Rgba* ui_overlay,
                           bool measure_cpu_time, std::uint64_t ui_overlay_revision,
                           const TerritoryVeil* territory_veil) {
+    ensure_ready();
     Impl& m = *impl_;
+    m.rendered = true;
     // Nothing of the scene stays referenced once the frame is recorded and submitted: the frame
     // table pointer and the owning handle (if any) are dropped on every way out. Uploads copy the
     // chunk pixels (wgpuQueueWriteTexture copies at the call), and the textures, bind groups and
@@ -7889,17 +8385,24 @@ GpuStats GpuFrame::render(FrameRenderer& frames, const Scene& scene, Rect view, 
     m.scenery_omitted = 0;
     m.unit_atlas_bytes = 0;
     auto t = Clock::now();
-    m.ensure_under(direct_gw, h);
-    if (direct_mode) {
-        m.ensure_direct_viewport();
-    }
     const bool resampling = resample != nullptr && !resample->is_noop_for(view.w, view.h);
+    const bool direct = resampling && resample->direct && resample->scale < 1.0 &&
+                        resample->out_w != 0 && resample->out_h != 0 &&
+                        style == WaterStyle::Original;
     // The window's output size: the resample target when resampling, else the view (= the grid).
     const std::uint32_t win_w = resampling && resample->out_w != 0 ? resample->out_w : w;
     const std::uint32_t win_h = resampling && resample->out_h != 0 ? resample->out_h : h;
-    m.ensure_scene(resampling ? w : 0, resampling ? h : 0, win_w, win_h);
+    // The passes' size: the scene grid, or with Resample::direct the output.
+    const std::uint32_t pass_w = direct ? win_w : w;
+    const std::uint32_t pass_h = direct ? win_h : h;
+    m.ensure_under(direct_mode ? direct_gw : pass_w, pass_h, win_w, win_h);
+    if (direct_mode) {
+        m.ensure_direct_viewport();
+    }
+    const bool compose_grid = resampling && !direct;
+    m.ensure_scene(compose_grid ? w : 0, compose_grid ? h : 0, win_w, win_h);
     stats.under_ms = lap();
-    m.ensure_sea(scene, group);
+    m.ensure_sea(scene, group, style);
     stats.sea_ms = lap();
     const auto visible = visible_chunks(view);
     stats.chunks_visible = visible.size();
@@ -8295,7 +8798,7 @@ GpuStats GpuFrame::render(FrameRenderer& frames, const Scene& scene, Rect view, 
         m.ensure_patch_gpu(*patch);
     }
     m.write_frame_uniform(view, group, time_ms, style, scene, fluid_on, river_flow, patch,
-                          frames.river_time_ms.value_or(time_ms));
+                          frames.river_time_ms.value_or(time_ms), direct ? resample : nullptr);
     stats.fluid_fade = m.fluid_fade_drawn;
     {
         RiverParams rp = scene.river_cfg.params();
@@ -8328,6 +8831,7 @@ GpuStats GpuFrame::render(FrameRenderer& frames, const Scene& scene, Rect view, 
     draws.clear();
     auto& pieces = m.frame_pieces_scratch;
     pieces.assign(kPieceStride, 0);
+    bool overlapping = false; // some part of the picture is drawn by more than one chunk
     if (direct_mode) {
         bool direct_ground_redrew = false;
         m.gg_encode_direct(enc.get(), scene, view, group, direct_gw, h, river_flow,
@@ -8485,6 +8989,7 @@ GpuStats GpuFrame::render(FrameRenderer& frames, const Scene& scene, Rect view, 
         for (const Rect& r : ocean) {
             add_piece(r, m.open_sea, group, false);
         }
+        overlapping = !sources.empty() || !transparent.empty();
         for (const auto& [key, parts] : sources) {
             auto& src = m.chunks.find(key)->second;
             src.drawn_at = m.hot_frame_seq;
@@ -8523,8 +9028,9 @@ GpuStats GpuFrame::render(FrameRenderer& frames, const Scene& scene, Rect view, 
     // the sprite/resample/UI passes add their own fixed few further down.
     std::size_t draw_calls = 0;
     std::size_t bind_group_sets = 0;
+    // `field`: only the draws with (1) or without (0) a sea field; -1: all.
     auto draw_chunks = [&](WGPURenderPassEncoder p, std::uint32_t any_plane,
-                           WGPURenderPipeline fade = nullptr) {
+                           WGPURenderPipeline fade = nullptr, int field = -1) {
         bool fading = false;
         WGPUBindGroup last_chunk_bg = nullptr;
         std::uint32_t last_piece_off = std::numeric_limits<std::uint32_t>::max();
@@ -8532,6 +9038,9 @@ GpuStats GpuFrame::render(FrameRenderer& frames, const Scene& scene, Rect view, 
             // Mirror the fragment shaders' unconditional discard tests. The
             // sea pass alone has useful work for a zero-plane placeholder.
             if (any_plane != 0 && (d.flags & any_plane) == 0) {
+                continue;
+            }
+            if (field >= 0 && ((d.flags & 4u) != 0 ? 1 : 0) != field) {
                 continue;
             }
             if (fade != nullptr && d.fading && !fading) {
@@ -8559,6 +9068,21 @@ GpuStats GpuFrame::render(FrameRenderer& frames, const Scene& scene, Rect view, 
         }
         m.ts_mark(pass);
         return m.ts_writes(pass);
+    };
+    // The pass that draws on the target after the map. GpuLimits::tile_gpu: the map's own last
+    // pass, left open; otherwise each step loads the target into a pass of its own.
+    WGPURenderPassEncoder open_pass = nullptr;
+    const auto end_pass = [](WGPURenderPassEncoder p) {
+        wgpuRenderPassEncoderEnd(p);
+        wgpuRenderPassEncoderRelease(p);
+    };
+    const auto begin_final = [&] {
+        return open_pass != nullptr ? open_pass : begin(enc.get(), target, clear, nullptr, true);
+    };
+    const auto end_final = [&](WGPURenderPassEncoder p) {
+        if (p != open_pass) {
+            end_pass(p);
+        }
     };
     if (direct_mode) {
         const bool cur_has_patch = (patch != nullptr && m.patch_has_obj_depth && m.patch_depth_bind);
@@ -8621,8 +9145,8 @@ GpuStats GpuFrame::render(FrameRenderer& frames, const Scene& scene, Rect view, 
         rpd.colorAttachmentCount = ca.size();
         rpd.colorAttachments = ca.data();
         rpd.timestampWrites = stamp(TimedPass::Terrain);
-        const std::uint32_t vp0_w = std::min(w, m.under_size.first);
-        const std::uint32_t vp0_h = std::min(h, m.under_size.second);
+        const std::uint32_t vp0_w = std::min(pass_w, m.under_size.first);
+        const std::uint32_t vp0_h = std::min(pass_h, m.under_size.second);
         WGPURenderPassEncoder p = wgpuCommandEncoderBeginRenderPass(enc.get(), &rpd);
         wgpuRenderPassEncoderSetViewport(p, 0.0F, 0.0F, static_cast<float>(vp0_w),
                                          static_cast<float>(vp0_h), 0.0F, 1.0F);
@@ -8643,10 +9167,13 @@ GpuStats GpuFrame::render(FrameRenderer& frames, const Scene& scene, Rect view, 
         wgpuRenderPassEncoderEnd(p);
         wgpuRenderPassEncoderRelease(p);
     }
-    {
-        const std::uint32_t vp1_w = std::min(w, m.under_size.first);
-        const std::uint32_t vp1_h = std::min(h, m.under_size.second);
-        WGPURenderPassEncoder p = begin(enc.get(), m.under_v.get(), clear, stamp(TimedPass::Under));
+    const bool own = style == WaterStyle::Original && m.limits.original_programs;
+    // Ground and sea in one pass: only while every piece of the picture is drawn once. A stand-in
+    // or a dissolving chunk lies over another one's sea, which the sea alone cannot undo.
+    const bool one_pass =
+        own && m.limits.tile_gpu && m.sea_original_over_pipe && !overlapping;
+    const auto draw_ground = [&](WGPURenderPassEncoder p, std::uint32_t vp1_w,
+                                 std::uint32_t vp1_h) {
         wgpuRenderPassEncoderSetViewport(p, 0.0F, 0.0F, static_cast<float>(vp1_w),
                                          static_cast<float>(vp1_h), 0.0F, 1.0F);
         wgpuRenderPassEncoderSetScissorRect(p, 0, 0, vp1_w, vp1_h);
@@ -8662,15 +9189,47 @@ GpuStats GpuFrame::render(FrameRenderer& frames, const Scene& scene, Rect view, 
             ++draw_calls;
             bind_group_sets += 2;
         }
-        wgpuRenderPassEncoderEnd(p);
-        wgpuRenderPassEncoderRelease(p);
+    };
+    const auto* sea_now = m.current_sea();
+    const bool baked = one_pass && m.sea_bake_pipe && sea_now != nullptr;
+    if (baked) {
+        m.ensure_baked(sea_now->size);
+    }
+    if (baked &&
+        (m.baked_from != sea_now->sprite_v.get() || m.baked_steps != sea_now->uploaded ||
+         time_ms < m.baked_time || time_ms - m.baked_time >= Impl::kBakeEveryMs)) {
+        m.baked_from = sea_now->sprite_v.get();
+        m.baked_steps = sea_now->uploaded;
+        m.baked_time = time_ms;
+        std::array<WGPURenderPassColorAttachment, 2> ca;
+        for (auto& c : ca) {
+            c = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+            c.loadOp = WGPULoadOp_Clear;
+            c.storeOp = WGPUStoreOp_Store;
+        }
+        ca[0].view = m.baked_sprite_v.get();
+        ca[1].view = m.baked_filled_v.get();
+        WGPURenderPassDescriptor rpd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+        rpd.colorAttachmentCount = ca.size();
+        rpd.colorAttachments = ca.data();
+        rpd.timestampWrites = stamp(TimedPass::Under); // the ground has no pass of its own then
+        WGPURenderPassEncoder p = wgpuCommandEncoderBeginRenderPass(enc.get(), &rpd);
+        wgpuRenderPassEncoderSetBindGroup(p, 0, pass1, 0, nullptr);
+        wgpuRenderPassEncoderSetPipeline(p, m.sea_bake_pipe.get());
+        wgpuRenderPassEncoderDraw(p, 3, 1, 0, 0);
+        end_pass(p);
+    }
+    if (!one_pass) {
+        WGPURenderPassEncoder p = begin(enc.get(), m.under_v.get(), clear, stamp(TimedPass::Under));
+        draw_ground(p, std::min(pass_w, m.under_size.first), std::min(pass_h, m.under_size.second));
+        end_pass(p);
     }
     {
         // Pass 2 writes the target itself, or the scene grid a resample reads.
         // Always clear with open-ocean color so outer map corners never flash black.
-        WGPUTextureView out = resampling ? m.scene_v.get() : target;
-        const std::uint32_t vp2_w = resampling ? std::min(w, m.scene_size.first) : w;
-        const std::uint32_t vp2_h = resampling ? std::min(h, m.scene_size.second) : h;
+        WGPUTextureView out = compose_grid ? m.scene_v.get() : target;
+        const std::uint32_t vp2_w = compose_grid ? std::min(w, m.scene_size.first) : pass_w;
+        const std::uint32_t vp2_h = compose_grid ? std::min(h, m.scene_size.second) : pass_h;
         WGPURenderPassEncoder p = begin(enc.get(), out, clear, stamp(TimedPass::Sea));
         auto setup = [&] {
             wgpuRenderPassEncoderSetViewport(p, 0.0F, 0.0F, static_cast<float>(vp2_w),
@@ -8678,9 +9237,22 @@ GpuStats GpuFrame::render(FrameRenderer& frames, const Scene& scene, Rect view, 
             wgpuRenderPassEncoderSetScissorRect(p, 0, 0, vp2_w, vp2_h);
             wgpuRenderPassEncoderSetBindGroup(p, 0, pass2, 0, nullptr);
         };
+        if (one_pass) {
+            draw_ground(p, vp2_w, vp2_h);
+        }
         setup();
-        wgpuRenderPassEncoderSetPipeline(p, m.sea_pipe.get());
-        draw_chunks(p, 0, m.sea_fade_pipe.get());
+        if (baked) {
+            wgpuRenderPassEncoderSetBindGroup(p, 3, m.sea_baked_bind.get(), 0, nullptr);
+            wgpuRenderPassEncoderSetPipeline(p, m.sea_baked_open_pipe.get());
+            draw_chunks(p, 0, nullptr, 0);
+            wgpuRenderPassEncoderSetPipeline(p, m.sea_baked_over_pipe.get());
+            draw_chunks(p, 0, nullptr, 1);
+        } else {
+            wgpuRenderPassEncoderSetPipeline(p, one_pass ? m.sea_original_over_pipe.get()
+                                                : own    ? m.sea_original_pipe.get()
+                                                         : m.sea_pipe.get());
+            draw_chunks(p, 0, own ? m.sea_original_fade_pipe.get() : m.sea_fade_pipe.get());
+        }
         if (!m.water_highlights.empty() && m.water_hl_pipe) {
             const std::size_t n_hl = m.water_highlights.size();
             const std::size_t hl_bytes = n_hl * 8u;
@@ -8726,7 +9298,8 @@ GpuStats GpuFrame::render(FrameRenderer& frames, const Scene& scene, Rect view, 
             ++draw_calls;
             bind_group_sets += 2;
         }
-        wgpuRenderPassEncoderSetPipeline(p, m.objects_pipe.get());
+        wgpuRenderPassEncoderSetPipeline(p, own ? m.objects_original_pipe.get()
+                                                : m.objects_pipe.get());
         draw_chunks(p, 2u);
         WGPUBindGroup patch_frame = nullptr;
         auto& patch_chunks = m.patch_chunks_scratch;
@@ -8767,7 +9340,8 @@ GpuStats GpuFrame::render(FrameRenderer& frames, const Scene& scene, Rect view, 
             // frame.enhanced for the colour, since object_in_water's column-foot
             // heuristic misses tall thin objects like pier poles that this per-pixel
             // pass still covers.
-            wgpuRenderPassEncoderSetPipeline(p, m.sea_over_pipe.get());
+            wgpuRenderPassEncoderSetPipeline(p, own ? m.sea_over_original_pipe.get()
+                                                    : m.sea_over_pipe.get());
             draw_chunks(p, kChunkFlagSubmerged);
             if (!patch_chunks.empty() && m.patch_has_submerged) {
                 wgpuRenderPassEncoderSetPipeline(p, m.patch_submerged_pipe.get());
@@ -8835,10 +9409,13 @@ GpuStats GpuFrame::render(FrameRenderer& frames, const Scene& scene, Rect view, 
             ++draw_calls;
             bind_group_sets += 2;
         }
-        wgpuRenderPassEncoderEnd(p);
-        wgpuRenderPassEncoderRelease(p);
+        if (m.limits.tile_gpu && !compose_grid) {
+            open_pass = p;
+        } else {
+            end_pass(p);
+        }
     }
-    if (resampling) {
+    if (compose_grid) {
         // The composed grid onto the target (struct Scale in gpu.wgsl).
         Bytes u;
         u.f32(static_cast<float>(resample->scale));
@@ -8851,9 +9428,13 @@ GpuStats GpuFrame::render(FrameRenderer& frames, const Scene& scene, Rect view, 
                          kMaxBoxTaps));
         u.f32(resample->sharpen);
         wgpuQueueWriteBuffer(m.queue(), m.scale_uniform.get(), 0, u.b.data(), u.b.size());
-        const WGPUBindGroup scale_bind = m.scale_bind_cached();
+        // Where scale_fs would take scale_bicubic.
+        const bool fast = m.scale_fast_pipe && resample->sharpen > 0.0F &&
+                          resample->filter != ResampleFilter::Nearest && resample->scale >= 0.78;
+        const WGPUBindGroup scale_bind =
+            fast ? m.scale_fast_bind_cached() : m.scale_bind_cached();
         WGPURenderPassEncoder p = begin(enc.get(), target, clear, stamp(TimedPass::Resample));
-        wgpuRenderPassEncoderSetPipeline(p, m.scale_pipe.get());
+        wgpuRenderPassEncoderSetPipeline(p, fast ? m.scale_fast_pipe.get() : m.scale_pipe.get());
         wgpuRenderPassEncoderSetBindGroup(p, 0, m.empty_bind.get(), 0, nullptr);
         wgpuRenderPassEncoderSetBindGroup(p, 1, m.empty_bind.get(), 0, nullptr);
         wgpuRenderPassEncoderSetBindGroup(p, 2, m.empty_bind.get(), 0, nullptr);
@@ -8861,8 +9442,11 @@ GpuStats GpuFrame::render(FrameRenderer& frames, const Scene& scene, Rect view, 
         wgpuRenderPassEncoderDraw(p, 3, 1, 0, 0);
         ++draw_calls;
         bind_group_sets += 4;
-        wgpuRenderPassEncoderEnd(p);
-        wgpuRenderPassEncoderRelease(p);
+        if (m.limits.tile_gpu) {
+            open_pass = p;
+        } else {
+            end_pass(p);
+        }
     }
     if (territory_veil != nullptr && territory_veil->mask != nullptr &&
         territory_veil->width > 0 && territory_veil->height > 0 && m.dim_veil_pipe) {
@@ -8893,7 +9477,7 @@ GpuStats GpuFrame::render(FrameRenderer& frames, const Scene& scene, Rect view, 
             m.dim_veil_rev = territory_veil->revision;
             m.dim_veil_src = territory_veil->mask;
         }
-        WGPURenderPassEncoder p = begin(enc.get(), target, clear, nullptr, true); // load, not clear
+        WGPURenderPassEncoder p = begin_final();
         wgpuRenderPassEncoderSetPipeline(p, m.dim_veil_pipe.get());
         wgpuRenderPassEncoderSetBindGroup(p, 0, m.empty_bind.get(), 0, nullptr);
         wgpuRenderPassEncoderSetBindGroup(p, 1, m.empty_bind.get(), 0, nullptr);
@@ -8902,8 +9486,7 @@ GpuStats GpuFrame::render(FrameRenderer& frames, const Scene& scene, Rect view, 
         wgpuRenderPassEncoderDraw(p, 3, 1, 0, 0);
         ++draw_calls;
         bind_group_sets += 4;
-        wgpuRenderPassEncoderEnd(p);
-        wgpuRenderPassEncoderRelease(p);
+        end_final(p);
     }
     if (const std::uint32_t n =
             resample != nullptr && resample->out_w > 0 && resample->out_h > 0
@@ -8911,7 +9494,7 @@ GpuStats GpuFrame::render(FrameRenderer& frames, const Scene& scene, Rect view, 
                 : m.upload_markers(static_cast<std::uint32_t>(view.w),
                                    static_cast<std::uint32_t>(view.h));
         n > 0) {
-        WGPURenderPassEncoder p = begin(enc.get(), target, clear, nullptr, true); // load, not clear
+        WGPURenderPassEncoder p = begin_final();
         wgpuRenderPassEncoderSetPipeline(p, m.marker_pipe.get());
         wgpuRenderPassEncoderSetBindGroup(p, 0, m.empty_bind.get(), 0, nullptr);
         wgpuRenderPassEncoderSetBindGroup(p, 1, m.empty_bind.get(), 0, nullptr);
@@ -8921,8 +9504,7 @@ GpuStats GpuFrame::render(FrameRenderer& frames, const Scene& scene, Rect view, 
         wgpuRenderPassEncoderDraw(p, 6, n, 0, 0);
         ++draw_calls;
         bind_group_sets += 4;
-        wgpuRenderPassEncoderEnd(p);
-        wgpuRenderPassEncoderRelease(p);
+        end_final(p);
     }
     const assets::Rgba* flt_overlay = std::exchange(m.pending_float_overlay, nullptr);
     const std::uint64_t flt_rev = std::exchange(m.pending_float_rev, std::uint64_t{0});
@@ -8933,6 +9515,7 @@ GpuStats GpuFrame::render(FrameRenderer& frames, const Scene& scene, Rect view, 
         flt_overlay != nullptr && flt_overlay->width > 0 && flt_overlay->height > 0;
     if (has_base_ui || has_float_ui) {
         bool scaled = false;
+        std::optional<std::array<int, 4>> rect;
         if (has_base_ui) {
             const auto uw = static_cast<std::uint32_t>(ui_overlay->width);
             const auto uh = static_cast<std::uint32_t>(ui_overlay->height);
@@ -8960,7 +9543,7 @@ GpuStats GpuFrame::render(FrameRenderer& frames, const Scene& scene, Rect view, 
                 m.ui_overlay_w = uw;
                 m.ui_overlay_h = uh;
             }
-            const auto rect = std::exchange(m.ui_overlay_rect, std::nullopt);
+            rect = std::exchange(m.ui_overlay_rect, std::nullopt);
             scaled = rect && (*rect)[2] > (*rect)[0] && (*rect)[3] > (*rect)[1];
             if (scaled) {
                 Bytes u; // struct UiScale in gpu.wgsl
@@ -9001,16 +9584,28 @@ GpuStats GpuFrame::render(FrameRenderer& frames, const Scene& scene, Rect view, 
             }
             m.upload_float_overlay(*flt_overlay, flt_rev, flt_rows, flt_recreated);
         }
-        WGPURenderPassEncoder p = begin(enc.get(), target, clear, nullptr, true); // load, not clear
+        WGPURenderPassEncoder p = begin_final();
         wgpuRenderPassEncoderSetBindGroup(p, 0, m.empty_bind.get(), 0, nullptr);
         wgpuRenderPassEncoderSetBindGroup(p, 1, m.empty_bind.get(), 0, nullptr);
         wgpuRenderPassEncoderSetBindGroup(p, 2, m.empty_bind.get(), 0, nullptr);
         if (has_base_ui) {
+            const bool blocks = m.limits.tile_gpu;
+            const std::uint32_t n_blocks =
+                blocks ? m.upload_ui_blocks(m.ui_overlay_w, m.ui_overlay_h, win_w, win_h,
+                                            scaled ? rect : std::nullopt)
+                       : 0;
             wgpuRenderPassEncoderSetPipeline(
-                p, scaled ? m.ui_scaled_pipe.get() : m.ui_overlay_pipe.get());
+                p, blocks ? (scaled ? m.ui_block_scaled_pipe.get() : m.ui_block_pipe.get())
+                          : (scaled ? m.ui_scaled_pipe.get() : m.ui_overlay_pipe.get()));
             wgpuRenderPassEncoderSetBindGroup(
                 p, 3, scaled ? m.ui_scaled_bind.get() : m.ui_overlay_bind.get(), 0, nullptr);
-            wgpuRenderPassEncoderDraw(p, 3, 1, 0, 0);
+            if (!blocks) {
+                wgpuRenderPassEncoderDraw(p, 3, 1, 0, 0);
+            } else if (n_blocks > 0) {
+                wgpuRenderPassEncoderSetVertexBuffer(p, 0, m.ui_block_buf.get(), 0,
+                                                     std::uint64_t{n_blocks} * 16);
+                wgpuRenderPassEncoderDraw(p, 6, n_blocks, 0, 0);
+            }
             ++draw_calls;
             bind_group_sets += 4;
         }
@@ -9021,8 +9616,10 @@ GpuStats GpuFrame::render(FrameRenderer& frames, const Scene& scene, Rect view, 
             ++draw_calls;
             bind_group_sets += (has_base_ui ? 1u : 4u);
         }
-        wgpuRenderPassEncoderEnd(p);
-        wgpuRenderPassEncoderRelease(p);
+        end_final(p);
+    }
+    if (open_pass != nullptr) {
+        end_pass(open_pass);
     }
     if (timed) {
         m.resolve_timestamps(enc.get());
@@ -9207,6 +9804,7 @@ bool GpuFrame::work_pending() const {
 }
 
 void GpuFrame::reset_chunks() {
+    ensure_ready();
     Impl& m = *impl_;
     m.body_gaps.clear();
     while (!m.staged.empty()) {
@@ -9280,6 +9878,35 @@ void GpuFrame::set_chunk_deadline(std::chrono::steady_clock::time_point deadline
 void GpuFrame::request_initial_burst(double max_ms) {
     impl_->burst_upload = true;
     impl_->burst_budget_ms = std::max(0.0, max_ms);
+}
+
+void GpuFrame::trim_memory() {
+    ensure_ready();
+    Impl& m = *impl_;
+    for (std::size_t i = 0; i < m.rot_slots.size(); ++i) {
+        if (i != m.active_rot_slot) {
+            m.rot_slots[i].chunks.clear();
+            m.rot_slots[i].has_target = false;
+        }
+    }
+    for (auto it = m.chunks.begin(); m.park_box_fresh && it != m.chunks.end();) {
+        const auto& [g, cx, cy] = it->first;
+        const bool keep = g == m.park_group && cx >= m.park_box[0] && cy >= m.park_box[1] &&
+                          cx <= m.park_box[2] && cy <= m.park_box[3];
+        it = keep ? std::next(it) : m.drop_chunk(it);
+    }
+    m.plane_pool.clear();
+    m.uniform_pool.clear();
+    m.pool_planes.store(0);
+    std::vector<Impl::Plane> warm;
+    {
+        const std::lock_guard lock(m.warm_mutex);
+        m.warm_remaining.store(0); // the next quiet frame starts it again
+        warm.swap(m.warm_planes);
+        m.warm_count = {};
+    }
+    warm.clear();
+    wait(); // the device frees a texture once the GPU is done with it
 }
 
 void GpuFrame::switch_rotation_slot(std::uint8_t slot) {
@@ -9392,6 +10019,7 @@ GpuFrame::ParkedCacheStats GpuFrame::parked_cache_stats() const {
 std::size_t GpuFrame::prefetch_rotation_slot(std::uint8_t slot, const FrameRenderer& frames,
                                              const Scene& scene, Rect view, std::size_t group,
                                              std::size_t max_uploads, bool requested) {
+    ensure_ready();
     Impl& m = *impl_;
     slot &= 3U;
     if (slot == m.active_rot_slot) {
@@ -9588,11 +10216,16 @@ void GpuFrame::warm_zoom_targets(std::uint32_t win_w, std::uint32_t win_h) {
     if (win_w == 0 || win_h == 0) {
         return;
     }
+    if (impl_->limits.tile_gpu) {
+        impl_->ensure_under(win_w, win_h, win_w, win_h);
+        impl_->ensure_scene(win_w, win_h, win_w, win_h);
+        return;
+    }
     // ensure_under/ensure_scene multiply by 5/4; cap input so allocated texture stays <= max_tex_2d.
     const std::uint32_t max_prewarm_axis = std::max<std::uint32_t>(1u, (impl_->max_tex_2d * 4u) / 5u);
     const std::uint32_t zw = std::min(max_prewarm_axis, std::max(win_w, win_w * 3 / 2));
     const std::uint32_t zh = std::min(max_prewarm_axis, std::max(win_h, win_h * 3 / 2));
-    impl_->ensure_under(zw, zh);
+    impl_->ensure_under(zw, zh, win_w, win_h);
     impl_->ensure_scene(zw, zh, std::min(win_w, max_prewarm_axis),
                         std::min(win_h, max_prewarm_axis));
 }
@@ -9661,6 +10294,7 @@ std::optional<GpuPassTimes> GpuFrame::pass_gpu_ms() const {
 std::vector<RiverCost> GpuFrame::measure_river_cost(std::size_t repeats,
                                                     std::optional<double> stop_gate,
                                                     double budget_ms) {
+    ensure_ready();
     Impl& m = *impl_;
     constexpr std::uint32_t kSide = 1024;
     constexpr std::size_t kGroup = 1;
@@ -9701,7 +10335,7 @@ std::vector<RiverCost> GpuFrame::measure_river_cost(std::size_t repeats,
             quad.push_back(m.upload_chunk({kGroup, cx, cy}, &syn));
         }
     }
-    m.ensure_under(kSide, kSide);
+    m.ensure_under(kSide, kSide, kSide, kSide);
     const auto target = offscreen_target(kSide, kSide);
     const WGPUBindGroup frame_bind = m.frame_bind_cached(m.under_v.get(), m.terrain_v.get());
     const bool stamps = m.ensure_timestamps();
@@ -9827,8 +10461,12 @@ std::pair<Texture, TextureView> GpuFrame::offscreen_target(std::uint32_t w, std:
     return {std::move(t), std::move(v)};
 }
 
-bool GpuFrame::gpu_ground_ready() { return impl_->gg_init(); }
+bool GpuFrame::gpu_ground_ready() {
+    ensure_ready();
+    return impl_->gg_init();
+}
 bool GpuFrame::direct_render_ready() {
+    ensure_ready();
     return impl_->cb_init() && impl_->gg_init() && impl_->init_direct_3a2() &&
            impl_->direct_objects.ready_mrt;
 }
@@ -9838,6 +10476,7 @@ std::pair<std::uint64_t, std::uint64_t> GpuFrame::gpu_ground_counts() const {
 }
 
 std::optional<Chunk> GpuFrame::build_ground_planes(const Scene& scene, const GroundList& list) {
+    ensure_ready();
     Impl& m = *impl_;
     const Scene* before = m.sync_scene;
     m.sync_scene = &scene;
@@ -9913,6 +10552,7 @@ std::optional<Chunk> GpuFrame::reduce_chunks_2x(const ChunkQuad& quad, Px open_w
 std::optional<ChunkPlanes> GpuFrame::build_chunk_planes(const ChunkDraws& draws,
                                                         const FrameTable& frames,
                                                         std::span<const std::uint16_t> terrain) {
+    ensure_ready();
     Impl& m = *impl_;
     if (!m.cb_init()) {
         return std::nullopt;

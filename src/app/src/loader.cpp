@@ -869,16 +869,17 @@ load_static_scene_assets(const fs::path& dir) {
     }
 
     auto felder_bytes = read_all(felder_path);
-    auto anl_bytes = read_all(anl_path);
-    if (!felder_bytes || !anl_bytes) {
+    auto anl_file = formats::view_file(anl_path); // 200 MB, of which a game looks at a part
+    if (!felder_bytes || !anl_file) {
         return std::string(
             "cannot read Textures/Felder.tex or Anlagen (.addon/.dat) in the game directory");
     }
-    auto anl_vec = std::make_shared<std::vector<std::vector<std::uint8_t>>>();
-    anl_vec->push_back(std::move(*anl_bytes));
-    render::Scene::Backing anl_backing = anl_vec;
+    // Holds no bytes itself: it keeps the file mapped.
+    using Buffers = const std::vector<std::vector<std::uint8_t>>;
+    render::Scene::Backing anl_backing(new Buffers(),
+                                       [file = anl_file->owner](Buffers* b) { delete b; });
 
-    auto anlagen = formats::anlagen::AnlagenFile::parse(formats::Bytes((*anl_backing)[0]));
+    auto anlagen = formats::anlagen::AnlagenFile::parse(formats::Bytes(anl_file->bytes));
     if (!anlagen) {
         return "Anlagen.dat: " + anlagen.error();
     }
@@ -904,10 +905,12 @@ load_static_scene_assets(const fs::path& dir) {
     entry->anl_backing = std::move(anl_backing);
     entry->anlagen = std::move(anlagen).value();
     entry->textures = std::move(textures).value();
+#ifndef __ANDROID__ // every scene has a copy: kept here too, they take tens of megabytes more
     if (stamp_ok) {
         std::lock_guard<std::mutex> lk(cache_mu);
         cache = entry;
     }
+#endif
     return std::shared_ptr<const CachedStaticSceneAssets>(std::move(entry));
 }
 
@@ -955,6 +958,26 @@ Result<LoadedScene, std::string> complete_scene(const fs::path& dir, std::string
         return std::string("no islands");
     }
     return out;
+}
+
+fs::path installed_map_file(const std::string& saved, const fs::path& game_dir) {
+    std::error_code ec;
+    if (saved.empty() || fs::exists(fs::path(saved), ec)) {
+        return fs::path(saved);
+    }
+    std::string rel = saved; // written by Windows or not, whatever this is
+    std::replace(rel.begin(), rel.end(), '/', '\\');
+    const auto at = lower(rel).rfind("\\scenes\\");
+    if (at == std::string::npos) {
+        return fs::path(saved);
+    }
+    rel.erase(0, at + 1);
+    for (const fs::path& base : {game_dir, formats::history_language_dir(game_dir)}) {
+        if (auto found = find_ci(base, rel)) {
+            return *found;
+        }
+    }
+    return fs::path(saved);
 }
 
 Result<LoadedScene, std::string> load_placed_scene(const fs::path& dir, std::string name,

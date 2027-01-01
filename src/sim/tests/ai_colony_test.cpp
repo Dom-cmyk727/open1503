@@ -58,6 +58,18 @@ TEST_CASE("AI colony: ore market expansion tracks discovered uncovered deposits 
     auto gen = sim::generate_endless_world(ep, *synth.value().registry, cfg);
     REQUIRE(gen.ok());
     CHECK(gen.value().loaded.spec.settings.prop2 == sim::ai_detail::kAiDefaultDifficulty);
+    CHECK(gen.value().loaded.spec.settings.prop10 == 1u);
+    CHECK(gen.value().loaded.spec.settings.depletes());
+    // The setup's choices end up in the world settings and change nothing else.
+    auto chosen = ep;
+    chosen.choices = {0u, 2u, 1u};
+    const auto other = sim::generate_endless_world(chosen, *synth.value().registry, cfg);
+    REQUIRE(other.ok());
+    const auto& set = other.value().loaded.spec.settings;
+    CHECK(set.prop2 == 0u);
+    CHECK(set.prop10 == 2u);
+    CHECK_FALSE(set.depletes());
+    CHECK(other.value().layout_digest == gen.value().layout_digest);
 
     // Discovered ore outside existing market radius requires another stepping-stone market;
     // undiscovered ore or ore owned within kAiColonyOreCoverRadius does not.

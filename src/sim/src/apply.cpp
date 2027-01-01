@@ -395,6 +395,7 @@ void run_building_seam(Env& env, const Seam<Seams::PlaceHook>& seam, Island& is,
     ctx.market_storage = env.w.extension_rules().storage_rules.enabled == 1;
     ctx.any_side_road_access = env.w.any_side_road_access();
     ctx.wildlife_density = env.w.wildlife_density();
+    ctx.gameplay = env.w.gameplay_rules();
     seam.fn(seam.ctx, ctx, is, city, b, fx);
     Scheduler::merge(env.w, fx, env.tick, t, false);
 }
@@ -1660,6 +1661,31 @@ bool remove_city(Env& env, Island& is, CityNo no) {
     return true;
 }
 
+/// What a demolished building gives back: the chosen share of its type's costs. A damaged building
+/// gives less in proportion, a burning one nothing (else a fire would cost nothing), and whoever
+/// builds for free gets nothing.
+struct DemolishRefund {
+    std::int64_t gold = 0;
+    std::vector<CostEntry> goods;
+};
+
+DemolishRefund demolish_refund(const Env& env, const Player* owner, const Building& b) {
+    DemolishRefund out;
+    const std::uint64_t percent = env.w.gameplay_rules().demolish_refund;
+    const BuildingType* type = env.types.find(b.type);
+    if (percent == 0 || type == nullptr || owner == nullptr || owner->free_build ||
+        env.rules.free_build_cheat || env.w.extension_rules().fires.find(b.id) != nullptr) {
+        return out;
+    }
+    const std::uint64_t condition = b.byte0e >= 128u ? 127u : b.byte0e;
+    const auto share = [&](std::uint64_t cost) { return cost * percent * condition / 12700u; };
+    out.gold = static_cast<std::int64_t>(share(type->cost_gold));
+    for (const CostEntry& cost : type->cost_goods) {
+        out.goods.push_back(CostEntry{cost.goods, static_cast<std::uint32_t>(share(cost.amount_88))});
+    }
+    return out;
+}
+
 ApplyResult demolish(Env& env, const Command& c, const DemolishCmd& cmd) {
     ApplyResult result;
     const Target t = resolve_city(env, c, cmd.city);
@@ -1703,6 +1729,8 @@ ApplyResult demolish(Env& env, const Command& c, const DemolishCmd& cmd) {
                     continue;
                 }
                 const BuildingType* removed_bt = env.types.find(b->type);
+                Player* owner = env.players.find(city->owner);
+                const DemolishRefund refund = demolish_refund(env, owner, *b);
                 run_building_seam(env, env.seams.on_removed, is, *city, *b);
                 r.status = remove_building(env.cfg, env.rules, env.types, env.players, is, k, tile,
                                            env.w.fisher_enabled())
@@ -1711,6 +1739,15 @@ ApplyResult demolish(Env& env, const Command& c, const DemolishCmd& cmd) {
                 if (r.status == Reject::None && env.w.extension_rules().storage_rules.enabled &&
                     k.list == env.cfg.layout.roles.market_list) {
                     update_market_storage(*city, env.cfg, env.types, false);
+                }
+                if (r.status == Reject::None && owner != nullptr) {
+                    owner->money += refund.gold;
+                    for (const CostEntry& g : refund.goods) { // what the warehouse has no room for is lost
+                        // credit, not add: add lowers a stock that is above the capacity
+                        static_cast<void>(city->stock.credit(
+                            g.goods, std::min<std::uint64_t>(g.amount_88,
+                                                             city->stock.free_88(g.goods))));
+                    }
                 }
                 if (r.status == Reject::None && env.rules.forestry_claim_hygiene &&
                     removed_bt != nullptr) {

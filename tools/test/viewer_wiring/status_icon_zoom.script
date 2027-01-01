@@ -20,25 +20,26 @@ wait outcome
 expect outcome Applied
 wait fact status_icons.count >= 1 within 200000
 key space
-# A paused window draws only when something changes: every step below moves the camera.
+# A paused window draws only when something changes: every step below moves the camera, and waits
+# for a time, because a glide of the camera draws fewer frames on a slower screen.
 look 1156 516
-wait frames 10
+wait ms 300
 expect fact inspection.raw_88 == 0
 expect fact status_icons.drawn >= 1
 screenshot icon_start
 checkpoint icon_on_paused
 wheel -3
-wait frames 30
+wait ms 1000
 expect fact status_icons.drawn >= 1
 screenshot icon_out1
 wheel -3
-wait frames 30
+wait ms 1000
 expect fact status_icons.drawn >= 1
 screenshot icon_out2
 wheel 40
-wait frames 30
+wait ms 1000
 look 1156 516
-wait frames 10
+wait ms 300
 expect fact view.tile_w >= 84
 expect fact status_icons.drawn >= 1
 expect fact inspection.raw_88 == 0

@@ -94,9 +94,9 @@ enum EnhancedWireType : std::uint16_t {
     /// Toggle optional any-side building road connection rule (header tag 5 road_access_rules).
     kWireSetRoadAccess = 0xF118,
     kWireSetGolondrina = 0xF119,
-    /// Scenario tribute settlement (SETTRIBUTE -> PLAYER.PAID_TRIBUTE_TO).
-    kWirePayTribute = 0xF11A,
-    kWireEnhancedLast = kWirePayTribute,
+    /// Loads or unloads a scout standing on land.
+    kWireScoutCargo = 0xF11A,
+    kWireEnhancedLast = kWireScoutCargo,
 };
 
 /// Enhanced gameplay land-figure job codes (shared by sim, figure layer, minimap & app controls).
@@ -109,6 +109,8 @@ enum EnhancedFigureJob : std::uint32_t {
     kJobWildlife = 0x3Eu,
     kJobWhalerBoat = 0x3Fu,
 };
+/// TransportState::wait of a scout or soldier that holds its place instead of wandering.
+enum : std::uint32_t { kManualMoveSentinel = 0xFFFF0000u };
 
 /// Default service & overlay radius (tiles) for Fire Brigades (1350, whose Anlagen HEAD radius is 0).
 inline constexpr std::uint32_t kFireBrigadeServiceRadius = 40u;
@@ -121,6 +123,7 @@ enum class DiplomacyKind : std::uint8_t {
     SendTribute = 5,
     CancelTreaty = 6,
     DeclineOffer = 7,
+    PayTribute = 8, ///< all of what a scenario's script asks (MissionTribute)
 };
 
 inline constexpr std::uint8_t kDiplomacyOfferPeace = 0x01u;
@@ -378,6 +381,8 @@ void sync_research_unlocks(Player& player);
 [[nodiscard]] Body make_discover_island_cmd(const DiscoverIslandPayload& p);
 [[nodiscard]] Body make_ship_cannons_cmd(const ShipCannonsPayload& p);
 [[nodiscard]] Body make_set_price_tier_cmd(const SetPriceTierPayload& p);
+/// Building materials for main markets, from or back to a ship or warehouse in reach.
+[[nodiscard]] Body make_scout_cargo_cmd(FigureId scout, bool load);
 [[nodiscard]] Body make_dismiss_unit_cmd(const DismissUnitPayload& p);
 [[nodiscard]] Body make_attack_move_cmd(const AttackMovePayload& p);
 [[nodiscard]] Body make_start_ship_build_cmd(const StartShipBuildPayload& p);
@@ -419,7 +424,6 @@ struct PirateActionPayload {
 /// Host command to enable or disable new La Golondrina orders.
 [[nodiscard]] Body make_set_golondrina_cmd(bool enabled);
 /// Settle an active scenario tribute demand to `demander` (deducting gold and goods).
-[[nodiscard]] Body make_pay_tribute_cmd(PlayerId demander);
 
 /// Parses and executes an enhanced command (0xF100..0xF119) inside World::apply.
 [[nodiscard]] ApplyResult apply_enhanced_command(World& world, const Command& cmd,

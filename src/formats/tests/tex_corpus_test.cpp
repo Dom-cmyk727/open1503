@@ -1,7 +1,9 @@
 // .tex / .inc / Anlagen.dat COLORS corpus tests (needs ANNO1503_GAME_DIR).
 // Figures: docs/formats/tex.md, docs/formats/palette.md.
 #include <algorithm>
+#include <filesystem>
 #include <map>
+#include <string>
 
 #include <doctest/doctest.h>
 
@@ -13,6 +15,26 @@
 #include <anno/test/game_dir.hpp>
 
 namespace tex = anno::formats::tex;
+
+namespace {
+/// The .tex of an .inc whatever the case of its name, as the game finds it: the installation has
+/// questlog_campaign0101.inc beside Questlog_Campaign0101.tex. Empty without one.
+std::filesystem::path tex_beside(const std::filesystem::path& inc) {
+    const auto lower = [](std::string s) {
+        std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
+            return static_cast<char>(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c);
+        });
+        return s;
+    };
+    const auto want = lower(inc.stem().string()) + ".tex";
+    for (const auto& e : std::filesystem::directory_iterator(inc.parent_path())) {
+        if (e.is_regular_file() && lower(e.path().filename().string()) == want) {
+            return e.path();
+        }
+    }
+    return {};
+}
+} // namespace
 
 TEST_CASE("tex corpus") {
     const auto dir = anno::test::game_dir();
@@ -98,9 +120,8 @@ TEST_CASE("inc corpus") {
         REQUIRE(entries);
         empty += entries->empty() ? 1U : 0U;
         records += entries->size();
-        auto tex_path = path;
-        tex_path.replace_extension("tex");
-        if (!std::filesystem::exists(tex_path)) {
+        const auto tex_path = tex_beside(path);
+        if (tex_path.empty()) {
             continue;
         }
         ++with_tex;

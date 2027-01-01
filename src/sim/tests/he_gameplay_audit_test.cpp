@@ -1252,6 +1252,53 @@ TEST_CASE("wildlife index: every answer equals the direct one, also after the gr
     CHECK(w.check_invariants().empty());
 }
 
+TEST_CASE("Wildlife index: an animal it could not record is found after others died and appeared") {
+    WildlifeState ws;
+    const auto agent = [](std::uint32_t id, std::int32_t home) {
+        WildlifeAgent a;
+        a.figure = FigureId{id};
+        a.island = IslandId{0};
+        a.home_x = home;
+        a.home_y = home;
+        return a;
+    };
+    WildlifeIndex index;
+    const auto near = [&](std::int32_t at) {
+        std::vector<std::uint32_t> ids;
+        index.any_near(ws, IslandId{0}, at, at, 2, [&](const WildlifeAgent& a) {
+            ids.push_back(static_cast<std::uint32_t>(a.figure.v));
+            return false;
+        });
+        return ids;
+    };
+    const auto add = [&](const WildlifeAgent& a) {
+        ws.upsert_agent(a);
+        index.on_agent_added(ws, a);
+    };
+    const auto remove = [&](const WildlifeAgent& a) {
+        ws.erase_agent(a.figure);
+        index.on_agent_removed(ws, a);
+    };
+    for (std::uint32_t id = 1; id <= 4u; ++id) {
+        ws.upsert_agent(agent(id, 10));
+    }
+    REQUIRE(near(10).size() == 4u); // the grid covers the homes around tile 10 only
+
+    SUBCASE("then one dies and one appears") {
+        add(agent(5, 100));
+        remove(agent(1, 10));
+        add(agent(6, 10));
+        CHECK(near(10) == std::vector<std::uint32_t>{2u, 3u, 4u, 6u});
+    }
+    SUBCASE("then two die") {
+        add(agent(5, 100));
+        remove(agent(1, 10));
+        remove(agent(2, 10));
+        CHECK(near(10) == std::vector<std::uint32_t>{3u, 4u});
+    }
+    CHECK(near(100) == std::vector<std::uint32_t>{5u});
+}
+
 TEST_CASE("he_audit: research queue, enhanced river blocking, beach quarry refusal, and extended scenario VM") {
     const auto gdir = anno::test::game_dir();
     if (!gdir) {
@@ -1365,6 +1412,8 @@ TEST_CASE("he_audit: research queue, enhanced river blocking, beach quarry refus
             "  ASSIGN_OBJECT(\"ALLY_SHIP\", \"HUMAN\");\n"
             "  SHOWTEXT(\"intro.htm\");\n"
             "  PLAYVIDEO(\"intro.bik\");\n"
+            "  LOST(\"ALLY\", 0);\n"
+            "  WON(\"HUMAN\", 0);\n"
             "}\n"
             "[SIGNALS]\n"
             "SCHUETTIINITSIG = TRUE\n"
@@ -1409,6 +1458,11 @@ TEST_CASE("he_audit: research queue, enhanced river blocking, beach quarry refus
         CHECK(sc.last_text_kind == 0u);
         CHECK(sc.is_city_frozen(CityRef{IslandId{0}, CityNo{2}}));
         CHECK(sc.is_ai_suspended(PlayerId{1}));
+        // The other player's defeat does not hide the win that follows.
+        REQUIRE(w.mission().outcome(0u) != nullptr);
+        CHECK(w.mission().outcome(0u)->won == 1u);
+        REQUIRE(w.mission().outcome(1u) != nullptr);
+        CHECK(w.mission().outcome(1u)->won == 0u);
 
         // Recursive ASSIGN_OBJECT transferred Ship, Scout, AND grandchild Pack Mule cleanly.
         CHECK(find_figure(w.figures(), ship_id)->owner == PlayerId{0});

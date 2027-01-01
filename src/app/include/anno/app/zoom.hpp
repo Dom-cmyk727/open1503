@@ -124,6 +124,23 @@ zoom_scale(const ZoomState& s, const render::ZoomLevels& levels = render::ZoomLe
     return s.now / levels.tile_w(s.group);
 }
 
+/// The tile width a pinch comes to rest at: the exact level (or its double or triple) when it ends
+/// within 5 % of one, where the picture is sharpest and needs no resampling; else `tile_w` itself.
+[[nodiscard]] inline double zoom_snap(double tile_w, const render::ZoomLevels& levels) {
+    const auto near = [&](double stop) { return std::abs(tile_w - stop) <= 0.05 * stop; };
+    for (std::size_t g = 0; g < levels.size(); ++g) {
+        if (const double stop = levels.tile_w(g); near(stop)) {
+            return stop;
+        }
+    }
+    for (const double times : {2.0, 3.0}) {
+        if (const double stop = times * levels.tile_w(0); near(stop)) {
+            return stop;
+        }
+    }
+    return tile_w;
+}
+
 /// Re-express a camera without moving the world on screen. Also used when the
 /// old grid can bridge a few frames while the next grid is still being built.
 inline void zoom_rebase(ZoomState& s, std::size_t group, const render::ZoomLevels& levels) {

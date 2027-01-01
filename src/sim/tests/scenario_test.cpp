@@ -1239,8 +1239,8 @@ TEST_CASE("SCRIPT2 original-data corpus creation identities and imported masks")
         }
     }
     CHECK(masks == 373);
-    CHECK(isolated == 37);
-    CHECK(supported == 13);
+    CHECK(isolated == 15);
+    CHECK(supported == 35);
     if (generating) {
         record_corpus(generated);
         MESSAGE("current creation identities re-recorded; physical/movement columns preserved");
@@ -1268,7 +1268,10 @@ TEST_CASE(
         REQUIRE(loaded);
         auto component = original_component::import_only(loaded.value().loaded.spec, types);
         REQUIRE(component);
-        REQUIRE(component.value().isolated);
+        // Research and production only: also without a script that is supported by now.
+        component.value().spec.script_source.clear();
+        component.value().spec.script_context = sim::ScriptContext::Missing;
+        component.value().spec.script_limits = {};
         auto made = sim::World::create(component.value().spec, types);
         REQUIRE(made);
         sim::World with = std::move(made).value();

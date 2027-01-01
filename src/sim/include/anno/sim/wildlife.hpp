@@ -218,6 +218,14 @@ struct WildlifeOp {
     const FigureRegistry& figs, const WildlifeState& ws, FixedPos origin, TileXY start_tile,
     std::int32_t radius_tiles, GoodsId want_ware, WildlifeIndex* idx = nullptr);
 
+/// Where a hunter can step out of the building on tiles (x0, y0)..(x1, y1), inclusive: one walkable
+/// tile for every stretch of its surroundings that hangs together, row by row. The first alone may
+/// be a dead end between other buildings while the woods lie on the other side.
+[[nodiscard]] std::vector<TileXY> lodge_doorsteps(const Island& isl, const TypeRegistry& types,
+                                                  const SimConfig& cfg, std::int32_t x0,
+                                                  std::int32_t y0, std::int32_t x1,
+                                                  std::int32_t y1);
+
 /// Seam callback wired into Seams::wildlife_sweep in enhanced_seams().
 void enhanced_wildlife_sweep(void* ctx, const TickContext& tc, Island& island, std::uint32_t cx,
                              std::uint32_t cy, Effects& fx);

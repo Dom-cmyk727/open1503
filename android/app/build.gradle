@@ -1,0 +1,17 @@
+plugins { id 'com.android.application' }
+
+// Native libraries are built first by android/build.sh (CMake) into src/main/jniLibs.
+android {
+    namespace = "org.open1503.android"
+    compileSdkVersion 35
+    ndkVersion = "28.2.13676358"
+    defaultConfig {
+        applicationId "org.open1503.android"
+        minSdkVersion 29
+        targetSdkVersion 35
+        versionCode 48
+        versionName "0.1.0-alpha.5-android48"
+    }
+    compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+    lint { abortOnError = false }
+}

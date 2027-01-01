@@ -439,4 +439,10 @@ UiTransform he_ui_transform(int client_w, int client_h, float setting, const UiS
     return make(client_w, client_h, s, rule);
 }
 
+float largest_ui_scale(int client_w, int client_h, float ceiling, const UiScaleRule& rule) {
+    const float fits = std::min(static_cast<float>(client_w) / static_cast<float>(rule.ref_w),
+                                static_cast<float>(client_h) / static_cast<float>(rule.ref_h));
+    return std::clamp(std::floor(fits * 100.0f) / 100.0f, 1.0f, std::max(1.0f, ceiling));
+}
+
 } // namespace anno::app

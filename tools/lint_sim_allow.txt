@@ -208,6 +208,10 @@ src/sim/src/wildlife.cpp:k(?:StepTicksHunter|RepeatHunterStatus|RoadFlagBit)  # 
 src/sim/src/enhanced_gameplay.cpp:k(?:NearEnough|Anywhere)\b  # how near a firefighter goes to the walls and how far his water reaches, a tuning of the enhanced rules
 src/sim/include/anno/sim/wildlife_index.hpp:(?:kCell|kReadyNone|herd_agents_)\b  # derived lookup, never saved or hashed: its grid, readiness sentinel, and what it was built from
 src/sim/src/wildlife.cpp:kRim\b  # how far around a tile its walkability is read, not a limit
+src/sim/include/anno/sim/enhanced_gameplay.hpp:k(?:PirateLastSpawnSecMask|PirateTyp(?:Shift|Mask)|Ven(?:ToolsPool|IronPool|NonHumanVisits)Shift)\b  # where the packed fields lie in Player::flags_a0, not limits
+src/sim/include/anno/sim/enhanced_gameplay.hpp:kFireBrigadeServiceRadius\b  # a radius of the enhanced rules: the original data has 0 for the fire brigade
+src/sim/include/anno/sim/extension_context.hpp:constexpr std::uint16_t tag = 7;  # tag of the fires extension in the saved stream, a discriminant not a count
+src/sim/src/enhanced_gameplay.cpp:kMaxWarehouseCap\b  # upper end of the warehouse upgrades of the enhanced rules, not an original count
 src/sim/src/island.cpp:constexpr std::uint64_t kBlock = 32;  # digest chunks per job of an Executor, not a game count
 
 # --- Enhanced gameplay bit-packing layout masks/shifts, tag 7, and fire/warehouse tuning
@@ -219,9 +223,18 @@ src/sim/include/anno/sim/enhanced_gameplay.hpp:kVenIronPoolShift  # bit shift fo
 src/sim/include/anno/sim/enhanced_gameplay.hpp:kVenNonHumanVisitsShift  # bit shift for Venetian visit counter packed in Player::flags_a0, not a count
 src/sim/include/anno/sim/enhanced_gameplay.hpp:kFireBrigadeServiceRadius  # fire brigade station coverage radius in tiles, tuning of enhanced rules
 src/sim/include/anno/sim/extension_context.hpp:static constexpr std::uint16_t tag = 7;  # state.md §9.8 permanent fires (islands) tag
+src/sim/include/anno/sim/extension_context.hpp:static constexpr std::uint16_t tag = 8;  # permanent gameplay_rules (header) tag, a discriminant not a count
+src/sim/include/anno/sim/extension_context.hpp:static constexpr std::uint16_t tag = 9;  # permanent mission (header) tag, a discriminant not a count
 src/sim/include/anno/sim/extension_context.hpp:static constexpr std::uint16_t tag = 8;  # state.md §9.8 permanent research_queue (islands) tag
 src/sim/include/anno/sim/script_runtime.hpp:std::span<const std::optional<Island>> islands =  # default argument of advance_script declaration; no variable or global state (lint parser false positive)
 src/sim/src/enhanced_gameplay.cpp:kMaxWarehouseCap  # enhanced warehouse upgrade ceiling (500 t), tuning of enhanced rules
 # Thread-safe atomic diagnostic counter (never read by sim logic) and per-player AI scratch
 src/sim/include/anno/sim/route_world.hpp:mutable std::atomic<std::uint64_t> entries_examined_  # atomic diagnostic counter only, thread-safe and never read by sim logic
 src/sim/src/ai_internal.hpp:mutable (?:std::vector<RoadReach> dirt_reaches|bool dirt_reach_read|std::vector<std::int8_t> road_pass|std::uint32_t road_pass_type|std::optional<bool> growth_funded)  # per-player CityCensus scratch constructed inside plan_one_player, never shared across threads
+src/sim/include/anno/sim/mission_state.hpp:kMissionMaxRows  # load bound of the mission state, far above any scenario
+src/sim/include/anno/sim/mission_state.hpp:kMissionMaxKey  # load bound of a quest log key, far above any scenario
+src/sim/include/anno/sim/script.hpp:kScriptAllLevels  # the "ALL" discriminant of INHABITANTCOUNT, not a count
+src/sim/include/anno/sim/script_runtime.hpp:std::span<const std::optional<Island>> islands = {},  # a default argument, not a global
+src/sim/src/mission.cpp:constexpr GoodsId kWood  # goods ids of the starting cargo, not counts
+src/sim/src/mission.cpp:kLargeWarship  # figure type ids, not counts
+src/sim/src/mission.cpp:kArcher  # figure type ids, not counts

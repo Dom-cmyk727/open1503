@@ -10,6 +10,7 @@
 
 #include <anno/app/minimap.hpp>
 #include <anno/app/view_rotate.hpp>
+#include <anno/formats/parse_float.hpp>
 
 namespace anno::app {
 
@@ -57,7 +58,7 @@ template <typename T> bool parse_int(std::string_view s, T& out, int base = 10) 
 }
 
 bool parse_double(std::string_view s, double& out) {
-    const auto r = std::from_chars(s.data(), s.data() + s.size(), out);
+    const auto r = formats::parse_float(s.data(), s.data() + s.size(), out);
     return r.ec == std::errc{} && r.ptr == s.data() + s.size() && std::isfinite(out);
 }
 

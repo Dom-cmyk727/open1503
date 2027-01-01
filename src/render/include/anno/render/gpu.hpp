@@ -321,6 +321,16 @@ struct GpuLimits {
     /// 94 MB) plus a pool of a view's chunks; raise it with prewarm_chunks.
     /// Uploaded chunks are counted separately. 0 = no idle planes are pre-created.
     std::size_t idle_plane_budget_mb = 256;
+    /// How many planes of dropped chunks are kept for the next ones, at most (0 = 384).
+    std::size_t pool_planes = 0;
+    /// For a device short of memory: frees the scene's sea patterns once all are on the GPU, and
+    /// uploads only the smoothed steps while smooth_original_sea needs no others (the enhanced
+    /// water does: it makes the patterns again).
+    bool release_sea = false;
+    /// With tile_gpu and original_programs: the steps of the original sea are blended once a frame
+    /// for one period of its pattern, not for every pixel of the picture, and at most about every
+    /// 30 ms of the animation's time.
+    bool bake_sea = false;
     /// Active GPU cache target, independent of the CPU cache's byte budget. 0 chooses
     /// 512 chunks on discrete GPUs, 144 integrated/unknown, 128 software. Visible
     /// chunks, their actual stand-ins and the current prefetch selection stay pinned
@@ -375,6 +385,27 @@ struct GpuLimits {
     /// clock (OQ-076): the new window starts at rest and the waves would otherwise pop in.
     /// The sea is shaded twice meanwhile (README: cost). 0 = no fade, as before.
     std::uint64_t wave_fade_ms = 0;
+    /// The original water without its 50 % checkerboard and with its steps blended, as the enhanced
+    /// water does: on a dense screen the checkerboard flickers as soon as the picture moves.
+    /// false = the original's look.
+    bool smooth_original_sea = false;
+    /// Draw the original water with programs of its own instead of the shared ones, which carry
+    /// the wave and river simulation: the same picture, much cheaper on phones and tablets.
+    bool original_programs = false;
+    /// create() waits only for the pipelines that present_overlay() needs and makes the others on
+    /// threads of its own: a menu shows at once. The first call that needs them (ensure_ready())
+    /// waits for the rest, and only then is an automatic river_quality measured.
+    bool compile_in_background = false;
+    /// For GPUs that draw in tiles (phones, tablets), where every pass loads, clears and stores its
+    /// whole attachment, however little of it is drawn: the offscreen targets are as large as the
+    /// window (larger only while a resampled frame needs it), and the dim veil, the markers and the
+    /// interface are drawn in the last pass of the map instead of one pass each. The same picture.
+    /// A sharpened zoom between two levels takes 5 filtered samples per pixel (scale_fast_fs)
+    /// instead of 20 single ones: nearly the same picture. With original_programs, ground and
+    /// original sea are drawn in one pass while no chunk dissolves or has a stand-in. The interface
+    /// is drawn only in the blocks where it has something.
+    /// The target must have the size of the picture (the view, or the resample's output).
+    bool tile_gpu = false;
     /// How long an offscreen target (`under`, terrain, the resample's `scene` grid) may sit above
     /// three times the needed area before it is made again at that size (+25 %). The `scene` grid
     /// is never freed below the window (+25 %), only shrunk toward it, so the first zoom-out after
@@ -596,8 +627,12 @@ struct FrameUniform {
     /// View-space world tile bounds (0, 0 = unbounded); sea pixels outside [0, world_size)
     /// render pure black matching Anno 1503's hard isometric map edge.
     std::pair<float, float> world_size{0.0F, 0.0F};
+    /// Resample::direct: scene pixels per target pixel, and the scene position of the target's
+    /// corner from `view`'s; `view`'s size is then the target's.
+    std::pair<float, float> grid_offset{0.0F, 0.0F};
+    float grid_step = 1.0F;
 };
-/// Bytes of the frame uniform (128, little-endian, WGSL uniform layout).
+/// Bytes of the frame uniform (144, little-endian, WGSL uniform layout).
 std::vector<std::uint8_t> frame_uniform_bytes(const FrameUniform& f);
 
 /// The binding contract of the river flow with gpu.wgsl (a test reads the
@@ -827,6 +862,11 @@ class GpuFrame {
     /// to an unrelated Scene (e.g. loading a new world).
     void reset_chunks();
 
+    /// Frees what the picture on the screen does not need: the other rotations' chunks, those of
+    /// this one outside the last view, and idle textures. All of it is made again when needed.
+    /// For an app that goes to the background.
+    void trim_memory();
+
     /// Requests a one-shot initial chunk upload burst capped at `max_ms` milliseconds so the first
     /// rendered frame of a newly loaded world fills the starting viewport without open-sea holes
     /// while bounding worst-case stall on slow/software adapters.
@@ -880,6 +920,10 @@ class GpuFrame {
     /// Whether every chunk in this view is cached on the CPU and has real
     /// GPU content. A pending rebuild can keep displaying its previous pixels.
     [[nodiscard]] bool view_ready(const FrameRenderer& frames, std::size_t group, Rect view) const;
+    /// Finishes what GpuLimits::compile_in_background left running. render() does it by itself.
+    void ensure_ready();
+    /// Whether nothing has been drawn with render() yet: as good as a new GpuFrame.
+    [[nodiscard]] bool fresh() const;
     /// Waits until the GPU has finished all submitted work.
     void wait() const;
     /// The tier the river flow shading runs at (GpuLimits::river_quality, or
@@ -1003,6 +1047,8 @@ class GpuFrame {
     /// starts the pre-creation if the compositor was made without it, and 0 stops
     /// refilling. Planes already made stay in use.
     void set_prewarm_chunks(std::size_t chunks);
+    /// Turns GpuLimits::gpu_timing on or off for the next render() calls.
+    void set_gpu_timing(bool on);
     /// The window size in pixels: sizes how many chunks the parked rotation slots keep (all
     /// three parked views with their margin, at least; switch_rotation_slot). Call after a
     /// resize.

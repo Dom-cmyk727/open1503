@@ -297,6 +297,54 @@ The actions split by what they change. The split is likely, read from the names 
 
 **Session:** `LOAD`, `SAVE`.
 
+### 5.2 What the engine does with the mission commands
+The handlers are untraced, so these are choices, not findings. Where noted (B) they follow the modding community's "Admiral Drakes Skriptbuch" (2016), which rests on trying the commands out. The state is saved with the world (header extension tag 9, `mission_state.hpp`).
+
+| Command | In the engine |
+|---|---|
+| `QUESTLOG_SHOW` | saved per player and key. An entry the script never named is shown unless its text file marks it `***HIDE***` |
+| `SHOWTEXT`, `QUESTLOG_DRAW`, `GOTO_SCREEN` | events for the display; zoom 1 is far, 2 middle, 3 near (B) |
+| `WON`, `LOST` | the first one a player gets stays; the game can go on. The number of the second form is not used |
+| `INHABITANTCOUNT` | residents at this level **or above** (B) of the player's largest city: the texts of these goals say "a city with", and only mission 16, with `INHABITANT_AMOUNT`, says "on these islands"; `ADEL` is the fifth level |
+| `DEAD` | defeated, or without a ship and without a standing city |
+| `KILLED`, `WARECOUNT` | with the enhanced rules a city counts as destroyed when its last warehouse and market are gone |
+| `SETWARELOG(…, "CLEAR")`, `BOUGHT` | whole tons sold by ship from one player to the other since `CLEAR` |
+| `SET_DIPLOMACY` | a negative value is war for both sides, 0 and above ends it (B) |
+| `SET_PROFILE` | only `COMPCAPS_KAMPFTYP`: the low two bits are for fights at sea, the high two for land. The comments in S01_02 (1) and S01_07 (2) call both values the ship fight; (B) has 1 as land, 2 as sea |
+| `SET_FOR_BUY` | n is the tons to buy up to (B), at the good's normal price |
+| `ATTACK_AREA` | the target of the player's warships; they stay near their own cities while the sea bits of `KAMPFTYP` are 0 |
+| `INHABITANT_AMOUNT` | residents of all the player's cities together |
+| `MAKES_PROFIT` | the balance the city information shows, all cities and units, is 0 or more (B) |
+| `WAR_STATUS` | the two are at war, whichever is named first (B) |
+| `SHIPCNT`, `SOLDIERCOUNT` | ships; soldiers on land and on board, with `ALL` without scouts and mules |
+| `SOLDIERCNT_FROM` | the player's soldiers on land in the area |
+| `CONTAINS` of an area | units, or goods on ships and in packs, of the human players there |
+| `TOUCHED_BY_SOLDIERS_FROM` | the same as `TOUCHED_BY_SOLDIER_FROM` (B) |
+| `FREEZE_CITY` | the computer player builds nothing more in this city (B) |
+| `MINIMAP_ALERT` | a notice; the place itself is not marked on the small map yet |
+| `SHOWMESSAGE` | the same as `SHOWTEXT` (B) |
+| `PLAYVIDEO` | the movie beside the scenario, else in the movie folder: a `.bik` file or a `.ddf` picture show (`<IMAGES>`, then per picture `<IMAGEPATH>`, `<IMAGETIME>` seconds, `<BLENDTIME>`, `<BLENDFLAGS>`, `<SOUND>`). The movies before and after a campaign mission (`SzNN.bik`, `SzNN_outro.bik`) are not named in the scripts |
+| `BEAMDOWN` | the ships kept by the mission before arrive on the water of the area. Without any (the mission was chosen from the list), the human player gets what mission 1 asks for at its end, on a large warship |
+| `BEAMUP` | the human player's ships in the area, with load, cannons and all aboard, are kept for the next mission; units standing on land are not |
+| `OBJECT_FIGUR` | the number is the unit's place in the map's unit list, resolved once when the mission starts |
+| `OBJECT_ANLAGE` | x and y are a tile of the building, often not its corner; without a building of the type there, the nearest one up to 3 tiles away is meant |
+| `KILLED` of a unit or building | it is gone. What the map does not have at the start never counts as lost |
+| `HEALTH` | the hit points themselves (B: `> 250` was tried on a scout, which has 350). For a lost unit neither `<` nor `>` holds. A volley that would sink a ship from above a mark the script asks about with `<` leaves it just below first: damage comes once a second, and S01_11 wants the flagship to give up, not to sink |
+| `INHABITANTCOUNT` of an `OBJECT` | the residents at this level or above in that city; 0 once it counts as destroyed |
+| `WARECOUNT` of a `PLAYER` | the good in all the player's cities together |
+| `TOUCHED_BY_OBJECT` | the unit itself stands or sails in the area; aboard a ship it does not count |
+| `SET_UNIT_VISIBLE` | a hidden unit leaves the world with everyone aboard and comes back where it was |
+| `MOVE_UNIT` | an ordinary move to the middle of the area. A computer player leaves such a ship alone from then on |
+| `ASSIGN_OBJECT` | units only, with their crew |
+| `GOTO_SCREEN("UNIT", zoom)` | the place where the unit is |
+| `CHEAT` | n tons more in the city's stock, up to its capacity; negative takes away (B) |
+| `SETTRIBUTE(who, payer, gold, good, n, good, n)` | a demand the payer settles as a whole in the diplomacy window (B for the order of the arguments); the goods come from all the payer's cities |
+| `PAID_TRIBUTE_TO` | the demand was settled |
+
+The visit of the script ends after a branch that hides, shows, moves or hands over a unit or fills a stock; the world carries that out before the next condition is read.
+
+`OBJECT .. OWNER == "PLAYER"` is true while the building stands in a city of that player. A building changes hands when its owner's warehouse or main market is taken over: the game's help pages say to destroy it almost completely and to build an own one over it, which hands over its service area. Ours takes a quarter of its strength as "almost"; siege weapons spare the buildings a script asks `OWNER` of.
+
 In lockstep, two arrangements are possible:
 - every client runs the script on identical state, in which case the conditions must read only synchronised state;
 - or one machine runs it and turns the state-changing actions into commands.

@@ -76,6 +76,8 @@ class WildlifeIndex {
 
     /// Incremental O(1) herd updates called by Scheduler::merge right after ws.agents mutates,
     /// avoiding full multi-island grid rebuilds on every wildlife kill or respawn.
+    /// A change they cannot record drops the grid: later changes could bring the count and the last
+    /// id back in step, and the grid would go on without that animal until the game is loaded again.
     void on_agent_added(const WildlifeState& ws, const WildlifeAgent& ag);
     void on_agent_removed(const WildlifeState& ws, const WildlifeAgent& ag);
     void invalidate_herds() noexcept { herd_built_ = false; }

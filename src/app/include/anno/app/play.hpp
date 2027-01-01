@@ -59,10 +59,6 @@ struct PlayLoad {
     std::vector<PlacedIsland> placed;
     /// The scene name (the file's stem).
     std::string name;
-    /// Optional presentation metadata from the scenario file (never hashed).
-    std::string display_name;
-    std::string briefing_htm;
-    std::string quest_htm;
     /// The world's type registry (shared: the developer tool reads it after the world moves).
     std::shared_ptr<const sim::TypeRegistry> registry;
 };
@@ -96,8 +92,8 @@ struct FixedPlayOptions {
     bool enhanced_seams = false;
     /// Bitmask of lobby seat indices (0..31) occupied by human players in an AuthoredScenario MP match.
     std::uint32_t mp_human_seat_mask = 0;
-    /// Enables extended original-scenario unit import + full BigBrother script VM (keeps strict
-    /// parity test loaders unchanged when false).
+    /// A scenario the mission commands or the unit import refuse starts with the extended import and
+    /// script engine instead (ScenarioScriptState).
     bool extended_scenario = false;
 };
 
@@ -107,6 +103,14 @@ struct FixedPlayOptions {
 [[nodiscard]] formats::Result<PlayLoad, std::string>
 load_play(const std::filesystem::path& game_dir, const std::filesystem::path& file,
           const FixedPlayOptions& fixed = {});
+
+/// Why each scenario file does not start, "" for one that does: each is loaded as for a game with
+/// the enhanced rules. Takes seconds. Empty when `stop` was set meanwhile or the game's own files
+/// cannot be read.
+[[nodiscard]] std::vector<std::string>
+scenario_start_errors(const std::filesystem::path& game_dir,
+                      const std::vector<std::filesystem::path>& files,
+                      const std::atomic<bool>& stop);
 
 /// The world's buildings, in island-slot order then city, list, slot.
 [[nodiscard]] std::vector<SceneBuilding> play_buildings(const sim::World& world,

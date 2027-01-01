@@ -5,6 +5,7 @@
 
 #include <anno/app/cli.hpp>
 #include <anno/app/ui_transform.hpp>
+#include <anno/formats/parse_float.hpp>
 
 namespace anno::app {
 
@@ -20,7 +21,13 @@ template <class T> std::optional<T> number(std::string_view s) {
         }
     }
     T v{};
-    const auto [p, ec] = std::from_chars(s.data(), s.data() + s.size(), v);
+    const auto [p, ec] = [&] {
+        if constexpr (std::is_floating_point_v<T>) {
+            return formats::parse_float(s.data(), s.data() + s.size(), v);
+        } else {
+            return std::from_chars(s.data(), s.data() + s.size(), v);
+        }
+    }();
     if (s.empty() || ec != std::errc() || p != s.data() + s.size()) {
         return std::nullopt;
     }

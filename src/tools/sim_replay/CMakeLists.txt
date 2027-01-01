@@ -94,13 +94,12 @@ if(ANNO_BUILD_TESTS)
                    -DFIXTURE=${PROJECT_SOURCE_DIR}/fixtures/synthetic/sze_synthetic/noscene.sze
                    -DTEST_ROOT=${CMAKE_CURRENT_BINARY_DIR}
                    -P ${PROJECT_SOURCE_DIR}/cmake/RunScenarioRefusal.cmake)
-  # Strict unit import must not silently discard Single_01's unsupported donkey task.
-  add_test(NAME anno_sim_replay_scenario_single_01_refuses_unsupported_unit
+  # Single_01 has a mule with an order (TASK) on board.
+  add_test(NAME anno_sim_replay_scenario_single_01_playable
            COMMAND ${CMAKE_COMMAND} -DPROG=$<TARGET_FILE:sim_replay> -DSCENE=0200Single/Single_01.sze
-                   -DTICKS=20000 -DEXPECT_RC=1
-                   "-DEXPECT=ESEL.TASK: unsupported unit record/state"
+                   -DTICKS=20000
                    -P ${PROJECT_SOURCE_DIR}/cmake/RunScenarioTool.cmake)
-  set_tests_properties(anno_sim_replay_scenario_single_01_refuses_unsupported_unit PROPERTIES
+  set_tests_properties(anno_sim_replay_scenario_single_01_playable PROPERTIES
                        SKIP_REGULAR_EXPRESSION "skipping: ANNO1503_GAME_DIR not set")
   add_test(NAME anno_sim_replay_scenario_endless_01_playable
            COMMAND ${CMAKE_COMMAND} -DPROG=$<TARGET_FILE:sim_replay>

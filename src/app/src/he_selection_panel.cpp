@@ -1299,6 +1299,19 @@ void draw_unit_panel(assets::Rgba& canvas, int dx, UiTexCache& cache,
                               210, kWhite);
         }
 
+        if (u.is_own && u.is_scout) {
+            for (int i = 0; i < 2; ++i) {
+                const int bx = 814 + i * 98 + dx;
+                fill_rect_rgba(canvas, bx, 584, 92, 32, 62, 46, 28, 240);
+                fill_rect_rgba(canvas, bx, 584, 92, 1, 208, 168, 82, 255);
+                fill_rect_rgba(canvas, bx, 615, 92, 1, 208, 168, 82, 255);
+                draw_ui_text_rgba(canvas, cache,
+                                  ui::is_german() ? (i == 0 ? "Laden" : "Entladen")
+                                                  : (i == 0 ? "Load" : "Unload"),
+                                  bx, 592, true, 92, kGold);
+            }
+        }
+
         // Bottom actions matching HE Scout panel: Dismiss (AUFLOESEN 1330) + Build Market House
         if (u.is_own) {
             blit_tex(canvas, cache, kFenster, kTexUnitDismiss, 804 + dx, 676);
@@ -3224,6 +3237,16 @@ HePanelAction click_he_selection_panel(const ui::GameHudView& game_hud, HeSelect
                 out.ship_id = u.nearest_ship_id;
                 out.unit_id = u.id;
                 return out;
+            }
+            if (u.is_scout) {
+                for (int i = 0; i < 2; ++i) {
+                    if (in_rect(rx, ry, 814 + i * 98, 584, 92, 32)) {
+                        out.kind = HePanelActionKind::UnitLoadCargo;
+                        out.unit_id = u.id;
+                        out.int_arg = i == 0 ? 1 : 0;
+                        return out;
+                    }
+                }
             }
             if (in_rect(rx, ry, 800, 660, 82, 92)) {
                 out.kind = HePanelActionKind::UnitDismiss;

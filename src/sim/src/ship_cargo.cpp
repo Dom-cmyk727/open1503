@@ -1,5 +1,6 @@
 // UnloadCmd and LoadCmd (see ship_cargo.hpp).
 #include <algorithm>
+#include <cstdlib>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -196,7 +197,19 @@ CargoDestination ShipCargo::destination(const World& w, const Figure& ship, Buil
     if (city->owner != ship.owner && !foreign_trade_allowed(w, ship.owner, city->owner))
         return bad(Reject::NotCityOwner);
     if (range) {
-        const std::int64_t tx = ship.pos.x >> 8, ty = ship.pos.y >> 8;
+        std::int64_t tx = ship.pos.x >> 8, ty = ship.pos.y >> 8;
+        // Where many ships dock, one on a trade route ends a few tiles beside its dock: it still
+        // counts as being there.
+        if (ship.freight.has_value() && ship.freight->phase >= FreightPhase::Wait) {
+            const auto& stop = ship.freight->stops[ship.freight->stop_index];
+            const std::int64_t dx = stop.dock_x_q8 >> 8, dy = stop.dock_y_q8 >> 8;
+            const std::int64_t near = 4;
+            if (stop.warehouse == warehouse && std::abs(dx - tx) <= near &&
+                std::abs(dy - ty) <= near) {
+                tx = dx;
+                ty = dy;
+            }
+        }
         if (inland_native_market) {
             // Ship must be anchored within 6 tiles of any land tile on the native tribe's island.
             const std::int32_t ix0 = island.tiles.x0();
@@ -335,6 +348,7 @@ ApplyResult ShipCargo::unload(World& w, const Command& command, const UnloadCmd&
     // Commit: nothing below can fail. The credit is the exact planned amount (refused otherwise,
     // before the hold is touched), then the hold is debited by exactly that amount.
     if (city->owner != ship->owner) {
+        w.extensions_.mission.record_trade(city->owner, ship->owner, cmd.goods, x);
         const std::int64_t total_gold = static_cast<std::int64_t>(x / 256) * foreign_unit_price;
         if (Player* seller = w.players_.find(ship->owner); seller != nullptr) {
             seller->money = add_money_saturating(seller->money, total_gold);
@@ -501,6 +515,9 @@ ApplyResult ShipCargo::load_impl(World& w, const Command& command, const LoadCmd
 
     // Commit: nothing below can fail. The debit is the exact planned amount (refused before the
     // hold is touched), then the hold is credited by exactly that amount; held + x <= capacity.
+    if (city->owner != ship->owner) {
+        w.extensions_.mission.record_trade(ship->owner, city->owner, cmd.goods, x);
+    }
     if (city->owner != ship->owner && foreign_cost > 0) {
         if (Player* buyer = w.players_.find(ship->owner);
             buyer != nullptr && !buyer->free_build && !w.rules_.free_build_cheat) {

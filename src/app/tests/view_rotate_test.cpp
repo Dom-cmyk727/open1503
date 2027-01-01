@@ -3,12 +3,14 @@
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <map>
 #include <set>
 #include <thread>
 
 #include <anno/app/figure_layer.hpp>
 #include <anno/app/he_selection_panel.hpp>
+#include <anno/app/loader.hpp>
 #include <anno/app/mp_play_driver.hpp>
 #include <anno/app/png.hpp>
 #include <anno/app/statistics_telemetry.hpp>
@@ -2676,6 +2678,55 @@ TEST_CASE("sim pool: AI placement scans on the host's threads give the serial wo
     REQUIRE(pooled.start_endless(ep, /*with_scene=*/false).ok());
     // Four game minutes: the AI founds, builds and trades.
     CHECK(compare_pooled_to_serial(serial, pooled, 12000) > 50);
+}
+
+TEST_CASE("a save's map files are found in an installation at another place") {
+    namespace fs = std::filesystem;
+    const fs::path game = fs::temp_directory_path() / "open1503_test_moved_install";
+    fs::remove_all(game);
+    fs::create_directories(game / "scenes" / "Islands" / "Nord");
+    const fs::path here = game / "scenes" / "Islands" / "Nord" / "N_1.scp";
+    std::ofstream(here) << "x";
+    CHECK(anno::app::installed_map_file(here.string(), "/nowhere") == here);
+    CHECK(anno::app::installed_map_file("/storage/x/game/Scenes/Islands/Nord/n_1.SCP", game) == here);
+    CHECK(anno::app::installed_map_file("C:\\Anno\\Scenes\\Islands\\Nord\\N_1.scp", game) == here);
+    const std::string missing = "/storage/x/game/Scenes/Islands/Nord/N_2.scp";
+    CHECK(anno::app::installed_map_file(missing, game) == fs::path(missing));
+    CHECK(anno::app::installed_map_file("", game).empty());
+    fs::remove_all(game);
+}
+
+TEST_CASE("a save from another device loads with its map") {
+    const auto game_dir = anno::test::game_dir();
+    if (!game_dir) {
+        return;
+    }
+    anno::sim::EndlessGenParams ep;
+    ep.seed = 77;
+    ep.map_size = anno::sim::GenMapSize::Small;
+    GameSessionDriver driver(*game_dir);
+    REQUIRE(driver.start_endless(ep, /*with_scene=*/false).ok());
+    const auto saved = driver.save_game_file("__test_other_device");
+    REQUIRE(saved.ok());
+    auto bytes = anno::formats::read_file(saved.value());
+    REQUIRE(bytes);
+    // The same length, so that the file stays valid: "/home/..." becomes "/~ome/...".
+    const std::string prefix = game_dir->string();
+    std::size_t moved = 0;
+    for (auto it = bytes->begin();
+         (it = std::search(it, bytes->end(), prefix.begin(), prefix.end())) != bytes->end(); ++it) {
+        it[1] = '~';
+        ++moved;
+    }
+    CHECK(moved > 0);
+    std::ofstream(saved.value(), std::ios::binary)
+        .write(reinterpret_cast<const char*>(bytes->data()),
+               static_cast<std::streamsize>(bytes->size()));
+    GameSessionDriver other(*game_dir);
+    const auto loaded = other.load_save_file(saved.value(), /*with_scene=*/true);
+    std::filesystem::remove(saved.value());
+    REQUIRE_MESSAGE(loaded.ok(), (loaded.ok() ? std::string{} : loaded.error()));
+    CHECK(other.world()->state_hash() == driver.world()->state_hash());
 }
 
 // Opt-in (ANNO_POOL_SAVE=<a heavy .o153save>, e.g. saves/G_Boom8Huge240.o153save): the same

@@ -41,3 +41,21 @@ jobs:
           cmake --build build/ci-gcc --target anno_formats_tests anno_sim_tests anno_net_tests anno_ui_tests anno_assets_tests
       - name: Run unit tests
         run: ctest --test-dir build/ci-gcc --output-on-failure -LE "gpu|heavy" -j4
+
+  # The other systems: the game's libraries with the movie reader, and the tests that need no window.
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure (headless, no GPU)
+        run: >
+          cmake -B build/ci -DCMAKE_BUILD_TYPE=Release -DANNO_BUILD_VIEWER=OFF
+          -DANNO_BUILD_GPU=OFF -DANNO_WARNINGS_AS_ERRORS=OFF
+      - name: Build
+        run: cmake --build build/ci --config Release --target anno_app_tests --parallel 3
+      - name: Run the movie tests
+        run: ctest --test-dir build/ci -C Release --output-on-failure -R "movies"

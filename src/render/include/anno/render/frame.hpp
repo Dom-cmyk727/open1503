@@ -417,7 +417,8 @@ struct Marker {
     const assets::Rgba* image = nullptr;
     int x = 0, y = 0, w = 0, h = 0; // w and h of the box only
     std::array<std::uint8_t, 4> colour{};
-    static constexpr std::uint32_t kMaxW = 192, kMaxH = 48, kMaxImages = 16;
+    /// Room for the ore labels at up to four times their size, in every size used so far.
+    static constexpr std::uint32_t kMaxW = 480, kMaxH = 176, kMaxImages = 32;
 };
 
 /// Renders frames of a Scene into 0RGB buffers.

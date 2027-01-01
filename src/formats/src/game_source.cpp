@@ -557,6 +557,35 @@ std::optional<fs::path> GameSource::resolve_scene(std::string_view rel) const {
     return std::nullopt;
 }
 
+namespace {
+/// The text of a map's ALIASNAME chunk, which stands within its first few hundred bytes.
+std::string scenario_title(const fs::path& file) {
+    std::ifstream in(file, std::ios::binary);
+    std::string head(1024, '\0');
+    in.read(head.data(), static_cast<std::streamsize>(head.size()));
+    head.resize(static_cast<std::size_t>(std::max<std::streamsize>(0, in.gcount())));
+    constexpr std::string_view kName{"ALIASNAME\0", 10};
+    constexpr std::size_t kHeader = 16; // the chunk's name and length
+    const auto at = head.find(kName);
+    std::string out;
+    if (at == std::string::npos) {
+        return out;
+    }
+    for (std::size_t i = at + kHeader; i < head.size() && head[i] != '\0'; ++i) {
+        const auto c = static_cast<unsigned char>(head[i]);
+        if (c == 0x91 || c == 0x92) { // Windows-1252's quotation marks
+            out += '\'';
+        } else if (c >= 0xA0) {
+            out += static_cast<char>(0xC0 | (c >> 6));
+            out += static_cast<char>(0x80 | (c & 0x3F));
+        } else if (c >= 0x20 && c < 0x80) {
+            out += head[i];
+        }
+    }
+    return out;
+}
+} // namespace
+
 std::vector<ScenarioEntry> GameSource::list_scenarios() const {
     std::vector<ScenarioEntry> out;
     std::vector<std::string> seen;
@@ -586,39 +615,7 @@ std::vector<ScenarioEntry> GameSource::list_scenarios() const {
             entry.category = rel.parent_path().generic_string();
             entry.name = p.stem().string();
             entry.path = p;
-            // Fast header peek (<=512 bytes): extract official localized scenario title from NAME
-            // chunk inside ALIASNAME (CP1252 -> UTF-8) without parsing the whole .sze.
-            if (std::ifstream f(p, std::ios::binary); f) {
-                char hdr[512];
-                f.read(hdr, sizeof(hdr));
-                const std::size_t got = static_cast<std::size_t>(f.gcount());
-                const std::string_view sv(hdr, got);
-                const std::size_t np = sv.find("NAME\0\0\0", 0, 7);
-                if (np != std::string_view::npos && np + 12u < got) {
-                    const std::uint8_t slen = static_cast<std::uint8_t>(hdr[np + 7]);
-                    const std::size_t start = np + 11u;
-                    const std::size_t avail = std::min<std::size_t>(slen, got - start);
-                    std::string utf8;
-                    for (std::size_t k = 0; k < avail && hdr[start + k] != '\0'; ++k) {
-                        const unsigned char ch = static_cast<unsigned char>(hdr[start + k]);
-                        if (ch < 0x80u) {
-                            utf8.push_back(static_cast<char>(ch));
-                        } else if (ch == 0x91u || ch == 0x92u) {
-                            utf8.push_back('\'');
-                        } else if (ch == 0x93u || ch == 0x94u) {
-                            utf8.push_back('"');
-                        } else if (ch == 0x96u || ch == 0x97u) {
-                            utf8.push_back('-');
-                        } else {
-                            utf8.push_back(static_cast<char>(0xC0u | (ch >> 6)));
-                            utf8.push_back(static_cast<char>(0x80u | (ch & 0x3Fu)));
-                        }
-                    }
-                    if (!utf8.empty() && utf8.rfind("[#", 0) != 0) {
-                        entry.title = std::move(utf8);
-                    }
-                }
-            }
+            entry.title = scenario_title(p);
             const std::string cat_low = ascii_lower(entry.category);
             entry.multiplayer = cat_low.find("multi") != std::string::npos;
             entry.endless = cat_low.find("endlos") != std::string::npos;

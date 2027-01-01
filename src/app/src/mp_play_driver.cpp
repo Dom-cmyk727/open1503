@@ -16,6 +16,8 @@
 #include <anno/net/transport.hpp>
 #include <anno/sim/figure_veto.hpp>
 #include <anno/sim/founding.hpp>
+#include <anno/app/campaign.hpp>
+#include <anno/app/movie.hpp>
 #include <anno/sim/house_transition.hpp>
 #include <anno/sim/market_storage.hpp>
 #include <anno/sim/mine_facts.hpp>
@@ -462,29 +464,6 @@ std::vector<std::pair<std::uint8_t, std::uint32_t>> default_construction_catalog
     return out;
 }
 
-std::map<std::uint32_t, std::string> load_building_names(const formats::GameSource& src) {
-    std::map<std::uint32_t, std::string> out;
-    const auto p = src.texte_path();
-    std::ifstream in(p, std::ios::binary);
-    if (!in) {
-        return out;
-    }
-    const std::vector<std::uint8_t> buf{std::istreambuf_iterator<char>(in),
-                                        std::istreambuf_iterator<char>()};
-    const auto texte = formats::text::Texte::parse(buf);
-    const bool de = (src.language == "Ger");
-    if (const auto* sec = texte.section("ANLAGEN"); sec != nullptr) {
-        for (const auto& line : sec->lines) {
-            if (auto pair = formats::text::id_text(line)) {
-                std::string raw(pair->second.begin(), pair->second.end());
-                out[pair->first] = anno::app::format_building_display_name(
-                    pair->first, std::move(raw), de);
-            }
-        }
-    }
-    return out;
-}
-
 sim::EndlessGenParams lobby_to_endless_params(const net::LobbyConfig& cfg,
                                               const std::vector<net::LobbySeat>& seats) {
     sim::EndlessGenParams ep;
@@ -505,6 +484,8 @@ sim::EndlessGenParams lobby_to_endless_params(const net::LobbyConfig& cfg,
     ep.allow_golondrina = cfg.allow_golondrina;
     ep.wildlife_density =
         std::min<std::uint8_t>(cfg.wildlife_density, sim::kWildlifeDensityMax);
+    ep.gameplay = cfg.gameplay;
+    ep.choices = cfg.choices;
     ep.multiplayer = true;
 
     // Preserve strict 1:1 mapping seat_index -> PlayerId{seat_index + 1} across ALL max_players
@@ -613,8 +594,12 @@ GameSessionDriver::GameSessionDriver(std::filesystem::path game_dir,
     : game_dir_(std::move(game_dir)), saves_dir_(std::move(saves_dir)) {
     if (auto src = formats::GameSource::open(game_dir_); src.ok()) {
         source_ = std::move(src).value();
-        building_names_ = load_building_names(*source_);
+        for (const bool german : {false, true}) {
+            building_names_[german ? 1 : 0] =
+                original_building_names(original_texte(source_, game_dir_, german));
+        }
     }
+    campaign_won_ = anno::app::campaign_won(saves_dir_);
     catalog_entries_ = default_construction_catalog();
     host_hooks_.executor = &sim_pool_;
     host_hooks_.phase_ctx = this;
@@ -638,11 +623,14 @@ bool GameSessionDriver::set_game_dir(std::filesystem::path new_dir) {
     islands_wanted_.reset();
     game_dir_ = std::move(new_dir);
     source_.reset();
-    building_names_.clear();
+    building_names_ = {};
     registry_.reset();
     if (auto src = formats::GameSource::open(game_dir_); src.ok()) {
         source_ = std::move(src).value();
-        building_names_ = load_building_names(*source_);
+        for (const bool german : {false, true}) {
+            building_names_[german ? 1 : 0] =
+                original_building_names(original_texte(source_, game_dir_, german));
+        }
         return true;
     }
     return false;
@@ -711,6 +699,12 @@ GameSessionDriver::compute_match_digests(const net::LobbyConfig& cfg) const {
     fnv_mix(rules_h, cfg.any_side_road_access ? 1u : 0u);
     fnv_mix(rules_h, cfg.allow_golondrina ? 1u : 0u);
     fnv_mix(rules_h, std::min<std::uint8_t>(cfg.wildlife_density, sim::kWildlifeDensityMax));
+    fnv_mix(rules_h, cfg.gameplay.fires);
+    fnv_mix(rules_h, cfg.gameplay.droughts);
+    fnv_mix(rules_h, cfg.gameplay.demolish_refund);
+    fnv_mix(rules_h, cfg.choices.ai_difficulty);
+    fnv_mix(rules_h, cfg.choices.prices);
+    fnv_mix(rules_h, cfg.choices.endless_ore);
     fnv_mix(rules_h, cfg.sandbox_mode ? 1u : 0u);
     fnv_mix(rules_h, cfg.resources);
     fnv_mix(rules_h, static_cast<std::uint64_t>(cfg.starting_gold));
@@ -1302,6 +1296,8 @@ void GameSessionDriver::check_scene_dirty() {
 
 void GameSessionDriver::reset_world_caches() {
     picture_.reset();
+    pending_mission_events_.clear();
+    outcome_seen_ = false;
     prev_island_buildings_.clear();
     seen_building_rev_.clear();
     seen_owner_writes_.clear();
@@ -1428,6 +1424,7 @@ GameSessionDriver::start_endless(const sim::EndlessGenParams& params, bool with_
     }
     scenario_links_.clear();
     scenario_path_.clear();
+    quest_log_.clear();
     sp_paused_ = false;
     sp_menu_paused_ = false;
     sp_speed_ = 100;
@@ -1469,7 +1466,8 @@ GameSessionDriver::start_scenario(const std::filesystem::path& scenario_file, bo
                                   bool with_scene, bool multiplayer,
                                   std::uint32_t mp_human_seat_mask, std::uint8_t ai_mode,
                                   bool ai_subsidy, bool any_side_road_access,
-                                  bool allow_golondrina, std::uint8_t wildlife_density) {
+                                  bool allow_golondrina, std::uint8_t wildlife_density,
+                                  const sim::GameplayRules& gameplay) {
     join_steps();
     with_scene_ = with_scene;
     enhanced_rules_ = enhanced_rules;
@@ -1507,6 +1505,10 @@ GameSessionDriver::start_scenario(const std::filesystem::path& scenario_file, bo
     opt.extensions.golondrina.enabled = allow_golondrina ? 1u : 0u;
     opt.extensions.wildlife_rules.density =
         std::min<std::uint8_t>(wildlife_density, sim::kWildlifeDensityMax);
+    opt.extensions.gameplay_rules = gameplay;
+    if (!multiplayer) {
+        opt.extensions.mission.carried = campaign_cargo(saves_dir_, campaign_mission(scenario_file));
+    }
     auto loaded = [&] {
         if (wait_hook_) {
             auto job = std::async(std::launch::async,
@@ -1548,9 +1550,17 @@ GameSessionDriver::start_scenario(const std::filesystem::path& scenario_file, bo
         }
     }
     map_origin_ = pl.fixed_map ? MapOrigin::Endless : MapOrigin::Scenario;
-    map_name_ = !pl.display_name.empty() ? pl.display_name : pl.name;
+    map_name_ = pl.name;
     scenario_path_ = scenario_file;
-    load_scenario_htm_assets(scenario_file, pl.display_name, pl.briefing_htm, pl.quest_htm);
+    load_quest_log_texts();
+    if (auto movie = campaign_movie(scenario_path_, false); !movie.empty()) {
+        MissionEvent event;
+        event.movie = std::move(movie);
+        pending_mission_events_.push_back(std::move(event));
+    }
+    if (!quest_log_.empty()) {
+        pending_mission_events_.push_back({}); // begin with the goals
+    }
     placed_islands_ = std::move(pl.placed);
     scenario_links_ = std::move(pl.links);
     sp_paused_ = false;
@@ -1615,7 +1625,11 @@ GameSessionDriver::save_game_file(const std::string& slot_name) const {
     w.u32(static_cast<std::uint32_t>(sim_bytes.size()));
     w.raw(sim_bytes);
 
-    std::ofstream ofs(out_path, std::ios::binary | std::ios::trunc);
+    // Written beside the old save and then moved over it: a process killed halfway leaves the old
+    // one whole.
+    std::filesystem::path part_path = out_path;
+    part_path += ".part";
+    std::ofstream ofs(part_path, std::ios::binary | std::ios::trunc);
     if (!ofs) {
         std::error_code abs_ec;
         const auto full = std::filesystem::absolute(out_path, abs_ec);
@@ -1624,8 +1638,16 @@ GameSessionDriver::save_game_file(const std::string& slot_name) const {
     }
     ofs.write(reinterpret_cast<const char*>(w.data().data()),
               static_cast<std::streamsize>(w.data().size()));
+    ofs.close();
     if (!ofs) {
+        std::filesystem::remove(part_path, ec);
         return "failed writing save file: " + out_path.string();
+    }
+    std::filesystem::rename(part_path, out_path, ec);
+    if (ec) {
+        const std::string why = ec.message();
+        std::filesystem::remove(part_path, ec);
+        return "failed writing save file: " + out_path.string() + ": " + why;
     }
     return out_path;
 }
@@ -1649,7 +1671,7 @@ GameSessionDriver::load_save_file(const std::filesystem::path& save_path, bool w
     const bool staged_enhanced = r.u8() != 0;
     const sim::PlayerId staged_local_player{r.u32()};
     std::string staged_map_name = r.str(256);
-    std::string staged_scenario_path = r.str(512);
+    std::filesystem::path staged_scenario_path = installed_map_file(r.str(512), game_dir_);
     const std::uint32_t np = r.u32();
     if (!r.ok() || np > 512) {
         return std::string("corrupt placed islands table in save");
@@ -1661,7 +1683,7 @@ GameSessionDriver::load_save_file(const std::filesystem::path& save_path, bool w
         pi.number = r.u32();
         pi.x = static_cast<std::int32_t>(r.u32());
         pi.y = static_cast<std::int32_t>(r.u32());
-        pi.file = r.str(512);
+        pi.file = installed_map_file(r.str(512), game_dir_);
         if (ver >= 2u) {
             const std::vector<std::uint8_t> comp = r.bytes(16u * 1024u * 1024u);
             if (!r.ok()) {
@@ -1686,7 +1708,7 @@ GameSessionDriver::load_save_file(const std::filesystem::path& save_path, bool w
     for (std::uint32_t i = 0; i < nl; ++i) {
         LinkTemplate lk;
         lk.number = r.u32();
-        lk.file = r.str(512);
+        lk.file = installed_map_file(r.str(512), game_dir_);
         staged_links.push_back(std::move(lk));
     }
     const std::uint32_t sim_len = r.u32();
@@ -1737,22 +1759,13 @@ GameSessionDriver::load_save_file(const std::filesystem::path& save_path, bool w
     local_player_ = staged_local_player;
     map_name_ = std::move(staged_map_name);
     scenario_path_ = std::move(staged_scenario_path);
-    if (!scenario_path_.empty()) {
-        load_scenario_htm_assets(scenario_path_, map_name_, {}, {});
-    } else {
-        scenario_display_name_.clear();
-        scenario_briefing_htm_.clear();
-        scenario_quest_htm_.clear();
-        scenario_briefing_text_.clear();
-        scenario_quest_rows_.clear();
-        cached_script_text_seq_ = 0;
-        cached_script_text_body_.clear();
-    }
     placed_islands_ = std::move(staged_placed);
     scenario_links_ = std::move(staged_links);
     world_.emplace(std::move(loaded_w).value());
+    load_quest_log_texts();
     (void)world_->repair_legacy_native_coastal_posts();
     reset_world_caches();
+    outcome_seen_ = world_->mission().outcome(local_player_.v) != nullptr;
     sandbox_mode_ = false;
     sp_paused_ = false;
     sp_menu_paused_ = false;
@@ -1804,7 +1817,7 @@ GameSessionDriver::start_world_from_lobby(const net::LobbyConfig& cfg,
         auto r = start_scenario(game_dir_ / cfg.scenario_rel, cfg.enhanced_rules, with_scene,
                                 /*multiplayer=*/true, human_mask, cfg.ai_mode, cfg.ai_subsidy,
                                 cfg.any_side_road_access, cfg.allow_golondrina,
-                                cfg.wildlife_density);
+                                cfg.wildlife_density, cfg.gameplay);
         if (preserve_scene_policy) {
             with_scene_ = saved_with_scene;
         }
@@ -1882,6 +1895,7 @@ GameSessionDriver::prepare_jip_metadata_from_lobby(const net::LobbyConfig& cfg,
     }
     scenario_links_.clear();
     scenario_path_.clear();
+    quest_log_.clear();
     seat_to_player_.clear();
     sp_paused_ = false;
     sp_menu_paused_ = false;
@@ -5219,6 +5233,11 @@ GameSessionDriver::FoundPreviewResult GameSessionDriver::evaluate_found_preview(
         return out;
     }
     const sim::World& w = *world_;
+    const sim::Figure* founder = sim::find_figure(w.figures(), ship);
+    const bool scout = founder != nullptr && sim::Founding::is_landed_scout(*founder);
+    if (scout) {
+        out.placement.type = sim::TypeId{sim::Founding::kScoutMarket};
+    }
     const auto* bt = w.types().find(out.placement.type);
     if (bt == nullptr) {
         return out;
@@ -5253,6 +5272,26 @@ GameSessionDriver::FoundPreviewResult GameSessionDriver::evaluate_found_preview(
         out.reject = sim::Reject::NotCityOwner;
         return out;
     }
+    if (const auto target = sim::Founding::takeover_target(w, f->owner, *f, out.placement.type,
+                                                           hover.x, hover.y);
+        target.building.valid()) {
+        // Built over a warehouse or main market of an enemy: its place and its facing.
+        out.placement.x = target.x;
+        out.placement.y = target.y;
+        out.placement.rotation = target.rotation;
+        out.resolved_rotation = target.rotation;
+        const auto [fw, fh] = sim::footprint(*bt, target.rotation);
+        out.footprint_w = fw;
+        out.footprint_h = fh;
+        out.takeover = true;
+        out.reject = target.reject;
+        if (out.reject == sim::Reject::None &&
+            !sim::payment::prepare(f->holds, player->money, *bt).ok()) {
+            out.reject = sim::Reject::CannotAfford;
+        }
+        out.valid = out.reject == sim::Reject::None;
+        return out;
+    }
     for (const auto& c : isl->cities) {
         if (c.has_value() && c->owner == f->owner) {
             out.reject = sim::Reject::OwnCityOnIsland;
@@ -5276,6 +5315,22 @@ GameSessionDriver::FoundPreviewResult GameSessionDriver::evaluate_found_preview(
             sim::site::Ownership::AllNeutral) {
             last_rej = sim::Reject::SiteOwned;
             continue;
+        }
+        if (scout) {
+            sim::PlacementRecord land;
+            land.type = out.placement.type;
+            land.x = static_cast<std::int32_t>(orig.x);
+            land.y = static_cast<std::int32_t>(orig.y);
+            land.rotation = r;
+            const auto placed = sim::placement_rule(*isl, w.types(), *bt, land);
+            if (placed.reject != sim::Reject::None) {
+                last_rej = placed.reject;
+                continue;
+            }
+            set_at(r);
+            out.valid = true;
+            out.reject = sim::Reject::None;
+            return out;
         }
         if (sim::site::footprint_occupancy(isl->tiles, w.types(), *bt, orig, fw, fh) !=
             sim::site::Compat::Compatible) {
@@ -5456,8 +5511,8 @@ std::string GameSessionDriver::unlock_hint(sim::TypeId type, bool short_label) c
     }
     const bool de = ui::is_german();
     const std::string bname = [&]() -> std::string {
-        if (auto it = building_names_.find(type.v);
-            it != building_names_.end() && !it->second.empty()) {
+        if (auto it = building_names().find(type.v);
+            it != building_names().end() && !it->second.empty()) {
             return it->second;
         }
         return (de ? "Geb\xC3\xA4ude #" : "Building #") + std::to_string(type.v);
@@ -6646,6 +6701,37 @@ std::vector<sim::CombatVfxEvent> GameSessionDriver::drain_combat_vfx() {
     return out;
 }
 
+namespace {
+std::string ship_name(const sim::World& w, const sim::Figure& f) {
+    const std::string_view custom = w.figure_custom_name(f.id);
+    return !custom.empty() ? std::string(custom) : ship_display_name(f.kind);
+}
+std::string freight_failure_text(sim::Reject why) {
+    const bool de = ui::is_german();
+    switch (why) {
+    case sim::Reject::OutOfRange:
+        return de ? "Anleger zu weit weg" : "dock out of reach";
+    case sim::Reject::NotCityOwner:
+        return de ? "kein Handelsvertrag" : "no trade treaty";
+    case sim::Reject::NoBuildingAtTile:
+        return de ? "Kontor fehlt" : "warehouse is gone";
+    default:
+        return de ? "kein Weg dorthin" : "no way there";
+    }
+}
+} // namespace
+
+std::vector<GameSessionDriver::MissionEvent> GameSessionDriver::drain_mission_events() {
+    return std::exchange(pending_mission_events_, {});
+}
+
+void GameSessionDriver::load_quest_log_texts() {
+    quest_log_.clear();
+    if (world_ && world_->script().program && !scenario_path_.empty()) {
+        quest_log_ = load_quest_log(scenario_path_, world_->script().program->quest_keys);
+    }
+}
+
 std::vector<GameSessionDriver::SimNoticeItem> GameSessionDriver::drain_sim_notices() {
     std::vector<SimNoticeItem> out;
     if (!pending_driver_notices_.empty()) {
@@ -6654,9 +6740,67 @@ std::vector<GameSessionDriver::SimNoticeItem> GameSessionDriver::drain_sim_notic
     if (!world_) {
         return out;
     }
+    if (const auto* end = world_->mission().outcome(local_player_.v);
+        !outcome_seen_ && end != nullptr) {
+        outcome_seen_ = true;
+        if (const auto name = campaign_mission(scenario_path_);
+            end->won != 0 && !name.empty() && !is_multiplayer()) {
+            if (!save_campaign_win(saves_dir_, name, world_->mission().carried)) {
+                std::fprintf(stderr, "open1503: could not save the campaign's progress\n");
+            }
+            campaign_won_ = anno::app::campaign_won(saves_dir_);
+        }
+        if (auto movie = campaign_movie(scenario_path_, true); end->won != 0 && !movie.empty()) {
+            MissionEvent event;
+            event.movie = std::move(movie);
+            pending_mission_events_.push_back(std::move(event));
+        }
+    }
     for (const auto& ev : world_->drain_events()) {
         if (ev.kind == sim::SimEventKind::CombatVfx && ev.combat_vfx.has_value()) {
             pending_combat_vfx_.push_back(*ev.combat_vfx);
+            continue;
+        }
+        if (ev.kind == sim::SimEventKind::ScriptText && ev.wave.has_value()) {
+            if (auto text = load_story_text(scenario_path_, ev.wave->asset); !text.empty()) {
+                pending_mission_events_.push_back({std::move(text), {}, 0u});
+            }
+            continue;
+        }
+        if (ev.kind == sim::SimEventKind::ScriptVideo && ev.wave.has_value()) {
+            MissionEvent event;
+            event.movie = find_movie(scenario_path_, game_dir_ / "Videos", ev.wave->asset);
+            if (!event.movie.empty()) {
+                pending_mission_events_.push_back(std::move(event));
+            }
+            continue;
+        }
+        if (ev.kind == sim::SimEventKind::ScriptQuestLog) {
+            pending_mission_events_.push_back({});
+            continue;
+        }
+        if (ev.kind == sim::SimEventKind::ScriptAlert) {
+            SimNoticeItem item;
+            item.text = ui::is_german() ? "Achten Sie auf die blinkende Marke auf der Minikarte."
+                                        : "Look at the blinking mark on the minimap.";
+            item.focus_tile = sim::TileXY{ev.x, ev.y};
+            out.push_back(std::move(item));
+            continue;
+        }
+        if (ev.kind == sim::SimEventKind::ScriptCamera) {
+            // At the start the view is on the player's ship; do not leave it for a spot close by.
+            constexpr std::int32_t kSamePlaceTiles = 48;
+            const bool there = ev.tick == 0 &&
+                               std::max(std::abs(ev.x - initial_camera_tile_.x),
+                                        std::abs(ev.y - initial_camera_tile_.y)) <= kSamePlaceTiles;
+            if (!there || ev.code != 0u) {
+                MissionEvent event;
+                event.zoom = ev.code;
+                if (!there) {
+                    event.camera = sim::TileXY{ev.x, ev.y};
+                }
+                pending_mission_events_.push_back(std::move(event));
+            }
             continue;
         }
         if (ev.player.valid() && ev.player != local_player_) {
@@ -6709,6 +6853,10 @@ std::vector<GameSessionDriver::SimNoticeItem> GameSessionDriver::drain_sim_notic
                 msg = de ? "Ein Schiff oder eine Figur ist im Weg"
                          : "A ship or unit is blocking this site";
                 break;
+            case sim::Reject::NotWeakened:
+                msg = de ? "Erst fast zerst\xC3\xB6ren, dann \xC3\xBC" "berbauen"
+                         : "Nearly destroy it first, then build over it";
+                break;
             case sim::Reject::OwnCityOnIsland:
                 msg = de ? "Sie haben bereits eine Siedlung auf dieser Insel"
                          : "You already have a settlement on this island";
@@ -6743,19 +6891,13 @@ std::vector<GameSessionDriver::SimNoticeItem> GameSessionDriver::drain_sim_notic
             out.push_back({std::move(msg), true, 0});
         } else if (ev.kind == sim::SimEventKind::Freight) {
             if (ev.code == static_cast<std::uint32_t>(sim::FreightSignal::Failed)) {
-                const auto rej =
-                    ev.freight.has_value() ? ev.freight->reason : sim::Reject::None;
-                if (rej == sim::Reject::NoBuildingAtTile || rej == sim::Reject::UnknownCity) {
-                    out.push_back(
-                        {de ? "Handelsroute gestoppt (Kontor fehlt) — in Handelsrouten (T) neu verbinden!"
-                            : "Trade route stopped (port Kontor missing) — click Resume or Next Port in Trade Routes (T)!",
-                         true, code16});
-                } else {
-                    out.push_back(
-                        {de ? "Handelsroute gestoppt (Hafen blockiert) — Routen (T) pr\xC3\xBC""fen!"
-                            : "A trade route stopped (dock blocked or unreachable) — check Trade Routes (T)!",
-                         true, code16});
-                }
+                const auto* ship = sim::find_figure(world_->figures(), ev.figure);
+                const std::string name = ship != nullptr ? ship_name(*world_, *ship) : "";
+                const std::string why =
+                    freight_failure_text(ev.freight ? ev.freight->reason : sim::Reject::None);
+                out.push_back({(de ? "Handelsroute gestoppt: " : "Trade route stopped: ") + name +
+                                   " (" + why + ")",
+                               true, code16});
             }
         } else if (ev.kind == sim::SimEventKind::Notice) {
             const auto ore_tile = (ev.x != 0 || ev.y != 0)
@@ -6826,11 +6968,13 @@ std::vector<GameSessionDriver::SimNoticeItem> GameSessionDriver::drain_sim_notic
                                        : (de ? "Seegefecht! Schiffe unter Beschuss!"
                                              : "Naval cannon engagement!"),
                                    false, code16, pirate ? 1u : 0u});
+                    out.back().focus_tile = sim::TileXY{ev.x, ev.y};
                 }
             } else if (ev.code == 0x514Bu) {
                 out.push_back({de ? "Eines Ihrer Schiffe wurde versenkt!"
                                   : "One of your ships was sunk in naval combat!",
                                true, code16});
+                out.back().focus_tile = sim::TileXY{ev.x, ev.y};
             } else if (ev.code == 0x514Cu) {
                 std::string cname;
                 if (const auto* isl = world_->island_at(ev.x, ev.y)) {
@@ -6851,10 +6995,21 @@ std::vector<GameSessionDriver::SimNoticeItem> GameSessionDriver::drain_sim_notic
                               : ("A coastal building in " + cname +
                                  " was destroyed by naval bombardment!"));
                 out.push_back({std::move(msg), true, code16});
+                out.back().focus_tile = sim::TileXY{ev.x, ev.y};
             } else if (ev.code == 0x514Du) {
                 out.push_back({de ? "Eines Ihrer Geb\xC3\xA4ude wurde von feindlichen Truppen zerst\xC3\xB6rt!"
                                   : "One of your buildings was destroyed by enemy troops!",
                                true, code16});
+                out.back().focus_tile = sim::TileXY{ev.x, ev.y};
+            } else if (ev.code == 0x514Eu) {
+                out.push_back({de ? "\xC3\x9C" "bernommen! Die Geb\xC3\xA4ude im Einzugsbereich geh\xC3\xB6ren jetzt Ihnen."
+                                  : "Taken over! The buildings in the service area are yours now.",
+                               false, code16});
+            } else if (ev.code == 0x514Fu) {
+                out.push_back({de ? "Ein Teil Ihrer Stadt wurde vom Feind \xC3\xBC" "bernommen!"
+                                  : "An enemy has taken over part of your city!",
+                               true, code16});
+                out.back().focus_tile = sim::TileXY{ev.x, ev.y};
             } else if (ev.code == 0xF1AFu) {
                 std::uint64_t ckey = 0;
                 std::string cname;
@@ -7055,6 +7210,10 @@ std::vector<GameSessionDriver::SimNoticeItem> GameSessionDriver::drain_sim_notic
                 } else if (ev.code == 0xD106u) {
                     out.push_back({with_who("Diplomatic treaty cancelled", "Diplomatischer Vertrag aufgek\xC3\xBCndigt",
                                             " with ", " mit "),
+                                   false, code16});
+                } else if (ev.code == 0xD108u) {
+                    out.push_back({with_who("The tribute is settled", "Der Tribut ist beglichen",
+                                            " with ", " \xE2\x80\x94 "),
                                    false, code16});
                 } else if (ev.code == 0xD107u) {
                     out.push_back({who.empty()
@@ -7292,9 +7451,9 @@ std::vector<GameSessionDriver::SimNoticeItem> GameSessionDriver::drain_sim_notic
                 if (bt == nullptr || bt->construction.stage == 0u) {
                     continue; // never announce stage-0 terrain/starter types on later stage advances
                 }
-                const auto nit = building_names_.find(tid.v);
+                const auto nit = building_names().find(tid.v);
                 const std::string nm =
-                    nit != building_names_.end() ? nit->second : std::string{};
+                    nit != building_names().end() ? nit->second : std::string{};
                 if (!nm.empty() &&
                     std::find(newly_unlocked.begin(), newly_unlocked.end(), nm) ==
                         newly_unlocked.end()) {
@@ -7400,11 +7559,11 @@ ui::GameHudView GameSessionDriver::build_game_hud_view(
     };
 
     auto lookup_building_name = [&](sim::TypeId tid) -> std::string {
-        if (auto it = building_names_.find(tid.v); it != building_names_.end() &&
+        if (auto it = building_names().find(tid.v); it != building_names().end() &&
                                                    !it->second.empty()) {
             return it->second;
         }
-        return "Building #" + std::to_string(tid.v);
+        return (ui::is_german() ? "Geb\xC3\xA4" "ude #" : "Building #") + std::to_string(tid.v);
     };
 
     // Cities, warehouse goods, fertilities, minimap islands & discovered ores
@@ -7881,7 +8040,8 @@ ui::GameHudView GameSessionDriver::build_game_hud_view(
             bi.id = b->id;
             bi.type = b->type;
             bi.name = lookup_building_name(b->type);
-            bi.category_label = bt != nullptr ? runtime_class_label(*bt) : "Structure";
+            bi.category_label =
+                std::string(ui::tr(bt != nullptr ? runtime_class_label(*bt) : "Structure"));
             bi.tile_x = b->x;
             bi.tile_y = b->y;
             bi.rotation = static_cast<std::uint8_t>(b->rotation & 3u);
@@ -8918,10 +9078,15 @@ ui::GameHudView GameSessionDriver::build_game_hud_view(
     }
 
     // Fleet count, minimap ship markers, flagship tile & selected ship panel data
-    auto ship_label = [&](const sim::Figure& f) -> std::string {
-        const std::string_view custom = w.figure_custom_name(f.id);
-        return !custom.empty() ? std::string(custom) : ship_display_name(f.kind);
-    };
+    const auto ship_label = [&](const sim::Figure& f) { return ship_name(w, f); };
+    if (selected_ship.has_value()) {
+        constexpr std::size_t kGoods = 54; // the rest of the table: crops, buildings, soldiers
+        for (sim::GoodsId g = 1; g < std::min(kGoods, w.types().goods_table().size()); ++g) {
+            if (w.types().goods_table()[g].name != "UNUSED") {
+                v.trade_goods.emplace_back(g, good_name(g));
+            }
+        }
+    }
     for (const auto& slot : w.figures().list.slots) {
         if (!slot.has_value() || !slot->nav.has_value() || slot->expiry_stamp.has_value()) {
             continue;
@@ -9042,14 +9207,7 @@ ui::GameHudView GameSessionDriver::build_game_hud_view(
                 sh.freight_suspended = (fr->status == sim::FreightStatus::Suspended);
                 sh.freight_failed = (fr->status == sim::FreightStatus::Failed);
                 if (sh.freight_failed) {
-                    sh.freight_reject_reason =
-                        fr->last_reject == sim::Reject::OutOfRange
-                            ? "Out of dock range"
-                            : (fr->last_reject == sim::Reject::NotCityOwner
-                                   ? "No trade treaty"
-                                   : (fr->last_reject == sim::Reject::NoBuildingAtTile
-                                          ? "Port missing"
-                                          : "Route blocked"));
+                    sh.freight_reject_reason = freight_failure_text(fr->last_reject);
                 }
                 sh.freight_stop_index = fr->stop_index;
                 sh.freight_cycles = fr->completed_cycles;
@@ -9412,208 +9570,61 @@ ui::GameHudView GameSessionDriver::build_game_hud_view(
             dr.attitude = sim::diplomacy_attitude(*pslot, *local_pl);
             dr.outgoing_offers = sim::diplomacy_pending_offers(*local_pl, pslot->index);
             dr.incoming_offers = sim::diplomacy_pending_offers(*pslot, local_player_);
+            if (const auto* owed = w.mission().owed(local_player_, pslot->index)) {
+                dr.can_pay_tribute = local_pl->money >= static_cast<std::int64_t>(owed->gold);
+                if (owed->gold != 0u) {
+                    dr.tribute = std::to_string(owed->gold) + (ui::is_german() ? " Gold" : " gold");
+                }
+                for (const auto& [good, tons] : {std::pair{owed->goods_a, owed->tons_a},
+                                                 std::pair{owed->goods_b, owed->tons_b}}) {
+                    if (tons == 0u) {
+                        continue;
+                    }
+                    std::uint64_t have = 0;
+                    for (const auto& isl : w.islands()) {
+                        if (!isl) continue;
+                        for (const auto& city : isl->cities) {
+                            if (city && city->owner == local_player_ &&
+                                good < city->stock.stock.size()) {
+                                have += city->stock.stock[good];
+                            }
+                        }
+                    }
+                    dr.can_pay_tribute = dr.can_pay_tribute && have >= std::uint64_t{tons} * 256u;
+                    dr.tribute += (dr.tribute.empty() ? "" : ", ") + std::to_string(tons) + "t " +
+                                  good_name(good);
+                }
+            }
             if (dr.alive && dr.at_war && pslot->kind != 15u) {
                 v.at_war_any = true;
             }
         }
         v.diplomacy.push_back(std::move(dr));
     }
-    const auto& sc_ext = w.extension_rules().scenario_script;
-    const bool scripted_mission =
-        sc_ext.extended != 0u &&
-        (!w.script().source.empty() || !scenario_quest_rows_.empty() ||
-         !scenario_briefing_text_.empty());
-    v.is_scenario_mission = scripted_mission;
-    if (scripted_mission) {
-        v.scenario_title = !scenario_display_name_.empty() ? scenario_display_name_ : map_name_;
-        v.scenario_outcome = sc_ext.outcome;
-        if (sc_ext.outcome == 1u) {
-            v.local_player_victorious = (sc_ext.outcome_player == local_player_);
-            v.local_player_defeated = !v.local_player_victorious;
-        } else if (sc_ext.outcome == 2u) {
-            v.local_player_defeated = (sc_ext.outcome_player == local_player_);
-            v.local_player_victorious = false;
-        }
-        v.scenario_alert_x = sc_ext.alert_x;
-        v.scenario_alert_y = sc_ext.alert_y;
-        v.scenario_alert_seq = sc_ext.alert_seq;
-        v.scenario_goto_x = sc_ext.goto_x;
-        v.scenario_goto_y = sc_ext.goto_y;
-        v.scenario_goto_seq = sc_ext.goto_seq;
-        v.scenario_text_seq = sc_ext.text_seq;
-
-        // Resolve live Quest Log objectives from parsed Questlog_*.htm + BigBrother QUESTLOG_SHOW overrides.
-        std::map<std::string, bool> overrides;
-        for (const auto& qe : sc_ext.quests) {
-            if (qe.player == local_player_) {
-                overrides[qe.key] = (qe.visible != 0u);
-            }
-        }
-        for (const auto& row : scenario_quest_rows_) {
-            bool visible = !row.default_hidden;
-            if (auto it = overrides.find(row.key); it != overrides.end()) {
-                visible = it->second;
-            }
-            if (visible && !row.text.empty()) {
-                v.scenario_objectives.push_back(
-                    ui::QuestObjectiveHud{row.text, row.is_done_icon});
-            }
-        }
-        // Resolve latest SHOWTEXT / SHOWMESSAGE HTML text, falling back to scenario AUFTRAGTEXT.
-        if (sc_ext.text_seq != cached_script_text_seq_) {
-            cached_script_text_seq_ = sc_ext.text_seq;
-            cached_script_text_body_.clear();
-            if (sc_ext.last_text_kind != 2u && !sc_ext.last_text_file.empty() &&
-                !scenario_path_.empty()) {
-                const auto dir = scenario_path_.parent_path();
-                std::filesystem::path found;
-                std::string want_low = sc_ext.last_text_file;
-                for (char& ch : want_low) {
-                    if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
-                }
-                const bool is_html =
-                    want_low.ends_with(".htm") || want_low.ends_with(".html");
-                std::error_code ec;
-                if (is_html) {
-                    for (const auto& ent : std::filesystem::directory_iterator(dir, ec)) {
-                        if (!ent.is_regular_file(ec)) continue;
-                        std::string fn = ent.path().filename().string();
-                        for (char& ch : fn) {
-                            if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
-                        }
-                        if (fn == want_low) {
-                            found = ent.path();
-                            break;
-                        }
-                    }
-                }
-                if (!found.empty()) {
-                    if (std::ifstream hf(found, std::ios::binary); hf) {
-                        std::string raw((std::istreambuf_iterator<char>(hf)), {});
-                        // Strip HTML tags & decode common Windows-1252 / HTML entities cleanly.
-                        std::string out;
-                        bool in_tag = false;
-                        for (std::size_t i = 0; i < raw.size(); ++i) {
-                            const unsigned char ch = static_cast<unsigned char>(raw[i]);
-                            if (ch == '<') {
-                                in_tag = true;
-                                continue;
-                            }
-                            if (ch == '>') {
-                                in_tag = false;
-                                if (!out.empty() && out.back() != ' ' && out.back() != '\n')
-                                    out.push_back(' ');
-                                continue;
-                            }
-                            if (in_tag) continue;
-                            if (ch == '&') {
-                                const auto semi = raw.find(';', i);
-                                if (semi != std::string::npos && semi - i <= 8u) {
-                                    const std::string ent_s = raw.substr(i + 1, semi - i - 1);
-                                    if (ent_s == "nbsp") out.push_back(' ');
-                                    else if (ent_s == "amp") out.push_back('&');
-                                    else if (ent_s == "quot") out.push_back('"');
-                                    else if (ent_s == "auml") out += "\xC3\xA4";
-                                    else if (ent_s == "ouml") out += "\xC3\xB6";
-                                    else if (ent_s == "uuml") out += "\xC3\xBC";
-                                    else if (ent_s == "Auml") out += "\xC3\x84";
-                                    else if (ent_s == "Ouml") out += "\xC3\x96";
-                                    else if (ent_s == "Uuml") out += "\xC3\x9C";
-                                    else if (ent_s == "szlig") out += "\xC3\x9F";
-                                    i = semi;
-                                    continue;
-                                }
-                            }
-                            if (ch == '\r' || ch == '\n' || ch == '\t') {
-                                if (!out.empty() && out.back() != ' ') out.push_back(' ');
-                            } else if (ch < 0x80u) {
-                                out.push_back(static_cast<char>(ch));
-                            } else if (ch == 0x92u || ch == 0x91u) {
-                                out.push_back('\'');
-                            } else if (ch == 0x93u || ch == 0x94u) {
-                                out.push_back('"');
-                            } else if (ch == 0x96u || ch == 0x97u) {
-                                out.push_back('-');
-                            } else {
-                                out.push_back(static_cast<char>(0xC0u | (ch >> 6)));
-                                out.push_back(static_cast<char>(0x80u | (ch & 0x3Fu)));
-                            }
-                        }
-                        // Strip leading #metadata* and [#...#] markers from Anno 1503 HTM templates.
-                        while (true) {
-                            const auto hp = out.find('#');
-                            const auto sp =
-                                hp != std::string::npos ? out.find('*', hp + 1) : std::string::npos;
-                            if (hp != std::string::npos && sp != std::string::npos &&
-                                sp - hp < 48u) {
-                                out.erase(hp, sp - hp + 1);
-                            } else {
-                                break;
-                            }
-                        }
-                        while (true) {
-                            const auto bp = out.find("[#");
-                            const auto ep =
-                                bp != std::string::npos ? out.find(']', bp + 2) : std::string::npos;
-                            if (bp != std::string::npos && ep != std::string::npos &&
-                                ep - bp < 64u) {
-                                out.erase(bp, ep - bp + 1);
-                            } else {
-                                break;
-                            }
-                        }
-                        while (!out.empty() && out.front() == ' ') out.erase(out.begin());
-                        while (!out.empty() && out.back() == ' ') out.pop_back();
-                        cached_script_text_body_ = std::move(out);
-                    }
-                }
-            }
-        }
-        v.scenario_briefing_title = v.scenario_title;
-        v.scenario_briefing_text = !cached_script_text_body_.empty() ? cached_script_text_body_
-                                                                     : scenario_briefing_text_;
-        // Active unpaid tribute demands targeting the local player (SETTRIBUTE).
-        for (const auto& tr : sc_ext.tributes) {
-            if (tr.payer != local_player_ || tr.paid != 0u) {
-                continue;
-            }
-            ui::TributeOfferHud th;
-            th.demander = tr.demander;
-            if (const auto* dp = w.players().find(tr.demander)) {
-                th.demander_name = player_display_name(*dp);
-            } else {
-                th.demander_name = "Governor";
-            }
-            th.gold = tr.gold;
-            auto stock_have = [&](sim::GoodsId g) -> std::uint32_t {
-                std::uint64_t sum = 0;
-                for (const auto& isl : w.islands()) {
-                    if (!isl) continue;
-                    for (const auto& c : isl->cities) {
-                        if (c && c->owner == local_player_ && g < c->stock.stock.size()) {
-                            sum += c->stock.stock[g] / sim::kTon;
-                        }
-                    }
-                }
-                return static_cast<std::uint32_t>(sum);
-            };
-            bool ok = (tr.gold == 0u || v.gold >= static_cast<std::int64_t>(tr.gold));
-            if (tr.good1 != 0u && tr.tons1 > 0u) {
-                th.goods_label += std::to_string(tr.tons1) + "t " +
-                                  localized_good_name(w.types(), tr.good1);
-                if (stock_have(tr.good1) < tr.tons1) ok = false;
-            }
-            if (tr.good2 != 0u && tr.tons2 > 0u) {
-                if (!th.goods_label.empty()) th.goods_label += ", ";
-                th.goods_label += std::to_string(tr.tons2) + "t " +
-                                  localized_good_name(w.types(), tr.good2);
-                if (stock_have(tr.good2) < tr.tons2) ok = false;
-            }
-            th.can_afford = ok;
-            v.scenario_tributes.push_back(std::move(th));
-        }
-    } else if (!v.local_player_defeated && rival_count > 0 && alive_rivals == 0) {
+    if (!v.local_player_defeated && rival_count > 0 && alive_rivals == 0) {
         v.local_player_victorious = true;
+    }
+    const auto& mission = w.mission();
+    for (const auto& e : quest_log_) {
+        bool shown = !e.hidden;
+        for (const auto& q : mission.quests) {
+            if (q.player == local_player_.v && !e.key.empty() && q.key == e.key) {
+                shown = q.shown != 0;
+            }
+        }
+        const auto mark = static_cast<ui::MissionLine::Mark>(e.mark);
+        if (shown && std::none_of(v.mission_lines.begin(), v.mission_lines.end(),
+                                  [&](const auto& l) { return l.text == e.text; })) {
+            v.mission_lines.push_back({e.text, mark});
+        }
+    }
+    v.campaign_mission = is_multiplayer() ? std::string{} : campaign_mission(scenario_path_);
+    if (const auto* end = mission.outcome(local_player_.v); end != nullptr) {
+        v.mission_over = true;
+        v.local_player_victorious = end->won != 0;
+        v.local_player_defeated = end->won == 0;
+    } else if (!quest_log_.empty()) {
+        v.local_player_victorious = false; // the script decides when the mission is won
     }
 
     if (build_stats) {
@@ -9674,7 +9685,7 @@ ui::GameHudView GameSessionDriver::build_game_hud_view(
             stats_cache_.horizon_min != stats_horizon_min || stats_cache_.german != de) {
             stats_cache_.value =
                 build_statistics_hud(w, local_player_, stats_tracker_, stats_city_filter,
-                                     stats_horizon_min, building_names_);
+                                     stats_horizon_min, building_names());
             stats_cache_.valid = true;
             stats_cache_.scene_gen = scene_gen_;
             stats_cache_.sim_tick = cur_tick;
@@ -9690,238 +9701,6 @@ ui::GameHudView GameSessionDriver::build_game_hud_view(
     }
 
     return v;
-}
-
-void GameSessionDriver::load_scenario_htm_assets(const std::filesystem::path& scenario_file,
-                                                 const std::string& display_name,
-                                                 const std::string& briefing_htm,
-                                                 const std::string& quest_htm) {
-    scenario_display_name_ = display_name;
-    scenario_briefing_htm_ = briefing_htm;
-    scenario_quest_htm_ = quest_htm;
-    scenario_briefing_text_.clear();
-    scenario_quest_rows_.clear();
-    cached_script_text_seq_ = 0;
-    cached_script_text_body_.clear();
-
-    const auto lower_ascii = [](std::string_view s) {
-        std::string out(s);
-        for (char& ch : out) {
-            if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
-        }
-        return out;
-    };
-    const auto upper_ascii = [](std::string_view s) {
-        std::string out(s);
-        for (char& ch : out) {
-            if (ch >= 'a' && ch <= 'z') ch = static_cast<char>(ch - 'a' + 'A');
-        }
-        return out;
-    };
-    const auto decode_html = [](std::string_view raw) -> std::string {
-        std::string out;
-        bool in_tag = false;
-        for (std::size_t i = 0; i < raw.size(); ++i) {
-            const unsigned char ch = static_cast<unsigned char>(raw[i]);
-            if (ch == '<') {
-                in_tag = true;
-                continue;
-            }
-            if (ch == '>') {
-                in_tag = false;
-                if (!out.empty() && out.back() != ' ') out.push_back(' ');
-                continue;
-            }
-            if (in_tag) continue;
-            if (ch == '&') {
-                const auto semi = raw.find(';', i);
-                if (semi != std::string_view::npos && semi - i <= 8u) {
-                    const std::string_view ent = raw.substr(i + 1, semi - i - 1);
-                    if (ent == "nbsp") out.push_back(' ');
-                    else if (ent == "amp") out.push_back('&');
-                    else if (ent == "quot") out.push_back('"');
-                    else if (ent == "auml") out += "\xC3\xA4";
-                    else if (ent == "ouml") out += "\xC3\xB6";
-                    else if (ent == "uuml") out += "\xC3\xBC";
-                    else if (ent == "Auml") out += "\xC3\x84";
-                    else if (ent == "Ouml") out += "\xC3\x96";
-                    else if (ent == "Uuml") out += "\xC3\x9C";
-                    else if (ent == "szlig") out += "\xC3\x9F";
-                    i = semi;
-                    continue;
-                }
-            }
-            if (ch == '\r' || ch == '\n' || ch == '\t') {
-                if (!out.empty() && out.back() != ' ') out.push_back(' ');
-            } else if (ch < 0x80u) {
-                out.push_back(static_cast<char>(ch));
-            } else if (ch == 0x91u || ch == 0x92u) {
-                out.push_back('\'');
-            } else if (ch == 0x93u || ch == 0x94u) {
-                out.push_back('"');
-            } else if (ch == 0x96u || ch == 0x97u) {
-                out.push_back('-');
-            } else {
-                out.push_back(static_cast<char>(0xC0u | (ch >> 6)));
-                out.push_back(static_cast<char>(0x80u | (ch & 0x3Fu)));
-            }
-        }
-        while (true) {
-            const auto hp = out.find('#');
-            const auto sp = hp != std::string::npos ? out.find('*', hp + 1) : std::string::npos;
-            if (hp != std::string::npos && sp != std::string::npos && sp - hp < 48u) {
-                out.erase(hp, sp - hp + 1);
-            } else {
-                break;
-            }
-        }
-        while (true) {
-            const auto bp = out.find("[#");
-            const auto ep = bp != std::string::npos ? out.find(']', bp + 2) : std::string::npos;
-            if (bp != std::string::npos && ep != std::string::npos && ep - bp < 64u) {
-                out.erase(bp, ep - bp + 1);
-            } else {
-                break;
-            }
-        }
-        std::string collapsed;
-        for (char c : out) {
-            if (c == ' ' && (collapsed.empty() || collapsed.back() == ' ')) continue;
-            collapsed.push_back(c);
-        }
-        while (!collapsed.empty() && collapsed.back() == ' ') collapsed.pop_back();
-        return collapsed;
-    };
-
-    // If loaded from a savegame without cached metadata, peek the .sze for QUEST / AUFTRAGTEXT.
-    if (scenario_quest_htm_.empty() || scenario_briefing_htm_.empty()) {
-        if (std::ifstream sf(scenario_file, std::ios::binary); sf) {
-            std::string head(32768, '\0');
-            sf.read(head.data(), static_cast<std::streamsize>(head.size()));
-            head.resize(static_cast<std::size_t>(sf.gcount()));
-            if (scenario_quest_htm_.empty()) {
-                const auto qp = head.find("QUEST\0", 0, 6);
-                if (qp != std::string::npos && qp + 10u < head.size()) {
-                    const std::size_t start = qp + 9u;
-                    const auto nul = head.find('\0', start);
-                    if (nul != std::string::npos && nul > start && nul - start < 128u) {
-                        scenario_quest_htm_ = head.substr(start, nul - start);
-                    }
-                }
-            }
-            if (scenario_briefing_htm_.empty()) {
-                const auto ap = head.find("AUFTRAGTEXT\0", 0, 12);
-                if (ap != std::string::npos && ap + 17u < head.size()) {
-                    const std::size_t start = ap + 16u;
-                    const auto nul = head.find('\0', start);
-                    if (nul != std::string::npos && nul > start && nul - start < 128u) {
-                        scenario_briefing_htm_ = head.substr(start, nul - start);
-                    }
-                }
-            }
-        }
-    }
-
-    const auto find_htm = [&](const std::string& filename) -> std::filesystem::path {
-        if (filename.empty()) return {};
-        const auto dir = scenario_file.parent_path();
-        const std::string want = lower_ascii(filename);
-        std::error_code ec;
-        for (const auto& ent : std::filesystem::directory_iterator(dir, ec)) {
-            if (!ent.is_regular_file(ec)) continue;
-            if (lower_ascii(ent.path().filename().string()) == want) {
-                return ent.path();
-            }
-        }
-        return {};
-    };
-
-    if (const auto bp = find_htm(scenario_briefing_htm_); !bp.empty()) {
-        if (std::ifstream f(bp, std::ios::binary); f) {
-            std::string raw((std::istreambuf_iterator<char>(f)), {});
-            // Anno 1503 AUFTRAGTEXT files store an anchor key in col 1 and prose in col 2.
-            const std::string low = lower_ascii(raw);
-            std::string col2_joined;
-            std::size_t pos = 0;
-            while (true) {
-                const auto tr0 = low.find("<tr", pos);
-                if (tr0 == std::string::npos) break;
-                const auto tr1 = low.find("</tr>", tr0);
-                if (tr1 == std::string::npos) break;
-                pos = tr1 + 5u;
-                const std::string_view row_raw(raw.data() + tr0, tr1 - tr0);
-                const std::string_view row_low(low.data() + tr0, tr1 - tr0);
-                const auto td1 = row_low.find("<td");
-                if (td1 == std::string_view::npos) continue;
-                const auto td1_end = row_low.find("</td>", td1);
-                if (td1_end == std::string_view::npos) continue;
-                const auto td2 = row_low.find("<td", td1_end + 5u);
-                if (td2 == std::string_view::npos) continue;
-                const auto td2_end = row_low.find("</td>", td2);
-                const std::size_t td2_lim =
-                    td2_end == std::string_view::npos ? row_raw.size() : td2_end;
-                std::string t = decode_html(row_raw.substr(td2, td2_lim - td2));
-                if (!t.empty()) {
-                    if (!col2_joined.empty()) col2_joined.push_back('\n');
-                    col2_joined += t;
-                }
-            }
-            scenario_briefing_text_ =
-                !col2_joined.empty() ? std::move(col2_joined) : decode_html(raw);
-        }
-    }
-    if (const auto qp = find_htm(scenario_quest_htm_); !qp.empty()) {
-        if (std::ifstream f(qp, std::ios::binary); f) {
-            std::string raw((std::istreambuf_iterator<char>(f)), {});
-            const std::string low = lower_ascii(raw);
-            std::size_t pos = 0;
-            while (true) {
-                const auto tr0 = low.find("<tr", pos);
-                if (tr0 == std::string::npos) break;
-                const auto tr1 = low.find("</tr>", tr0);
-                if (tr1 == std::string::npos) break;
-                pos = tr1 + 5u;
-                const std::string_view row_raw(raw.data() + tr0, tr1 - tr0);
-                const std::string_view row_low(low.data() + tr0, tr1 - tr0);
-                const auto td1 = row_low.find("<td");
-                if (td1 == std::string_view::npos) continue;
-                const auto td1_end = row_low.find("</td>", td1);
-                if (td1_end == std::string_view::npos) continue;
-                const auto td2 = row_low.find("<td", td1_end + 5u);
-                if (td2 == std::string_view::npos) continue;
-                const auto td2_end = row_low.find("</td>", td2);
-                const std::size_t td2_lim =
-                    td2_end == std::string_view::npos ? row_raw.size() : td2_end;
-                const std::string_view col1 = row_raw.substr(td1, td1_end - td1);
-                const std::string_view col1_low = row_low.substr(td1, td1_end - td1);
-                const std::string_view col2 = row_raw.substr(td2, td2_lim - td2);
-                const std::string_view col2_low = row_low.substr(td2, td2_lim - td2);
-
-                std::string key;
-                if (const auto np = col1_low.find("name="); np != std::string_view::npos) {
-                    std::size_t ks = np + 5u;
-                    char quote = 0;
-                    if (ks < col1.size() && (col1[ks] == '"' || col1[ks] == '\'')) {
-                        quote = col1[ks++];
-                    }
-                    std::size_t ke = ks;
-                    while (ke < col1.size() &&
-                           (quote ? col1[ke] != quote
-                                  : (col1[ke] != '>' && col1[ke] != ' ' && col1[ke] != '\t'))) {
-                        ++ke;
-                    }
-                    key = upper_ascii(col1.substr(ks, ke - ks));
-                }
-                const bool hidden = col1_low.find("***hide***") != std::string_view::npos;
-                const bool done_icon = col2_low.find("image002") != std::string_view::npos;
-                std::string text = decode_html(col2);
-                if (!text.empty() && (!key.empty() || !hidden)) {
-                    scenario_quest_rows_.push_back(
-                        ScenarioQuestHtmlRow{std::move(key), std::move(text), done_icon, hidden});
-                }
-            }
-        }
-    }
 }
 
 ui::MpHudView GameSessionDriver::build_mp_hud_view() const {

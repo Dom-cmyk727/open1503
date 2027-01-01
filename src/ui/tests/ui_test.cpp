@@ -7,6 +7,10 @@
 #include <anno/ui/version.hpp>
 #include <doctest/doctest.h>
 
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+
 using namespace anno::ui;
 
 namespace {
@@ -1283,6 +1287,36 @@ TEST_CASE("ui: detailed Statistics Menu defaults to 5m horizon and renders all 5
         const auto cr = render_and_handle_ui(target, st, game, mp, UiInput{}, 800u + cat * 20u);
         CHECK(cr.any_drawn);
     }
+    // By touch, the gestures are the first of five pages.
+    st.touch_controls = true;
+    const auto page = [&] {
+        target.pixels.assign(target.pixels.size(), 0);
+        (void)render_and_handle_ui(target, st, game, mp, UiInput{}, 900u);
+        return target.pixels;
+    };
+    const auto gestures = page();
+    st.touch_help = false;
+    CHECK(page() != gestures);
+    st.touch_help = true;
+    CHECK(page() == gestures);
+}
+
+TEST_CASE("ui: the text field with the focus tells where it is") {
+    anno::assets::Rgba target;
+    target.width = 1280;
+    target.height = 720;
+    target.pixels.assign(static_cast<std::size_t>(target.width) * target.height * 4, 0);
+    UiState st;
+    st.max_zoom = 1.0f;
+    st.startup_name_prompt = true;
+    st.startup_name_focused = true;
+    const auto plain = render_and_handle_ui(target, st, {}, {}, UiInput{}, 10).typing_at;
+    REQUIRE(plain.has_value());
+    CHECK(plain->x > 0);
+    CHECK(plain->bottom() < 720);
+    st.startup_name_prompt = false;
+    st.startup_name_focused = false;
+    CHECK_FALSE(render_and_handle_ui(target, st, {}, {}, UiInput{}, 20).typing_at.has_value());
 }
 
 TEST_CASE("ui U8: save slot sanitizer, clickable save rows, and case-insensitive overwrite guard") {
@@ -1387,6 +1421,29 @@ TEST_CASE("ui U9: German localization translates custom chrome with umlauts and 
     (void)render_and_handle_ui(target, st, game, mp, click_lang, 150);
     CHECK(st.language == UiLanguage::English);
     CHECK(active_language() == UiLanguage::English);
+}
+
+TEST_CASE("ui: a click on the frame rate in the main menu opens the graphics options") {
+    anno::assets::Rgba target;
+    target.width = 1280;
+    target.height = 720;
+    target.pixels.assign(static_cast<std::size_t>(target.width) * target.height * 4, 0);
+    UiState st;
+    GameHudView game;
+    MpHudView mp;
+    st.screen = AppScreen::MainMenu;
+    game.fps = 60.0;
+    UiInput click;
+    click.mouse_x = 1280 - 96 + 41;
+    click.mouse_y = 26;
+    click.mouse_clicked = true;
+    st.graphics.show_fps = false;
+    (void)render_and_handle_ui(target, st, game, mp, click, 100);
+    CHECK(st.overlay == InGameOverlay::None);
+    st.graphics.show_fps = true;
+    (void)render_and_handle_ui(target, st, game, mp, click, 150);
+    CHECK(st.overlay == InGameOverlay::InGameMenu);
+    CHECK(st.menu_tab == InGameMenuTab::GraphicsWater);
 }
 
 TEST_CASE("ui: the options menu switches ragdolls on and off, and blood only along with them") {
@@ -1928,7 +1985,7 @@ TEST_CASE("ui: reworked Multiplayer Home/Lobby tabs and road settings render cle
         st.screen = AppScreen::MultiplayerLobby;
         for (bool is_host : {true, false}) {
             mp.is_host = is_host;
-            for (const std::uint8_t tab : {std::uint8_t{0u}, std::uint8_t{1u}}) {
+            for (const std::uint8_t tab : {std::uint8_t{0u}, std::uint8_t{1u}, std::uint8_t{2u}}) {
                 st.mp_lobby_settings_tab = tab;
                 CHECK(render_and_handle_ui(target, st, game, mp, UiInput{}, 200).any_drawn);
             }
@@ -1991,6 +2048,226 @@ TEST_CASE("ui: reworked Multiplayer Home/Lobby tabs and road settings render cle
         CHECK(val.empty());
         CHECK(c.take_copy_request() == "10.0.0.88");
     }
+}
+
+TEST_CASE("ui: Continue in the main menu loads the newest save") {
+    const auto dir = std::filesystem::temp_directory_path() / "open1503_continue_test";
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    const auto now = std::filesystem::file_time_type::clock::now();
+    const std::string long_name(80, 'W');
+    int age = 2; // seconds apart: the label shows only minutes
+    for (const std::string& name : {std::string("A"), long_name, std::string("Imported")}) {
+        const auto file = dir / (name + (name == "Imported" ? ".sav" : ".o153save"));
+        std::ofstream(file) << "x";
+        std::filesystem::last_write_time(file, now - std::chrono::seconds(age--));
+    }
+    anno::assets::Rgba target;
+    target.width = 1280;
+    target.height = 720;
+    target.pixels.assign(std::size_t{1280} * 720 * 4u, 0u);
+    UiState st;
+    st.screen = AppScreen::MainMenu;
+    st.startup_name_prompt = false;
+    st.game_source_choice = false; // as on Android
+    UiInput click;
+    click.mouse_x = 640;
+    click.mouse_y = 720 / 2 - 255 - 24 + 96 + 46 + 38 + 19;
+    click.mouse_clicked = true;
+    st.saves = scan_save_slots(dir);
+    REQUIRE(st.saves.size() == 3u);
+    CHECK(st.saves[0].name == "Imported");
+    const auto res = render_and_handle_ui(target, st, {}, {}, click, 100);
+    REQUIRE(res.actions.size() == 1u);
+    REQUIRE(std::holds_alternative<ActLoadSave>(res.actions[0]));
+    CHECK(std::get<ActLoadSave>(res.actions[0]).file == dir / (long_name + ".o153save"));
+    CHECK(st.screen == AppScreen::MainMenu);
+
+    st.saves.clear(); // without a save the menu is as before
+    click.mouse_y = 720 / 2 - 255 + 96 + 46 + 38 + 19;
+    CHECK(render_and_handle_ui(target, st, {}, {}, click, 200).actions.empty());
+    CHECK(st.screen == AppScreen::SingleplayerSetup);
+    std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("ui: a zoomed canvas leaves no gaps, clips in units and reports pixel rows") {
+    anno::assets::Rgba img;
+    img.width = 101;
+    img.height = 61;
+    img.pixels.assign(std::size_t{101} * 61 * 4u, 0u);
+    UiCanvas c(img, 1.0f, 1.7f);
+    for (int y = 0; y < c.height(); ++y) {
+        for (int x = 0; x < c.width(); ++x) {
+            c.fill_rect(Rect{x, y, 1, 1}, theme::kInk);
+        }
+    }
+    CHECK(count_non_transparent(img) == std::size_t{101} * 61);
+    CHECK(c.dirty_rows() == std::pair{0u, 61u});
+    img.pixels.assign(img.pixels.size(), 0u);
+    UiCanvas d(img, 1.0f, 2.0f);
+    d.set_clip(Rect{5, 5, 10, 10});
+    d.fill_rect(Rect{0, 0, 12, 100}, theme::kInk);
+    CHECK(count_non_transparent(img) == 14u * 20u);
+    CHECK(d.dirty_rows() == std::pair{10u, 30u});
+}
+
+TEST_CASE("ui: enlarged menus take clicks where they are drawn, and long lists of saves scroll") {
+    anno::assets::Rgba target; // a phone
+    target.width = 2400;
+    target.height = 1080;
+    target.pixels.assign(std::size_t{2400} * 1080 * 4u, 0u);
+    UiState st;
+    st.startup_name_prompt = false;
+    st.max_zoom = 2.75f;
+    for (int i = 1; i <= 25; ++i) {
+        SaveSlotInfo s;
+        s.name = "Save " + std::to_string(i);
+        s.path = s.name + ".o153save";
+        st.saves.push_back(s);
+    }
+    std::uint64_t ms = 100;
+    const auto at = [&](float zoom, int x, int y, bool clicked, bool down) {
+        UiInput in;
+        in.mouse_x = static_cast<int>(static_cast<float>(x) * zoom);
+        in.mouse_y = static_cast<int>(static_cast<float>(y) * zoom);
+        in.mouse_clicked = clicked;
+        in.mouse_down = down;
+        return render_and_handle_ui(target, st, {}, {}, in, ms += 16);
+    };
+    // Main menu: 576 units high, so everything is 1.875 times its size.
+    st.screen = AppScreen::MainMenu;
+    auto res = at(1.875f, 640, 8 + 84 + 40 + 38 + 16, true, true);
+    REQUIRE(res.actions.size() == 1u);
+    CHECK(std::get<ActLoadSave>(res.actions[0]).file == "Save 1.o153save");
+
+    // Load screen: 528 units high; the rows start at 84 and are 38 apart.
+    const float z = 1080.0f / 528.0f;
+    const int mid = static_cast<int>(std::ceil(2400.0f / z)) / 2;
+    st.screen = AppScreen::LoadGame;
+    (void)at(z, mid - 200, 84 + 38 * 6, true, true); // drag the rows up by four
+    (void)at(z, mid - 200, 84 + 38 * 2, false, true);
+    (void)at(z, mid - 200, 84 + 38 * 2, false, false);
+    CHECK(st.save_scroll == 4);
+    (void)at(z, mid - 200, 84, false, false); // released: moving on changes nothing
+    CHECK(st.save_scroll == 4);
+    (void)at(z, mid + 280, 84 + 330, true, true); // the end of the scroll bar
+    CHECK(st.save_scroll == 25 - 9);
+    (void)at(z, mid, 84, false, false);
+    res = at(z, mid + 200, 84 + 38 * 8 + 16, true, true); // "Load" in the last row
+    REQUIRE(res.actions.size() == 1u);
+    CHECK(std::get<ActLoadSave>(res.actions[0]).file == "Save 25.o153save");
+
+    st.saves.resize(3); // fewer saves than rows: back to the start, no bar
+    (void)at(z, mid, 84, false, false);
+    CHECK(st.save_scroll == 0);
+}
+
+TEST_CASE("The list of scenarios scrolls by dragging, by its bar and by wheel, a tap chooses") {
+    using namespace anno::ui;
+    anno::assets::Rgba target;
+    target.width = 1280;
+    target.height = 720;
+    target.pixels.assign(std::size_t{1280} * 720 * 4u, 0u);
+    UiState st;
+    st.startup_name_prompt = false;
+    st.screen = AppScreen::ScenarioBrowser;
+    st.scenarios.resize(50);
+    st.scenario_selected = 0;
+    std::uint64_t ms = 100;
+    const auto at = [&](int x, int y, bool clicked, bool down, int wheel = 0) {
+        UiInput in;
+        in.mouse_x = x;
+        in.mouse_y = y;
+        in.mouse_clicked = clicked;
+        in.mouse_down = down;
+        in.wheel_y = wheel;
+        (void)render_and_handle_ui(target, st, {}, {}, in, ms += 16);
+    };
+    // The panel starts at (290, 90), so the 13 rows of 28 units start at y 144.
+    const auto row_y = [](int row) { return 144 + 28 * row + 13; };
+    at(500, row_y(10), true, true);
+    at(500, row_y(4), false, true);
+    CHECK(st.scenario_scroll == 6);
+    at(500, row_y(4), false, false);
+    CHECK(st.scenario_scroll == 6);
+    CHECK(st.scenario_selected == 0); // dragging chose nothing
+
+    at(500, row_y(3), true, true);
+    CHECK(st.scenario_selected == 0);
+    at(500, row_y(3), false, false);
+    CHECK(st.scenario_selected == 6 + 3);
+    at(500, row_y(5), true, false); // pressed and released within one frame
+    CHECK(st.scenario_selected == 6 + 5);
+
+    at(955, row_y(12), true, true); // the end of the bar
+    at(955, row_y(12), false, false);
+    CHECK(st.scenario_scroll == 50 - 13);
+    CHECK(st.scenario_selected == 6 + 5);
+    at(500, row_y(2), false, false, 4);
+    CHECK(st.scenario_scroll < 50 - 13);
+
+    st.scenarios.resize(5); // all fit: no bar, and pressing is enough
+    at(500, row_y(2), true, true);
+    CHECK(st.scenario_scroll == 0);
+    CHECK(st.scenario_selected == 2);
+
+    const auto play = [&] {
+        UiInput in;
+        in.mouse_x = 850;
+        in.mouse_y = 596;
+        in.mouse_clicked = true;
+        return render_and_handle_ui(target, st, {}, {}, in, ms += 16).actions.size();
+    };
+    CHECK(play() == 1u); // not known yet
+    st.scenario_errors = {"", "", "unsupported action", "", ""};
+    CHECK(play() == 0u);
+    at(500, row_y(3), true, true);
+    CHECK(play() == 1u);
+    if (const char* dir = std::getenv("OPEN1503_UI_DUMP_DIR")) {
+        st.scenarios.resize(50);
+        st.scenario_errors.assign(50, "");
+        for (std::size_t i : {1u, 3u, 4u, 8u}) {
+            st.scenario_errors[i] = "unsupported action";
+        }
+        for (std::size_t i = 0; i < st.scenarios.size(); ++i) {
+            st.scenarios[i].category = "0100Example";
+            st.scenarios[i].name = "Mission " + std::to_string(i + 1);
+        }
+        for (const bool german : {false, true}) {
+            st.language = german ? UiLanguage::German : UiLanguage::English;
+            set_active_language(st.language);
+            at(500, row_y(2), false, false);
+            std::ofstream out(std::string(dir) + (german ? "/08_scenarios_de.ppm"
+                                                        : "/08_scenarios_en.ppm"),
+                              std::ios::binary);
+            out << "P6\n1280 720\n255\n";
+            for (std::size_t i = 0; i < target.pixels.size(); i += 4) {
+                out.write(reinterpret_cast<const char*>(&target.pixels[i]), 3);
+            }
+        }
+        set_active_language(UiLanguage::English);
+    }
+}
+
+TEST_CASE("German messages and names of the original's English Texte.dat") {
+    using namespace anno::ui;
+    set_active_language(UiLanguage::English);
+    CHECK(tr_message("Load failed: no file") == "Load failed: no file");
+    set_active_language(UiLanguage::German);
+    CHECK(tr_message("Load failed: no file") == "Laden fehlgeschlagen: no file");
+    CHECK(tr_message("Units boarding ship.") == "Einheiten gehen an Bord.");
+    CHECK(tr_message("something else") == "something else");
+    UiState st;
+    st.push_toast("Units boarding ship.", 0);
+    REQUIRE(st.toasts.size() == 1);
+    CHECK(st.toasts.front().text == "Einheiten gehen an Bord.");
+    set_active_language(UiLanguage::English);
+    // Windows-1252, as the file and the original's fonts are; its doubled and trailing spaces.
+    CHECK(original_text("Hunting lodge") == "Jagdh\xFCtte");
+    CHECK(original_text("Large shipyard") == "Gro\xDF" "e Werft");
+    CHECK(original_text("Damaged  market building") == original_text("Damaged market building"));
+    CHECK(original_text("Gold mine ") == "Goldmine");
+    CHECK(original_text("no such name") == "no such name");
 }
 
 TEST_CASE("ui: Main Menu settings modal blocks click-through and prune_toasts is non-FIFO") {
@@ -2065,7 +2342,7 @@ TEST_CASE("ui: 4-stage wildlife density bar defaults to Faithful, editable outsi
     st.overlay = InGameOverlay::InGameMenu;
     st.menu_tab = InGameMenuTab::GraphicsWater;
     {
-        const auto r2 = click(520, 542);
+        const auto r2 = click(605, 542);
         CHECK(st.graphics.wildlife_density == 2u);
         CHECK(st.endless_params.wildlife_density == 2u);
         CHECK(std::ranges::any_of(r2.actions, [](const auto& a) {
@@ -2091,13 +2368,98 @@ TEST_CASE("ui: 4-stage wildlife density bar defaults to Faithful, editable outsi
     st.overlay = InGameOverlay::None;
     st.sp_player_colour = 0u;
     st.endless_params.wildlife_density = 1u;
-    (void)click(560, 600); // Faithful (1) -> More (2)
-    (void)click(560, 600); // More (2) -> Lush (3)
+    (void)click(710, 597); // Faithful (1) -> More (2)
+    (void)click(710, 597); // More (2) -> Lush (3)
     CHECK(st.endless_params.wildlife_density == 3u);
     const auto start = click(580, 648);
     REQUIRE(start.actions.size() == 1u);
     REQUIRE(std::holds_alternative<ActStartEndless>(start.actions.front()));
     CHECK(std::get<ActStartEndless>(start.actions.front()).params.wildlife_density == 3u);
+
+    // 5b. "<" and ">" beside the number of parties, around at both ends (row y=123..149).
+    st.endless_params.player_count = 2u;
+    (void)click(710, 136);
+    CHECK(st.endless_params.player_count == 3u);
+    (void)click(550, 136); // the number itself is no button
+    CHECK(st.endless_params.player_count == 3u);
+    (void)click(390, 136);
+    (void)click(390, 136);
+    CHECK(st.endless_params.player_count == 1u);
+    (void)click(390, 136);
+    CHECK(st.endless_params.player_count == anno::sim::kMaxEndlessPlayers);
+    (void)click(710, 136);
+    CHECK(st.endless_params.player_count == 1u);
+
+    // The rows below work alike, 33 apart: once forward, then twice back.
+    {
+        using namespace anno::sim;
+        auto& ep = st.endless_params;
+        const EndlessGenParams def = ep;
+        const auto click_rows = [&](int x) {
+            for (int row = 1; row <= 7; ++row) {
+                (void)click(x, 136 + 33 * row);
+            }
+        };
+        click_rows(710);
+        CHECK(ep.map_size == GenMapSize::Large);
+        CHECK(ep.island_size == GenIslandSize::Large);
+        CHECK(ep.island_density == GenIslandDensity::Many);
+        CHECK(ep.resources == GenResources::Plenty);
+        CHECK(ep.start_mode == GenStartMode::Together);
+        CHECK(ep.pirates == GenPirates::Aggressive);
+        CHECK(ep.starting_gold == 80000);
+        click_rows(390);
+        click_rows(390);
+        CHECK(ep.map_size == GenMapSize::Small);
+        CHECK(ep.island_size == GenIslandSize::Small);
+        CHECK(ep.island_density == GenIslandDensity::Few);
+        CHECK(ep.resources == GenResources::Scarce);
+        CHECK(ep.start_mode == GenStartMode::Together);
+        CHECK(ep.pirates == GenPirates::None);
+        CHECK(ep.starting_gold == 20000);
+        click_rows(390); // around from the first to the last
+        CHECK(ep.map_size == GenMapSize::Huge);
+        CHECK(ep.pirates == GenPirates::Aggressive);
+        CHECK(ep.starting_gold == 80000);
+        ep = def;
+    }
+
+    // 5c. The setup's second page: fires, droughts and the demolition refund.
+    CHECK(st.endless_params.gameplay == anno::sim::GameplayRules{});
+    (void)click(410, 648);
+    REQUIRE(st.sp_setup_rules);
+    (void)click(710, 107);
+    (void)click(710, 177);
+    (void)click(710, 247);
+    const anno::sim::GameplayRules chosen{anno::sim::kFiresFrequent, 0u, 25u};
+    CHECK(st.endless_params.gameplay == chosen);
+    const anno::sim::WorldChoices usual{2u, 1u, 0u};
+    CHECK(st.endless_params.choices == usual);
+    (void)click(710, 317);
+    (void)click(430, 387);
+    (void)click(710, 457);
+    const anno::sim::WorldChoices picked{st.endless_params.ai_mode != 0u ? std::uint8_t{3u}
+                                                                         : std::uint8_t{2u},
+                                         0u, 1u};
+    CHECK(st.endless_params.choices == picked);
+    st.endless_params.enhanced_rules = false; // no fires and no improved AI there
+    (void)click(710, 107);
+    (void)click(710, 317);
+    CHECK(st.endless_params.gameplay == chosen);
+    CHECK(st.endless_params.choices == picked);
+    st.endless_params.enhanced_rules = true;
+    (void)click(430, 247); // "<" goes back: none, then around to everything
+    (void)click(430, 247);
+    CHECK(st.endless_params.gameplay.demolish_refund == 100u);
+    (void)click(710, 247);
+    (void)click(710, 247);
+    CHECK(st.endless_params.gameplay == chosen);
+    const auto start_rules = click(580, 648);
+    REQUIRE(start_rules.actions.size() == 1u);
+    CHECK(std::get<ActStartEndless>(start_rules.actions.front()).params.gameplay == chosen);
+    CHECK(std::get<ActStartEndless>(start_rules.actions.front()).params.choices == picked);
+    (void)click(410, 648);
+    CHECK_FALSE(st.sp_setup_rules);
 
     // 6. MP Lobby Tab 0 Row 7 uses matching [ < ] Value [ > ] stepper: clients cannot edit;
     //    host clicks '>' button (right edge of row 7) to increment and emit ActLobbyConfig.
@@ -2186,11 +2548,19 @@ TEST_CASE("ui: 4-stage wildlife density bar defaults to Faithful, editable outsi
             s.overlay = InGameOverlay::None;
             CHECK(render_and_handle_ui(fb, s, g, m, UiInput{}, 300).any_drawn);
             dump_ppm("04_endless_setup_" + rtag, fb);
+            s.sp_setup_rules = true;
+            CHECK(render_and_handle_ui(fb, s, g, m, UiInput{}, 300).any_drawn);
+            dump_ppm("04b_endless_setup_rules_" + rtag, fb);
 
             s.screen = AppScreen::MultiplayerLobby;
             s.mp_lobby_settings_tab = 0u;
             CHECK(render_and_handle_ui(fb, s, g, m, UiInput{}, 300).any_drawn);
             dump_ppm("05_mp_lobby_" + rtag, fb);
+
+            s.mp_lobby_settings_tab = 2u;
+            CHECK(render_and_handle_ui(fb, s, g, m, UiInput{}, 300).any_drawn);
+            dump_ppm("05b_mp_lobby_accidents_" + rtag, fb);
+            s.mp_lobby_settings_tab = 0u;
 
             m.is_host = false;
             CHECK(render_and_handle_ui(fb, s, g, m, UiInput{}, 300).any_drawn);
@@ -2198,6 +2568,200 @@ TEST_CASE("ui: 4-stage wildlife density bar defaults to Faithful, editable outsi
         }
     }
     set_active_language(UiLanguage::English);
+}
+
+TEST_CASE("ui: mission goals, story texts one after another, then the result") {
+    anno::assets::Rgba target;
+    target.width = 1280;
+    target.height = 720;
+    target.pixels.assign(static_cast<std::size_t>(target.width) * target.height * 4, 0);
+    UiState st;
+    st.screen = AppScreen::InGame;
+    st.use_he_hud = true;
+    GameHudView game;
+    MpHudView mp;
+    std::string longer;
+    for (int i = 0; i < 400; ++i) {
+        longer += "word ";
+    }
+    game.mission_lines = {{"The task", MissionLine::Mark::Text},
+                          {"Build a city", MissionLine::Mark::Open},
+                          {longer, MissionLine::Mark::Done}};
+    st.overlay = InGameOverlay::MissionPanel;
+    auto r = render_and_handle_ui(target, st, game, mp, {}, 100);
+    CHECK(r.captures_mouse);
+    UiInput wheel;
+    wheel.mouse_x = 640;
+    wheel.mouse_y = 360;
+    wheel.wheel_y = -3;
+    (void)render_and_handle_ui(target, st, game, mp, wheel, 200);
+    CHECK(st.mission_scroll == 3);
+    UiInput close;
+    close.mouse_clicked = true;
+    close.mouse_x = 640 + 320 - 60; // the panel is 640 x 440 in the middle
+    close.mouse_y = 360 + 220 - 28;
+    (void)render_and_handle_ui(target, st, game, mp, close, 300);
+    CHECK(st.overlay == InGameOverlay::None);
+
+    st.mission_scroll = 0;
+    st.mission_texts = {"First", "Second"};
+    game.mission_over = game.local_player_victorious = true;
+    UiInput ok;
+    ok.mouse_clicked = true;
+    ok.mouse_x = 640;
+    ok.mouse_y = 360 + 70 - 30; // one line of text: 140 high
+    for (const std::size_t left : {std::size_t{1}, std::size_t{0}}) {
+        CHECK(st.story_open());
+        CHECK_FALSE(st.result_open(game));
+        r = render_and_handle_ui(target, st, game, mp, ok, 400);
+        CHECK(r.captures_mouse);
+        REQUIRE(st.mission_texts.size() == left);
+    }
+    CHECK(st.result_open(game));
+    r = render_and_handle_ui(target, st, game, mp, {}, 500);
+    CHECK(r.captures_mouse);
+}
+
+TEST_CASE("The campaign goes on with the next mission, and any mission can be chosen") {
+    using namespace anno::ui;
+    anno::assets::Rgba target;
+    target.width = 1280;
+    target.height = 720;
+    target.pixels.assign(std::size_t{1280} * 720 * 4u, 0u);
+    UiState st;
+    st.startup_name_prompt = false;
+    st.screen = AppScreen::ScenarioBrowser;
+    st.scenarios.resize(4);
+    for (std::size_t i = 0; i < 4; ++i) {
+        st.scenarios[i].category = i == 0 ? "0010SingleEndlos" : "0100Kampagne01";
+        st.scenarios[i].name = i == 0 ? "first" : "S01_0" + std::to_string(i) + "_01";
+        st.scenarios[i].path = st.scenarios[i].name + ".sze";
+        st.scenarios[i].endless = i == 0;
+    }
+    CHECK(st.next_mission() == 1u);
+    st.campaign_won = {"S01_01_01", "S01_03_01"};
+    CHECK(st.next_mission() == 2u);
+    CHECK(st.next_mission("S01_02_01") == 3u);
+    CHECK_FALSE(st.next_mission("S01_03_01"));
+
+    std::uint64_t ms = 100;
+    GameHudView game;
+    const auto click = [&](int x, int y) {
+        UiInput in;
+        in.mouse_x = x;
+        in.mouse_y = y;
+        in.mouse_clicked = true;
+        in.mouse_down = true;
+        std::string started;
+        for (const auto& act : render_and_handle_ui(target, st, game, {}, in, ms += 16).actions)
+            if (const auto* s = std::get_if<ActStartScenario>(&act))
+                started = s->file.string();
+        return started;
+    };
+    CHECK(click(640, 142 + 336 + 20) == "S01_02_01.sze"); // continue
+    CHECK(st.scenario_tab == 0);
+    CHECK(st.scenario_selected == 2); // the next mission
+    CHECK(click(500, 144 + 34 + 28 * 2 + 13).empty());
+    CHECK(st.scenario_selected == 3); // won already, still free to choose
+    (void)click(800, 90 + 65); // the second tab
+    CHECK(st.scenario_tab == 2);
+    CHECK(st.scenario_selected == 0);
+    CHECK(click(890, 90 + 540 - 34) == "first.sze");
+    (void)click(400, 90 + 65);
+    (void)click(500, 144 + 34 + 28 * 2 + 13);
+    CHECK(click(890, 90 + 540 - 34) == "S01_03_01.sze");
+    st.campaign_won = {"S01_01_01", "S01_02_01", "S01_03_01"};
+    CHECK_FALSE(st.next_mission());
+    CHECK(click(640, 142 + 336 + 20).empty());
+
+    st.screen = AppScreen::InGame;
+    game.mission_over = game.local_player_victorious = true;
+    game.campaign_mission = "S01_02_01";
+    CHECK(click(640, 360 + 115 - 38) == "S01_03_01.sze"); // the next one from the result
+    game.campaign_mission = "S01_03_01";
+    CHECK(click(640, 360 + 115 - 38).empty()); // the last one offers the saved games
+    CHECK(st.overlay == InGameOverlay::InGameMenu);
+}
+
+TEST_CASE("The trade route window: ports both ways, goods to choose from, every stop in reach") {
+    using namespace anno::ui;
+    using namespace anno::sim;
+    anno::assets::Rgba target;
+    target.width = 1280;
+    target.height = 720;
+    target.pixels.assign(std::size_t{1280} * 720 * 4u, 0u);
+    UiState st;
+    st.startup_name_prompt = false;
+    st.screen = AppScreen::InGame;
+    st.overlay = InGameOverlay::TradeRoutePanel;
+    GameHudView game;
+    for (std::uint32_t i = 0; i < 3; ++i) {
+        CityHudInfo city;
+        city.ref = CityRef{IslandId{i}, CityNo{1}};
+        city.name = "City " + std::to_string(i + 1);
+        city.kontor_id = BuildingId{101 + i};
+        game.own_cities.push_back(city);
+    }
+    ShipHudInfo ship;
+    ship.id = FigureId{7};
+    ship.is_own = true;
+    ship.label = "Trader";
+    game.selected_ship = ship;
+    game.trade_goods = {{31u, "Gew\xC3\xBCrze"}, {30u, "Tabak"}};
+    std::uint64_t ms = 100;
+    const auto click = [&](int x, int y, int wheel = 0) {
+        UiInput in;
+        in.mouse_x = x;
+        in.mouse_y = y;
+        in.mouse_clicked = in.mouse_down = wheel == 0;
+        in.wheel_y = wheel;
+        auto r = render_and_handle_ui(target, st, game, {}, in, ms += 16);
+        (void)render_and_handle_ui(target, st, game, {}, {}, ms += 16);
+        return r;
+    };
+    (void)click(5, 700);
+    REQUIRE(st.route_draft_stops.size() == 2);
+    // The panel is at (320, 66), 640 x 588; the goods row at y 164, the stops from y 196 on.
+    const int x = 334, goods_y = 66 + 42 + 20 + 30 + 6 + 13, list_y = goods_y - 13 + 32;
+    CHECK(st.route_draft_stops[0].warehouse.v == 101);
+    (void)click(x + 28 + 10, list_y + 16);
+    CHECK(st.route_draft_stops[0].warehouse.v == 103); // back from the first to the last
+    (void)click(x + 28 + 190, list_y + 16);
+    CHECK(st.route_draft_stops[0].warehouse.v == 101);
+
+    (void)click(x + 100, goods_y);
+    CHECK(st.route_good_open);
+    (void)click(x + 153 + 20, goods_y + 32); // the second good, tobacco
+    CHECK_FALSE(st.route_good_open);
+    CHECK(st.route_tons == 10);
+    (void)click(x + 480, goods_y);
+    (void)click(x + 340, goods_y);
+    CHECK(st.route_tons == 19);
+    (void)click(x + 300, list_y + 16);
+    REQUIRE(st.route_draft_stops[0].actions.size() == 1);
+    CHECK(st.route_draft_stops[0].actions[0].goods == 30);
+    CHECK(st.route_draft_stops[0].actions[0].tons == 19);
+    (void)click(x + 20, list_y + 45); // a click on an order removes it
+    CHECK(st.route_draft_stops[0].actions.empty());
+
+    (void)click(x + 270, list_y + 16); // "v": the first stop becomes the second
+    CHECK(st.route_draft_stops[1].warehouse.v == 101);
+    (void)click(x + 246, list_y + 98 + 16); // "^": and back
+    CHECK(st.route_draft_stops[0].warehouse.v == 101);
+
+    for (int i = 0; i < 6; ++i)
+        (void)click(x + 460, 66 + 42 + 20 + 12);
+    REQUIRE(st.route_draft_stops.size() == 8);
+    CHECK(st.route_scroll == 4); // the new stop is shown
+    (void)click(x + 300, list_y + 3 * 98 + 16);
+    CHECK(st.route_draft_stops[7].actions.size() == 1);
+    (void)click(x + 200, list_y + 100, 9);
+    CHECK(st.route_scroll == 0);
+    const auto r = click(x + 100, 66 + 588 - 23);
+    REQUIRE(r.actions.size() == 1);
+    const auto* sent = std::get_if<ActSimCommand>(&r.actions[0]);
+    REQUIRE(sent != nullptr);
+    CHECK(std::get<AssignFreightRouteCmd>(sent->body).stops.size() == 8);
 }
 
 TEST_CASE("ui: game folder selector, scenario browser/HUD, research queue badges, ellipsis & right-panel scroll") {
@@ -2252,32 +2816,14 @@ TEST_CASE("ui: game folder selector, scenario browser/HUD, research queue badges
         {"0100Kampagne01", "S01_01_01", "Campaign 1: Discovery", "Scenes/S01_01_01.sze", false, false},
         {"0200Single", "single30", "The Pirate Cove", "Scenes/single30.sze", false, false},
         {"0005Tutorial", "01Discover01", "Discovery Tutorial", "Scenes/01Discover01.sze", false, false}};
-    st.scenario_category_filter = 0;
     std::fill(target.pixels.begin(), target.pixels.end(), std::uint8_t{20u});
     auto r_scen = render_and_handle_ui(target, st, game, mp, UiInput{}, 200);
     CHECK(r_scen.any_drawn);
     dump_ppm("qa_02_scenario_browser", target);
 
-    // 3. In-game Scenario Objectives + Tribute + Briefing HUD & long city/ship ellipsis.
+    // 3. Long city/ship ellipsis.
     st.screen = AppScreen::InGame;
     st.overlay = InGameOverlay::None;
-    st.scenario_questlog_open = true;
-    st.scenario_briefing_open = true;
-    game.is_scenario_mission = true;
-    game.scenario_title = "Campaign 2: The Iron Pact";
-    game.scenario_objectives = {
-        {"Deliver 20t Iron to Covana's warehouse.", false},
-        {"Establish a thriving settlement.", true}};
-    TributeOfferHud trib;
-    trib.demander = anno::sim::PlayerId{2};
-    trib.demander_name = "Pirate Captain Bloodbeard";
-    trib.gold = 2500;
-    trib.goods_label = "10t Spices";
-    trib.can_afford = true;
-    game.scenario_tributes = {trib};
-    game.scenario_briefing_title = "Campaign 2: The Iron Pact";
-    game.scenario_briefing_text =
-        "Your allies in Covana urgently require iron ingots to fortify their harbor.";
     CityHudInfo cinfo;
     cinfo.ref = anno::sim::CityRef{anno::sim::IslandId{0}, anno::sim::CityNo{1}};
     cinfo.name = "Supercalifragilisticexpialidocious Harbour Settlement of New Amsterdam";
@@ -2294,8 +2840,7 @@ TEST_CASE("ui: game folder selector, scenario browser/HUD, research queue badges
     std::fill(target.pixels.begin(), target.pixels.end(), std::uint8_t{28u});
     auto r_hud = render_and_handle_ui(target, st, game, mp, UiInput{}, 300);
     CHECK(r_hud.any_drawn);
-    dump_ppm("qa_03_scenario_hud_and_briefing", target);
-    st.scenario_briefing_open = false;
+    dump_ppm("qa_03_long_names", target);
 
     // 4. Research Panel with active item + queued items (#1, #2) renders cleanly.
     st.overlay = InGameOverlay::ResearchPanel;

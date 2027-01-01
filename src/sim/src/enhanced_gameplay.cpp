@@ -129,6 +129,8 @@ enum : std::uint32_t {
     kShipDeckHeight = 48,
     kShipCannonArcPeak = 10,
     kSoldierAttackStateBit = 0x0400u,
+    /// Set for the crew of a ship in an original scenario; the script conditions skip such units.
+    kAboardStateBits = 0x0088u,
 };
 
 // Pure integer decode of IEEE-754 f32 at Anlagen HEAD[0x14..0x17] scaled by 16 (1.0 -> 16).
@@ -1027,12 +1029,13 @@ void enhanced_city_pass(void* /*ctx*/, const TickContext& tc, Island& island, Ci
         // strictly originating on residential Houses (never spontaneously on workshops/farms/booths).
         const std::uint32_t pkind = tc.players.kind(city.owner);
         const bool is_major = (pkind == 8u || pkind == 11u || pkind == 12u);
-        if (gather_tick && burning_blds.empty() && has_settler_plus && total_pop >= 40u &&
+        const std::uint32_t outbreak_odds = fire_outbreak_odds(tc.gameplay.fires);
+        if (outbreak_odds != 0u && gather_tick && burning_blds.empty() && has_settler_plus && total_pop >= 40u &&
             is_major && !house_burn_candidates.empty() && tc.tick >= 300000u &&
             !tc.settings.city_events_off() && !tc.rules.free_build_cheat) {
             const std::uint64_t roll =
                 det_mix(island.index.v, city.number.v, (tc.tick / 7500u) ^ 0xF1AE1503ULL);
-            if ((roll % 120u) == 0u) {
+            if ((roll % outbreak_odds) == 0u) {
                 const Building* pick = house_burn_candidates
                     [static_cast<std::size_t>((roll >> 8) % house_burn_candidates.size())];
                 const TileXY pc = bldg_center(*pick, tc.types.find(pick->type));
@@ -1074,10 +1077,6 @@ void enhanced_city_pass(void* /*ctx*/, const TickContext& tc, Island& island, Ci
 }
 
 // --- 2. Enhanced Figure Tick: Workers, Civilians, Wildlife, Hunter/Scout/Soldier & Naval ---
-enum : std::uint32_t {
-    kManualMoveSentinel = 0xFFFF0000u,
-};
-
 std::int64_t det_isqrt64(std::int64_t n) {
     if (n <= 0) return 0;
     std::uint64_t x = static_cast<std::uint64_t>(n);
@@ -1721,6 +1720,20 @@ std::uint32_t compute_land_unit_upkeep(std::uint32_t kind) {
     }
 }
 
+/// The recruitable unit that natives, pirates and the persons of the missions fight like: the one
+/// of the same BEWOHNTYPE (FigurenHeader.dat).
+std::uint32_t fights_like(std::uint32_t kind) {
+    switch (kind) {
+    case 251u: case 310u: case 385u: case 388u: case 397u: case 607u:
+    case 800u: case 801u: case 802u: case 817u: case 818u: return 704u; // swordsman
+    case 339u: return 701u;            // archer
+    case 373u: return 702u;            // lancer
+    case 345u: case 383u: return 705u; // cavalry
+    case 609u: return 708u;            // marksman
+    default: return kind;
+    }
+}
+
 LandUnitCombatStats compute_land_combat_stats(std::uint32_t kind, std::uint32_t job,
                                               const Player* owner) {
     const auto has = [&](std::uint32_t rid) {
@@ -1736,7 +1749,7 @@ LandUnitCombatStats compute_land_combat_stats(std::uint32_t kind, std::uint32_t 
         s.upkeep = 1u;
         return s;
     }
-    switch (kind) {
+    switch (fights_like(kind)) {
     case 700u: // Pikeman
         s.range_tiles = 1; s.range_q8 = 192; s.dmg = 40u; s.cooldown_ticks = 750u;
         return s;
@@ -1832,6 +1845,18 @@ std::uint32_t compute_land_unit_max_hp(std::uint32_t kind, const Player* /*owner
     case 716u: return 350u;  // Medic
     case 717u: return 350u;  // Scout
     case 718u: return 400u;  // Pack Mule
+    // Natives, pirates and the persons of the missions (FigurenHeader.dat).
+    case 251u: return 200u;
+    case 346u: return 40u;
+    case 339u: case 373u: return 600u;
+    case 397u: return 700u;
+    case 383u: case 609u: return 800u;
+    case 385u: case 801u: return 900u;
+    case 310u: case 388u: case 800u: case 817u: return 1000u;
+    case 802u: return 1050u;
+    case 345u: return 1100u;
+    case 607u: return 1300u;
+    case 818u: return 1800u;
     default: return 350u;
     }
 }
@@ -2971,6 +2996,7 @@ void enhanced_figure_tick(void* /*ctx*/, const TickContext& tc, SerialWorld& sw,
                         const Building* target_b = nullptr;
                         FixedPos target_bpos{};
                         std::int64_t best_bd2 = eff_range_sq + 1LL;
+                        bool best_last = false;
                         for (const auto& city : uisl->cities) {
                             if (!city.has_value() ||
                                 !players_at_war(sw.players(), fig.owner, city->owner)) {
@@ -2984,7 +3010,8 @@ void enhanced_figure_tick(void* /*ctx*/, const TickContext& tc, SerialWorld& sw,
                                     }
                                     const BuildingType* bt = tc.types.find(bs->type);
                                     if (bt == nullptr || (bt->flags_word & kRoadFlag) != 0u ||
-                                        bt->max_hp == 0u) {
+                                        bt->max_hp == 0u ||
+                                        (tc.mission != nullptr && tc.mission->spares(bs->id))) {
                                         continue;
                                     }
                                     if (fig.kind == 712u && !is_wall_or_gate_building(*bt)) {
@@ -3011,7 +3038,15 @@ void enhanced_figure_tick(void* /*ctx*/, const TickContext& tc, SerialWorld& sw,
                                     const std::int64_t bdx = cx - fig.pos.x;
                                     const std::int64_t bdy = cy - fig.pos.y;
                                     const std::int64_t bd2 = bdx * bdx + bdy * bdy;
-                                    if (bd2 > eff_range_sq || bd2 < min_range_sq || bd2 >= best_bd2) {
+                                    // A warehouse or main market weak enough to be taken over comes
+                                    // last: there is time to build over it.
+                                    const bool last =
+                                        bt->prodtype >= 33u && bt->prodtype <= 35u &&
+                                        std::uint64_t{building_current_hp(*bs, tc.types)} * 4u <=
+                                            bt->max_hp;
+                                    if (bd2 > eff_range_sq || bd2 < min_range_sq ||
+                                        (target_b != nullptr && last && !best_last) ||
+                                        (last == best_last && bd2 >= best_bd2)) {
                                         continue;
                                     }
                                     if (my_stats.ranged) {
@@ -3027,6 +3062,7 @@ void enhanced_figure_tick(void* /*ctx*/, const TickContext& tc, SerialWorld& sw,
                                         }
                                     }
                                     best_bd2 = bd2;
+                                    best_last = last;
                                     target_b = &*bs;
                                     target_bpos = bpos;
                                 }
@@ -3495,6 +3531,15 @@ void enhanced_figure_tick(void* /*ctx*/, const TickContext& tc, SerialWorld& sw,
                     return true;
                 };
                 if (point_is_water(ntx, nty)) {
+                    // The planned way is a list of steps from where the ship was. Pushed to another
+                    // tile it would lead past the target or over land: plan it again from here.
+                    if (fig.nav->order && fig.nav->order->routed &&
+                        (ntx != tile_of_q8(fig.pos.x) || nty != tile_of_q8(fig.pos.y))) {
+                        fig.nav->order->routed = false;
+                        fig.nav->nodes.clear();
+                        fig.nav->seg = NavSegment{NavSegKind::Idle, 0u, 100u, kNavIdleSpeedQ32, 0u};
+                        fig.nav->res24[0] = fig.nav->res24[1] = 0u;
+                    }
                     fig.nav->pos_u[0] += static_cast<std::int64_t>(sx_q8) * kNavPosUnitsPerQ8;
                     fig.nav->pos_u[1] += static_cast<std::int64_t>(sy_q8) * kNavPosUnitsPerQ8;
                     fig.pos.x = nx;
@@ -3530,6 +3575,7 @@ void enhanced_figure_tick(void* /*ctx*/, const TickContext& tc, SerialWorld& sw,
             fig.nav->nodes.clear();
             fig.nav->seg = NavSegment{NavSegKind::Idle, 0u, 100u, kNavIdleSpeedQ32,
                                       kNavIdleSpeedQ32 * kNavScale};
+            fig.nav->res24[0] = fig.nav->res24[1] = 0u;
         }
     }
     // Step-size-independent 1.0s (500-tick) cadence via fig.stamp: works cleanly whether
@@ -3703,6 +3749,10 @@ void enhanced_figure_tick(void* /*ctx*/, const TickContext& tc, SerialWorld& sw,
     }
 
     if (total_dmg > 0u) {
+        if (tc.mission != nullptr) {
+            total_dmg = *fig.nav->health -
+                        tc.mission->health_after(fig.id, *fig.nav->health, total_dmg);
+        }
         if (*fig.nav->health <= total_dmg) {
             *fig.nav->health = 0;
             // A7: attribute the ship loss directly to the highest-damage killer in improved mode
@@ -3725,6 +3775,8 @@ void enhanced_figure_tick(void* /*ctx*/, const TickContext& tc, SerialWorld& sw,
             ev.tick = tc.tick;
             ev.player = fig.owner;
             ev.code = 0x514Bu;
+            ev.x = tile_of_q8(fig.pos.x);
+            ev.y = tile_of_q8(fig.pos.y);
             sw.fx.ui.push_back(ev);
             SimEvent sev;
             sev.kind = SimEventKind::CombatVfx;
@@ -3754,6 +3806,8 @@ void enhanced_figure_tick(void* /*ctx*/, const TickContext& tc, SerialWorld& sw,
             cev.tick = tc.tick;
             cev.player = fig.owner;
             cev.code = 0x514Au;
+            cev.x = tile_of_q8(fig.pos.x);
+            cev.y = tile_of_q8(fig.pos.y);
             cev.order_id = pirate_attacker ? 1u : 0u;
             sw.fx.ui.push_back(cev);
         }
@@ -5116,6 +5170,61 @@ struct EnhancedCommands {
                 write_rel_attitude(rb, static_cast<std::int32_t>(att_b) + gain);
                 push_notice(cmd.issuer, 0xD105u);
                 push_notice(target, 0xD105u);
+                break;
+            }
+
+            case DiplomacyKind::PayTribute: {
+                const auto* owed = w.extensions_.mission.owed(cmd.issuer, target);
+                if (owed == nullptr) {
+                    res.status = Reject::BadValue;
+                    return res;
+                }
+                auto due = *owed;
+                // The goods may lie in several of the player's cities.
+                const auto each_city = [&](auto&& visit) {
+                    for (auto& island : w.islands_) {
+                        if (!island) continue;
+                        for (auto& city : island->cities) {
+                            if (city && city->owner == cmd.issuer) visit(*city);
+                        }
+                    }
+                };
+                if (due.goods_a != 0u && due.goods_a == due.goods_b) {
+                    due.tons_a += due.tons_b;
+                    due.tons_b = 0;
+                }
+                const std::pair<GoodsId, std::uint32_t> goods[]{{due.goods_a, due.tons_a},
+                                                                {due.goods_b, due.tons_b}};
+                bool enough = a->money >= static_cast<std::int64_t>(due.gold);
+                for (const auto& [good, tons] : goods) {
+                    std::uint64_t have = 0;
+                    each_city([&](const City& city) {
+                        if (good < city.stock.stock.size()) have += city.stock.stock[good];
+                    });
+                    enough = enough && have >= std::uint64_t{tons} * 256u;
+                }
+                if (!enough) {
+                    res.status = Reject::CannotAfford;
+                    return res;
+                }
+                a->money = add_money_saturating(a->money, -static_cast<std::int64_t>(due.gold));
+                b->money = add_money_saturating(b->money, static_cast<std::int64_t>(due.gold));
+                for (const auto& [good, tons] : goods) {
+                    std::uint32_t left = tons * 256u;
+                    each_city([&](City& city) {
+                        if (left == 0u || good >= city.stock.stock.size()) return;
+                        const auto part =
+                            static_cast<std::uint32_t>(std::min<std::uint64_t>(left, city.stock.stock[good]));
+                        city.stock.stock[good] -= part;
+                        left -= part;
+                    });
+                }
+                due = *owed;
+                due.paid = 1u;
+                w.extensions_.mission.demand(due);
+                write_rel_attitude(rb, static_cast<std::int32_t>(att_b) + 25);
+                push_notice(cmd.issuer, 0xD108u);
+                push_notice(target, 0xD108u);
                 break;
             }
 
@@ -6722,87 +6831,6 @@ struct EnhancedCommands {
             return res;
         }
 
-        if (raw.type == kWirePayTribute) {
-            if (bytes.size() != 4) {
-                res.status = Reject::BadValue;
-                return res;
-            }
-            const PlayerId demander{formats::u32_le(bytes, 0)};
-            Player* payer = w.players_.find(cmd.issuer);
-            if (!payer) {
-                res.status = Reject::UnknownIssuer;
-                return res;
-            }
-            ScenarioTribute* target = nullptr;
-            for (auto& tr : w.extensions_.scenario_script.tributes) {
-                if (tr.demander == demander && tr.payer == cmd.issuer && tr.paid == 0u) {
-                    target = &tr;
-                    break;
-                }
-            }
-            if (!target) {
-                res.status = Reject::BadValue;
-                return res;
-            }
-            if (target->gold > 0u && !payer->free_build &&
-                payer->money < static_cast<std::int64_t>(target->gold)) {
-                res.status = Reject::CannotAfford;
-                return res;
-            }
-            auto check_good = [&](GoodsId g, std::uint32_t tons) -> bool {
-                if (g == 0u || tons == 0u)
-                    return true;
-                std::uint64_t have = 0;
-                for (const auto& isl : w.islands_) {
-                    if (!isl)
-                        continue;
-                    for (const auto& c : isl->cities) {
-                        if (c && c->owner == cmd.issuer && g < c->stock.stock.size()) {
-                            have += c->stock.stock[g] / kTon;
-                        }
-                    }
-                }
-                return have >= tons;
-            };
-            if (!check_good(target->good1, target->tons1) ||
-                !check_good(target->good2, target->tons2)) {
-                res.status = Reject::StockShort;
-                return res;
-            }
-            auto deduct_good = [&](GoodsId g, std::uint32_t tons) {
-                if (g == 0u || tons == 0u)
-                    return;
-                std::uint64_t rem = static_cast<std::uint64_t>(tons) * kTon;
-                for (auto& isl : w.islands_) {
-                    if (!isl || rem == 0u)
-                        continue;
-                    for (auto& c : isl->cities) {
-                        if (!c || c->owner != cmd.issuer || g >= c->stock.stock.size() ||
-                            rem == 0u) {
-                            continue;
-                        }
-                        const std::uint64_t take =
-                            std::min<std::uint64_t>(rem, c->stock.stock[g]);
-                        if (take > 0u && c->stock.debit(g, take)) {
-                            rem -= take;
-                        }
-                    }
-                }
-            };
-            if (target->gold > 0u && !payer->free_build) {
-                payer->money =
-                    add_money_saturating(payer->money, -static_cast<std::int64_t>(target->gold));
-            }
-            if (Player* dp = w.players_.find(demander); dp != nullptr && target->gold > 0u) {
-                dp->money =
-                    add_money_saturating(dp->money, static_cast<std::int64_t>(target->gold));
-            }
-            deduct_good(target->good1, target->tons1);
-            deduct_good(target->good2, target->tons2);
-            target->paid = 1u;
-            return res;
-        }
-
         if (raw.type == kWireRenameCity) {
             if (bytes.size() < 9) {
                 res.status = Reject::BadValue;
@@ -7049,8 +7077,8 @@ struct EnhancedCommands {
                         scout->hp = compute_land_unit_max_hp(scout->kind, spl);
                     }
                     scout->parent = FigureId{};
+                    scout->state_word &= ~kAboardStateBits;
                     scout->crew_slot.reset();
-                    scout->state_word &= ~0x88u;
                     scout->job = kJobScoutPatrol;
                     scout->pos = FixedPos{land_spot->x * 256 + 128, land_spot->y * 256 + 128};
                     scout->stamp = static_cast<std::uint16_t>(w.clock_.tick());
@@ -7066,7 +7094,7 @@ struct EnhancedCommands {
                             mule->hp = compute_land_unit_max_hp(mule->kind, spl);
                         }
                         mule->parent = FigureId{};
-                        mule->state_word &= ~0x88u;
+                        mule->state_word &= ~kAboardStateBits;
                         mule->job = kJobScoutMule;
                         mule->home = BuildingId{};
                         mule->home_counter = static_cast<std::uint32_t>(scout->id.v & 0xFFFFFFFFu);
@@ -7126,8 +7154,8 @@ struct EnhancedCommands {
                         sold->hp = compute_land_unit_max_hp(sold->kind, w.players_.find(sold->owner));
                     }
                     sold->parent = FigureId{};
+                    sold->state_word &= ~kAboardStateBits;
                     sold->crew_slot.reset();
-                    sold->state_word &= ~0x88u;
                     sold->job = kJobSoldierPatrol;
                     sold->pos = FixedPos{dst.x * 256 + 128 + ox, dst.y * 256 + 128 + oy};
                     sold->stamp = static_cast<std::uint16_t>(w.clock_.tick());
@@ -7690,6 +7718,143 @@ struct EnhancedCommands {
             return res;
         }
 
+        if (raw.type == kWireScoutCargo) {
+            // The scout's load for main markets, from or to the nearest own ship in reach, else an
+            // own warehouse or main market on the island.
+            if (bytes.size() != 9 || bytes[8] > 1u) {
+                res.status = Reject::BadValue;
+                return res;
+            }
+            const FigureId id{static_cast<std::uint64_t>(formats::u32_le(bytes, 0)) |
+                              (static_cast<std::uint64_t>(formats::u32_le(bytes, 4)) << 32)};
+            Figure* scout = find_figure(w.figures_, id);
+            if (scout == nullptr) {
+                res.status = Reject::UnknownFigure;
+                return res;
+            }
+            const BuildingType* market = w.types_->find(TypeId{kTypeMarket});
+            if (scout->owner != cmd.issuer || !Founding::is_landed_scout(*scout) ||
+                market == nullptr) {
+                res.status = Reject::BadValue;
+                return res;
+            }
+            const std::int64_t reach = std::int64_t{kDisembarkAutoRangeTiles} * 256;
+            Figure* ship = nullptr;
+            std::int64_t best = reach * reach + 1;
+            for (auto& slot : w.figures_.list.slots) {
+                if (!slot || slot->owner != cmd.issuer || !slot->nav || slot->expiry_stamp) {
+                    continue;
+                }
+                const std::int64_t dx = std::int64_t{slot->pos.x} - scout->pos.x;
+                const std::int64_t dy = std::int64_t{slot->pos.y} - scout->pos.y;
+                if (dx * dx + dy * dy < best) {
+                    best = dx * dx + dy * dy;
+                    ship = &*slot;
+                }
+            }
+            City* city = nullptr;
+            const std::int32_t sx = tile_of_q8(scout->pos.x), sy = tile_of_q8(scout->pos.y);
+            if (Island* isl = w.island_at(sx, sy); isl != nullptr && ship == nullptr) {
+                for (auto& c : isl->cities) {
+                    if (!c || c->owner != cmd.issuer) {
+                        continue;
+                    }
+                    for (const auto& b : c->index.lists[w.config_.layout.roles.market_list].slots) {
+                        if (b && std::abs(b->x - sx) <= kDisembarkAutoRangeTiles &&
+                            std::abs(b->y - sy) <= kDisembarkAutoRangeTiles) {
+                            city = &*c;
+                        }
+                    }
+                }
+            }
+            if (ship == nullptr && city == nullptr) {
+                res.status = Reject::OutOfRange;
+                return res;
+            }
+            std::uint64_t moved = 0;
+            const auto put = [](std::vector<ShipHold>& holds, GoodsId goods, std::uint64_t amount,
+                                bool grow) {
+                for (const bool same : {true, false}) {
+                    for (ShipHold& h : holds) {
+                        if (same ? (h.goods == goods && h.amount_88 > 0u) : h.amount_88 == 0u) {
+                            h.goods = goods;
+                            const std::uint64_t room =
+                                std::uint64_t{50u} * kTon - std::min<std::uint64_t>(
+                                                                std::uint64_t{50u} * kTon, h.amount_88);
+                            const auto n = std::min(amount, room);
+                            h.amount_88 += n;
+                            amount -= n;
+                            if (h.amount_88 == 0u) {
+                                h.goods = 0;
+                            }
+                            if (amount == 0u) {
+                                return amount;
+                            }
+                        }
+                    }
+                }
+                if (grow) {
+                    holds.push_back({goods, amount});
+                    amount = 0;
+                }
+                return amount;
+            };
+            if (bytes[8] == 1u) {
+                // Enough for five main markets.
+                for (const CostEntry& cost : market->cost_goods) {
+                    std::uint64_t have = 0;
+                    for (const ShipHold& h : scout->holds) {
+                        have += h.goods == cost.goods ? h.amount_88 : 0u;
+                    }
+                    const std::uint64_t full = std::uint64_t{cost.amount_88} * 5u;
+                    std::uint64_t want = full > have ? full - have : 0u;
+                    std::uint64_t got = 0;
+                    if (ship != nullptr) {
+                        for (ShipHold& h : ship->holds) {
+                            if (h.goods == cost.goods && want > got) {
+                                const auto n = std::min(h.amount_88, want - got);
+                                h.amount_88 -= n;
+                                got += n;
+                                if (h.amount_88 == 0u) {
+                                    h.goods = 0;
+                                }
+                            }
+                        }
+                    } else {
+                        got = std::min<std::uint64_t>(want, city->stock.stock[cost.goods]);
+                        city->stock.stock[cost.goods] -= static_cast<std::uint32_t>(got);
+                    }
+                    if (got > 0u) {
+                        static_cast<void>(put(scout->holds, cost.goods, got, true));
+                        moved += got;
+                    }
+                }
+            } else {
+                for (ShipHold& h : scout->holds) {
+                    if (h.amount_88 == 0u) {
+                        continue;
+                    }
+                    std::uint64_t left = 0;
+                    if (ship != nullptr) {
+                        left = put(ship->holds, h.goods, h.amount_88, false);
+                    } else {
+                        const auto n = std::min<std::uint64_t>(h.amount_88, city->stock.free_88(h.goods));
+                        static_cast<void>(city->stock.credit(h.goods, n));
+                        left = h.amount_88 - n;
+                    }
+                    moved += h.amount_88 - left;
+                    h.amount_88 = left;
+                    if (left == 0u) {
+                        h.goods = 0;
+                    }
+                }
+            }
+            if (moved == 0u) {
+                res.status = bytes[8] == 1u ? Reject::StockShort : Reject::HoldsFull;
+            }
+            return res;
+        }
+
         if (raw.type == kWireDismissUnit) {
             if (bytes.size() != 8) {
                 res.status = Reject::BadValue;
@@ -7733,6 +7898,13 @@ struct EnhancedCommands {
                             break;
                         }
                     }
+                }
+            }
+            // The crew of a war machine goes with it.
+            if (const auto crew = w.figures_.children.find(unit_id);
+                crew != w.figures_.children.end()) {
+                for (const FigureId child : std::vector<FigureId>(crew->second)) {
+                    (void)remove_figure(w.figures_, child);
                 }
             }
             (void)remove_figure(w.figures_, unit_id);
@@ -8955,10 +9127,11 @@ Body make_set_golondrina_cmd(bool enabled) {
     return raw;
 }
 
-Body make_pay_tribute_cmd(PlayerId demander) {
+Body make_scout_cargo_cmd(FigureId scout, bool load) {
     LegacyRawCmd raw;
-    raw.type = kWirePayTribute;
-    push_u32(raw.payload, demander.v);
+    raw.type = kWireScoutCargo;
+    push_u64(raw.payload, scout.v);
+    raw.payload.push_back(load ? 1u : 0u);
     return raw;
 }
 

@@ -44,6 +44,8 @@ struct TestContext {
     sim::RoadAccessRules road_access_rules{};
     sim::GolondrinaRules golondrina{};
     sim::WildlifeRules wildlife_rules{};
+    sim::GameplayRules gameplay_rules{};
+    sim::MissionState mission{};
     sim::AiStateTable ai_state{};
     sim::AiProfileTable ai_profiles{};
     sim::FreightReceipts freight_receipts{};
@@ -310,7 +312,7 @@ TEST_CASE("extensions schema: production lists are sorted unique and exclude the
     static_assert(!sim::valid_extension_list<false, SyntheticExtension>());
     static_assert(!sim::valid_extension_list<true, SyntheticExtension, SyntheticExtension>());
     using Section = sim::StateSection;
-    constexpr std::array<sim::ExtensionSchemaEntry, 20> expected{{
+    constexpr std::array<sim::ExtensionSchemaEntry, 22> expected{{
         {Section::Header, 1, "fisher_rules"},
         {Section::Header, 2, "road_rules"},
         {Section::Header, 3, "ai_rules"},
@@ -318,6 +320,8 @@ TEST_CASE("extensions schema: production lists are sorted unique and exclude the
         {Section::Header, 5, "road_access_rules"},
         {Section::Header, 6, "golondrina"},
         {Section::Header, 7, "wildlife_rules"},
+        {Section::Header, 8, "gameplay_rules"},
+        {Section::Header, 9, "mission"},
         {Section::Players, 1, "ai_state"},
         {Section::Players, 2, "ai_profiles"},
         {Section::Players, 3, "freight_receipts"},
@@ -336,10 +340,10 @@ TEST_CASE("extensions schema: production lists are sorted unique and exclude the
     // TestContext replaces only the figure extension with its reserved synthetic tag.
     constexpr auto schema = sim::extension_schema<TestContext>();
     static_assert(schema.size() == expected.size());
-    static_assert(std::equal(schema.begin(), schema.begin() + 18, expected.begin()));
-    static_assert(schema[18] == sim::ExtensionSchemaEntry{Section::Figures, 0xf001,
+    static_assert(std::equal(schema.begin(), schema.begin() + 20, expected.begin()));
+    static_assert(schema[20] == sim::ExtensionSchemaEntry{Section::Figures, 0xf001,
                                                           "synthetic_extension"});
-    static_assert(schema[19] == expected[19]);
+    static_assert(schema[21] == expected[21]);
     CHECK(sim::kStateHashVersion == 139);
     // Header and islands are base 2 since ISLAND-CROPS-1 1b (world_state_test lists all ten).
     for (const auto& section : sim::kSectionVersions)
@@ -714,4 +718,33 @@ TEST_CASE("wildlife_rules extension: Faithful default emits 0 bytes, stages 0..3
     sim::ExtensionContext bad_ext;
     bad_ext.wildlife_rules.density = 4u;
     CHECK_FALSE(sim::World::create(spec, types, {}, {}, {}, sim::serial_executor(), bad_ext).ok());
+}
+
+TEST_CASE("gameplay_rules extension: the defaults emit 0 bytes, choices roundtrip, bad values rejected") {
+    const auto spec = sim::synthetic::empty_scenario();
+    const auto types = sim::TypeRegistry::empty();
+    const auto base = sim::World::create(spec, types);
+    REQUIRE(base.ok());
+    CHECK(base.value().gameplay_rules() == sim::GameplayRules{sim::kFiresNormal, 1u, 0u});
+
+    sim::ExtensionContext ext;
+    ext.gameplay_rules = {sim::kFiresOff, 0u, 75u};
+    const auto w = sim::World::create(spec, types, {}, {}, {}, sim::serial_executor(), ext);
+    REQUIRE(w.ok());
+    const auto bytes = w.value().save();
+    CHECK(bytes.size() == base.value().save().size() + 9u);
+    CHECK(w.value().state_hash() != base.value().state_hash());
+    const auto loaded = sim::World::load(bytes, types);
+    REQUIRE(loaded.ok());
+    CHECK(loaded.value().gameplay_rules() == ext.gameplay_rules);
+    CHECK(loaded.value().state_hash() == w.value().state_hash());
+
+    for (const sim::GameplayRules bad :
+         {sim::GameplayRules{4u, 1u, 0u}, sim::GameplayRules{2u, 2u, 0u},
+          sim::GameplayRules{2u, 1u, 101u}}) {
+        sim::ExtensionContext bad_ext;
+        bad_ext.gameplay_rules = bad;
+        CHECK_FALSE(
+            sim::World::create(spec, types, {}, {}, {}, sim::serial_executor(), bad_ext).ok());
+    }
 }

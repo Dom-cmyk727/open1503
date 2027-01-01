@@ -687,6 +687,35 @@ sim::SimEvent failure_of(sim::World& w, int limit) {
 
 } // namespace
 
+TEST_CASE("admission: a ship whose own behaviour drops a waiting order leaves the queue") {
+    sim::World w = make_world(Spec{.ships = 5, .scouts = 95, .players = 1});
+    auto& seams = sim::WorldTestAccess::seams(w);
+    seams.ai.fn = [](void*, const sim::TickContext&, const sim::SerialWorld&,
+                     std::vector<sim::Command>&) {};
+    seams.figure_tick.fn = [](void*, const sim::TickContext&, sim::SerialWorld&, sim::Figure& f) {
+        if (f.id == sim::FigureId{5} && f.nav.has_value() && f.nav->ticket.has_value()) {
+            f.nav->order.reset();
+            f.nav->ticket.reset();
+        }
+    };
+    for (std::uint64_t id = 1; id <= 5; ++id) {
+        REQUIRE(w.apply(move(0, id, 200 + static_cast<int>(id), 100)).ok());
+    }
+    w.advance(10);
+    REQUIRE_FALSE(ship(w, 5).nav->order.has_value()); // dropped while it waited
+    CHECK(sim::figure_index_problem(w.figures()) == "");
+    for (int i = 0; i < 60; ++i) {
+        w.advance(10);
+    }
+    // Later orders are still served.
+    REQUIRE(w.apply(move(0, 1, 100, 100)).ok());
+    for (int i = 0; i < 60; ++i) {
+        w.advance(10);
+    }
+    REQUIRE(ship(w, 1).nav->order.has_value());
+    CHECK(ship(w, 1).nav->order->routed);
+}
+
 TEST_CASE("route failures: unreachable, budget exceeded and outside the window are later events") {
     // Unreachable: the goal is in the middle of the island, more than 6 tiles from any water; the
     // order is accepted (the target is inside the world) and the plan fails.

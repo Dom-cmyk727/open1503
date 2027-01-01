@@ -168,7 +168,12 @@ def main():
     for cmd, script, py_args, dump_args, paths in cases(game):
         if only and cmd not in only:
             continue
-        args = paths()
+        try:
+            args = paths()
+        except FileNotFoundError as e:
+            # Not every fixture is part of the published repository (annowelt_synthetic).
+            print(f"skip {' '.join(dump_args)}: no {Path(e.filename).name}")
+            continue
         py = run([sys.executable, '-I', TOOLS / script, *py_args], args)
         cc = run([a.dump, *dump_args], args)
         checked += 1

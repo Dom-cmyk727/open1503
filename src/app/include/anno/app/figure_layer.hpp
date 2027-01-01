@@ -149,7 +149,20 @@ class FigureLayer {
     /// Takes the loop every burning building shows from its sheet, data/effects/building_fire.png.
     /// False (and the original's fire stays) when the sheet does not have the expected size.
     bool set_building_fire(const assets::Rgba& sheet);
-    [[nodiscard]] bool has_building_fire() const { return !building_fire_[0].empty(); }
+    struct FireLoop {
+        /// Per frame: with and without smoke, then both for half-size flames.
+        std::array<std::vector<render::UnitSprite>, 4> pictures;
+        std::vector<float> light; ///< per frame: how bright it burns, 0 .. 1
+        std::size_t frames = 0;   ///< per loop (150 @ 60 Hz or 60 @ 20 Hz)
+        double fps = 20.0;
+        float scale = 1.0f; ///< 1.5 for 56-px tiles, 1.0 for 84-px tiles
+    };
+    /// The two halves of set_building_fire; cutting the sheet may run on any thread.
+    [[nodiscard]] static std::optional<FireLoop> cut_building_fire(const assets::Rgba& sheet);
+    void set_building_fire(FireLoop loop) { fire_ = std::move(loop); }
+    /// Something burns and the loop was not set: its pictures take 100 MB, so it may come only now.
+    [[nodiscard]] bool wants_building_fire() const { return fire_wanted_; }
+    [[nodiscard]] bool has_building_fire() const { return !fire_.pictures[0].empty(); }
 
     /// Interactive nonblocking mode (Option B): when true, build_sprites() never performs
     /// synchronous volume reads, animation decodes, or thread joins on the calling thread;
@@ -384,11 +397,8 @@ class FigureLayer {
     std::vector<render::UnitSprite> vfx_water_spray_;
     std::vector<render::UnitSprite> vfx_water_steam_;
     /// The loop: full size, the same without smoke, half size, the same without smoke.
-    std::array<std::vector<render::UnitSprite>, 4> building_fire_;
-    std::vector<float> fire_light_; ///< per frame: how bright it burns, 0 .. 1
-    std::size_t fire_frames_ = 0;   ///< frames per loop in building_fire_ (150 @ 60 Hz or 60 @ 20 Hz)
-    double fire_fps_ = 20.0;        ///< playback rate of building_fire_
-    float fire_scale_ = 1.0f;       ///< base scale factor (1.5 for 56-px tiles, 1.0 for 84-px tiles)
+    FireLoop fire_;
+    bool fire_wanted_ = false;
     /// Goes evenly to where it should be instead of jumping there.
     struct Glide {
         float now = 0, goal = 0, speed = 0;

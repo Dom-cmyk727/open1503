@@ -32,6 +32,14 @@ formats::Result<gpu::Surface, std::string> create_surface(WGPUInstance instance,
         return std::string("no Win32 window handle");
     }
     desc.nextInChain = &src.chain;
+#elif defined(__ANDROID__)
+    const SDL_PropertiesID p = SDL_GetWindowProperties(window);
+    WGPUSurfaceSourceAndroidNativeWindow src = WGPU_SURFACE_SOURCE_ANDROID_NATIVE_WINDOW_INIT;
+    src.window = SDL_GetPointerProperty(p, SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, nullptr);
+    if (src.window == nullptr) {
+        return std::string("no Android window");
+    }
+    desc.nextInChain = &src.chain;
 #else
     const SDL_PropertiesID p = SDL_GetWindowProperties(window);
     const char* driver = SDL_GetCurrentVideoDriver();

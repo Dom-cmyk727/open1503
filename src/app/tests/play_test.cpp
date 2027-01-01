@@ -719,6 +719,95 @@ std::size_t diffs_outside(const anno::render::Canvas& play, const anno::render::
 
 } // namespace
 
+TEST_CASE("play: the check of the scenarios agrees with starting them") {
+    const auto dir = anno::test::game_dir();
+    if (!dir) {
+        MESSAGE("skipping: ANNO1503_GAME_DIR not set");
+        return;
+    }
+    const auto source = anno::formats::GameSource::open(*dir);
+    REQUIRE(source.ok());
+    std::vector<fs::path> files;
+    for (const auto& s : source.value().list_scenarios()) {
+        files.push_back(s.path);
+        CAPTURE(s.name);
+        CHECK_FALSE(s.title.empty()); // every map of the game names itself
+    }
+    std::atomic<bool> stop{false};
+    const auto errors = anno::app::scenario_start_errors(*dir, files, stop);
+    REQUIRE(errors.size() == files.size());
+    anno::app::FixedPlayOptions enhanced;
+    enhanced.rules = anno::sim::enhanced_mode_rules();
+    enhanced.extensions = anno::sim::enhanced_mode_extensions();
+    enhanced.enhanced_seams = true;
+    enhanced.extended_scenario = true;
+    anno::app::FixedPlayOptions strict;
+    strict.extended_scenario = true;
+    strict.rules.house_updates = true;
+    strict.rules.city_booking = true;
+    strict.extensions.storage_rules.enabled = true;
+    for (std::size_t i = 0; i < files.size(); ++i) {
+        CAPTURE(files[i].string());
+        const auto play = anno::app::load_play(*dir, files[i], enhanced);
+        CHECK((play ? std::string() : play.error()) == errors[i]);
+        CHECK(bool(anno::app::load_play(*dir, files[i], strict)) == errors[i].empty());
+    }
+    stop = true;
+    CHECK(anno::app::scenario_start_errors(*dir, files, stop).empty());
+}
+
+TEST_CASE("play: scenarios only the extended script engine reads start, run and load again") {
+    const auto dir = anno::test::game_dir();
+    if (!dir) {
+        MESSAGE("skipping: ANNO1503_GAME_DIR not set");
+        return;
+    }
+    anno::app::FixedPlayOptions opt;
+    opt.rules = anno::sim::enhanced_mode_rules();
+    opt.extensions = anno::sim::enhanced_mode_extensions();
+    opt.enhanced_seams = true;
+    const auto source = anno::formats::GameSource::open(*dir);
+    REQUIRE(source.ok());
+    std::size_t extended = 0;
+    for (const auto& s : source.value().list_scenarios()) {
+        opt.extended_scenario = false;
+        if (anno::app::load_play(*dir, s.path, opt)) {
+            continue; // the mission commands read it
+        }
+        CAPTURE(s.name);
+        opt.extended_scenario = true;
+        auto play = anno::app::load_play(*dir, s.path, opt);
+        CHECK_MESSAGE(play.ok(), (play ? std::string() : play.error()));
+        if (!play) {
+            continue;
+        }
+        ++extended;
+        auto& w = play.value().world;
+        CHECK(w.extension_rules().scenario_script.extended == 1u);
+        CHECK(w.initialize_scripts() == "");
+        for (int i = 0; i < 40; ++i) {
+            (void)w.advance(250u);
+        }
+        CHECK(w.fault() == "");
+        CHECK(w.check_invariants() == "");
+        // What the script shows reaches the mission state, which the quest log reads.
+        for (const auto& q : w.extension_rules().scenario_script.quests) {
+            CHECK(std::any_of(w.mission().quests.begin(), w.mission().quests.end(),
+                              [&](const auto& m) {
+                                  return m.key == q.key && m.player == q.player.v &&
+                                         m.shown == q.visible;
+                              }));
+        }
+        auto again = anno::sim::World::load(w.save(), play.value().registry,
+                                            anno::sim::enhanced_seams(w.config()));
+        CHECK_MESSAGE(again.ok(), (again ? std::string() : again.error()));
+        if (again) {
+            CHECK(again.value().state_hash() == w.state_hash());
+        }
+    }
+    MESSAGE("extended scenarios: " << extended);
+}
+
 TEST_CASE("play component: tick 0 matches the viewer except objects the sim did not place" *
           doctest::test_suite("heavy")) {
     const auto dir = anno::test::game_dir();

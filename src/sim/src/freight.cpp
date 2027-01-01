@@ -11,7 +11,10 @@
 #include <anno/sim/ship_mover.hpp>
 #include <anno/sim/ship_orders.hpp>
 #include <anno/sim/ship_step.hpp>
+#include <anno/sim/scenario.hpp>
 #include <anno/sim/world.hpp>
+
+#include "ai_internal.hpp"
 
 namespace anno::sim {
 void FreightReceipts::credit(BuildingId warehouse, GoodsId good, FigureId ship,
@@ -184,6 +187,64 @@ ApplyResult FreightRoutes::assign(World& w, const Command& command,
     ship.freight = std::move(slot);
     observe(w, ship, FreightSignal::Assigned, nullptr, ctx);
     return {};
+}
+void FreightRoutes::start(World& w, const ScenarioSpec& spec, const std::vector<FigureId>& ids) {
+    const WorldTileSource water(w, ship_route_terrain_options());
+    const auto warehouse_at = [&](std::int32_t x, std::int32_t y) -> BuildingId {
+        const auto& kinds = w.rules().cargo.warehouse_prodtypes;
+        for (const auto& island : w.islands()) {
+            if (!island)
+                continue;
+            for (const auto& [id, key] : island->cache.by_id) {
+                const auto* b = island->find_building(id);
+                const auto* type = b != nullptr ? w.types().find(b->type) : nullptr;
+                if (type == nullptr ||
+                    !std::binary_search(kinds.begin(), kinds.end(), type->prodtype))
+                    continue;
+                const auto [fw, fh] = footprint(*type, b->rotation);
+                if (x >= b->x && y >= b->y && x < b->x + static_cast<std::int32_t>(fw) &&
+                    y < b->y + static_cast<std::int32_t>(fh))
+                    return id;
+            }
+        }
+        return {};
+    };
+    std::vector<TileXY> taken; // ships of different routes do not share a dock
+    for (std::size_t i = 0; i < spec.figures.size() && i < ids.size(); ++i) {
+        const auto& from = spec.figures[i];
+        auto* ship = find_figure(w.figures_, ids[i]);
+        if (from.route.size() < 2 || ship == nullptr || !ship->nav || ship->parent.valid())
+            continue;
+        FreightState route;
+        for (const auto& point : from.route) {
+            FreightStop stop;
+            stop.warehouse = warehouse_at(point.x, point.y);
+            stop.actions = point.actions;
+            const auto where = ShipCargo::destination(w, *ship, stop.warehouse, false);
+            if (where.status != Reject::None)
+                break;
+            const auto& island = *w.islands()[where.city.island.v];
+            const auto* b = island.find_building(stop.warehouse);
+            const auto dock = ai_detail::find_kontor_water_dock(
+                island, *island.city(where.city.city), *b, *w.types().find(b->type), water,
+                w.types(), w.rules().cargo, w.settings(), ship->pos, false, &w.figures(), ship->id, &taken);
+            if (!dock)
+                break;
+            stop.dock_x_q8 = dock->x * 256 + 128;
+            stop.dock_y_q8 = dock->y * 256 + 128;
+            route.stops.push_back(std::move(stop));
+        }
+        normalize(route.stops);
+        if (route.stops.size() != from.route.size() ||
+            definition(w, route.stops, true) != Reject::None)
+            continue;
+        for (const auto& stop : route.stops)
+            taken.push_back(TileXY{stop.dock_x_q8 >> 8, stop.dock_y_q8 >> 8});
+        route.status = from.route_running ? FreightStatus::Running : FreightStatus::Suspended;
+        route.last_tick = w.clock_.tick();
+        ++ship->freight_generation;
+        ship->freight.emplace() = std::move(route);
+    }
 }
 ApplyResult FreightRoutes::control(World& w, const Command& command,
                                    const ControlFreightRouteCmd& cmd, const InAdvance* ctx) {

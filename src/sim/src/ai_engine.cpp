@@ -451,6 +451,10 @@ void run_ai_pass(AiTraceSink* trace, const TickContext& tc, const SerialWorld& s
         if (!fleet_spent && (tc.ai_improved || !research_spent) &&
             memory.due(AiDomain::City, tc.tick, true)) {
             auto run_one_city = [&](std::size_t idx) -> bool {
+                if (tc.mission != nullptr && tc.mission->is_frozen(cities[idx].ref.island.v,
+                                                                   cities[idx].ref.city.v)) {
+                    return false;
+                }
                 if (memory.active()) {
                     cities[idx].memory = &memory;
                     memory.begin_city(cities[idx], tc, trace);

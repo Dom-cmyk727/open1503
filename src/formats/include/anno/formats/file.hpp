@@ -4,9 +4,18 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <optional>
+#include <span>
 #include <system_error>
 #include <vector>
+
+#ifdef __linux__ // Android too
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace anno::formats {
 
@@ -32,6 +41,39 @@ read_file(const std::filesystem::path& p) {
         return std::nullopt;
     }
     return out;
+}
+
+/// The bytes of a file for as long as `owner` lives. Mapped where the system can: only the parts in
+/// use take memory, and the system may drop them again. Otherwise read as a whole.
+struct FileView {
+    std::shared_ptr<const void> owner;
+    std::span<const std::uint8_t> bytes;
+};
+
+[[nodiscard]] inline std::optional<FileView> view_file(const std::filesystem::path& p) {
+#ifdef __linux__
+    if (const int fd = ::open(p.c_str(), O_RDONLY | O_CLOEXEC); fd >= 0) {
+        struct stat st{};
+        void* at = MAP_FAILED;
+        if (::fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) {
+            at = ::mmap(nullptr, static_cast<std::size_t>(st.st_size), PROT_READ, MAP_PRIVATE, fd, 0);
+        }
+        ::close(fd);
+        if (at != MAP_FAILED) {
+            const auto size = static_cast<std::size_t>(st.st_size);
+            return FileView{std::shared_ptr<const void>(
+                                at, [size](const void* q) { ::munmap(const_cast<void*>(q), size); }),
+                            {static_cast<const std::uint8_t*>(at), size}};
+        }
+    }
+#endif
+    auto read = read_file(p);
+    if (!read) {
+        return std::nullopt;
+    }
+    auto kept = std::make_shared<const std::vector<std::uint8_t>>(std::move(*read));
+    const std::span<const std::uint8_t> bytes(*kept);
+    return FileView{std::move(kept), bytes};
 }
 
 } // namespace anno::formats

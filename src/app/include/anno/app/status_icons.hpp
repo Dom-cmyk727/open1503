@@ -204,13 +204,25 @@ class StatusIconLayer {
 
     /// The units of `placed` at `time_ms`: each icon's current frame at its footprint centre, its
     /// anchor raised by PlacedStatusIcon::raise. Icons whose code the layer lacks are skipped.
+    /// `scale`: how many times their size they are drawn (GPU only), standing on the same point.
     [[nodiscard]] std::vector<render::UnitSprite> units(std::span<const PlacedStatusIcon> placed,
-                                                        std::uint64_t time_ms) const;
+                                                        std::uint64_t time_ms,
+                                                        float scale = 1.0F) const;
+
+    /// The tallest frame of all figures at zoom group 0, in scene pixels (0 without any). They are
+    /// about equally tall, but from 20 to 58 pixels wide.
+    [[nodiscard]] int height() const { return height_; }
 
     [[nodiscard]] std::size_t sets() const { return sets_.size(); }
 
   private:
     std::map<StatusIcon, std::vector<render::UnitSprite>> sets_;
+    int height_ = 0;
 };
+
+/// The scale for icons `height` pixels high at zoom group 0 to be at least `min_px` high on a screen
+/// whose tiles are `tile_px` wide (`tile0_px` at group 0). Between 1 and 2: from far away the icons
+/// of a dense town would otherwise cover it.
+[[nodiscard]] float status_icon_scale(int height, double tile_px, double tile0_px, float min_px);
 
 } // namespace anno::app

@@ -116,6 +116,38 @@ const char* pirates_name(sim::GenPirates p) {
     return "Active";
 }
 
+const char* fire_level_name(std::uint8_t level) {
+    switch (level) {
+    case sim::kFiresOff:
+        return "Off";
+    case sim::kFiresRare:
+        return "Rare";
+    case sim::kFiresFrequent:
+        return "Frequent";
+    default:
+        return "Normal";
+    }
+}
+
+const char* ai_difficulty_name(std::uint8_t level) {
+    static constexpr std::array<const char*, 4> kNames = {"Very Easy", "Easy", "Normal", "Hard"};
+    return kNames[std::min<std::size_t>(level, 3u)];
+}
+
+const char* price_level_name(std::uint8_t level) {
+    static constexpr std::array<const char*, 3> kNames = {"Low", "Normal", "High"};
+    return kNames[std::min<std::size_t>(level, 2u)];
+}
+
+std::string refund_name(std::uint8_t percent) {
+    return percent == 0u ? std::string(tr("None")) : std::to_string(percent) + "%";
+}
+
+/// The next choice in steps of 25 %, around from 100 % to none (and back with `up` false).
+std::uint8_t step_refund(std::uint8_t percent, bool up) {
+    return static_cast<std::uint8_t>((percent / 25u + (up ? 1u : 4u)) % 5u * 25u);
+}
+
 // 4-stage Wildlife Density labels:
 //   0 = Less (0.5x), 1 = Faithful (1.0x default), 2 = More (1.5x), 3 = Lush (2.0x).
 const char* wildlife_density_name(std::uint8_t level) {
@@ -264,6 +296,7 @@ void draw_world_preview_panel(UiCanvas& c, Rect panel, const sim::EndlessGenPara
 assets::Rgba g_cached_menu_bg;
 std::string g_cached_menu_edition;
 bool g_cached_menu_german = false;
+float g_cached_menu_zoom = 1.0f;
 
 void release_menu_backdrop_cache() {
     if (!g_cached_menu_bg.pixels.empty()) {
@@ -277,16 +310,15 @@ void draw_maritime_backdrop(UiCanvas& c, std::uint64_t now_ms, std::string_view 
     const int W = c.width();
     const int H = c.height();
     const bool de = is_german();
-    if (static_cast<int>(g_cached_menu_bg.width) != W ||
-        static_cast<int>(g_cached_menu_bg.height) != H ||
-        g_cached_menu_edition != edition_label || g_cached_menu_german != de) {
-        g_cached_menu_bg.width = static_cast<std::uint16_t>(W);
-        g_cached_menu_bg.height = static_cast<std::uint16_t>(H);
-        g_cached_menu_bg.pixels.resize(static_cast<std::size_t>(W) * static_cast<std::size_t>(H) *
-                                       4u);
+    if (g_cached_menu_bg.width != c.target().width || g_cached_menu_bg.height != c.target().height ||
+        g_cached_menu_zoom != c.zoom() || g_cached_menu_edition != edition_label || g_cached_menu_german != de) {
+        g_cached_menu_bg.width = c.target().width;
+        g_cached_menu_bg.height = c.target().height;
+        g_cached_menu_bg.pixels.resize(c.target().pixels.size());
+        g_cached_menu_zoom = c.zoom();
         g_cached_menu_edition = std::string(edition_label);
         g_cached_menu_german = de;
-        UiCanvas bc(g_cached_menu_bg);
+        UiCanvas bc(g_cached_menu_bg, 1.0f, c.zoom());
         bc.fill_gradient_v(Rect{0, 0, W, H}, theme::kMenuBgTop, theme::kMenuBgBot);
         const int sea_y = H * 2 / 3;
         bc.fill_gradient_v(Rect{0, sea_y, W, H - sea_y}, Color{18, 48, 76, 255},
@@ -353,8 +385,9 @@ draw_toasts(UiCanvas& c, UiState& state, std::uint64_t now_ms) {
         c.draw_text_centered(r, t.text, Color{255, 248, 232, 255}, tscale, true);
         y += bar_h + 8;
     }
-    return {static_cast<std::uint32_t>(std::min(first, c.height())),
-            static_cast<std::uint32_t>(std::min(y - 8, c.height()))};
+    const int rows = static_cast<int>(c.target().height);
+    return {static_cast<std::uint32_t>(std::min(c.edge(first), rows)),
+            static_cast<std::uint32_t>(std::min(c.edge(y - 8), rows))};
 }
 
 void render_main_menu(UiCanvas& c, UiState& st, const GameHudView& game, const UiInput& in,
@@ -369,20 +402,26 @@ void render_main_menu(UiCanvas& c, UiState& st, const GameHudView& game, const U
         return;
     }
     const int cx = W / 2;
-    const bool compact = (H < 690);
-    const int top_y = compact ? 8 : std::max(24, H / 2 - 255);
+    // The newest save, to go on with; imported .sav files are left to the list.
+    const auto newest = std::find_if(st.saves.begin(), st.saves.end(), [](const SaveSlotInfo& s) {
+        return s.path.extension() == ".o153save";
+    });
+    const bool has_newest = newest != st.saves.end();
+    const bool compact = (H < (has_newest ? 720 : 690) + (st.game_source_choice ? 48 : 0));
+    const int bh = compact ? 33 : 38;
+    const int gap = compact ? 7 : 10;
+    const int extra = has_newest ? bh + gap : 0;
+    const int top_y = compact ? 8 : std::max(24, H / 2 - 255 - extra / 2);
     draw_title_banner(c, cx, top_y);
 
     const int panel_w = 476;
-    const int panel_h = compact ? 394 : 444;
-    const Rect panel{cx - panel_w / 2, top_y + (compact ? 80 : 92), panel_w, panel_h};
+    const int panel_h = (compact ? 356 : 398) + extra + (st.game_source_choice ? bh + gap : 0);
+    const Rect panel{cx - panel_w / 2, top_y + (compact ? 84 : 96), panel_w, panel_h};
     c.draw_parchment_panel(panel, "MAIN MENU");
 
     int by = panel.y + (compact ? 38 : 44);
     const int bx = panel.x + 28;
     const int bw = panel.w - 56;
-    const int bh = compact ? 32 : 36;
-    const int gap = compact ? 6 : 9;
 
     const bool menu_enabled = !st.game_source_prompt && !st.startup_name_prompt &&
                               st.overlay == InGameOverlay::None;
@@ -406,10 +445,27 @@ void render_main_menu(UiCanvas& c, UiState& st, const GameHudView& game, const U
         }
     }
     by += 38;
+    if (extra != 0) {
+        std::string label = std::string(tr("Continue")) + ": " + newest->name;
+        if (UiCanvas::measure_text(label, 1) > bw - 16) {
+            while (UiCanvas::measure_text(label + "...", 1) > bw - 16) {
+                while ((static_cast<unsigned char>(label.back()) & 0xC0u) == 0x80u) {
+                    label.pop_back(); // the rest of a UTF-8 character
+                }
+                label.pop_back();
+            }
+            label += "...";
+        }
+        if (c.button(Rect{bx, by, bw, bh}, label, in, menu_enabled, theme::kAccentGreen)) {
+            out.actions.push_back(ActLoadSave{newest->path});
+        }
+        by += bh + gap;
+    }
     if (c.button(Rect{bx, by, bw, bh}, "New Endless Game (Enhanced)", in, menu_enabled,
                  theme::kAccentGreen)) {
         st.endless_params.allow_golondrina = false;
         st.endless_params.wildlife_density = st.graphics.wildlife_density;
+        st.sp_setup_rules = false;
         st.screen = AppScreen::SingleplayerSetup;
     }
     by += bh + gap;
@@ -433,13 +489,16 @@ void render_main_menu(UiCanvas& c, UiState& st, const GameHudView& game, const U
         st.menu_tab = InGameMenuTab::GraphicsWater;
     }
     by += bh + gap;
-    if (c.button(Rect{bx, by, bw, bh}, "Anno 1503 Game Folder (HE / GOG)", in, menu_enabled)) {
-        st.game_source_prompt = true;
-        st.game_source_first_start = false;
-        st.game_source_path_draft = st.game_source_current_path;
-        st.game_source_path_focused = false;
+    if (st.game_source_choice) {
+        if (c.button(Rect{bx, by, bw, bh}, "Anno 1503 Game Folder (HE / GOG)", in, menu_enabled)) {
+            st.game_source_prompt = true;
+            st.game_source_first_start = false;
+            st.game_source_path_draft = st.game_source_current_path;
+            st.game_source_path_focused = false;
+        }
+        by += bh + gap;
     }
-    by += bh + gap + 4;
+    by += 4;
     if (c.button(Rect{bx, by, bw, bh}, "Exit to Desktop", in, menu_enabled, theme::kAccentRed)) {
         out.actions.push_back(ActQuit{});
     }
@@ -551,8 +610,8 @@ void render_main_menu(UiCanvas& c, UiState& st, const GameHudView& game, const U
         const Rect modal{cx - 230, H / 2 - 110, 460, 220};
         c.draw_parchment_panel(modal, "WELCOME TO OPEN1503");
         c.draw_text(modal.x + 24, modal.y + 52,
-                    tr("Enter your Governor name (editable anytime in Main Menu"), theme::kInk);
-        c.draw_text(modal.x + 24, modal.y + 70, tr("or Multiplayer Lobby):"), theme::kInk);
+                    tr("Enter your Governor name (you can change it in the"), theme::kInk);
+        c.draw_text(modal.x + 24, modal.y + 70, tr("main menu or the multiplayer lobby):"), theme::kInk);
         const bool was_foc = st.startup_name_focused;
         c.text_field(Rect{modal.x + 24, modal.y + 100, modal.w - 48, 32}, st.mp_player_name,
                      "Governor", st.startup_name_focused, in, 24);
@@ -576,6 +635,54 @@ void render_main_menu(UiCanvas& c, UiState& st, const GameHudView& game, const U
             st.startup_name_prompt = false;
             st.startup_name_focused = false;
         }
+    }
+}
+
+/// The endless setup's second page: accidents, demolition refund, AI difficulty, prices and ore.
+void draw_sp_rules(UiCanvas& c, sim::EndlessGenParams& ep, Rect area, int rh, const UiInput& in) {
+    int y = area.y;
+    const auto row = [&](const char* label, const std::string& value, const char* hint,
+                         bool enabled) {
+        c.draw_text(area.x, y + (rh - 14) / 2, tr(label), enabled ? theme::kInk : theme::kInkMuted);
+        const int step = c.stepper(Rect{area.x + 236, y, area.w - 236, rh}, value, in, enabled);
+        c.draw_text(area.x, y + rh + 6, tr(hint), theme::kInkMuted);
+        y += rh + 44;
+        return step;
+    };
+    auto& g = ep.gameplay;
+    if (const int d = row("Fires:", ep.enhanced_rules ? fire_level_name(g.fires) : "Off",
+            ep.enhanced_rules ? "How often a fire breaks out in towns with settlers or higher."
+                              : "Fires need the Enhanced Gameplay Mode.",
+            ep.enhanced_rules);
+        d != 0) {
+        g.fires = static_cast<std::uint8_t>((g.fires + (d > 0 ? 1u : 3u)) % 4u);
+    }
+    if (row("Droughts:", g.droughts != 0u ? "On" : "Off",
+            "Now and then a drought dries out the fields of an island.", true) != 0) {
+        g.droughts = g.droughts != 0u ? 0u : 1u;
+    }
+    if (const int d = row("Demolition Refund:", refund_name(g.demolish_refund),
+            "Share of gold and materials. Less if damaged, nothing while on fire.", true);
+        d != 0) {
+        g.demolish_refund = step_refund(g.demolish_refund, d > 0);
+    }
+    auto& w = ep.choices;
+    const bool improved_ai = ep.enhanced_rules && ep.ai_mode != 0u;
+    if (const int d = row("AI Difficulty:", ai_difficulty_name(w.ai_difficulty),
+            improved_ai ? "Harder opponents found more towns and act faster."
+                        : "Only the improved AI knows difficulty levels.",
+            improved_ai);
+        d != 0) {
+        w.ai_difficulty = static_cast<std::uint8_t>((w.ai_difficulty + (d > 0 ? 1u : 3u)) % 4u);
+    }
+    if (const int d = row("Market Prices at Start:", price_level_name(w.prices),
+            "High prices bring more gold, low ones please the residents.", true);
+        d != 0) {
+        w.prices = static_cast<std::uint8_t>((w.prices + (d > 0 ? 1u : 2u)) % 3u);
+    }
+    if (row("Ore Deposits:", w.endless_ore != 0u ? "Endless" : "Limited",
+            "Limited deposits run out; then the mine needs another one.", true) != 0) {
+        w.endless_ore = w.endless_ore != 0u ? 0u : 1u;
     }
 }
 
@@ -606,128 +713,126 @@ void render_sp_setup(UiCanvas& c, UiState& st, const GameHudView& game, const Ui
     const int step = compact ? 28 : 33;
     const int extra_gap = compact ? 2 : 4;
 
-    // Mandatory Player Banner Colour Picker (12 distinct banner colours)
-    static constexpr const char* kBannerNamesEn[12] = {"Blue",   "Red",    "Yellow", "Teal",
-                                                       "Orange", "Green",  "Purple", "White",
-                                                       "Crimson","Indigo", "Gold",   "Coral"};
-    static constexpr const char* kBannerNamesDe[12] = {"Blau",   "Rot",    "Gelb",   "T\xC3\xBCrkis",
-                                                       "Orange", "Gr\xC3\xBCn", "Violett", "Wei\xC3\x9F",
-                                                       "Karmin", "Indigo", "Gold",   "Koralle"};
-    const auto& kBannerNames = is_german() ? kBannerNamesDe : kBannerNamesEn;
-    constexpr std::uint8_t kNumCols = static_cast<std::uint8_t>(theme::kPlayerColors.size());
-    const std::string col_hdr =
-        st.sp_player_colour
-            ? (std::string(is_german() ? "Wappenfarbe: " : "Banner Colour: ") +
-               kBannerNames[*st.sp_player_colour % kNumCols])
-            : std::string(tr("Banner Colour (Required):"));
-    c.draw_text(x, y + 6, col_hdr, st.sp_player_colour ? theme::kInk : theme::kAccentRed);
-    const int sw_x0 = x + 236;
-    for (std::uint8_t ci = 0; ci < kNumCols; ++ci) {
-        const Rect sr{sw_x0 + static_cast<int>(ci) * 26, y + 2, 22, 24};
-        const bool sel = (st.sp_player_colour.has_value() && *st.sp_player_colour == ci);
-        const bool hov = sr.contains(in.mouse_x, in.mouse_y);
-        c.fill_rect(sr, theme::kPlayerColors[ci]);
-        c.stroke_rect(sr, sel ? theme::kGoldBright : (hov ? theme::kCreamText : theme::kTimberDark),
-                      sel ? 3 : 1);
-        if (sel) {
-            c.draw_text_centered(sr, "*", ci == 2 || ci == 7 ? theme::kInk : theme::kCreamText);
+    if (st.sp_setup_rules) {
+        draw_sp_rules(c, ep, Rect{x, y + 8, rw, p.bottom() - y}, rh, in);
+    } else {
+        // Mandatory Player Banner Colour Picker (12 distinct banner colours)
+        static constexpr const char* kBannerNamesEn[12] = {"Blue",   "Red",    "Yellow", "Teal",
+                                                           "Orange", "Green",  "Purple", "White",
+                                                           "Crimson","Indigo", "Gold",   "Coral"};
+        static constexpr const char* kBannerNamesDe[12] = {"Blau",   "Rot",    "Gelb",   "T\xC3\xBCrkis",
+                                                           "Orange", "Gr\xC3\xBCn", "Violett", "Wei\xC3\x9F",
+                                                           "Karmin", "Indigo", "Gold",   "Koralle"};
+        const auto& kBannerNames = is_german() ? kBannerNamesDe : kBannerNamesEn;
+        constexpr std::uint8_t kNumCols = static_cast<std::uint8_t>(theme::kPlayerColors.size());
+        const std::string col_hdr =
+            st.sp_player_colour
+                ? (std::string(is_german() ? "Wappenfarbe: " : "Banner Colour: ") +
+                   kBannerNames[*st.sp_player_colour % kNumCols])
+                : std::string(tr("Banner Colour (Required):"));
+        c.draw_text(x, y + 6, col_hdr, st.sp_player_colour ? theme::kInk : theme::kAccentRed);
+        const int sw_x0 = x + 236;
+        for (std::uint8_t ci = 0; ci < kNumCols; ++ci) {
+            const Rect sr{sw_x0 + static_cast<int>(ci) * 26, y + 2, 22, 24};
+            const bool sel = (st.sp_player_colour.has_value() && *st.sp_player_colour == ci);
+            const bool hov = sr.contains(in.mouse_x, in.mouse_y);
+            c.fill_rect(sr, theme::kPlayerColors[ci]);
+            c.stroke_rect(sr, sel ? theme::kGoldBright : (hov ? theme::kCreamText : theme::kTimberDark),
+                          sel ? 3 : 1);
+            if (sel) {
+                c.draw_text_centered(sr, "*", ci == 2 || ci == 7 ? theme::kInk : theme::kCreamText);
+            }
+            if (hov && in.mouse_clicked) {
+                st.sp_player_colour = ci;
+            }
         }
-        if (hov && in.mouse_clicked) {
-            st.sp_player_colour = ci;
-        }
-    }
-    y += step + extra_gap;
+        y += step + extra_gap;
 
-    if (c.cycle_button(Rect{x, y, rw, rh}, "Total Parties (1-12):",
-                       std::to_string(ep.player_count) +
-                           (is_german() ? " Spieler (1 Mensch + " : " Players (1 Human + ") +
-                           std::to_string(ep.player_count > 0 ? ep.player_count - 1 : 0) +
-                           (is_german() ? " KI)" : " AI)"),
+        const std::string parties =
+            std::to_string(ep.player_count) +
+            (is_german() ? " Spieler (1 Mensch + " : " Players (1 Human + ") +
+            std::to_string(ep.player_count > 0 ? ep.player_count - 1 : 0) +
+            (is_german() ? " KI)" : " AI)");
+        if (const int d = c.stepper_row(Rect{x, y, rw, rh}, "Total Parties (1-12):", parties, in);
+            d != 0) {
+            const std::uint32_t most = sim::kMaxEndlessPlayers;
+            ep.player_count = d > 0 ? ep.player_count % most + 1u
+                                    : (ep.player_count > 1u ? ep.player_count - 1u : most);
+            ep.human_count = 1;
+        }
+        y += step;
+        // A row with "<" and ">" through the first `count` values of an enum, around at both ends.
+        const auto choice = [&]<class E>(const char* label, const char* name, E& value, int count) {
+            const int d = c.stepper_row(Rect{x, y, rw, rh}, label, name, in);
+            value = static_cast<E>((static_cast<int>(value) + d + count) % count);
+            y += step;
+        };
+        choice("World Size:", map_size_name(ep.map_size), ep.map_size, 4);
+        choice("Island Size:", island_size_name(ep.island_size), ep.island_size, 4);
+        choice("Island Density:", island_density_name(ep.island_density), ep.island_density, 3);
+        choice("Resources:", resources_name(ep.resources), ep.resources, 3);
+        choice("Fleet Start Mode:", start_mode_name(ep.start_mode), ep.start_mode, 2);
+        choice("Pirates:", pirates_name(ep.pirates), ep.pirates, 3);
+        static constexpr std::array<std::int64_t, 3> kTreasuries{20000, 40000, 80000};
+        if (const int d = c.stepper_row(Rect{x, y, rw, rh}, "Starting Treasury:",
+                                        format_gold(ep.starting_gold) + " Gold", in);
+            d != 0) {
+            const int at = ep.starting_gold < 40000 ? 0 : (ep.starting_gold < 80000 ? 1 : 2);
+            ep.starting_gold = kTreasuries[static_cast<std::size_t>((at + d + 3) % 3)];
+        }
+        y += step;
+        if (c.cycle_button(Rect{x, y, rw, rh}, "World Seed:",
+                           std::to_string(ep.seed) +
+                               (is_german() ? "  (Klick f. Zufall)" : "  (Click to Randomize)"),
+                           in)) {
+            ep.seed = static_cast<std::uint32_t>((ep.seed * 1664525u + 1013904223u) ^
+                                                 static_cast<std::uint32_t>(now_ms));
+        }
+        y += step + extra_gap;
+        const int right_col_x = x + rw / 2 + 4;
+        const int right_col_w = rw - (rw / 2 + 4);
+        c.checkbox(Rect{x, y, rw / 2 - 4, rh}, "Enhanced Gameplay Mode", ep.enhanced_rules, in);
+        bool enh_water = (st.graphics.water_style == render::WaterStyle::Enhanced);
+        if (c.checkbox(Rect{right_col_x, y, right_col_w, rh}, "Enhanced Water Graphics", enh_water,
                        in)) {
-        ep.player_count = (ep.player_count % sim::kMaxEndlessPlayers) + 1u;
-        ep.human_count = 1;
-    }
-    y += step;
-    if (c.cycle_button(Rect{x, y, rw, rh}, "World Size:", map_size_name(ep.map_size), in)) {
-        ep.map_size = static_cast<sim::GenMapSize>((static_cast<int>(ep.map_size) + 1) % 4);
-    }
-    y += step;
-    if (c.cycle_button(Rect{x, y, rw, rh}, "Island Size:", island_size_name(ep.island_size), in)) {
-        ep.island_size =
-            static_cast<sim::GenIslandSize>((static_cast<int>(ep.island_size) + 1) % 4);
-    }
-    y += step;
-    if (c.cycle_button(Rect{x, y, rw, rh}, "Island Density:", island_density_name(ep.island_density),
-                       in)) {
-        ep.island_density =
-            static_cast<sim::GenIslandDensity>((static_cast<int>(ep.island_density) + 1) % 3);
-    }
-    y += step;
-    if (c.cycle_button(Rect{x, y, rw, rh}, "Resources:", resources_name(ep.resources), in)) {
-        ep.resources = static_cast<sim::GenResources>((static_cast<int>(ep.resources) + 1) % 3);
-    }
-    y += step;
-    if (c.cycle_button(Rect{x, y, rw, rh}, "Fleet Start Mode:", start_mode_name(ep.start_mode),
-                       in)) {
-        ep.start_mode = ep.start_mode == sim::GenStartMode::Spread ? sim::GenStartMode::Together
-                                                                   : sim::GenStartMode::Spread;
-    }
-    y += step;
-    if (c.cycle_button(Rect{x, y, rw, rh}, "Pirates:", pirates_name(ep.pirates), in)) {
-        ep.pirates = static_cast<sim::GenPirates>((static_cast<int>(ep.pirates) + 1) % 3);
-    }
-    y += step;
-    if (c.cycle_button(Rect{x, y, rw, rh}, "Starting Treasury:",
-                       format_gold(ep.starting_gold) + " Gold", in)) {
-        ep.starting_gold = ep.starting_gold < 40000 ? 40000 : (ep.starting_gold < 80000 ? 80000 : 20000);
-    }
-    y += step;
-    if (c.cycle_button(Rect{x, y, rw, rh}, "World Seed:",
-                       std::to_string(ep.seed) +
-                           (is_german() ? "  (Klick f. Zufall)" : "  (Click to Randomize)"),
-                       in)) {
-        ep.seed = static_cast<std::uint32_t>((ep.seed * 1664525u + 1013904223u) ^
-                                             static_cast<std::uint32_t>(now_ms));
-    }
-    y += step + extra_gap;
-    const int right_col_x = x + rw / 2 + 4;
-    const int right_col_w = rw - (rw / 2 + 4);
-    c.checkbox(Rect{x, y, rw / 2 - 4, rh}, "Enhanced Gameplay Mode", ep.enhanced_rules, in);
-    bool enh_water = (st.graphics.water_style == render::WaterStyle::Enhanced);
-    if (c.checkbox(Rect{right_col_x, y, right_col_w, rh}, "Enhanced Water Graphics", enh_water,
-                   in)) {
-        st.graphics.water_style =
-            enh_water ? render::WaterStyle::Enhanced : render::WaterStyle::Original;
-        out.actions.push_back(ActApplyGraphics{st.graphics});
-    }
-    y += step + extra_gap;
-    c.draw_text(x, y + (rh - 14) / 2, tr("AI:"), theme::kInk);
-    if (c.button(Rect{x + 36, y + 2, 148, rh - 4},
-                 ep.ai_mode != 0u ? "Improved" : "Classic", in)) {
-        ep.ai_mode = ep.ai_mode != 0u ? 0u : 1u;
-    }
-    if (ep.ai_mode != 0u) {
-        c.checkbox(Rect{right_col_x, y, right_col_w, rh}, "AI Gold Bonus (Subsidy)",
-                   ep.ai_subsidy, in);
-    }
-    y += step + extra_gap;
-    c.checkbox(Rect{x, y, rw / 2 - 4, rh}, "Any-Side Road Access", ep.any_side_road_access, in);
-    c.checkbox(Rect{right_col_x, y, right_col_w, rh},
-               is_german() ? "Sandbox-Modus (10M Gold + 5k)" : "Sandbox Mode (10M Gold + 5k)",
-               ep.sandbox_mode, in);
-    y += step + extra_gap;
-    c.checkbox(Rect{x, y, rw, rh}, "Allow La Golondrina construction", ep.allow_golondrina, in);
-    c.draw_text(x + 28, y + rh, tr("Fast, lightly armed trader for long routes."), theme::kInkMuted);
-    y += rh + (compact ? 22 : 24);
-    if (c.cycle_button(Rect{x, y, rw, rh}, "Wildlife Density:",
-                       wildlife_density_name(ep.wildlife_density), in)) {
-        ep.wildlife_density = static_cast<std::uint8_t>((ep.wildlife_density + 1u) % 4u);
+            st.graphics.water_style =
+                enh_water ? render::WaterStyle::Enhanced : render::WaterStyle::Original;
+            out.actions.push_back(ActApplyGraphics{st.graphics});
+        }
+        y += step + extra_gap;
+        c.draw_text(x, y + (rh - 14) / 2, tr("AI:"), theme::kInk);
+        if (c.button(Rect{x + 36, y + 2, 148, rh - 4},
+                     ep.ai_mode != 0u ? "Improved" : "Classic", in)) {
+            ep.ai_mode = ep.ai_mode != 0u ? 0u : 1u;
+        }
+        if (ep.ai_mode != 0u) {
+            c.checkbox(Rect{right_col_x, y, right_col_w, rh}, "AI Gold Bonus (Subsidy)",
+                       ep.ai_subsidy, in);
+        }
+        y += step + extra_gap;
+        c.checkbox(Rect{x, y, rw / 2 - 4, rh}, "Any-Side Road Access", ep.any_side_road_access, in);
+        c.checkbox(Rect{right_col_x, y, right_col_w, rh},
+                   is_german() ? "Sandbox-Modus (10M Gold + 5k)" : "Sandbox Mode (10M Gold + 5k)",
+                   ep.sandbox_mode, in);
+        y += step + extra_gap;
+        c.checkbox(Rect{x, y, rw, rh}, "Allow La Golondrina construction", ep.allow_golondrina, in);
+        c.draw_text(x + 28, y + rh, tr("Fast, lightly armed trader for long routes."), theme::kInkMuted);
+        y += rh + (compact ? 16 : 20);
+        if (const int d = c.stepper_row(Rect{x, y, rw, rh}, "Wildlife Density:",
+                                        wildlife_density_name(ep.wildlife_density), in);
+            d != 0) {
+            ep.wildlife_density = static_cast<std::uint8_t>((ep.wildlife_density + 4 + d) % 4);
+        }
     }
 
     const int fy = p.bottom() - (compact ? 42 : 50);
     const int fbh = compact ? 30 : 36;
     if (c.button(Rect{x, fy, 150, fbh}, "< Back", in)) {
         st.screen = AppScreen::MainMenu;
+    }
+    if (c.button(Rect{x + 158, fy, 166, fbh}, st.sp_setup_rules ? "World & Map" : "More Rules...",
+                 in, true, theme::kAccentBlue)) {
+        st.sp_setup_rules = !st.sp_setup_rules;
     }
     const bool colour_ready = st.sp_player_colour.has_value();
     if (c.button(Rect{p.right() - 260, fy, 232, fbh},
@@ -752,87 +857,197 @@ void render_sp_setup(UiCanvas& c, UiState& st, const GameHudView& game, const Ui
     }
 }
 
+/// Scrolls a list of `count` rows by wheel, by dragging the rows and by its bar. Returns the width
+/// the bar takes from the rows, 0 when all of them fit.
+int list_scroll(UiCanvas& c, const UiInput& in, Rect list, int row_h, int count, int& scroll,
+                std::optional<ListGrab>& grab) {
+    const int visible = std::max(1, list.h / row_h);
+    const int max_scroll = std::max(0, count - visible);
+    constexpr int kBarW = 26;
+    const Rect bar{list.right() - kBarW + 4, list.y, kBarW - 4, list.h};
+    if (!in.mouse_down || max_scroll == 0) {
+        grab.reset();
+    }
+    if (max_scroll > 0) {
+        const int thumb_h = std::max(28, bar.h * visible / count);
+        const int travel = std::max(1, bar.h - thumb_h);
+        if (list.contains(in.mouse_x, in.mouse_y)) {
+            scroll -= in.wheel_y;
+            if (in.mouse_clicked && in.mouse_down) {
+                grab = {in.mouse_y, scroll, bar.contains(in.mouse_x, in.mouse_y)};
+            }
+        }
+        if (grab && grab->bar) {
+            scroll = ((in.mouse_y - bar.y - thumb_h / 2) * max_scroll + travel / 2) / travel;
+        } else if (grab) {
+            scroll = grab->scroll + (grab->y - in.mouse_y) / row_h;
+        }
+        scroll = std::clamp(scroll, 0, max_scroll);
+        c.fill_rect(bar, theme::kParchmentDark);
+        c.stroke_rect(bar, theme::kTimberLight, 1);
+        c.fill_rect(Rect{bar.x + 2, bar.y + travel * scroll / max_scroll, bar.w - 4, thumb_h},
+                    theme::kButtonHover);
+        return kBarW;
+    }
+    scroll = 0;
+    return 0;
+}
+
+int save_list_scroll(UiCanvas& c, UiState& st, const UiInput& in, Rect list, int row_h) {
+    return list_scroll(c, in, list, row_h, static_cast<int>(st.saves.size()), st.save_scroll,
+                       st.save_grab);
+}
+
+/// A mission of the campaign: its files are "S01_01_01" and on.
+bool is_mission(const formats::ScenarioEntry& s) {
+    return s.category.find("Kampagne") != std::string::npos && s.name.size() == 9 &&
+           s.name.compare(0, 1, "S") == 0 && s.name[3] == '_' && s.name[6] == '_';
+}
+
+/// The tabs of the list of scenarios.
+constexpr std::array<const char*, 5> kScenarioTabs = {"Campaign", "Scenarios", "Endless Maps",
+                                                      "Tutorial", "Multiplayer"};
+int scenario_tab_of(const formats::ScenarioEntry& s) {
+    return is_mission(s)                                        ? 0
+           : s.multiplayer                                      ? 4
+           : s.category.find("Tutorial") != std::string::npos ? 3
+           : s.endless                                          ? 2
+                                                                : 1;
+}
+/// "3.  Helter-Skelter": the name the map gives itself, else its file's.
+std::string scenario_label(const formats::ScenarioEntry& s) {
+    const auto& name = s.title.empty() ? s.name : s.title;
+    return is_mission(s) ? std::to_string((s.name[4] - '0') * 10 + s.name[5] - '0') + ".  " + name
+                         : name;
+}
+
+} // namespace
+
+std::optional<std::size_t> UiState::next_mission(std::string_view after) const {
+    bool passed = after.empty();
+    for (std::size_t i = 0; i < scenarios.size(); ++i) {
+        const auto& s = scenarios[i];
+        if (!is_mission(s))
+            continue;
+        if (passed && (!after.empty() || std::find(campaign_won.begin(), campaign_won.end(),
+                                                   s.name) == campaign_won.end()))
+            return i;
+        passed = passed || s.name == after;
+    }
+    return std::nullopt;
+}
+
+namespace {
+ActStartScenario start_scenario(const UiState& st, std::size_t idx) {
+    return ActStartScenario{st.scenarios[idx].path,       st.scenario_enhanced_rules,
+                            st.scenario_ai_mode,          st.scenario_ai_subsidy,
+                            st.scenario_allow_golondrina, st.graphics.wildlife_density};
+}
+
 void render_scenario_browser(UiCanvas& c, UiState& st, const GameHudView& game, const UiInput& in,
                              std::uint64_t now_ms, UiRenderResult& out) {
     draw_maritime_backdrop(c, now_ms, game.edition_label);
     const int cx = c.width() / 2;
     const int cy = c.height() / 2;
-    const Rect p{cx - 370, std::max(24, cy - 280), 740, 560};
+    const Rect p{cx - 350, std::max(24, cy - 270), 700, 540};
     c.draw_parchment_panel(p, "SCENARIOS & HISTORY EDITION MAPS");
 
-    // Category filter strip: All, Campaign, Singleplayer, Tutorial, Endless, Multiplayer
-    static constexpr const char* kCatLabels[6] = {"All",      "Campaign", "Single",
-                                                  "Tutorial", "Endless",  "Multi"};
-    const int tab_y = p.y + 46;
-    const int tab_w = (p.w - 48 - 5 * 6) / 6;
-    for (int t = 0; t < 6; ++t) {
-        const Rect tr{p.x + 24 + t * (tab_w + 6), tab_y, tab_w, 26};
-        const bool active = (st.scenario_category_filter == t);
-        if (c.button(tr, kCatLabels[t], in, true,
-                     active ? theme::kAccentBlue : theme::kTimberMid)) {
-            st.scenario_category_filter = t;
-            st.scenario_scroll = 0;
+    // One tab for each kind there is.
+    std::array<int, kScenarioTabs.size()> counts{};
+    for (const auto& s : st.scenarios) {
+        ++counts[static_cast<std::size_t>(scenario_tab_of(s))];
+    }
+    const auto tabs = std::count_if(counts.begin(), counts.end(), [](int n) { return n > 0; });
+    const auto next = st.next_mission();
+    const auto open_tab = [&](int tab) {
+        st.scenario_tab = tab;
+        st.scenario_grab.reset();
+        const auto first = std::find_if(st.scenarios.begin(), st.scenarios.end(), [&](const auto& s) {
+            return scenario_tab_of(s) == tab;
+        });
+        st.scenario_selected = tab == 0 && next ? static_cast<int>(*next)
+                                                : static_cast<int>(first - st.scenarios.begin());
+        // The next mission stands in view (list_scroll keeps this within the list).
+        const auto above = std::count_if(st.scenarios.begin(),
+                                         st.scenarios.begin() + st.scenario_selected,
+                                         [&](const auto& s) { return scenario_tab_of(s) == tab; });
+        st.scenario_scroll = std::max(0, static_cast<int>(above) - 4);
+    };
+    if (tabs > 0 && (st.scenario_tab < 0 || counts[static_cast<std::size_t>(st.scenario_tab)] == 0)) {
+        open_tab(static_cast<int>(
+            std::find_if(counts.begin(), counts.end(), [](int n) { return n > 0; }) -
+            counts.begin()));
+    }
+    const int tabs_h = tabs > 1 ? 34 : 0;
+    if (tabs > 1) {
+        const int tab_w = (p.w - 48) / static_cast<int>(tabs);
+        int tx = p.x + 24;
+        for (int tab = 0; tab < static_cast<int>(counts.size()); ++tab) {
+            const auto t = static_cast<std::size_t>(tab);
+            if (counts[t] == 0) {
+                continue;
+            }
+            if (c.button(Rect{tx, p.y + 50, tab_w - 4, 30}, kScenarioTabs[t], in, true,
+                         tab == st.scenario_tab ? theme::kAccentBlue : theme::kButtonNorm)) {
+                open_tab(tab);
+            }
+            tx += tab_w;
         }
     }
-
-    auto cat_matches = [](const formats::ScenarioEntry& sc, int filter) -> bool {
-        if (filter == 0) return true;
-        std::string low = sc.category;
-        for (char& ch : low) {
-            if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
-        }
-        if (filter == 1) return low.find("kampagne") != std::string::npos;
-        if (filter == 2) return low.find("single") != std::string::npos && !sc.endless;
-        if (filter == 3) return low.find("tutorial") != std::string::npos;
-        if (filter == 4) return sc.endless && !sc.multiplayer;
-        if (filter == 5) return sc.multiplayer;
-        return true;
-    };
-    auto friendly_cat = [](const std::string& cat) -> const char* {
-        std::string low = cat;
-        for (char& ch : low) {
-            if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
-        }
-        if (low.find("kampagne") != std::string::npos) return "Campaign";
-        if (low == "0200single") return "Single";
-        if (low == "0201singleaddon") return "Add-On";
-        if (low.find("tutorial") != std::string::npos) return "Tutorial";
-        if (low.find("multiendlos") != std::string::npos) return "MP Endless";
-        if (low.find("multi") != std::string::npos) return "Multiplayer";
-        if (low.find("endlos") != std::string::npos) return "Endless";
-        return cat.empty() ? "Scenario" : cat.c_str();
-    };
-
-    std::vector<int> filtered;
-    filtered.reserve(st.scenarios.size());
-    for (int i = 0; i < static_cast<int>(st.scenarios.size()); ++i) {
-        if (cat_matches(st.scenarios[static_cast<std::size_t>(i)], st.scenario_category_filter)) {
-            filtered.push_back(i);
+    std::vector<int> shown; // the entries of the tab
+    for (std::size_t i = 0; i < st.scenarios.size(); ++i) {
+        if (scenario_tab_of(st.scenarios[i]) == st.scenario_tab) {
+            shown.push_back(static_cast<int>(i));
         }
     }
-
-    const Rect list_box{p.x + 24, tab_y + 34, p.w - 48, 356};
+    const bool campaign = st.scenario_tab == 0 && !shown.empty();
+    const Rect list_box{p.x + 24, p.y + 52 + tabs_h, p.w - 48, (campaign ? 336 : 376) - tabs_h};
     c.fill_rect(list_box, theme::kParchmentDeep);
     c.stroke_rect(list_box, theme::kTimberLight, 1);
 
     const int visible_rows = list_box.h / 28;
-    if (in.wheel_y != 0 && list_box.contains(in.mouse_x, in.mouse_y)) {
-        st.scenario_scroll -= in.wheel_y * 2;
+    const Rect rows{list_box.x + 2, list_box.y + 2, list_box.w - 4, visible_rows * 28};
+    const auto held = st.scenario_grab;
+    const int bar_w = list_scroll(c, in, rows, 28, static_cast<int>(shown.size()),
+                                  st.scenario_scroll, st.scenario_grab);
+    // A row is chosen when the finger leaves it without having scrolled, so that dragging the list
+    // chooses nothing. A tap within one frame, or in a list that fits, counts at once.
+    std::optional<int> tapped_y;
+    if (in.mouse_clicked && !st.scenario_grab) {
+        tapped_y = in.mouse_y;
+    } else if (held && !held->bar && !in.mouse_down && held->scroll == st.scenario_scroll) {
+        tapped_y = held->y;
     }
-    const int max_scroll = std::max(0, static_cast<int>(filtered.size()) - visible_rows);
-    st.scenario_scroll = std::clamp(st.scenario_scroll, 0, max_scroll);
 
-    if (filtered.empty()) {
-        c.draw_text_centered(list_box, "No .sze scenarios found in this category.", theme::kInkMuted);
+    const auto starts = [&](int idx) {
+        const auto i = static_cast<std::size_t>(idx);
+        return i >= st.scenario_errors.size() || st.scenario_errors[i].empty();
+    };
+    const auto start = [&](std::size_t idx) {
+        out.actions.push_back(start_scenario(st, idx));
+    };
+    if (campaign) {
+        const auto label = next ? std::string(tr("Continue campaign")) + ":  " + scenario_label(st.scenarios[*next])
+                                : std::string(tr("Campaign completed"));
+        if (c.button(Rect{p.x + 24, list_box.bottom() + 6, p.w - 48, 32}, label, in,
+                     next && starts(static_cast<int>(*next)), theme::kAccentGreen)) {
+            start(*next);
+        }
+    }
+    const int options_y = list_box.bottom() + (campaign ? 50 : 10);
+    if (st.scenarios.empty()) {
+        c.draw_text_centered(list_box, "No .sze scenarios found in game directory.", theme::kInkMuted);
     } else {
         for (int i = 0; i < visible_rows; ++i) {
-            const int fidx = st.scenario_scroll + i;
-            if (fidx >= static_cast<int>(filtered.size())) {
+            if (st.scenario_scroll + i >= static_cast<int>(shown.size())) {
                 break;
             }
-            const int idx = filtered[static_cast<std::size_t>(fidx)];
+            const int idx = shown[static_cast<std::size_t>(st.scenario_scroll + i)];
             const auto& sc = st.scenarios[static_cast<std::size_t>(idx)];
-            const Rect row{list_box.x + 2, list_box.y + 2 + i * 28, list_box.w - 4, 26};
+            const Rect row{rows.x, rows.y + i * 28, rows.w - bar_w, 26};
+            if (tapped_y && row.contains(held ? row.x : in.mouse_x, *tapped_y)) {
+                st.scenario_selected = idx;
+            }
             const bool sel = (idx == st.scenario_selected);
             const bool hov = row.contains(in.mouse_x, in.mouse_y);
             if (sel) {
@@ -840,29 +1055,32 @@ void render_scenario_browser(UiCanvas& c, UiState& st, const GameHudView& game, 
             } else if (hov) {
                 c.fill_rect(row, Color{198, 178, 138, 255});
             }
-            std::string label = std::string("[") + friendly_cat(sc.category) + "]  ";
-            if (!sc.title.empty() && sc.title != sc.name) {
-                label += sc.title + "  (" + sc.name + ")";
-            } else {
-                label += sc.name;
-            }
-            c.draw_text(row.x + 10, row.y + 6, label, sel ? theme::kGoldBright : theme::kInk, 1,
-                        sel);
-            if (hov && in.mouse_clicked) {
-                st.scenario_selected = idx;
+            const std::string label = scenario_label(sc);
+            const Color ink = !starts(idx) ? (sel ? theme::kParchmentDark : theme::kInkMuted)
+                                           : (sel ? theme::kGoldBright : theme::kInk);
+            c.draw_text(row.x + 10, row.y + 6, label, ink, 1, sel);
+            const bool won = is_mission(sc) && std::find(st.campaign_won.begin(), st.campaign_won.end(),
+                                                         sc.name) != st.campaign_won.end();
+            const auto mark = !starts(idx)                                     ? tr("not playable yet")
+                              : won                                            ? tr("won")
+                              : next && *next == static_cast<std::size_t>(idx) ? tr("next")
+                                                                               : std::string_view{};
+            if (!mark.empty()) {
+                c.draw_text(row.right() - 10 - c.measure_text(mark), row.y + 6, mark,
+                            won && !sel ? theme::kAccentGreen : ink);
             }
         }
     }
 
-    c.checkbox(Rect{p.x + 24, list_box.bottom() + 10, 278, 28},
-               "Enhanced Rules (Economy + AI)", st.scenario_enhanced_rules, in);
+    c.checkbox(Rect{p.x + 24, options_y, 290, 28},
+               "Enable Enhanced Rules", st.scenario_enhanced_rules, in);
     if (st.scenario_enhanced_rules) {
-        if (c.cycle_button(Rect{p.x + 314, list_box.bottom() + 10, 174, 28}, "AI:",
+        if (c.cycle_button(Rect{p.x + 324, options_y, 170, 28}, "AI:",
                            st.scenario_ai_mode != 0u ? "Improved" : "Classic", in)) {
             st.scenario_ai_mode = st.scenario_ai_mode != 0u ? 0u : 1u;
         }
         if (st.scenario_ai_mode != 0u) {
-            c.checkbox(Rect{p.x + 498, list_box.bottom() + 10, 118, 28}, "AI Bonus",
+            c.checkbox(Rect{p.x + 502, options_y, 114, 28}, "AI Bonus",
                        st.scenario_ai_subsidy, in);
         }
     }
@@ -875,14 +1093,11 @@ void render_scenario_browser(UiCanvas& c, UiState& st, const GameHudView& game, 
                st.scenario_allow_golondrina, in);
     const bool has_sel =
         st.scenario_selected >= 0 &&
-        st.scenario_selected < static_cast<int>(st.scenarios.size());
+        st.scenario_selected < static_cast<int>(st.scenarios.size()) &&
+        starts(st.scenario_selected);
     if (c.button(Rect{p.right() - 224, fy, 200, 36}, "Play Scenario", in, has_sel,
                  theme::kAccentGreen)) {
-        const auto& sc = st.scenarios[static_cast<std::size_t>(st.scenario_selected)];
-        out.actions.push_back(ActStartScenario{sc.path, st.scenario_enhanced_rules,
-                                               st.scenario_ai_mode, st.scenario_ai_subsidy,
-                                               st.scenario_allow_golondrina,
-                                               st.graphics.wildlife_density});
+        start(static_cast<std::size_t>(st.scenario_selected));
     }
 }
 
@@ -902,17 +1117,13 @@ void render_load_screen(UiCanvas& c, UiState& st, const GameHudView& game, const
         c.draw_text_centered(list_box, "No saved games in saves/ folder yet.", theme::kInkMuted);
     } else {
         constexpr int kRowH = 38;
-        const int vis = std::max(1, (list_box.h - 12) / kRowH);
-        const int max_scroll = std::max(0, static_cast<int>(st.saves.size()) - vis);
-        if (list_box.contains(in.mouse_x, in.mouse_y) && in.wheel_y != 0) {
-            st.load_screen_scroll = std::clamp(st.load_screen_scroll - in.wheel_y, 0, max_scroll);
-        }
-        st.load_screen_scroll = std::clamp(st.load_screen_scroll, 0, max_scroll);
-        int y = list_box.y + 8;
-        for (int idx = st.load_screen_scroll;
-             idx < static_cast<int>(st.saves.size()) && y + 34 <= list_box.bottom(); ++idx) {
-            const auto& s = st.saves[static_cast<std::size_t>(idx)];
-            const Rect row{list_box.x + 8, y, list_box.w - 16, 32};
+        const Rect rows{list_box.x + 8, list_box.y + 8, list_box.w - 16, 9 * kRowH};
+        const int bar_w = save_list_scroll(c, st, in, rows, kRowH);
+        int y = rows.y;
+        for (std::size_t i = static_cast<std::size_t>(st.save_scroll);
+             i < st.saves.size() && y + 34 < list_box.bottom(); ++i) {
+            const auto& s = st.saves[i];
+            const Rect row{rows.x, y, rows.w - bar_w, 32};
             c.fill_rect(row, theme::kParchment);
             c.stroke_rect(row, theme::kTimberLight, 1);
             char info[128];
@@ -925,21 +1136,6 @@ void render_load_screen(UiCanvas& c, UiState& st, const GameHudView& game, const
                 out.actions.push_back(ActLoadSave{s.path});
             }
             y += kRowH;
-        }
-        if (max_scroll > 0) {
-            if (c.button(Rect{p.right() - 190, p.bottom() - 52, 74, 36}, "Prev", in,
-                         st.load_screen_scroll > 0)) {
-                st.load_screen_scroll = std::max(0, st.load_screen_scroll - vis);
-            }
-            if (c.button(Rect{p.right() - 108, p.bottom() - 52, 84, 36}, "Next", in,
-                         st.load_screen_scroll < max_scroll)) {
-                st.load_screen_scroll = std::min(max_scroll, st.load_screen_scroll + vis);
-            }
-            char pg[32];
-            std::snprintf(pg, sizeof(pg), "%d-%d / %zu", st.load_screen_scroll + 1,
-                          std::min(static_cast<int>(st.saves.size()), st.load_screen_scroll + vis),
-                          st.saves.size());
-            c.draw_text(p.x + 186, p.bottom() - 40, pg, theme::kInkMuted);
         }
     }
 
@@ -1071,6 +1267,8 @@ void render_mp_home(UiCanvas& c, UiState& st, const GameHudView& game, const MpH
         cfg.allow_jip = true;
         cfg.any_side_road_access = st.endless_params.any_side_road_access;
         cfg.wildlife_density = st.graphics.wildlife_density;
+        cfg.gameplay = st.endless_params.gameplay;
+        cfg.choices = st.endless_params.choices;
         out.actions.push_back(ActHostMp{parse_port_or(st.mp_port_str, 15030), cfg.host_name, cfg});
     }
 
@@ -1430,16 +1628,18 @@ void render_mp_lobby(UiCanvas& c, UiState& st, const GameHudView& game, const Mp
     c.draw_text(right.right() - 12 - UiCanvas::measure_text(perm_badge), right.y + 6, perm_badge,
                 perm_col);
 
-    // Two clean tabs: World & Map (0) | Rules & Gameplay (1)
+    // Tabs: World & Map (0) | Rules & Gameplay (1) | More Rules (2)
     const int tab_y = right.y + 32;
-    const int tab_w = (right.w - 20) / 2;
-    if (c.tab_button(Rect{right.x + 8, tab_y, tab_w - 2, 28}, "World & Map",
-                     st.mp_lobby_settings_tab == 0u, base_in)) {
-        st.mp_lobby_settings_tab = 0u;
-    }
-    if (c.tab_button(Rect{right.x + 10 + tab_w, tab_y, right.w - 18 - tab_w, 28},
-                     "Rules & Gameplay", st.mp_lobby_settings_tab == 1u, base_in)) {
-        st.mp_lobby_settings_tab = 1u;
+    static constexpr std::array<const char*, 3> kTabs = {"World & Map", "Rules & Gameplay",
+                                                         "More Rules"};
+    const int tab_w = (right.w - 16) / 3;
+    for (int i = 0; i < 3; ++i) {
+        const auto tab = static_cast<std::uint8_t>(i);
+        if (c.tab_button(Rect{right.x + 8 + i * tab_w, tab_y, tab_w - 2, 28},
+                         kTabs[static_cast<std::size_t>(i)], st.mp_lobby_settings_tab == tab,
+                         base_in)) {
+            st.mp_lobby_settings_tab = tab;
+        }
     }
 
     bool cfg_changed = false;
@@ -1599,6 +1799,44 @@ void render_mp_lobby(UiCanvas& c, UiState& st, const GameHudView& game, const Mp
         if (dec || inc) {
             cfg.wildlife_density =
                 static_cast<std::uint8_t>((cfg.wildlife_density + (inc ? 1u : 3u)) % 4u);
+            cfg_changed = true;
+        }
+    } else if (st.mp_lobby_settings_tab == 2u) {
+        auto& g = cfg.gameplay;
+        bool dec = false, inc = false;
+        draw_setting_stepper(
+            0, "Fires", std::string(tr(cfg.enhanced_rules ? fire_level_name(g.fires) : "Off")),
+            cfg.enhanced_rules, dec, inc);
+        if (dec || inc) {
+            g.fires = static_cast<std::uint8_t>((g.fires + (inc ? 1u : 3u)) % 4u);
+            cfg_changed = true;
+        }
+        bool droughts = g.droughts != 0u;
+        if (draw_setting_toggle(1, "Droughts", droughts, true)) {
+            g.droughts = droughts ? 1u : 0u;
+            cfg_changed = true;
+        }
+        draw_setting_stepper(2, "Demolition Refund", refund_name(g.demolish_refund), true, dec, inc);
+        if (dec || inc) {
+            g.demolish_refund = step_refund(g.demolish_refund, inc);
+            cfg_changed = true;
+        }
+        auto& w = cfg.choices;
+        draw_setting_stepper(3, "AI Difficulty", std::string(tr(ai_difficulty_name(w.ai_difficulty))),
+                             cfg.enhanced_rules && cfg.ai_mode != 0u, dec, inc);
+        if (dec || inc) {
+            w.ai_difficulty = static_cast<std::uint8_t>((w.ai_difficulty + (inc ? 1u : 3u)) % 4u);
+            cfg_changed = true;
+        }
+        draw_setting_stepper(4, "Market Prices at Start", std::string(tr(price_level_name(w.prices))),
+                             true, dec, inc);
+        if (dec || inc) {
+            w.prices = static_cast<std::uint8_t>((w.prices + (inc ? 1u : 2u)) % 3u);
+            cfg_changed = true;
+        }
+        bool endless_ore = w.endless_ore != 0u;
+        if (draw_setting_toggle(5, "Endless Ore Deposits", endless_ore, true)) {
+            w.endless_ore = endless_ore ? 1u : 0u;
             cfg_changed = true;
         }
     } else {
@@ -1945,7 +2183,18 @@ void render_ingame_menu(UiCanvas& c, UiState& st, const GameHudView& game, const
                 c.draw_text(bx + btn_w + 8, y + 7, tr("Host only"), theme::kInkMuted);
             }
             y += 42;
-            if (c.button(Rect{bx, y, btn_w, 34}, "Return to Main Menu", in, true,
+            int menu_x = bx, menu_w = btn_w;
+            if (!game.mission_lines.empty()) { // beside it: a small screen has no room for a row
+                menu_w = (btn_w - 8) / 2;
+                menu_x = bx + menu_w + 8;
+                if (c.button(Rect{bx, y, menu_w, 34}, "Mission Goals (J)", in, true,
+                             theme::kAccentBlue)) {
+                    st.overlay = InGameOverlay::MissionPanel;
+                    st.mission_scroll = 0;
+                }
+            }
+            if (c.button(Rect{menu_x, y, menu_w, 34},
+                         menu_x == bx ? "Return to Main Menu" : "Main Menu", in, true,
                          theme::kAccentAmber)) {
                 out.actions.push_back(ActReturnToMainMenu{});
             }
@@ -2031,18 +2280,13 @@ void render_ingame_menu(UiCanvas& c, UiState& st, const GameHudView& game, const
         } else {
             const Rect list_r{x, y, bw, std::max(34, body.bottom() - 10 - y)};
             constexpr int kRowH = 34;
-            const int vis = std::max(1, list_r.h / kRowH);
-            const int max_scroll = std::max(0, static_cast<int>(st.saves.size()) - vis);
-            if (list_r.contains(in.mouse_x, in.mouse_y) && in.wheel_y != 0) {
-                st.save_scroll = std::clamp(st.save_scroll - in.wheel_y, 0, max_scroll);
-            }
-            st.save_scroll = std::clamp(st.save_scroll, 0, max_scroll);
+            const int bar_w = save_list_scroll(c, st, in, list_r, kRowH);
             c.set_clip(list_r);
             int ry = list_r.y;
             for (int si = st.save_scroll;
                  si < static_cast<int>(st.saves.size()) && ry + 30 <= list_r.bottom() + 2; ++si) {
                 const auto& s = st.saves[static_cast<std::size_t>(si)];
-                const Rect row{list_r.x, ry, list_r.w, 30};
+                const Rect row{list_r.x, ry, list_r.w - bar_w, 30};
                 const Rect load_btn{row.right() - 88, row.y + 3, 82, 24};
                 const bool selected = ci_eq(s.name, clean_slot);
                 const bool hovered =
@@ -2151,16 +2395,23 @@ void render_ingame_menu(UiCanvas& c, UiState& st, const GameHudView& game, const
                      gbuf)) {
             changed = true;
         }
-        y += 36;
+        y += 34;
         char ubuf[24];
-        std::snprintf(ubuf, sizeof(ubuf), "%.2fx", g.ui_scale);
-        if (c.slider(Rect{x, y, bw, 28}, "Interface Scale:", g.ui_scale, 1.0f, 2.0f, in, ubuf)) {
+        std::snprintf(ubuf, sizeof(ubuf), "%.2fx", std::min(g.ui_scale, st.max_ui_scale));
+        if (c.slider(Rect{x, y, bw, 28}, "Interface Scale:", g.ui_scale, 1.0f, st.max_ui_scale, in,
+                     ubuf)) {
             changed = true;
         }
-        y += 36;
+        y += 34;
+#ifdef __ANDROID__ // always fullscreen there
+        if (c.checkbox(Rect{x, y, bw / 2, 28}, "Log Drawing Times", g.log_gpu_times, in)) {
+            changed = true;
+        }
+#else
         if (c.checkbox(Rect{x, y, bw / 2, 28}, "Fullscreen Window", g.fullscreen, in)) {
             changed = true;
         }
+#endif
         if (c.checkbox(Rect{x + bw / 2, y, bw / 2, 28}, "Show FPS & Telemetry", g.show_fps, in)) {
             changed = true;
         }
@@ -2196,7 +2447,7 @@ void render_ingame_menu(UiCanvas& c, UiState& st, const GameHudView& game, const
         c.set_clip(Rect{perf_min_x, y, bw - (bw / 2 - 12), 28});
         c.draw_text(perf_x, y + 7, perf, theme::kInkMuted);
         c.clear_clip();
-        y += 36;
+        y += 34;
         if (c.checkbox(Rect{x, y, bw / 2, 28}, "Ragdoll Physics for Soldiers & Ships", g.ragdolls,
                        in)) {
             changed = true;
@@ -2205,7 +2456,7 @@ void render_ingame_menu(UiCanvas& c, UiState& st, const GameHudView& game, const
             c.checkbox(Rect{x + bw / 2, y, bw / 2, 28}, "Blood & Gore", g.blood, in)) {
             changed = true;
         }
-        y += 34;
+        y += 32;
         if (in_game) {
             const std::string lbl = std::string(tr("Wildlife Density:"));
             const int split = std::clamp(UiCanvas::measure_text(lbl) + 12,
@@ -2219,14 +2470,45 @@ void render_ingame_menu(UiCanvas& c, UiState& st, const GameHudView& game, const
                                  theme::kInkMuted);
             c.draw_text(x + bw / 2, y + 7, tr("(New game only)"), theme::kInkMuted);
         } else {
-            if (c.cycle_button(Rect{x, y, bw / 2 - 12, 28}, "Wildlife Density:",
-                               wildlife_density_name(g.wildlife_density), in)) {
-                g.wildlife_density = static_cast<std::uint8_t>((g.wildlife_density + 1u) % 4u);
+            if (const int d = c.stepper_row(Rect{x, y, bw / 2 - 12, 28}, "Wildlife Density:",
+                                            wildlife_density_name(g.wildlife_density), in);
+                d != 0) {
+                g.wildlife_density = static_cast<std::uint8_t>((g.wildlife_density + 4 + d) % 4);
                 st.endless_params.wildlife_density = g.wildlife_density;
                 changed = true;
             }
             c.draw_text(x + bw / 2, y + 7, tr("(Default for new games)"), theme::kInkMuted);
         }
+        y += 34;
+        const bool saver = g.battery_saver && g.fps_limit == 60;
+        const std::string limit =
+            saver             ? std::string(is_german() ? "Akku sparen (60/30)" : "Battery Saver (60/30)")
+            : g.fps_limit > 0 ? std::to_string(g.fps_limit) + " FPS"
+                              : std::string(is_german() ? "Aus" : "Off");
+        if (c.cycle_button(Rect{x, y, bw / 2 - 12, 28},
+                           is_german() ? "Bildrate:" : "Frame Limit:", limit, in)) {
+#ifdef __ANDROID__
+            const bool save_next = g.fps_limit == 60 && !saver;
+#else
+            const bool save_next = false;
+#endif
+            if (!save_next) {
+                g.fps_limit = g.fps_limit == 0 ? 60 : (g.fps_limit > 30 ? 30 : 0);
+            }
+            g.battery_saver = save_next;
+            changed = true;
+        }
+#ifdef __ANDROID__
+        if (c.cycle_button(Rect{x + bw / 2, y, bw / 2, 28},
+                           is_german() ? "Aufl\xC3\xB6sung:" : "Resolution:",
+                           std::to_string(g.render_percent) + "%", in)) {
+            g.render_percent = g.render_percent > 75   ? 75
+                               : g.render_percent > 60 ? 60
+                               : g.render_percent > 50 ? 50
+                                                       : 100;
+            changed = true;
+        }
+#endif
 
         if (changed) {
             out.actions.push_back(ActApplyGraphics{g});
@@ -2259,6 +2541,14 @@ void render_ingame_menu(UiCanvas& c, UiState& st, const GameHudView& game, const
         if (changed) {
             out.actions.push_back(ActApplyAudio{a});
         }
+        y += 50;
+        if (st.can_vibrate &&
+            c.checkbox(Rect{x, y, bw, 30},
+                       is_german() ? "Vibrieren beim Bauen, Abrei\xC3\x9F" "en und langen Dr\xC3\xBC" "cken"
+                                   : "Vibrate when Building, Demolishing and Pressing Long",
+                       st.graphics.vibration, in)) {
+            out.actions.push_back(ActApplyGraphics{st.graphics});
+        }
         break;
     }
 
@@ -2266,14 +2556,26 @@ void render_ingame_menu(UiCanvas& c, UiState& st, const GameHudView& game, const
         static constexpr const char* kCatNames[4] = {
             "Camera & View", "Build & Economy", "Units & Ships", "Game & Speed"};
         const std::uint8_t cur_cat = st.controls_category % 4u;
-        const int cw = bw / 4;
+        // By touch, the gestures come first; the keys stay for a tablet with a keyboard.
+        const int first = st.touch_controls ? 96 : 0;
+        const bool gestures = st.touch_controls && st.touch_help;
+        const int cw = (bw - first) / 4;
+        if (st.touch_controls && c.tab_button(Rect{x, y, first - 4, 26}, "Touch", gestures, in)) {
+            st.touch_help = true;
+        }
         for (std::uint8_t ci = 0; ci < 4u; ++ci) {
-            if (c.tab_button(Rect{x + ci * cw, y, cw - 4, 26}, kCatNames[ci], cur_cat == ci, in)) {
+            if (c.tab_button(Rect{x + first + ci * cw, y, cw - 4, 26}, kCatNames[ci],
+                             !gestures && cur_cat == ci, in)) {
                 st.controls_category = ci;
+                st.touch_help = false;
             }
         }
         y += 34;
-        c.draw_text(x, y, tr("Hotkey Reference (F1 to toggle  |  Esc to close)"), theme::kInkMuted);
+        c.draw_text(x, y,
+                    gestures ? (is_german() ? "Diese Seite findest du jederzeit im Men\xC3\xBC unter Steuerung"
+                                            : "You find this page at any time in the menu under Controls")
+                             : tr("Hotkey Reference (F1 to toggle  |  Esc to close)"),
+                    theme::kInkMuted);
         y += 22;
         c.draw_divider(x, y, bw);
         y += 10;
@@ -2377,9 +2679,45 @@ void render_ingame_menu(UiCanvas& c, UiState& st, const GameHudView& game, const
              "Sandbox-Vorrat (+10 Mio. Gold & +5000t Waren im Einzelspieler)"},
         };
 
+        static constexpr HotkeyRow kTouch[] = {
+            {"Tap", "Tippen",
+             "Select; while placing a building, put its preview there",
+             "Auswählen; beim Bauen die Vorschau dorthin setzen"},
+            {"Drag", "Ziehen",
+             "Move the map; with the tool chosen, draw roads and fields",
+             "Karte bewegen; mit dem Werkzeug Straßen und Felder ziehen"},
+            {"Two Fingers", "Zwei Finger",
+             "Zoom in and out, and move the map with any tool",
+             "Zoomen, und die Karte mit jedem Werkzeug bewegen"},
+            {"Hold on the Map", "Karte halten",
+             "Send selected ships and units there, attack; or cancel",
+             "Gewählte Schiffe und Einheiten schicken, angreifen; abbrechen"},
+            {"Hold a Button", "Knopf halten",
+             "Explains what the button or symbol is for",
+             "Erklärt, wofür der Knopf oder das Symbol da ist"},
+            {"Drag the Preview", "Vorschau ziehen",
+             "Take the building along; the buttons beside it rotate and build",
+             "Gebäude mitnehmen; die Knöpfe daneben drehen und bauen"},
+            {"Demolish", "Abreißen",
+             "Tap or drag to mark, then confirm with the button",
+             "Durch Tippen oder Ziehen markieren, dann bestätigen"},
+            {"Left Edge", "Linker Rand",
+             "Select with a box, next ship, land or board, market house",
+             "Rahmen-Auswahl, nächstes Schiff, an Land/Bord, Markthaus"},
+            {"Top Left", "Oben links",
+             "Statistics, pause, and the speed (each tap changes it)",
+             "Statistik, Pause und Tempo (jedes Tippen ändert es)"},
+            {"Back", "Zurück",
+             "Put the tool away, close a window, open the menu",
+             "Werkzeug weglegen, Fenster schließen, Menü öffnen"},
+        };
+
         const HotkeyRow* rows = kCat0;
         std::size_t n_rows = std::size(kCat0);
-        if (cur_cat == 1u) {
+        if (gestures) {
+            rows = kTouch;
+            n_rows = std::size(kTouch);
+        } else if (cur_cat == 1u) {
             rows = kCat1;
             n_rows = std::size(kCat1);
         } else if (cur_cat == 2u) {
@@ -2413,7 +2751,7 @@ void render_ingame_menu(UiCanvas& c, UiState& st, const GameHudView& game, const
 }
 
 Rect kontor_panel_rect(const UiCanvas& c, bool use_he_hud) {
-    return kontor_panel_default_rect(c.width(), c.height(), use_he_hud, c.scale());
+    return kontor_panel_default_rect(c.width(), c.height(), use_he_hud, c.scale() / c.zoom());
 }
 
 Rect trade_route_panel_rect(const UiCanvas& c, bool use_he_hud) {
@@ -4022,14 +4360,23 @@ void render_diplomacy_panel(UiCanvas& c, UiState& st, const GameHudView& game, c
                 bx += 98;
                 const bool ally_pending =
                     (d.outgoing_offers & sim::kDiplomacyOfferAlliance) != 0u;
-                if (c.button(Rect{bx, row.y + 6, 86, 24}, ally_pending ? "Sent.." : "Ally", in,
+                if (d.tribute.empty() && c.button(Rect{bx, row.y + 6, 86, 24}, ally_pending ? "Sent.." : "Ally", in,
                              can_ally && !d.alliance && !ally_pending, theme::kAccentGreen)) {
                     out.actions.push_back(ActSimCommand{
                         sim::make_diplomacy_cmd({d.id, sim::DiplomacyKind::Alliance, 0})});
                 }
                 bx += 92;
             }
-            if (c.button(Rect{row.right() - 82, row.y + 6, 76, 24}, "+500g", in,
+            if (!d.tribute.empty()) {
+                // A mission's demand takes the place of the alliance and the gift.
+                const int left = row.x + 344 + 92 + 98;
+                if (c.button(Rect{left, row.y + 6, row.right() - 6 - left, 24},
+                             (de ? "Zahlen: " : "Pay: ") + d.tribute, in,
+                             d.alive && d.can_pay_tribute, theme::kAccentAmber)) {
+                    out.actions.push_back(ActSimCommand{
+                        sim::make_diplomacy_cmd({d.id, sim::DiplomacyKind::PayTribute, 0})});
+                }
+            } else if (c.button(Rect{row.right() - 82, row.y + 6, 76, 24}, "+500g", in,
                          d.alive && game.gold >= 500, theme::kAccentAmber)) {
                 out.actions.push_back(ActSimCommand{
                     sim::make_diplomacy_cmd({d.id, sim::DiplomacyKind::SendTribute, 500})});
@@ -4045,23 +4392,14 @@ void render_diplomacy_panel(UiCanvas& c, UiState& st, const GameHudView& game, c
 
 void render_trade_route_panel(UiCanvas& c, UiState& st, const GameHudView& game, const UiInput& in,
                               std::uint64_t now_ms, UiRenderResult& out,
-                              const UiIconProvider* icons = nullptr) {
+                              const UiIconProvider* icons) {
+    const bool de = is_german();
     const Rect p = draggable_panel(c, st, in, trade_route_panel_rect(c, st.use_he_hud));
-    c.draw_parchment_panel(p, "TRADE ROUTE EDITOR  -  AUTOMATED MULTI-STOP SHIPPING");
+    c.draw_parchment_panel(p, de ? "HANDELSROUTE" : "TRADE ROUTE");
     if (c.button(Rect{p.right() - 30, p.y + 4, 26, 24}, "X", in, true, theme::kAccentRed)) {
         st.overlay = InGameOverlay::None;
         return;
     }
-
-    auto draw_good_ico = [&](int ix, int iy, int sz, sim::GoodsId gid) -> bool {
-        if (icons != nullptr && icons->good_icon != nullptr && gid != 0u) {
-            if (const assets::Rgba* sp = icons->good_icon(icons->ctx, gid)) {
-                c.blit_rgba_scaled(Rect{ix, iy, sz, sz}, *sp);
-                return true;
-            }
-        }
-        return false;
-    };
 
     // Collect owned Kontors available as ports
     struct PortOpt {
@@ -4105,32 +4443,25 @@ void render_trade_route_panel(UiCanvas& c, UiState& st, const GameHudView& game,
             }
         }
         if (const auto* rep = live_island_port(wh)) {
-            return rep->name + " (Rebind)";
+            return rep->name + (de ? " (neu)" : " (rebuilt)");
         }
-        return "[Port Missing]";
+        return de ? "Kontor fehlt" : "Port missing";
     };
 
-    struct RouteGoodOpt {
-        sim::GoodsId id;
-        const char* name;
-    };
-    static constexpr RouteGoodOpt kRouteGoods[] = {
-        {31, "Spices"},   {30, "Tobacco"},  {29, "Alcohol"},  {28, "Salt"},
-        {33, "Cloth"},    {27, "Leather"},  {35, "Lamp Oil"}, {39, "Wine"},
-        {34, "Silk"},     {36, "Clothing"}, {37, "Jewelry"},  {38, "Furs"},
-        {32, "Herbs"},    {19, "Ropes"},    {53, "Cannons"},  {15, "Iron"},
-        {14, "Ore"},      {13, "Coal"},     {16, "Gold Ore"}, {42, "Wood"},
-        {41, "Tools"},    {43, "Bricks"},   {44, "Marble"},   {26, "Food"},
-        {12, "Meat"},     {18, "Hides"},    {22, "Blubber"},  {20, "Hemp"},
-        {21, "Wool"},     {23, "Grapes"},   {24, "Sugar"},    {25, "Cocoa"},
-    };
-    auto good_short_name = [&](sim::GoodsId gid) -> std::string {
-        for (const auto& rg : kRouteGoods) {
-            if (rg.id == gid) {
-                return rg.name;
+    auto good_name = [&](sim::GoodsId gid) -> std::string {
+        for (const auto& [id, name] : game.trade_goods) {
+            if (id == gid) {
+                return name;
             }
         }
         return "G" + std::to_string(gid);
+    };
+    auto good_icon = [&](int ix, int iy, int size, sim::GoodsId gid) {
+        if (icons != nullptr && icons->good_icon != nullptr) {
+            if (const assets::Rgba* picture = icons->good_icon(icons->ctx, gid)) {
+                c.blit_rgba_scaled(Rect{ix, iy, size, size}, *picture);
+            }
+        }
     };
     auto make_empty_draft = [&]() {
         std::vector<sim::FreightStop> empty_stops;
@@ -4149,16 +4480,20 @@ void render_trade_route_panel(UiCanvas& c, UiState& st, const GameHudView& game,
     int y = p.y + 42;
 
     if (!game.selected_ship || !game.selected_ship->is_own) {
-        c.draw_text_centered(p, "Select one of your own ships to configure its trade route.",
+        c.draw_text_centered(p, de ? "Eigenes Schiff auswählen, um seine Handelsroute festzulegen."
+                                : "Select one of your own ships to configure its trade route.",
                              theme::kInkMuted);
     } else if (ports.size() < 2 && !game.selected_ship->has_freight_route) {
-        c.draw_text_centered(p, "Found at least 2 Kontors (or sign a Trade Treaty) to create a route.",
+        c.draw_text_centered(p, de ? "Eine Route braucht 2 Kontore (eigene oder von Handelspartnern)."
+                                : "Found at least 2 Kontors (or sign a Trade Treaty) to create a route.",
                              theme::kInkMuted);
     } else {
         const auto& s = *game.selected_ship;
         // Sync draft when switching ships or first open (never populate fake Spices orders)
         if (!st.route_draft_ship || *st.route_draft_ship != s.id) {
             st.route_draft_ship = s.id;
+            st.route_scroll = 0;
+            st.route_good_open = false;
             st.route_draft_stops = s.route_stops;
             if (st.route_draft_stops.empty()) {
                 st.route_draft_stops = make_empty_draft();
@@ -4169,20 +4504,24 @@ void render_trade_route_panel(UiCanvas& c, UiState& st, const GameHudView& game,
         char hdr[192];
         if (s.has_freight_route) {
             const char* rstat =
-                s.freight_failed ? "FAILED" : (s.freight_suspended ? "PAUSED" : "RUNNING");
+                s.freight_failed      ? (de ? "GESTOPPT" : "STOPPED")
+                : s.freight_suspended ? (de ? "PAUSE" : "PAUSED")
+                                      : (de ? "AKTIV" : "RUNNING");
             if (s.freight_failed && !s.freight_reject_reason.empty()) {
-                std::snprintf(hdr, sizeof(hdr), "%s | FAILED (%s) Stop %u/%zu",
-                              s.label.c_str(), s.freight_reject_reason.c_str(),
+                std::snprintf(hdr, sizeof(hdr), "%s  |  %s: %s (%u/%zu)",
+                              s.label.c_str(), rstat, s.freight_reject_reason.c_str(),
                               s.freight_stop_index + 1u,
                               std::max<std::size_t>(1, s.route_stops.size()));
             } else {
-                std::snprintf(hdr, sizeof(hdr), "%s  |  %s (Stop %u/%zu, Cycles: %llu)",
+                std::snprintf(hdr, sizeof(hdr), de ? "%s  |  %s (Halt %u/%zu, Rundfahrten: %llu)"
+                                 : "%s  |  %s (Stop %u/%zu, Cycles: %llu)",
                               s.label.c_str(), rstat, s.freight_stop_index + 1u,
                               std::max<std::size_t>(1, s.route_stops.size()),
                               static_cast<unsigned long long>(s.freight_cycles));
             }
         } else {
-            std::snprintf(hdr, sizeof(hdr), "%s  |  No Active Route (Drafting %zu Stops)",
+            std::snprintf(hdr, sizeof(hdr), de ? "%s  |  Noch keine Route (%zu Halte im Entwurf)"
+                                 : "%s  |  No Active Route (Drafting %zu Stops)",
                           s.label.c_str(), st.route_draft_stops.size());
         }
         c.draw_text(x, y, hdr,
@@ -4190,13 +4529,13 @@ void render_trade_route_panel(UiCanvas& c, UiState& st, const GameHudView& game,
                                      : (s.has_freight_route ? theme::kAccentGreen : theme::kInk));
         y += 20;
 
-        const bool de = is_german();
         const Rect btn_resume{x, y, 134, 24};
         const Rect btn_cancel{x + 142, y, 134, 24};
         const Rect btn_autofill{x + 284, y, 158, 24};
         const Rect btn_addstop{x + 450, y, inner_w - 450, 24};
         const bool is_resume = (s.freight_suspended || s.freight_failed);
-        if (c.button(btn_resume, is_resume ? "Resume Route" : "Pause Route", in,
+        if (c.button(btn_resume, is_resume ? (de ? "Fortsetzen" : "Resume Route")
+                                           : (de ? "Pause" : "Pause Route"), in,
                      s.has_freight_route,
                      is_resume ? theme::kAccentGreen : theme::kAccentAmber)) {
             if (is_resume) {
@@ -4246,11 +4585,10 @@ void render_trade_route_panel(UiCanvas& c, UiState& st, const GameHudView& game,
                     }
                     if (any_missing) {
                         st.push_toast(
-                            de ? ("Fortsetzen nicht moeglich: Hafen von Stopp " +
-                                  std::to_string(first_dead_stop) +
-                                  " fehlt. Mit 'Next Port' ersetzen und 'Apply & Start Route' klicken.")
-                               : ("Cannot resume: Stop " + std::to_string(first_dead_stop) +
-                                  " port is missing (Kontor destroyed). Pick a new port with 'Next Port', then Apply."),
+                            de ? ("Halt " + std::to_string(first_dead_stop) +
+                                  ": Kontor fehlt. Anderen Hafen w\xC3\xA4hlen, dann \"Route starten\".")
+                               : ("Stop " + std::to_string(first_dead_stop) +
+                                  ": the warehouse is gone. Pick another port, then \"Apply & Start Route\"."),
                             now_ms, true, 6500, game.game_seconds);
                     } else if (any_rebound) {
                         sim::AssignFreightRouteCmd ac;
@@ -4283,7 +4621,8 @@ void render_trade_route_panel(UiCanvas& c, UiState& st, const GameHudView& game,
                                 : "Resume a paused or failed route (auto-rebinds upgraded/rebuilt Kontors)")
                           : (de ? "Aktive Handelsroute pausieren"
                                 : "Pause the active trade route"));
-        if (c.button(btn_cancel, "Cancel Route", in, s.has_freight_route, theme::kAccentRed)) {
+        if (c.button(btn_cancel, de ? "Aufheben" : "Cancel Route", in, s.has_freight_route,
+                     theme::kAccentRed)) {
             sim::ControlFreightRouteCmd cc;
             cc.ship = s.id;
             cc.control = sim::FreightControl::Cancel;
@@ -4294,169 +4633,160 @@ void render_trade_route_panel(UiCanvas& c, UiState& st, const GameHudView& game,
         c.set_tooltip(btn_cancel, in,
                       de ? "Aktive Route abbrechen und leeren Entwurf erstellen"
                          : "Cancel the active route and reset to a clean empty draft");
-        if (c.button(btn_autofill, "Smart Auto-Fill", in, ports.size() >= 2, theme::kAccentBlue)) {
+        if (c.button(btn_autofill, de ? "Automatisch" : "Smart Auto-Fill", in, ports.size() >= 2, theme::kAccentBlue)) {
             out.actions.push_back(ActSmartAutoFillRoute{s.id});
             st.route_draft_ship.reset();
         }
         c.set_tooltip(
             btn_autofill, in,
-            de ? "Erkennt produzierte Waren der Kolonie-Insel, laedt je 50t und entlaedt sie auf der Hauptinsel (erster Kontor)"
+            de ? "Erkennt produzierte Waren der Kolonie-Insel, l\xC3\xA4""dt je 50t und entl\xC3\xA4""dt sie auf der Hauptinsel (erster Kontor)"
                : "Detects goods produced on this colony island, loads 50t of each, and unloads 50t at your main island (first Kontor)");
-        if (c.button(btn_addstop, "+ Add Stop", in,
+        if (c.button(btn_addstop, de ? "+ Halt" : "+ Add Stop", in,
                      st.route_draft_stops.size() < 8 && !ports.empty(), theme::kAccentGreen)) {
             sim::FreightStop ns;
             ns.warehouse = ports[st.route_draft_stops.size() % ports.size()].wh;
             st.route_draft_stops.push_back(std::move(ns));
+            st.route_scroll = static_cast<int>(st.route_draft_stops.size()); // show it
         }
         c.set_tooltip(btn_addstop, in,
-                      de ? "Weiteren Hafen zur Route hinzufuegen (max. 8)"
+                      de ? "Weiteren Hafen zur Route hinzuf\xC3\xBCgen (max. 8)"
                          : "Append another port stop to this route (up to 8)");
         y += 30;
         c.draw_divider(x, y, inner_w);
         y += 6;
 
-        // Cargo selector bar for +Load / +Unload buttons (widened with authentic HE commodity icon)
-        const std::size_t n_goods = std::size(kRouteGoods);
-        st.route_good_idx %= n_goods;
-        c.draw_text(x, y + 5, "Good:", theme::kInkMuted);
-        if (c.button(Rect{x + 44, y, 24, 24}, "<", in)) {
-            st.route_good_idx = (st.route_good_idx + n_goods - 1) % n_goods;
+        // The good and the amount that "Load" and "Unload" add
+        const std::size_t n_goods = game.trade_goods.size();
+        const sim::GoodsId pick_good = st.route_good;
+        c.draw_text(x, y + 6, de ? "Ware:" : "Good:", theme::kInkMuted);
+        if (c.button(Rect{x + 48, y, 174, 26}, good_name(pick_good), in, true,
+                     st.route_good_open ? theme::kAccentBlue : theme::kButtonNorm)) {
+            st.route_good_open = !st.route_good_open;
         }
-        const Rect gbox{x + 70, y, 144, 24};
-        c.fill_rect(gbox, theme::kParchmentDark);
-        c.stroke_rect(gbox, theme::kTimberLight, 1);
-        const sim::GoodsId sel_gid = kRouteGoods[st.route_good_idx].id;
-        const bool drew_sel_ico = draw_good_ico(gbox.x + 4, gbox.y + 3, 18, sel_gid);
-        c.draw_text(gbox.x + (drew_sel_ico ? 26 : 8), gbox.y + 8,
-                    kRouteGoods[st.route_good_idx].name, theme::kInk);
-        if (c.button(Rect{gbox.right() + 2, y, 24, 24}, ">", in)) {
-            st.route_good_idx = (st.route_good_idx + 1) % n_goods;
-        }
-        c.draw_text(gbox.right() + 40, y + 5, "Qty:", theme::kInkMuted);
-        static constexpr std::uint32_t kRouteQtys[4] = {5u, 10u, 20u, 50u};
-        static constexpr const char* kRouteQtyLbl[4] = {"5t", "10t", "20t", "50t"};
-        int qx = gbox.right() + 76;
-        for (int qi = 0; qi < 4; ++qi) {
-            if (c.button(Rect{qx, y, 48, 24}, kRouteQtyLbl[qi], in, true,
-                         st.route_tons == kRouteQtys[qi] ? theme::kAccentBlue
-                                                         : theme::kButtonNorm)) {
-                st.route_tons = kRouteQtys[qi];
+        good_icon(x + 51, y + 3, 20, pick_good);
+        c.draw_text(x + 236, y + 6, de ? "Menge:" : "Qty:", theme::kInkMuted);
+        const auto tons_button = [&](int bx, const char* label, int by) {
+            if (c.button(Rect{bx, y, 38, 26}, label, in)) {
+                st.route_tons = static_cast<std::uint32_t>(
+                    std::clamp(static_cast<int>(st.route_tons) + by, 1, 500));
             }
-            qx += 52;
-        }
-        y += 30;
+        };
+        tons_button(x + 290, "-10", -10);
+        tons_button(x + 332, "-1", -1);
+        c.draw_text_centered(Rect{x + 372, y, 54, 26}, std::to_string(st.route_tons) + " t",
+                             theme::kInk);
+        tons_button(x + 428, "+1", 1);
+        tons_button(x + 470, "+10", 10);
+        y += 32;
 
-        // Editable stops cards (up to 4 visible stops; 4 wide icon chips per row)
-        const sim::GoodsId pick_good = kRouteGoods[st.route_good_idx].id;
-        for (std::size_t si = 0; si < st.route_draft_stops.size(); ++si) {
-            if (y + 76 > p.bottom() - 44) {
-                break;
+        constexpr int kCardH = 98;
+        const Rect list{x, y, inner_w, std::max(1, (p.bottom() - 44 - y) / kCardH) * kCardH};
+        if (st.route_good_open && n_goods > 0) {
+            const int columns = 4, cell_w = inner_w / columns;
+            const int rows = static_cast<int>((n_goods + 3u) / 4u);
+            const int cell_h = std::clamp((p.bottom() - 44 - y) / rows, 18, 36);
+            for (std::size_t gi = 0; gi < n_goods; ++gi) {
+                const Rect cell{x + static_cast<int>(gi % 4u) * cell_w,
+                                y + static_cast<int>(gi / 4u) * cell_h, cell_w - 4, cell_h - 3};
+                if (c.button(cell, "", in, true,
+                             game.trade_goods[gi].first == st.route_good ? theme::kAccentBlue : theme::kButtonNorm)) {
+                    st.route_good = game.trade_goods[gi].first;
+                    st.route_good_open = false;
+                }
+                const int size = std::min(24, cell.h - 2);
+                good_icon(cell.x + 4, cell.y + (cell.h - size) / 2, size, game.trade_goods[gi].first);
+                c.draw_text(cell.x + 32, cell.y + (cell.h - 14) / 2,
+                            font_bytes(game.trade_goods[gi].second, 12), theme::kCreamText);
             }
-            auto& stop = st.route_draft_stops[si];
-            const bool stop_missing = !port_exists(stop.warehouse);
-            constexpr int kChipW = 148;
-            constexpr int kChipPitch = 152;
-            const int chips_per_row = std::max(1, (inner_w - 8) / kChipPitch);
-            const int chip_rows =
-                stop.actions.empty()
-                    ? 1
-                    : static_cast<int>((stop.actions.size() + static_cast<std::size_t>(chips_per_row) - 1u) /
-                                       static_cast<std::size_t>(chips_per_row));
-            const int card_h = 44 + chip_rows * 28;
-            const Rect card{x, y, inner_w, card_h};
-            c.fill_rect(card, theme::kParchmentDark);
-            c.stroke_rect(card, stop_missing ? theme::kAccentRed : theme::kTimberLight,
-                          stop_missing ? 2 : 1);
-
-            char slbl[80];
-            std::snprintf(slbl, sizeof(slbl), "Stop %zu: %s", si + 1,
-                          font_bytes(port_name_of(stop.warehouse), 20).c_str());
-            c.draw_text(card.x + 8, card.y + 8, slbl,
-                        stop_missing ? theme::kAccentRed : theme::kInk);
-
-            const int bx_del = card.right() - 36;
-            const int bx_unld = bx_del - 88;
-            const int bx_load = bx_unld - 74;
-            const int bx_next = bx_load - 86;
-            const int bx_dn = bx_next - 26;
-            const int bx_up = bx_dn - 24;
-            if (c.button(Rect{bx_up, card.y + 4, 22, 22}, "^", in, si > 0)) {
-                std::swap(st.route_draft_stops[si], st.route_draft_stops[si - 1]);
-                break;
-            }
-            if (c.button(Rect{bx_dn, card.y + 4, 22, 22}, "v", in,
-                         si + 1 < st.route_draft_stops.size())) {
-                std::swap(st.route_draft_stops[si], st.route_draft_stops[si + 1]);
-                break;
-            }
-            if (c.button(Rect{bx_next, card.y + 4, 82, 22}, "Next Port", in, !ports.empty())) {
-                std::size_t cur_pi = 0;
-                bool matched = false;
-                for (std::size_t pi = 0; pi < ports.size(); ++pi) {
-                    if (ports[pi].wh == stop.warehouse) {
-                        cur_pi = pi;
-                        matched = true;
+        } else {
+            const int bar_w = list_scroll(c, in, list, kCardH,
+                                          static_cast<int>(st.route_draft_stops.size()),
+                                          st.route_scroll, st.route_grab);
+            const int visible = list.h / kCardH;
+            for (int row = 0; row < visible; ++row) {
+                const auto si = static_cast<std::size_t>(st.route_scroll + row);
+                if (si >= st.route_draft_stops.size()) {
+                    break;
+                }
+                auto& stop = st.route_draft_stops[si];
+                const Rect card{x, list.y + row * kCardH, inner_w - bar_w, kCardH - 6};
+                c.fill_rect(card, theme::kParchmentDark);
+                const bool stop_missing = !port_exists(stop.warehouse);
+                c.stroke_rect(card, stop_missing ? theme::kAccentRed : theme::kTimberLight,
+                              stop_missing ? 2 : 1);
+                c.draw_text(card.x + 8, card.y + 9, std::to_string(si + 1) + ".",
+                            stop_missing ? theme::kAccentRed : theme::kInk);
+                if (const int step = c.stepper(Rect{card.x + 28, card.y + 4, 204, 24},
+                                               font_bytes(port_name_of(stop.warehouse), 12), in,
+                                               !ports.empty());
+                    step != 0) {
+                    const auto n = ports.size();
+                    std::size_t at = step > 0 ? n - 1 : 0; // a port that is gone: start at the first
+                    for (std::size_t pi = 0; pi < n; ++pi) {
+                        if (ports[pi].wh == stop.warehouse) {
+                            at = pi;
+                            break;
+                        }
+                    }
+                    stop.warehouse = ports[(at + n + (step > 0 ? 1 : n - 1)) % n].wh;
+                    stop.dock_x_q8 = 0;
+                    stop.dock_y_q8 = 0;
+                }
+                if (c.button(Rect{card.x + 236, card.y + 4, 22, 24}, "^", in, si > 0)) {
+                    std::swap(stop, st.route_draft_stops[si - 1]);
+                    break;
+                }
+                if (c.button(Rect{card.x + 260, card.y + 4, 22, 24}, "v", in,
+                             si + 1 < st.route_draft_stops.size())) {
+                    std::swap(stop, st.route_draft_stops[si + 1]);
+                    break;
+                }
+                const bool room = stop.actions.size() < 8;
+                if (c.button(Rect{card.x + 286, card.y + 4, 66, 24}, de ? "+ Laden" : "+ Load", in,
+                             room, theme::kAccentGreen)) {
+                    stop.actions.push_back(sim::FreightAction{sim::FreightDirection::LoadTarget,
+                                                              pick_good, st.route_tons});
+                }
+                if (c.button(Rect{card.x + 354, card.y + 4, 90, 24},
+                             de ? "+ Entladen" : "+ Unload", in, room, theme::kAccentAmber)) {
+                    stop.actions.push_back(sim::FreightAction{sim::FreightDirection::UnloadAmount,
+                                                              pick_good, st.route_tons});
+                }
+                // The orders, 4 beside each other; a click removes one.
+                const int chip_w = (card.w - 12) / 4;
+                for (std::size_t ai = 0; ai < stop.actions.size(); ++ai) {
+                    const Rect chip{card.x + 6 + static_cast<int>(ai % 4u) * chip_w,
+                                    card.y + 32 + static_cast<int>(ai / 4u) * 29, chip_w - 4, 27};
+                    const auto& act = stop.actions[ai];
+                    const bool load = act.direction == sim::FreightDirection::LoadTarget;
+                    if (chip.bottom() > card.bottom()) {
                         break;
                     }
-                }
-                stop.warehouse = ports[matched ? ((cur_pi + 1) % ports.size()) : 0u].wh;
-                stop.dock_x_q8 = 0;
-                stop.dock_y_q8 = 0;
-            }
-            if (c.button(Rect{bx_load, card.y + 4, 70, 22}, "+Load", in,
-                         stop.actions.size() < 8, theme::kAccentGreen)) {
-                stop.actions.push_back(
-                    sim::FreightAction{sim::FreightDirection::LoadTarget, pick_good, st.route_tons});
-            }
-            if (c.button(Rect{bx_unld, card.y + 4, 84, 22}, "+Unload", in,
-                         stop.actions.size() < 8, theme::kAccentAmber)) {
-                stop.actions.push_back(sim::FreightAction{sim::FreightDirection::UnloadAmount,
-                                                          pick_good, st.route_tons});
-            }
-            if (c.button(Rect{bx_del, card.y + 4, 28, 22}, "X", in,
-                         st.route_draft_stops.size() > 2, theme::kAccentRed)) {
-                st.route_draft_stops.erase(st.route_draft_stops.begin() +
-                                           static_cast<std::ptrdiff_t>(si));
-                break;
-            }
-
-            // Action chips rows (widened with commodity icon; click chip to remove)
-            if (stop.actions.empty()) {
-                c.draw_text(card.x + 10, card.y + 40, "(No cargo orders yet - click +Load/+Unload)",
-                            theme::kInkMuted);
-            } else {
-                for (std::size_t ai = 0; ai < stop.actions.size(); ++ai) {
-                    const int col_idx = static_cast<int>(ai) % chips_per_row;
-                    const int row_idx = static_cast<int>(ai) / chips_per_row;
-                    const int ax = card.x + 6 + col_idx * kChipPitch;
-                    const int ay = card.y + 36 + row_idx * 28;
-                    const auto& act = stop.actions[ai];
-                    const Rect chip_r{ax, ay, kChipW, 24};
-                    const Color col = act.direction == sim::FreightDirection::LoadTarget
-                                          ? theme::kAccentGreen
-                                          : theme::kAccentAmber;
-                    const bool clicked_chip = c.button(chip_r, "", in, true, col);
-                    const bool drew_ico = draw_good_ico(ax + 4, ay + 4, 16, act.goods);
-                    const std::string gnm = good_short_name(act.goods);
-                    const std::string chip =
-                        std::string(act.direction == sim::FreightDirection::LoadTarget ? "L:" : "U:") +
-                        std::to_string(act.tons) + " " + gnm.substr(0, 9);
-                    const Color chip_txt{252, 245, 228, 255};
-                    c.draw_text(ax + (drew_ico ? 24 : 6), ay + 8, chip, chip_txt, true);
-                    c.draw_text(chip_r.right() - 12, ay + 8, "x", chip_txt, true);
-                    c.set_tooltip(chip_r, in,
-                                  (act.direction == sim::FreightDirection::LoadTarget
-                                       ? (de ? "Laden " : "Load ")
-                                       : (de ? "Entladen " : "Unload ")) +
-                                      std::to_string(act.tons) + "t " + gnm +
-                                      (de ? " (Klicken zum Entfernen)" : " (Click to remove)"));
-                    if (clicked_chip) {
+                    if (c.button(chip, "", in, true,
+                                 load ? theme::kAccentGreen : theme::kAccentAmber)) {
                         stop.actions.erase(stop.actions.begin() + static_cast<std::ptrdiff_t>(ai));
                         break;
                     }
+                    good_icon(chip.x + 3, chip.y + 3, 21, act.goods);
+                    c.draw_text(chip.x + 28, chip.y + 7,
+                                font_bytes((load ? "+" : "-") + std::to_string(act.tons) + "t " +
+                                               good_name(act.goods),
+                                           static_cast<std::size_t>(std::max(4, (chip.w - 32) / 8))),
+                                theme::kCreamText);
+                }
+                if (stop.actions.empty()) {
+                    c.draw_text(card.x + 10, card.y + 42,
+                                de ? "Noch keine Waren: Laden oder Entladen antippen"
+                                   : "No goods yet: press Load or Unload",
+                                theme::kInkMuted);
+                }
+                if (c.button(Rect{card.right() - 30, card.y + 4, 26, 24}, "X", in,
+                             st.route_draft_stops.size() > 2, theme::kAccentRed)) {
+                    st.route_draft_stops.erase(st.route_draft_stops.begin() +
+                                               static_cast<std::ptrdiff_t>(si));
+                    break;
                 }
             }
-            y += card_h + 6;
         }
 
         // Apply Route button (emits real AssignFreightRouteCmd)
@@ -4489,7 +4819,8 @@ void render_trade_route_panel(UiCanvas& c, UiState& st, const GameHudView& game,
         }
         const bool can_apply = st.route_draft_stops.size() >= 2 && has_action;
         const Rect btn_apply{x, p.bottom() - 36, 206, 26};
-        if (c.button(btn_apply, "Apply & Start Route", in, can_apply, theme::kAccentGreen)) {
+        if (c.button(btn_apply, de ? "Route starten" : "Apply & Start Route", in, can_apply,
+                     theme::kAccentGreen)) {
             sim::AssignFreightRouteCmd ac;
             ac.ship = s.id;
             ac.stops = st.route_draft_stops;
@@ -4547,7 +4878,8 @@ void render_trade_route_panel(UiCanvas& c, UiState& st, const GameHudView& game,
              (has_any_cargo && (!s.has_freight_route || s.freight_suspended || s.freight_failed)));
         const Rect btn_unload{x + 216, p.bottom() - 36, 146, 26};
         if (show_unload_btn) {
-            if (c.button(btn_unload, "Unload All Now", in, true, theme::kAccentAmber)) {
+            if (c.button(btn_unload, de ? "Alles entladen" : "Unload All Now", in, true,
+                         theme::kAccentAmber)) {
                 for (const auto& h : s.holds) {
                     if (h.goods != 0u && h.tons > 0u) {
                         out.actions.push_back(ActSimCommand{sim::UnloadCmd{
@@ -4560,14 +4892,13 @@ void render_trade_route_panel(UiCanvas& c, UiState& st, const GameHudView& game,
                              : "Immediately unload all cargo onboard into this own Kontor");
         } else if (leftover_holds > 0u) {
             char lbuf[64];
-            std::snprintf(lbuf, sizeof(lbuf), "%u leftover hold%s auto-clear%s",
-                          leftover_holds, leftover_holds == 1u ? "" : "s",
-                          leftover_holds == 1u ? "s" : "");
+            std::snprintf(lbuf, sizeof(lbuf), "%s",
+                          de ? "Übrige Ladung wird geleert" : "Leftover cargo is cleared");
             c.draw_text(x + 218, p.bottom() - 28, lbuf, Color{126, 62, 10, 255});
         }
     }
 
-    if (c.button(Rect{p.right() - 106, p.bottom() - 36, 92, 26}, "Close (T)", in)) {
+    if (c.button(Rect{p.right() - 108, p.bottom() - 36, 94, 26}, de ? "Zu (T)" : "Close (T)", in)) {
         st.overlay = InGameOverlay::None;
     }
 }
@@ -5161,6 +5492,104 @@ void render_chronicle_panel(UiCanvas& c, UiState& st, const UiInput& in) {
 
     if (c.button(Rect{p.right() - 116, p.bottom() - 42, 98, 28}, "Close (L)", in)) {
         st.overlay = InGameOverlay::None;
+    }
+}
+
+/// The text in lines that fit `width`; a line break in it stays.
+std::vector<std::string> wrap_text(std::string_view text, int width) {
+    std::vector<std::string> out;
+    std::string line;
+    std::size_t at = 0;
+    while (at <= text.size()) {
+        const auto end = std::min(text.find_first_of(" \n", at), text.size());
+        const std::string word(text.substr(at, end - at));
+        const std::string longer = line.empty() ? word : line + " " + word;
+        if (!line.empty() && UiCanvas::measure_text(longer) > width) {
+            out.push_back(std::move(line));
+            line = word;
+        } else {
+            line = longer;
+        }
+        if (end == text.size() || text[end] == '\n') {
+            out.push_back(std::move(line));
+            line.clear();
+        }
+        at = end + 1;
+    }
+    return out;
+}
+
+/// The quest log: the task's texts and its goals, each with a box that is ticked when reached.
+void render_mission_panel(UiCanvas& c, UiState& st, const GameHudView& game, const UiInput& in) {
+    const int w = std::min(c.width() - 24, 640), h = std::min(c.height() - 24, 440);
+    const Rect p = draggable_panel(c, st, in, {(c.width() - w) / 2, (c.height() - h) / 2, w, h});
+    c.draw_parchment_panel(p, "MISSION GOALS");
+    const Rect area{p.x + 18, p.y + 46, p.w - 36, p.h - 102};
+    c.fill_rect(area, theme::kParchmentDeep);
+    c.stroke_rect(area, theme::kTimberLight, 1);
+    constexpr int kLineH = 20, kBox = 14, kIndent = 30, kBarRoom = 40;
+    struct Line {
+        std::string text;
+        MissionLine::Mark mark = MissionLine::Mark::Text;
+        bool first = false;
+    };
+    std::vector<Line> lines;
+    for (const auto& m : game.mission_lines) {
+        const int indent = m.mark == MissionLine::Mark::Text ? 0 : kIndent;
+        bool first = true;
+        for (auto& t : wrap_text(m.text, area.w - kBarRoom - indent)) {
+            lines.push_back({std::move(t), m.mark, first});
+            first = false;
+        }
+        lines.push_back({});
+    }
+    const Rect rows{area.x + 4, area.y + 6, area.w - 8, area.h - 12};
+    (void)list_scroll(c, in, rows, kLineH, static_cast<int>(lines.size()), st.mission_scroll,
+                      st.mission_grab);
+    if (lines.empty()) {
+        c.draw_text_centered(area, "This game has no mission goals.", theme::kInkMuted);
+    }
+    int y = rows.y;
+    for (std::size_t i = static_cast<std::size_t>(st.mission_scroll);
+         i < lines.size() && y + kLineH <= rows.bottom(); ++i, y += kLineH) {
+        const auto& l = lines[i];
+        const bool done = l.mark == MissionLine::Mark::Done;
+        const int x = rows.x + 6 + (l.mark == MissionLine::Mark::Text ? 0 : kIndent);
+        if (l.first && l.mark != MissionLine::Mark::Text) {
+            const Rect box{rows.x + 10, y + 1, kBox, kBox};
+            c.stroke_rect(box, theme::kInk, 1);
+            if (done) {
+                c.fill_rect(Rect{box.x + 3, box.y + 3, box.w - 6, box.h - 6}, theme::kAccentGreen);
+            }
+        }
+        c.draw_text(x, y, l.text, done ? theme::kInkMuted : theme::kInk);
+    }
+    if (c.button(Rect{p.right() - 144, p.bottom() - 42, 126, 28}, "Close (J)", in)) {
+        st.overlay = InGameOverlay::None;
+    }
+}
+
+/// A story text of the scenario; the next one follows when it is closed.
+void render_story_text(UiCanvas& c, UiState& st, const UiInput& in) {
+    const int w = std::min(c.width() - 24, 560);
+    constexpr int kLineH = 20;
+    const auto lines = wrap_text(st.mission_texts.front(), w - 60);
+    const int room = std::max(1, (c.height() - 24 - 120) / kLineH);
+    const int shown = std::min(static_cast<int>(lines.size()), room);
+    const int h = 120 + shown * kLineH;
+    const Rect p{(c.width() - w) / 2, (c.height() - h) / 2, w, h};
+    c.draw_parchment_panel(p, "MESSAGE");
+    const Rect rows{p.x + 26, p.y + 54, p.w - 48, shown * kLineH};
+    (void)list_scroll(c, in, rows, kLineH, static_cast<int>(lines.size()), st.mission_scroll,
+                      st.mission_grab);
+    for (int i = 0; i < shown; ++i) {
+        c.draw_text(rows.x, rows.y + i * kLineH,
+                    lines[static_cast<std::size_t>(st.mission_scroll + i)], theme::kInk);
+    }
+    if (c.button(Rect{p.x + (p.w - 140) / 2, p.bottom() - 46, 140, 32}, "OK", in, true,
+                 theme::kAccentGreen)) {
+        st.mission_texts.erase(st.mission_texts.begin());
+        st.mission_scroll = 0;
     }
 }
 
@@ -6283,7 +6712,8 @@ void render_ingame_hud(UiCanvas& c, UiState& st, const GameHudView& game, const 
                              overlay_before == InGameOverlay::DiplomacyPanel ||
                              overlay_before == InGameOverlay::StatisticsPanel ||
                              overlay_before == InGameOverlay::ResearchPanel ||
-                             overlay_before == InGameOverlay::ChroniclePanel);
+                             overlay_before == InGameOverlay::ChroniclePanel ||
+                             overlay_before == InGameOverlay::MissionPanel);
     if (!st.use_he_hud) {
         // Legacy OPEN1503 Enhanced HUD Toolbar (retained for anno_ui_tests)
         const UiInput idle{};
@@ -6497,6 +6927,8 @@ void render_ingame_hud(UiCanvas& c, UiState& st, const GameHudView& game, const 
         render_research_panel(c, st, game, in, now_ms, out);
     } else if (st.overlay == InGameOverlay::ChroniclePanel) {
         render_chronicle_panel(c, st, in);
+    } else if (st.overlay == InGameOverlay::MissionPanel) {
+        render_mission_panel(c, st, game, in);
     } else if (st.overlay == InGameOverlay::DiplomacyPanel) {
         render_diplomacy_panel(c, st, game, in, out);
     } else if (st.overlay == InGameOverlay::StatisticsPanel) {
@@ -6505,173 +6937,30 @@ void render_ingame_hud(UiCanvas& c, UiState& st, const GameHudView& game, const 
         render_ingame_menu(c, st, game, mp, in, out);
     }
 
-    // Active Scenario Mission Objectives & Briefing HUD (Campaign / Singleplayer / Tutorial)
-    bool scenario_hud_capture = false;
-    if (game.is_scenario_mission && st.overlay == InGameOverlay::None) {
-        if (game.scenario_text_seq > st.last_seen_scenario_text_seq &&
-            !game.scenario_briefing_text.empty()) {
-            st.last_seen_scenario_text_seq = game.scenario_text_seq;
-            st.scenario_briefing_open = true;
-        }
-        const int top_y =
-            mp_pill_rect.w > 0 ? mp_pill_rect.bottom() + 8 : (st.use_he_hud ? 12 : 44);
-        const Rect toggle_btn{12, top_y, 172, 26};
-        const std::string qlabel =
-            is_german() ? (st.scenario_questlog_open ? "Auftr\xC3\xA4ge [J] (-)" : "Auftr\xC3\xA4ge [J] (+)")
-                        : (st.scenario_questlog_open ? "Objectives [J] (-)" : "Objectives [J] (+)");
-        if (c.button(toggle_btn, qlabel, in, true, theme::kTimberMid)) {
-            st.scenario_questlog_open = !st.scenario_questlog_open;
-        }
-        scenario_hud_capture = scenario_hud_capture || toggle_btn.contains(in.mouse_x, in.mouse_y);
-        if (!game.scenario_briefing_text.empty()) {
-            const Rect bbtn{toggle_btn.right() + 6, top_y, 92, 26};
-            if (c.button(bbtn, is_german() ? "Bericht" : "Briefing", in, true, theme::kAccentBlue)) {
-                st.scenario_briefing_open = !st.scenario_briefing_open;
-            }
-            scenario_hud_capture = scenario_hud_capture || bbtn.contains(in.mouse_x, in.mouse_y);
-        }
-        if (game.scenario_alert_seq > 0u && game.scenario_alert_x >= 0 && game.scenario_alert_y >= 0) {
-            const Rect abtn{toggle_btn.right() + (game.scenario_briefing_text.empty() ? 6 : 104),
-                            top_y, 108, 26};
-            if (c.button(abtn, is_german() ? "Ziel zeigen" : "Show Alert", in, true,
-                         theme::kGoldBorder)) {
-                out.actions.push_back(ActMinimapPan{static_cast<float>(game.scenario_alert_x),
-                                                    static_cast<float>(game.scenario_alert_y)});
-            }
-            scenario_hud_capture = scenario_hud_capture || abtn.contains(in.mouse_x, in.mouse_y);
-        }
-        if (st.scenario_questlog_open) {
-            const int qw = std::min(380, std::max(260, c.width() / 3));
-            const int max_lines = 10;
-            std::vector<std::pair<std::string, bool>> wrapped;
-            for (const auto& obj : game.scenario_objectives) {
-                const std::string prefix = obj.completed ? "[OK] " : "* ";
-                std::string cur = prefix + obj.text;
-                const std::size_t max_chars = static_cast<std::size_t>(std::max(24, (qw - 24) / 7));
-                while (cur.size() > max_chars && static_cast<int>(wrapped.size()) < max_lines) {
-                    std::size_t sp = cur.rfind(' ', max_chars);
-                    if (sp == std::string::npos || sp < 8u) sp = max_chars;
-                    wrapped.push_back({cur.substr(0, sp), obj.completed});
-                    cur = "  " + cur.substr(sp + (cur[sp] == ' ' ? 1u : 0u));
-                }
-                if (!cur.empty() && static_cast<int>(wrapped.size()) < max_lines) {
-                    wrapped.push_back({cur, obj.completed});
-                }
-            }
-            if (wrapped.empty()) {
-                wrapped.push_back({is_german() ? "* Mission aktiv — siehe Bericht."
-                                               : "* Mission active — see Briefing.",
-                                   false});
-            }
-            const int trib_h = static_cast<int>(game.scenario_tributes.size()) * 32;
-            const int qh = 34 + static_cast<int>(wrapped.size()) * 16 + trib_h + 10;
-            const Rect qbox{12, toggle_btn.bottom() + 4, qw, qh};
-            c.fill_rect(qbox, Color{30, 23, 16, 224});
-            c.stroke_rect(qbox, theme::kGoldBorder, 1);
-            c.draw_text(qbox.x + 10, qbox.y + 8, game.scenario_title, theme::kGoldBright, 1, true);
-            int ly = qbox.y + 28;
-            for (const auto& [line, done] : wrapped) {
-                c.draw_text(qbox.x + 10, ly, line,
-                            done ? Color{140, 230, 145, 255} : Color{242, 230, 200, 255});
-                ly += 16;
-            }
-            for (const auto& tr : game.scenario_tributes) {
-                std::string tlabel =
-                    (is_german() ? "Tribut: " : "Pay ") + tr.demander_name + " (";
-                if (tr.gold > 0u) tlabel += std::to_string(tr.gold) + "g";
-                if (!tr.goods_label.empty()) {
-                    if (tr.gold > 0u) tlabel += " + ";
-                    tlabel += tr.goods_label;
-                }
-                tlabel += ")";
-                const Rect tbtn{qbox.x + 10, ly + 4, qbox.w - 20, 26};
-                const int tmax_w = std::max(60, tbtn.w - 16);
-                if (c.measure_text(tlabel, 1) > tmax_w) {
-                    std::size_t len = tlabel.size();
-                    while (len > 0 && c.measure_text(tlabel.substr(0, len) + "...", 1) > tmax_w) {
-                        --len;
-                        while (len > 0 && (static_cast<unsigned char>(tlabel[len]) & 0xC0u) == 0x80u) {
-                            --len;
-                        }
-                    }
-                    tlabel = tlabel.substr(0, len) + "...";
-                }
-                if (c.button(tbtn, tlabel, in, tr.can_afford,
-                             tr.can_afford ? theme::kAccentGreen : theme::kTimberDark)) {
-                    out.actions.push_back(ActPayTribute{tr.demander});
-                }
-                ly += 32;
-            }
-            scenario_hud_capture = scenario_hud_capture || qbox.contains(in.mouse_x, in.mouse_y);
-        }
-        if (st.scenario_briefing_open && !game.scenario_briefing_text.empty()) {
-            const int bw = std::min(560, c.width() - 60);
-            const int bh = 280;
-            const Rect br{(c.width() - bw) / 2, (c.height() - bh) / 2, bw, bh};
-            c.draw_parchment_panel(br, game.scenario_briefing_title.empty()
-                                           ? (is_german() ? "MISSIONSBERICHT" : "MISSION BRIEFING")
-                                           : game.scenario_briefing_title);
-            const int wrap_max_w = std::max(180, bw - 56);
-            std::string rem = game.scenario_briefing_text;
-            int by = br.y + 52;
-            for (int line_i = 0; line_i < 10 && !rem.empty(); ++line_i) {
-                if (c.measure_text(rem, 1) <= wrap_max_w) {
-                    c.draw_text(br.x + 24, by, rem, theme::kInk);
-                    rem.clear();
-                } else {
-                    std::size_t cut = rem.size();
-                    while (cut > 1u && c.measure_text(rem.substr(0, cut), 1) > wrap_max_w) {
-                        --cut;
-                        while (cut > 1u && (static_cast<unsigned char>(rem[cut]) & 0xC0u) == 0x80u) {
-                            --cut;
-                        }
-                    }
-                    std::size_t sp = rem.rfind(' ', cut);
-                    if (sp != std::string::npos && sp >= 10u) {
-                        cut = sp;
-                    }
-                    c.draw_text(br.x + 24, by, rem.substr(0, cut), theme::kInk);
-                    rem = rem.substr(cut + (cut < rem.size() && rem[cut] == ' ' ? 1u : 0u));
-                }
-                by += 17;
-            }
-            if (c.button(Rect{br.x + (bw - 150) / 2, br.bottom() - 48, 150, 32},
-                         is_german() ? "Weiter" : "Continue", in, true, theme::kAccentGreen)) {
-                st.scenario_briefing_open = false;
-            }
-            scenario_hud_capture = true;
-        }
-    }
-
     // K4: Victory / Defeat / Bankruptcy End-of-Match Modal Overlay (f_09h23m45s)
-    const bool show_match_result =
-        (game.local_player_defeated || game.local_player_victorious) &&
-        !st.match_result_dismissed && st.overlay == InGameOverlay::None;
+    const bool show_match_result = st.result_open(game);
+    const bool show_story = st.story_open();
+    if (show_story) {
+        render_story_text(c, st, in);
+    }
     if (show_match_result) {
         const Rect mr{(c.width() - 520) / 2, (c.height() - 230) / 2, 520, 230};
         const std::string title =
-            game.local_player_victorious
-                ? (game.is_scenario_mission
-                       ? (is_german() ? "MISSION ERF\xC3\x9CLLT!" : "SCENARIO VICTORY!")
-                       : "VICTORY  -  EMPIRE TRIUMPHANT!")
-                : (game.local_player_bankrupt
-                       ? "BANKRUPTCY  -  TREASURY INSOLVENT"
-                       : (game.is_scenario_mission
-                              ? (is_german() ? "MISSION GESCHEITERT" : "SCENARIO FAILED")
-                              : "DEFEAT  -  COLONY LOST"));
+            game.mission_over
+                ? (game.local_player_victorious ? "MISSION ACCOMPLISHED" : "MISSION FAILED")
+            : game.local_player_victorious
+                ? "VICTORY  -  EMPIRE TRIUMPHANT!"
+                : (game.local_player_bankrupt ? "BANKRUPTCY  -  TREASURY INSOLVENT"
+                                              : "DEFEAT  -  COLONY LOST");
         c.draw_parchment_panel(mr, title);
         const std::string body_msg =
-            game.local_player_victorious
-                ? (game.is_scenario_mission
-                       ? (is_german() ? "Alle Missionsziele wurden erfolgreich erf\xC3\xBCllt!"
-                                      : "All scenario objectives have been completed!")
-                       : "All rival governors have fallen. Your empire rules the archipelago!")
+            game.mission_over ? (game.local_player_victorious ? "You have reached all goals."
+                                                              : "You have lost this mission.")
+            : game.local_player_victorious
+                ? "All rival governors have fallen. Your empire rules the archipelago!"
                 : (game.local_player_bankrupt
                        ? "Your coffers fell below -3000g past the grace period and creditors seized your colonies."
-                       : (game.is_scenario_mission
-                              ? (is_german() ? "Die Missionsbedingungen konnten nicht erf\xC3\xBCllt werden."
-                                             : "The scenario mission objectives were failed.")
-                              : "Your last settlement and flagship have been lost."));
+                       : "Your last settlement and flagship have been lost.");
         c.draw_text_centered(Rect{mr.x + 20, mr.y + 56, mr.w - 40, 32}, body_msg,
                              game.local_player_victorious ? theme::kAccentGreen : theme::kAccentRed);
         char stats[128];
@@ -6685,8 +6974,17 @@ void render_ingame_hud(UiCanvas& c, UiState& st, const GameHudView& game, const 
                      theme::kAccentGreen)) {
             st.match_result_dismissed = true;
         }
-        if (c.button(Rect{mr.x + 186, mr.bottom() - 54, 148, 32}, "Load Saved Game", in, true,
-                     theme::kAccentBlue)) {
+        const auto after = game.mission_over && game.local_player_victorious &&
+                                   !game.campaign_mission.empty()
+                               ? st.next_mission(game.campaign_mission)
+                               : std::nullopt;
+        if (after) {
+            if (c.button(Rect{mr.x + 186, mr.bottom() - 54, 148, 32}, "Next Mission", in, true,
+                         theme::kAccentBlue)) {
+                out.actions.push_back(start_scenario(st, *after));
+            }
+        } else if (c.button(Rect{mr.x + 186, mr.bottom() - 54, 148, 32}, "Load Saved Game", in, true,
+                            theme::kAccentBlue)) {
             st.match_result_dismissed = true;
             st.overlay = InGameOverlay::InGameMenu;
             st.menu_tab = InGameMenuTab::SaveLoad;
@@ -6699,7 +6997,7 @@ void render_ingame_hud(UiCanvas& c, UiState& st, const GameHudView& game, const 
     }
 
     // Determine input capture accurately so clicks on the map pass straight through!
-    if (modal_open || show_match_result) {
+    if (modal_open || show_match_result || show_story) {
         out.captures_mouse = true;
         out.captures_keyboard = true;
     } else {
@@ -6715,7 +7013,6 @@ void render_ingame_hud(UiCanvas& c, UiState& st, const GameHudView& game, const 
             }
         }
         out.captures_mouse = out.captures_mouse || panel_input || over_panel(st.overlay) ||
-                             scenario_hud_capture ||
                              (mp_pill_rect.w > 0 && mp_pill_rect.contains(in.mouse_x, in.mouse_y)) ||
                              (chat_input_rect.w > 0 &&
                               chat_input_rect.contains(in.mouse_x, in.mouse_y));
@@ -6733,6 +7030,26 @@ void render_ingame_hud(UiCanvas& c, UiState& st, const GameHudView& game, const 
     (void)now_ms;
 }
 
+/// As large as allowed, while the screen shown keeps the units its fixed layout needs.
+float view_zoom(const assets::Rgba& target, const UiState& st) {
+    int w = 900, h = 600; // panels in the game adapt to the height
+    switch (st.screen) {
+    case AppScreen::MainMenu: h = 576; break;
+    case AppScreen::SingleplayerSetup: h = 656; break;
+    case AppScreen::ScenarioBrowser: h = 568; break;
+    case AppScreen::LoadGame: h = 528; break;
+    case AppScreen::MultiplayerHome: h = 632; break;
+    case AppScreen::MultiplayerLobby: w = 964; h = 704; break;
+    case AppScreen::InGame: break;
+    }
+    if (st.overlay == InGameOverlay::InGameMenu) {
+        h = std::max(h, 600);
+    }
+    const float fits = std::min(static_cast<float>(target.width) / static_cast<float>(w),
+                                static_cast<float>(target.height) / static_cast<float>(h));
+    return std::max(1.0f, std::min(st.max_zoom, fits));
+}
+
 } // namespace
 
 const char* research_effect_description(std::uint32_t id, bool german) {
@@ -6740,22 +7057,29 @@ const char* research_effect_description(std::uint32_t id, bool german) {
 }
 
 UiRenderResult render_and_handle_ui(assets::Rgba& target, UiState& state, const GameHudView& game,
-                                    const MpHudView& mp, const UiInput& input,
+                                    const MpHudView& mp, const UiInput& window_input,
                                     std::uint64_t now_ms, const UiIconProvider* icons) {
     UiRenderResult res;
     if (target.width == 0 || target.height == 0) {
         return res;
     }
     set_active_language(state.language);
-    UiCanvas canvas(target, state.graphics.ui_scale);
+    const float zoom = view_zoom(target, state);
+    UiCanvas canvas(target, state.graphics.ui_scale, zoom);
+    UiInput input = window_input;
+    if (zoom != 1.0f) {
+        const auto unit = [zoom](int v) {
+            return static_cast<int>(std::floor(static_cast<float>(v) / zoom));
+        };
+        input.mouse_x = unit(input.mouse_x);
+        input.mouse_y = unit(input.mouse_y);
+    }
     canvas.set_text_select_all(&state.text_select_all);
     // The HE HUD is already in the target. Without panels, MP chrome or a match
     // result, the notification stack is the only part of the window we touch.
     const bool toasts_only = state.screen == AppScreen::InGame && state.use_he_hud &&
                              state.overlay == InGameOverlay::None && !mp.active &&
-                             !game.is_scenario_mission &&
-                             (state.match_result_dismissed ||
-                              (!game.local_player_victorious && !game.local_player_defeated));
+                             !state.story_open() && !state.result_open(game);
     if (state.dragging_panel != state.overlay || input.mouse_clicked) {
         state.dragging_panel = InGameOverlay::None;
     }
@@ -6802,6 +7126,11 @@ UiRenderResult render_and_handle_ui(assets::Rgba& target, UiState& state, const 
             canvas.fill_rect(fp, Color{34, 26, 18, 235});
             canvas.stroke_rect(fp, theme::kGoldBorder, 1);
             canvas.draw_text_centered(fp, fbuf, theme::kGoldBright, 1, true);
+            if (input.mouse_clicked && state.overlay == InGameOverlay::None &&
+                !state.startup_name_prompt && fp.contains(input.mouse_x, input.mouse_y)) {
+                state.overlay = InGameOverlay::InGameMenu;
+                state.menu_tab = InGameMenuTab::GraphicsWater;
+            }
         }
     } else {
         release_menu_backdrop_cache();
@@ -6838,6 +7167,7 @@ UiRenderResult render_and_handle_ui(assets::Rgba& target, UiState& state, const 
     }
     canvas.draw_deferred_tooltip(input);
     res.drawn_rows = canvas.dirty_rows();
+    res.typing_at = canvas.typing_at();
     return res;
 }
 
@@ -6847,7 +7177,7 @@ Rect kontor_panel_default_rect(int canvas_w, int canvas_h, bool use_he_hud, floa
     const int sidebar_w =
         (use_he_hud && canvas_w >= 960)
             ? std::min(canvas_w / 3,
-                       static_cast<int>(std::lround(252.0f * std::clamp(ui_scale, 1.0f, 3.0f))))
+                       static_cast<int>(std::lround(252.0f * std::clamp(ui_scale, 0.25f, 3.0f))))
             : 0;
     const int usable_w = std::max(pw, canvas_w - sidebar_w);
     const int px = std::clamp((usable_w - pw) / 2, 0, std::max(0, canvas_w - pw));
@@ -6874,6 +7204,7 @@ std::vector<SaveSlotInfo> scan_save_slots(const std::filesystem::path& saves_dir
         info.name = entry.path().stem().string();
         info.bytes = entry.file_size(ec);
         auto ftime = entry.last_write_time(ec);
+        info.modified = ftime;
         auto sctp = std::chrono::time_point_cast<std::chrono::system_clock::duration>(
             ftime - std::filesystem::file_time_type::clock::now() +
             std::chrono::system_clock::now());
@@ -6891,7 +7222,7 @@ std::vector<SaveSlotInfo> scan_save_slots(const std::filesystem::path& saves_dir
         out.push_back(std::move(info));
     }
     std::sort(out.begin(), out.end(), [](const SaveSlotInfo& a, const SaveSlotInfo& b) {
-        return a.modified_label > b.modified_label;
+        return a.modified > b.modified;
     });
     return out;
 }

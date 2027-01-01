@@ -26,7 +26,7 @@ All integers little-endian.
 | `MONOPOL` / `MONOPOL2` | 23 / 27 | 224 | 28 × (`u32` count, `i32` owner), all `(0, −1)` in the shipped files; the `MonopolyTable` of O-24 | P (resurvey §4) |
 | `LIMITS` | 23 + 27 | 4 | `u16` ship cap, `u16` soldier cap (40 / 100 endless, 20 / 100 missions, up to 50 / 400 add-on; ISS-061) | P (resurvey §4) |
 | `AUFTRAGTEXT` | 13 + 25 | 19–27 | NUL-terminated file name of the mission page (`.htm` in the scenario folder) | P (resurvey §4) |
-| `K_DATA` | 12 + 3 | 172 | ? (campaign files) | P (size) |
+| `K_DATA` | 12 + 3 | 172 | the mission's place in its campaign: three NUL-padded file names (briefing movie at 0, closing movie at 50, next mission at 100), at 152 the `GUID` of the next mission, at 168 one byte: 1 in the first mission. The padding holds leftovers | P (all 15) |
 | `COMPPROFIL2` | 23 + 27 | 136, 840 or 2248 | [AI profiles](#ai-profiles-compprofil2): 0, 4 or 12 `ENTRY` (168 B: 19 four-byte columns, GUID, name, `Profil<nn>.htm`) and one `DEF` (128 B: profile per player) | P (all 50 parse exactly), D |
 | `SPIELER` | 192 + 532 blocks | 104–88,425 | [players](#players-spieler) | P |
 | `INSEL5` | 326 + 342 in 44 files | | islands, [`insel.md`](insel.md) | P |
@@ -209,6 +209,20 @@ Other entry shapes not yet read (P): a nested `SLICE` (278 entries, 8 bytes), a 
 Ships per figure: 1501: 29, 1502: 64, 1503: 38, 1504: 42, 1505: 25, 1506: 61, 1507: 21, 1508: 46, 1509: 1 (P). Ships carry a `PRIVAT/NAME` (e.g. `Jana`) (P).
 
 `x`/`y` are kept as raw IEEE 754 bits in `crates/formats` (byte-identical round trip). They are file data, not sim state; the simulation converts them to its fixed-point positions.
+
+### What the engine takes over
+All 2,317 land units, the crews and the ships of the 50 scenarios are loaded.
+
+- **Ship `HEAD` byte 8:** the number of cannons (P: never above the type's maximum, `LOGIC[0x26]`, on all 327 ships, and 0 on every ship of a type that carries none).
+- **War machines** (class 108 to 112) have their gunners in `PRIVAT/CREW`, on land and on board.
+- **`ESEL` on land** has its own place; the two words are tenths of a tile (P: all 29 stand exactly where their scout does).
+- **`TASK`, not taken over:** byte 0 is the order: 1 with two f32 (a place), 20 and 21 only on land units. What 20 and 21 mean is not known. **3 is taken over:** the ship sails its trade route (P: 36 of the 38 ships with a route have it, 1 of the 289 others). The other 2 start with a paused route. Land units hold their place until they get an order or an enemy comes near.
+- **`ROUTE`:** the trade routes of 38 ships, a list of `ENTRY` records. The first byte is the kind (P):
+  - 9, 6 bytes: a stop. u8 number, u16 `x`, u16 `y` of the warehouse.
+  - 10: goods of the last stop. u8 number, then a `TRADE` record: u16 0, u16 tons (always 50), u16 goods (through the scenario's goods table), u8 slot, u8 ?, u16 `x`, u16 `y`, in newer files u16 ?. Slots 0 to 3 load, 6 and up unload (P: the ships under way carry the goods of the low slots of the stop behind them).
+  - 8, 10 bytes: u8 number, two f32: a point of the way. Not used, our ships find their own way.
+  - That a ship loads up to the 50 tons is our choice; some ships of the files carry more.
+- Natives, pirates and the persons of the missions fight like the recruitable unit of the same class, with their own health. This is a choice, not a finding.
 
 ### Unit cargo (`WAREN`)
 

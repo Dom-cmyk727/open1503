@@ -197,6 +197,12 @@ find_game_dir(const std::optional<std::filesystem::path>& explicit_dir,
 std::optional<std::filesystem::path> find_ci(const std::filesystem::path& base,
                                              const std::string& rel);
 
+/// A map file named in a save, in the installation at `game_dir`. Saves hold full paths, which are
+/// wrong after moving the save to another device or the installation to another folder: the part
+/// from "Scenes" on is then looked up here. Returns `saved` when it exists or nothing is found.
+std::filesystem::path installed_map_file(const std::string& saved,
+                                         const std::filesystem::path& game_dir);
+
 /// One island the sim placed, drawn from `file` at world tile (`x`, `y`).
 /// `load_fixed_map` fills the same fields (slot, template path, position).
 /// A coordinate outside 0..65535 is refused: an island head stores u16.

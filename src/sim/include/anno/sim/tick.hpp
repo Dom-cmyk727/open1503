@@ -18,6 +18,7 @@
 #include <string>
 #include <vector>
 
+#include <anno/sim/gameplay_rules.hpp>
 #include <anno/sim/ai_state.hpp>
 #include <anno/sim/city.hpp>
 #include <anno/sim/city_booking.hpp>
@@ -256,6 +257,10 @@ struct TickContext {
     bool any_side_road_access = false;
     /// Header tag 7: 4-stage wildlife density multiplier (0=Less, 1=Faithful, 2=More, 3=Very High).
     std::uint8_t wildlife_density = kWildlifeDensityFaithful;
+    /// Header tag 8: accidents and the demolition refund.
+    GameplayRules gameplay;
+    /// Header tag 9: the script's orders to the computer players; null in contexts without a world.
+    const struct MissionState* mission = nullptr;
     /// Script tag 1: extended BigBrother scenario state (FREEZE_CITY, COMPCAPS_SUSPEND, etc.).
     const ScenarioScriptState* scenario_script = nullptr;
     /// The figure phase only (it is filled while it is read); null elsewhere and in contexts that
@@ -414,7 +419,12 @@ enum class SimEventKind : std::uint8_t {
     ScriptWave,
     CityBooking,
     Freight,
-    CombatVfx
+    CombatVfx,
+    ScriptText,     ///< SHOWTEXT: wave.asset = the text file beside the scenario
+    ScriptQuestLog, ///< QUESTLOG_DRAW: open the quest log
+    ScriptAlert,    ///< MINIMAP_ALERT: something to see at tile x, y
+    ScriptCamera,   ///< GOTO_SCREEN: the camera goes to tile x, y at zoom code (0..3)
+    ScriptVideo     ///< PLAYVIDEO: wave.asset = the movie beside the scenario
 };
 
 /// UI-facing output of the simulation; not state, never hashed. Which fields a

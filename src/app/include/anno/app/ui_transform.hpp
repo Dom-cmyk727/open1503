@@ -84,6 +84,11 @@ struct UiTransform {
 [[nodiscard]] UiTransform he_ui_transform(int client_w, int client_h, float setting,
                                           const UiScaleRule& rule = {});
 
+/// The largest setting that still leaves the layer its ref_w x ref_h in this client, in whole
+/// hundredths (what the slider shows and the profile keeps), from 1.0 up to `ceiling`.
+[[nodiscard]] float largest_ui_scale(int client_w, int client_h, float ceiling,
+                                     const UiScaleRule& rule = {});
+
 /// The UI scale as the window applies it: the original (setting nullopt) or HE's rule.
 [[nodiscard]] inline UiTransform ui_transform(int client_w, int client_h,
                                               std::optional<float> setting,

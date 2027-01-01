@@ -49,10 +49,12 @@ struct ScriptCityObject {
     IslandId island;
     CityNo city;
 };
-struct ScriptFigureObject {
+/// OBJECT_FIGUR: a unit by its number on the map.
+struct ScriptUnitObject {
     std::string name;
-    std::uint32_t raw_id = 0;
+    std::uint32_t number = 0;
 };
+/// OBJECT_ANLAGE: a building by one of its tiles and its type.
 struct ScriptBuildingObject {
     std::string name;
     std::int32_t x = 0, y = 0;
@@ -84,8 +86,29 @@ enum class ScriptQuery : std::uint8_t {
     ShipTouch,
     SoldierTouch,
     CityKilled,
+    Inhabitants, ///< PLAYER .. INHABITANTCOUNT
+    PlayerDead,  ///< PLAYER .. DEAD
+    Bought,      ///< PLAYER .. BOUGHT "SELLER@GOOD"
+    WareCount,   ///< OBJECT .. WARECOUNT
+    InhabitantsTotal, ///< PLAYER .. INHABITANT_AMOUNT, over all cities
+    AtWar,            ///< PLAYER .. WAR_STATUS "OTHER"
+    Profit,           ///< PLAYER .. MAKES_PROFIT
+    ShipCount,        ///< PLAYER .. SHIPCNT
+    SoldierCount,     ///< PLAYER .. SOLDIERCOUNT, index the figure type or kScriptAllLevels
+    AreaSoldiers,     ///< AREA .. SOLDIERCNT_FROM
+    AreaUnits,        ///< AREA .. CONTAINS a unit, other the figure type
+    AreaGoods,        ///< AREA .. CONTAINS a good
+    UnitKilled,       ///< OBJECT .. KILLED, index unit object
+    BuildingKilled,   ///< OBJECT .. KILLED, index building object
+    UnitHealth,       ///< OBJECT .. HEALTH, index unit object
+    CityInhabitants,  ///< OBJECT .. INHABITANTCOUNT, index city object, other the level
+    UnitTouch,        ///< AREA .. TOUCHED_BY_OBJECT, other unit object
+    PaidTribute,      ///< PLAYER .. PAID_TRIBUTE_TO "OTHER"
+    PlayerGoods,      ///< PLAYER .. WARECOUNT, in all cities
+    BuildingOwner,    ///< OBJECT .. OWNER == "PLAYER", index building object
     ExtendedQuery
 };
+inline constexpr std::uint32_t kScriptAllLevels = 0xffffffffu;
 enum class ScriptCompare : std::uint8_t { Truth, Equal, Less, Greater };
 struct ScriptExpr {
     enum class Kind : std::uint8_t { Leaf, And, Or } kind = Kind::Leaf;
@@ -94,6 +117,7 @@ struct ScriptExpr {
     std::uint32_t index = 0, left = 0, right = 0, offset = 0;
     std::int32_t value = 0;
     std::uint32_t mapping = 0;
+    std::uint32_t other = 0, goods = 0; ///< Bought: the seller's mapping; the good
 };
 enum class ScriptAction : std::uint8_t {
     Assign,
@@ -104,12 +128,38 @@ enum class ScriptAction : std::uint8_t {
     TimerStop,
     MoneyAdd,
     PlayWave,
+    QuestShow,     ///< index player, other key, value shown
+    QuestDraw,
+    ShowText,      ///< index asset
+    Outcome,       ///< index player, value 1 won, 0 lost
+    GotoScreen,    ///< index x, other y, value zoom
+    Diplomacy,     ///< index and other player, value the signed relation
+    CombatProfile, ///< index player, value KAMPFTYP
+    TradeLogClear, ///< index buyer, other seller, goods
+    BuyOffer,      ///< index player, goods, value tons
+    AttackArea,    ///< index player, other area
+    BeamDown,      ///< index area
+    MapAlert,      ///< index x, other y
+    FreezeCity,    ///< index city object
+    PlayVideo,     ///< index asset
+    BeamUp,        ///< index area
+    GotoUnit,      ///< index unit object, value zoom
+    Tribute,       ///< index entry of `tributes`
+    ShowUnit,      ///< index unit object, value visible
+    MoveUnit,      ///< index unit object, other area
+    AssignUnit,    ///< index unit object, other player
+    GiveGoods,     ///< index city object, goods, value the signed tons
     ExtendedCall
 };
 struct ScriptInstruction {
     ScriptAction action = ScriptAction::Assign;
     std::uint32_t index = 0, value = 0, offset = 0;
     TypeId type;
+    std::uint32_t other = 0, goods = 0;
+};
+struct ScriptTribute {
+    std::uint32_t receiver = 0, payer = 0, gold = 0; // mappings
+    std::uint32_t goods_a = 0, tons_a = 0, goods_b = 0, tons_b = 0;
 };
 struct ScriptIf {
     std::uint32_t condition = 0, offset = 0;
@@ -123,13 +173,15 @@ struct ScriptProgram {
     std::vector<std::uint8_t> initial;
     std::vector<ScriptMapping> mappings;
     std::vector<ScriptArea> areas;
-    std::vector<ScriptCityObject> city_objects;         // derived from source, never persisted
-    std::vector<ScriptFigureObject> figure_objects;     // extended mode only
-    std::vector<ScriptBuildingObject> building_objects; // extended mode only
+    std::vector<ScriptCityObject> city_objects; // derived from source, never persisted
+    std::vector<ScriptUnitObject> unit_objects;
+    std::vector<ScriptBuildingObject> building_objects;
+    std::vector<ScriptTribute> tributes;
+    std::string asset_namespace;                // one normalized derived prefix per program
     std::vector<ScriptExtQuery> ext_queries;            // extended mode only
     std::vector<ScriptExtCall> ext_calls;               // extended mode only
-    std::string asset_namespace;                        // one normalized derived prefix per program
     std::vector<std::string> assets; // relative names; total bytes bounded by source bytes
+    std::vector<std::string> quest_keys; // upper case
     std::vector<ScriptExpr> expressions;
     std::vector<ScriptInstruction> init;
     std::vector<ScriptIf> branches;
@@ -165,6 +217,14 @@ struct ScriptHost {
     virtual bool money(std::uint32_t, std::int32_t) { return false; }
     virtual bool touch(const ScriptArea&, std::uint32_t, bool, ScriptWork&, bool&) { return false; }
     virtual bool city_killed(IslandId, CityNo, bool&) { return false; }
+    /// The mission commands (QuestShow and later) and queries (Inhabitants and later).
+    virtual bool mission_action(const ScriptProgram&, const ScriptInstruction&) { return false; }
+    virtual bool mission_query(const ScriptProgram&, const ScriptExpr&, ScriptWork&,
+                               std::int64_t&) {
+        return false;
+    }
+    /// The visit ends here: the world has to carry out orders before the next condition is read.
+    virtual bool ends_visit() const { return false; }
     virtual bool ext_query(const ScriptProgram&, const ScriptExtQuery&, ScriptWork&,
                            std::int32_t&) {
         return false;

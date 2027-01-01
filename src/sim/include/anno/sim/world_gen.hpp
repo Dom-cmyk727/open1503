@@ -8,6 +8,7 @@
 #include <vector>
 
 #include <anno/formats/result.hpp>
+#include <anno/sim/gameplay_rules.hpp>
 #include <anno/sim/config.hpp>
 #include <anno/sim/extension_context.hpp>
 #include <anno/sim/island_links.hpp>
@@ -66,6 +67,10 @@ struct EndlessGenParams {
     bool allow_golondrina = false;
     /// 4-stage wildlife population setting (0=Less, 1=Faithful default, 2=More, 3=Very High).
     std::uint8_t wildlife_density = kWildlifeDensityFaithful;
+    /// Accidents and the demolition refund.
+    GameplayRules gameplay;
+    /// AI difficulty, price level, ore.
+    WorldChoices choices;
 };
 
 struct GeneratedEndlessSpec {

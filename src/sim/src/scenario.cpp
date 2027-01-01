@@ -6,7 +6,9 @@
 #include <vector>
 
 #include <anno/sim/create.hpp>
+#include <anno/sim/enhanced_gameplay.hpp>
 #include <anno/sim/extensions.hpp>
+#include <anno/sim/freight.hpp>
 #include <anno/sim/house_tick.hpp>
 #include <anno/sim/island.hpp>
 #include <anno/sim/scenario.hpp>
@@ -471,6 +473,14 @@ formats::Result<World, std::string> World::create(const ScenarioSpec& spec,
         } else if (fs.crew_slot.has_value()) {
             return p + ".crew_slot: the figure has no parent";
         }
+        if (fs.on_land && fs.parent.has_value()) {
+            return p + ".on_land: the figure has a parent";
+        }
+        if (fs.follows.has_value() &&
+            (!fs.on_land || *fs.follows >= i || !spec.figures[*fs.follows].on_land ||
+             spec.figures[*fs.follows].owner != fs.owner)) {
+            return p + ".follows: not an earlier figure on land of the same owner";
+        }
         for (std::size_t h = 0; h < fs.holds.size(); ++h) {
             if (types->goods(fs.holds[h].goods) == nullptr) {
                 return p + ".holds[" + std::to_string(h) +
@@ -584,6 +594,18 @@ formats::Result<World, std::string> World::create(const ScenarioSpec& spec,
         f.holds = fs.holds;
         f.state_word = fs.state_word;
         f.hp = fs.hp;
+        if (fs.on_land) {
+            f.stamp = static_cast<std::uint16_t>(w.clock_.tick());
+            f.transport.step = TransportStep::Load;
+            f.transport.wait = kManualMoveSentinel;
+            f.job = fs.kind == 717u ? kJobScoutPatrol : kJobSoldierPatrol;
+            if (fs.follows.has_value()) {
+                const auto scout = figure_ids[*fs.follows].v;
+                f.job = kJobScoutMule;
+                f.home_counter = static_cast<std::uint32_t>(scout);
+                f.cargo_88 = static_cast<std::uint32_t>(scout >> 32);
+            }
+        }
         if (const FigureType* ft = w.types_->find_figure_type(fs.kind); ft != nullptr && ft->nav) {
             // The position is inside the configured world (checked above), far below 2^22 Q8, so
             // pos * 500 * 2^24 stays inside i64.
@@ -640,6 +662,12 @@ formats::Result<World, std::string> World::create(const ScenarioSpec& spec,
         w.islands_[spec.islands[i].slot.v] = std::move(built[i]);
     }
     w.island_grid_.rebuild(w.islands_, w.settings_.world_width, w.settings_.world_height);
+
+    // 4. The trade routes, now that the warehouses stand.
+    if (std::any_of(spec.figures.begin(), spec.figures.end(),
+                    [](const Spec::FigureSpec& f) { return !f.route.empty(); })) {
+        FreightRoutes::start(w, spec, figure_ids);
+    }
 
     // 5. The structural facts (§9.6) hold for what was built: the whole of
     // check_invariants (players, islands, cities and buildings, footprints, the

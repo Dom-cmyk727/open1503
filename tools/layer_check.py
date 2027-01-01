@@ -108,6 +108,26 @@ FORBIDDEN_PATTERNS = [
 # refused. Adding a name here without a matching file is a self-test failure (keeps the list from
 # rotting the way an unscoped allow-list would).
 NAMED_EXCEPTIONS = {
+    ("src/sim/tests/island_builder_test.cpp", "island_builder.hpp"): (
+        "the private header of sim_load whose islands this test checks; src/sim/CMakeLists.txt adds "
+        "src/sim_load/src to the include path for it"
+    ),
+    ("src/formats/include/anno/formats/file.hpp", "fcntl.h"): (
+        "maps large game files instead of reading them (view_file), guarded by #ifdef __linux__ "
+        "with a plain read as the fallback"
+    ),
+    ("src/formats/include/anno/formats/file.hpp", "sys/mman.h"): (
+        "maps large game files instead of reading them (view_file), guarded by #ifdef __linux__ "
+        "with a plain read as the fallback"
+    ),
+    ("src/formats/include/anno/formats/file.hpp", "sys/stat.h"): (
+        "maps large game files instead of reading them (view_file), guarded by #ifdef __linux__ "
+        "with a plain read as the fallback"
+    ),
+    ("src/formats/include/anno/formats/file.hpp", "unistd.h"): (
+        "maps large game files instead of reading them (view_file), guarded by #ifdef __linux__ "
+        "with a plain read as the fallback"
+    ),
     ("src/sim/tests/founding_assets_test.cpp", "sys/resource.h"): (
         "POSIX getrusage() for the test's own peak-RSS report; no Windows equivalent header, "
         "guarded in the source by #ifndef _WIN32"

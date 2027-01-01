@@ -3,6 +3,7 @@
 #include <bit>
 #include <limits>
 #include <set>
+#include <tuple>
 #include <utility>
 
 #include <anno/formats/bigbrother.hpp>
@@ -78,6 +79,391 @@ struct Compiler {
         if (s == "FALSE")
             return 0;
         fail(at, "expected TRUE/FALSE");
+        return std::nullopt;
+    }
+    std::optional<std::uint32_t> mapping(std::string_view name, std::size_t at) {
+        name = name.substr(0, name.find('@'));
+        for (std::size_t i = 0; i < p.mappings.size(); ++i)
+            if (p.mappings[i].offset < at && upper(p.mappings[i].name) == upper(name))
+                return static_cast<std::uint32_t>(i);
+        fail(at, "unknown player mapping: " + std::string(name));
+        return std::nullopt;
+    }
+    std::optional<std::uint32_t> area(std::string_view name, std::size_t at) {
+        for (std::size_t i = 0; i < p.areas.size(); ++i)
+            if (p.areas[i].offset < at && upper(p.areas[i].name) == upper(name))
+                return static_cast<std::uint32_t>(i);
+        fail(at, "unknown area: " + std::string(name));
+        return std::nullopt;
+    }
+    std::optional<std::uint32_t> good(std::string_view name, std::size_t at) {
+        for (std::size_t i = 1; i < env.goods_names.size(); ++i)
+            if (upper(env.goods_names[i]) == upper(name))
+                return static_cast<std::uint32_t>(i);
+        fail(at, "unknown good: " + std::string(name));
+        return std::nullopt;
+    }
+    /// The inhabitant levels in the order of the house groups (Data/BGruppen.dat).
+    std::optional<std::uint32_t> level(std::string_view name, std::size_t at) {
+        static constexpr std::string_view kLevels[]{"PIONIER", "SIEDLER", "BUERGER", "KAUFLEUTE",
+                                                    "ADEL"};
+        const auto wanted = upper(name);
+        if (wanted == "ALL")
+            return kScriptAllLevels;
+        for (std::uint32_t i = 0; i < std::size(kLevels); ++i)
+            if (kLevels[i] == wanted)
+                return i;
+        fail(at, "unknown inhabitant level: " + std::string(name));
+        return std::nullopt;
+    }
+    /// The figure type of a unit name.
+    static std::optional<std::uint32_t> unit(std::string_view name) {
+        static constexpr std::pair<std::string_view, std::uint32_t> kUnits[]{
+            {"BOGENSCHUETZE", 701},    {"SPIESSTRAEGER", 702}, {"MUSKETENSCHUETZE", 703},
+            {"SCHWERTKAEMPFER", 704},  {"KAVALERIE", 705},     {"KATAPULT", 706},
+            {"ARMBRUSTSCHUETZE", 709}, {"KANONEN", 710},       {"MOERSER", 711},
+            {"BEDIENER", 713},         {"MEDICUS", 716},       {"PIONIER", 717}};
+        for (const auto& [n, kind] : kUnits)
+            if (n == upper(name))
+                return kind;
+        return std::nullopt;
+    }
+    std::optional<std::uint32_t> city_object(std::string_view name, std::size_t at) {
+        for (std::size_t i = 0; i < p.city_objects.size(); ++i)
+            if (upper(p.city_objects[i].name) == upper(name))
+                return static_cast<std::uint32_t>(i);
+        fail(at, "unknown city object: " + std::string(name));
+        return std::nullopt;
+    }
+    template <class T>
+    static std::optional<std::uint32_t> named(const std::vector<T>& objects,
+                                              std::string_view name) {
+        for (std::size_t i = 0; i < objects.size(); ++i)
+            if (upper(objects[i].name) == upper(name))
+                return static_cast<std::uint32_t>(i);
+        return std::nullopt;
+    }
+    std::optional<std::uint32_t> unit_object(std::string_view name, std::size_t at) {
+        const auto found = named(p.unit_objects, name);
+        if (!found)
+            fail(at, "unknown unit object: " + std::string(name));
+        return found;
+    }
+    /// What a script asks of a named unit, building or city. nullopt: not one of these queries.
+    std::optional<bool> object_query(const bb::Primary& l, ScriptExpr& e) {
+        const auto subject = upper(l.subject), query = upper(l.query);
+        const bool object = subject == "OBJECT", bare = !l.arg && !l.value;
+        const auto index = [](std::uint32_t& out, std::optional<std::uint32_t> v) {
+            if (v)
+                out = *v;
+            return v.has_value();
+        };
+        const auto compared = [&] {
+            if (!l.value || l.value->kind != bb::ValueKind::Number)
+                return fail(l.offset, "expected a number to compare with");
+            const auto n = number(l.value->text, l.offset);
+            if (!n)
+                return false;
+            e.value = *n;
+            e.compare = l.op == "=="  ? ScriptCompare::Equal
+                        : l.op == "<" ? ScriptCompare::Less
+                                      : ScriptCompare::Greater;
+            return true;
+        };
+        if (object && query == "KILLED" && bare) {
+            if (const auto unit = named(p.unit_objects, l.name)) {
+                e.query = ScriptQuery::UnitKilled;
+                e.index = *unit;
+                return true;
+            }
+            if (const auto building = named(p.building_objects, l.name)) {
+                e.query = ScriptQuery::BuildingKilled;
+                e.index = *building;
+                return true;
+            }
+            return std::nullopt; // a city
+        }
+        if (object && query == "OWNER" && !l.arg && l.op == "==" && l.value &&
+            l.value->kind == bb::ValueKind::String) {
+            const auto building = named(p.building_objects, l.name);
+            if (!building)
+                return fail(l.offset, "unknown building object: " + l.name);
+            e.query = ScriptQuery::BuildingOwner;
+            e.index = *building;
+            return index(e.mapping, mapping(l.value->contents(), l.offset));
+        }
+        if (object && query == "HEALTH" && !l.arg) {
+            e.query = ScriptQuery::UnitHealth;
+            return index(e.index, unit_object(l.name, l.offset)) && compared();
+        }
+        if (object && query == "INHABITANTCOUNT" && l.arg) {
+            e.query = ScriptQuery::CityInhabitants;
+            return index(e.index, city_object(l.name, l.offset)) &&
+                   index(e.other, level(*l.arg, l.offset)) && compared();
+        }
+        if (subject == "AREA" && query == "TOUCHED_BY_OBJECT" && l.arg && !l.value) {
+            e.query = ScriptQuery::UnitTouch;
+            return index(e.index, area(l.name, l.offset)) &&
+                   index(e.other, unit_object(*l.arg, l.offset));
+        }
+        if (subject == "PLAYER" && query == "WARECOUNT" && l.arg) {
+            e.query = ScriptQuery::PlayerGoods;
+            return index(e.mapping, mapping(l.name, l.offset)) &&
+                   index(e.goods, good(*l.arg, l.offset)) && compared();
+        }
+        if (subject == "PLAYER" && query == "PAID_TRIBUTE_TO" && l.arg && !l.value) {
+            e.query = ScriptQuery::PaidTribute;
+            return index(e.mapping, mapping(l.name, l.offset)) &&
+                   index(e.other, mapping(*l.arg, l.offset));
+        }
+        return std::nullopt;
+    }
+    /// The queries that count something of a player or an area, and WAR_STATUS and MAKES_PROFIT.
+    /// nullopt: not one of them.
+    std::optional<bool> count_query(const bb::Primary& l, ScriptExpr& e) {
+        const auto subject = upper(l.subject), query = upper(l.query);
+        const bool of_player = subject == "PLAYER", of_area = subject == "AREA";
+        bool compared = true, argument = true;
+        if (of_player && query == "INHABITANT_AMOUNT") {
+            e.query = ScriptQuery::InhabitantsTotal;
+            argument = false;
+        } else if (of_player && query == "SHIPCNT") {
+            e.query = ScriptQuery::ShipCount;
+            argument = false;
+        } else if (of_player && query == "MAKES_PROFIT") {
+            e.query = ScriptQuery::Profit;
+            argument = compared = false;
+        } else if (of_player && query == "WAR_STATUS") {
+            e.query = ScriptQuery::AtWar;
+            compared = false;
+        } else if (of_player && query == "SOLDIERCOUNT")
+            e.query = ScriptQuery::SoldierCount;
+        else if (of_area && query == "SOLDIERCNT_FROM")
+            e.query = ScriptQuery::AreaSoldiers;
+        else if (of_area && query == "CONTAINS")
+            e.query = ScriptQuery::AreaGoods;
+        else
+            return std::nullopt;
+        if (l.arg.has_value() != argument || l.value.has_value() != compared ||
+            (compared && l.value->kind != bb::ValueKind::Number))
+            return fail(l.offset, "unsupported query: " + bb::describe(l));
+        if (compared) {
+            const auto n = number(l.value->text, l.offset);
+            if (!n)
+                return false;
+            e.value = *n;
+            e.compare = l.op == "=="  ? ScriptCompare::Equal
+                        : l.op == "<" ? ScriptCompare::Less
+                                      : ScriptCompare::Greater;
+        }
+        const auto set = [](std::uint32_t& out, const std::optional<std::uint32_t>& v) {
+            if (v)
+                out = *v;
+            return v.has_value();
+        };
+        if (of_player ? !set(e.mapping, mapping(l.name, l.offset))
+                      : !set(e.index, area(l.name, l.offset)))
+            return false;
+        if (e.query == ScriptQuery::AtWar)
+            return set(e.other, mapping(*l.arg, l.offset));
+        if (e.query == ScriptQuery::AreaSoldiers)
+            return set(e.mapping, mapping(*l.arg, l.offset));
+        if (e.query == ScriptQuery::SoldierCount) {
+            const auto kind = upper(*l.arg) == "ALL" ? std::optional{kScriptAllLevels}
+                                                     : unit(*l.arg);
+            return set(e.index, kind) || fail(l.offset, "unknown unit: " + *l.arg);
+        }
+        if (e.query == ScriptQuery::AreaGoods) {
+            if (const auto kind = unit(*l.arg)) {
+                e.query = ScriptQuery::AreaUnits;
+                e.other = *kind;
+                return true;
+            }
+            return set(e.goods, good(*l.arg, l.offset));
+        }
+        return true;
+    }
+    /// The commands of quest log, story, diplomacy and outcome. nullopt: not one of them.
+    std::optional<bool> mission_statement(const std::string& name, const bb::Call& c,
+                                          std::size_t at, ScriptInstruction& i) {
+        // One letter per argument: s a string, n a number, b TRUE/FALSE.
+        const auto args = [&](std::string_view kinds) {
+            bool same = c.args.size() == kinds.size();
+            for (std::size_t k = 0; same && k < kinds.size(); ++k)
+                same = c.args[k].kind == (kinds[k] == 's'   ? bb::ValueKind::String
+                                          : kinds[k] == 'n' ? bb::ValueKind::Number
+                                                            : bb::ValueKind::Bool);
+            return same || fail(at, name + " argument types/count");
+        };
+        const auto text = [&](std::size_t k) { return c.args[k].contents(); };
+        const auto set = [](std::uint32_t& out, const std::optional<std::uint32_t>& v) {
+            if (v)
+                out = *v;
+            return v.has_value();
+        };
+        const auto signed_number = [&](std::size_t k, std::uint32_t& out) {
+            const auto n = number(c.args[k].text, at);
+            if (n)
+                out = std::bit_cast<std::uint32_t>(*n);
+            return n.has_value();
+        };
+        if (name == "QUESTLOG_SHOW") {
+            i.action = ScriptAction::QuestShow;
+            if (!args("ssb") || !set(i.index, mapping(text(0), at)) ||
+                !set(i.value, boolean(c.args[2], at)))
+                return false;
+            auto key = upper(text(1));
+            if (key.empty() || key.size() > 256)
+                return fail(at, "invalid quest log key");
+            const auto found = std::find(p.quest_keys.begin(), p.quest_keys.end(), key);
+            i.other = static_cast<std::uint32_t>(found - p.quest_keys.begin());
+            if (found == p.quest_keys.end())
+                p.quest_keys.push_back(std::move(key));
+            return true;
+        }
+        if (name == "QUESTLOG_DRAW") {
+            i.action = ScriptAction::QuestDraw;
+            return args("");
+        }
+        if (name == "SHOWTEXT" || name == "SHOWMESSAGE") {
+            i.action = ScriptAction::ShowText;
+            if (!args("s"))
+                return false;
+            auto asset = portable(text(0));
+            if (!relative_asset(asset) || asset.size() > p.limits.asset_bytes)
+                return fail(at, "invalid relative text asset");
+            i.index = static_cast<std::uint32_t>(p.assets.size());
+            p.assets.push_back(std::move(asset));
+            return true;
+        }
+        if (name == "WON" || name == "LOST") {
+            i.action = ScriptAction::Outcome;
+            i.value = name == "WON" ? 1u : 0u;
+            // What the number of the second form means is not known; it does not change who wins.
+            return (c.args.size() == 2 ? args("sn") : args("s")) &&
+                   set(i.index, mapping(text(0), at));
+        }
+        if (name == "MINIMAP_ALERT") {
+            i.action = ScriptAction::MapAlert;
+            return args("nn") && signed_number(0, i.index) && signed_number(1, i.other);
+        }
+        if (name == "FREEZE_CITY") {
+            i.action = ScriptAction::FreezeCity;
+            return args("s") && set(i.index, city_object(text(0), at));
+        }
+        if (name == "PLAYVIDEO") {
+            i.action = ScriptAction::PlayVideo;
+            if (!args("s"))
+                return false;
+            auto asset = portable(text(0));
+            if (!relative_asset(asset) || asset.size() > p.limits.asset_bytes)
+                return fail(at, "invalid relative movie asset");
+            i.index = static_cast<std::uint32_t>(p.assets.size());
+            p.assets.push_back(std::move(asset));
+            return true;
+        }
+        if (name == "GOTO_SCREEN") {
+            i.action = ScriptAction::GotoScreen;
+            if (c.args.size() == 2 && c.args[0].kind == bb::ValueKind::String) {
+                i.action = ScriptAction::GotoUnit;
+                if (!args("sn") || !set(i.index, unit_object(text(0), at)) ||
+                    !signed_number(1, i.value))
+                    return false;
+                return i.value <= 3u || fail(at, "GOTO_SCREEN zoom must be 0..3");
+            }
+            if (!args("nnn") || !signed_number(0, i.index) || !signed_number(1, i.other) ||
+                !signed_number(2, i.value))
+                return false;
+            return i.value <= 3u || fail(at, "GOTO_SCREEN zoom must be 0..3");
+        }
+        if (name == "SET_DIPLOMACY") {
+            i.action = ScriptAction::Diplomacy;
+            if (!args("ssn") || !set(i.index, mapping(text(0), at)) ||
+                !set(i.other, mapping(text(1), at)) || !signed_number(2, i.value))
+                return false;
+            // Negative values are war, 0 and above peace.
+            const auto value = std::bit_cast<std::int32_t>(i.value);
+            return (value >= -128 && value <= 127) ||
+                   fail(at, "SET_DIPLOMACY value must be -128..127");
+        }
+        if (name == "SET_PROFILE") {
+            i.action = ScriptAction::CombatProfile;
+            if (c.args.size() == 3 && c.args[1].kind == bb::ValueKind::String &&
+                upper(text(1)) != "COMPCAPS_KAMPFTYP")
+                return fail(at, "unsupported SET_PROFILE parameter: " + std::string(text(1)));
+            if (!args("ssn") || !set(i.index, mapping(text(0), at)) || !signed_number(2, i.value))
+                return false;
+            return i.value <= 15u || fail(at, "COMPCAPS_KAMPFTYP must be 0..15");
+        }
+        if (name == "SETWARELOG") {
+            i.action = ScriptAction::TradeLogClear;
+            if (!args("ssss") || !set(i.index, mapping(text(0), at)) ||
+                !set(i.other, mapping(text(1), at)) || !set(i.goods, good(text(2), at)))
+                return false;
+            return upper(text(3)) == "CLEAR" || fail(at, "unsupported SETWARELOG operation");
+        }
+        if (name == "SET_FOR_BUY") {
+            i.action = ScriptAction::BuyOffer;
+            if (!args("ssn") || !set(i.goods, good(text(0), at)) ||
+                !set(i.index, mapping(text(1), at)) || !signed_number(2, i.value))
+                return false;
+            return (i.value >= 1u && i.value <= 100000u) || fail(at, "SET_FOR_BUY amount");
+        }
+        if (name == "ATTACK_AREA") {
+            i.action = ScriptAction::AttackArea;
+            return args("ss") && set(i.index, mapping(text(0), at)) &&
+                   set(i.other, area(text(1), at));
+        }
+        if (name == "BEAMDOWN") {
+            i.action = ScriptAction::BeamDown;
+            return args("s") && set(i.index, area(text(0), at));
+        }
+        if (name == "BEAMUP") {
+            i.action = ScriptAction::BeamUp;
+            return args("s") && set(i.index, area(text(0), at));
+        }
+        if (name == "SET_UNIT_VISIBLE") {
+            i.action = ScriptAction::ShowUnit;
+            return args("sb") && set(i.index, unit_object(text(0), at)) &&
+                   set(i.value, boolean(c.args[1], at));
+        }
+        if (name == "MOVE_UNIT") {
+            i.action = ScriptAction::MoveUnit;
+            return args("ss") && set(i.index, unit_object(text(0), at)) &&
+                   set(i.other, area(text(1), at));
+        }
+        if (name == "ASSIGN_OBJECT") {
+            i.action = ScriptAction::AssignUnit;
+            return args("ss") && set(i.index, unit_object(text(0), at)) &&
+                   set(i.other, mapping(text(1), at));
+        }
+        if (name == "CHEAT") {
+            i.action = ScriptAction::GiveGoods;
+            if (!args("ssn") || !set(i.index, city_object(text(0), at)) ||
+                !set(i.goods, good(text(1), at)) || !signed_number(2, i.value))
+                return false;
+            const auto tons = std::bit_cast<std::int32_t>(i.value);
+            return (tons >= -100000 && tons <= 100000) || fail(at, "CHEAT amount");
+        }
+        if (name == "SETTRIBUTE") {
+            i.action = ScriptAction::Tribute;
+            ScriptTribute t;
+            if (!args("ssnsnsn") || !set(t.receiver, mapping(text(0), at)) ||
+                !set(t.payer, mapping(text(1), at)) || !signed_number(2, t.gold))
+                return false;
+            for (const auto& [k, goods, tons] :
+                 {std::tuple{std::size_t{3}, &t.goods_a, &t.tons_a}, {5, &t.goods_b, &t.tons_b}}) {
+                if (upper(text(k)) == "CLEAR")
+                    continue;
+                if (!set(*goods, good(text(k), at)) || !signed_number(k + 1, *tons))
+                    return false;
+            }
+            if (t.gold > 0x7fffffffu || t.tons_a > 100000u || t.tons_b > 100000u)
+                return fail(at, "SETTRIBUTE amount");
+            i.index = static_cast<std::uint32_t>(p.tributes.size());
+            p.tributes.push_back(t);
+            return true;
+        }
         return std::nullopt;
     }
     bool statement(const bb::Statement& st, std::vector<ScriptInstruction>& out) {
@@ -225,9 +611,18 @@ struct Compiler {
                     }
                     call.args.push_back(std::move(ea));
                 }
+                if (name == "QUESTLOG_SHOW" && call.args.size() >= 2u) {
+                    const auto key = upper(call.args[1].text);
+                    if (std::find(p.quest_keys.begin(), p.quest_keys.end(), key) ==
+                        p.quest_keys.end())
+                        p.quest_keys.push_back(key);
+                }
                 i.action = ScriptAction::ExtendedCall;
                 i.index = static_cast<std::uint32_t>(p.ext_calls.size());
                 p.ext_calls.push_back(std::move(call));
+            } else if (const auto mission = mission_statement(name, c, at, i)) {
+                if (!*mission)
+                    return false;
             } else
                 return fail(at, "unsupported action: " + name);
         }
@@ -251,13 +646,24 @@ struct Compiler {
             const auto& l = *g.leaf;
             e.offset = static_cast<std::uint32_t>(l.offset);
             if (!l.subject.empty()) {
-                const auto subj = upper(l.subject);
-                const auto query = upper(l.query);
                 if (!env.extended) {
-                    if (subj == "OBJECT" && query == "KILLED" && !l.arg && !l.value) {
-                        auto object = std::find_if(
-                            p.city_objects.begin(), p.city_objects.end(),
-                            [&](const auto& o) { return upper(o.name) == upper(l.name); });
+                    const auto query = upper(l.query);
+                    if (const auto counted = count_query(l, e)) {
+                        if (!*counted)
+                            return std::nullopt;
+                        p.expressions.push_back(e);
+                        return static_cast<std::uint32_t>(p.expressions.size() - 1);
+                    }
+                    if (const auto asked = object_query(l, e)) {
+                        if (!*asked)
+                            return std::nullopt;
+                        p.expressions.push_back(e);
+                        return static_cast<std::uint32_t>(p.expressions.size() - 1);
+                    }
+                    if (upper(l.subject) == "OBJECT" && query == "KILLED" && !l.arg && !l.value) {
+                        auto object =
+                            std::find_if(p.city_objects.begin(), p.city_objects.end(),
+                                         [&](const auto& o) { return upper(o.name) == upper(l.name); });
                         if (object == p.city_objects.end()) {
                             fail(l.offset, "unknown city object: " + l.name);
                             return std::nullopt;
@@ -267,8 +673,76 @@ struct Compiler {
                         p.expressions.push_back(e);
                         return static_cast<std::uint32_t>(p.expressions.size() - 1);
                     }
-                    if (subj != "AREA" || !l.arg || l.value ||
-                        (query != "TOUCHED_BY_SHIP_FROM" && query != "TOUCHED_BY_SOLDIER_FROM")) {
+                    if (upper(l.subject) == "PLAYER" && query == "DEAD" && !l.arg && !l.value) {
+                        const auto player = mapping(l.name, l.offset);
+                        if (!player)
+                            return std::nullopt;
+                        e.query = ScriptQuery::PlayerDead;
+                        e.mapping = *player;
+                        p.expressions.push_back(e);
+                        return static_cast<std::uint32_t>(p.expressions.size() - 1);
+                    }
+                    const bool inhabitants =
+                        upper(l.subject) == "PLAYER" && query == "INHABITANTCOUNT";
+                    const bool bought = upper(l.subject) == "PLAYER" && query == "BOUGHT";
+                    const bool wares = upper(l.subject) == "OBJECT" && query == "WARECOUNT";
+                    if ((inhabitants || bought || wares) && l.arg && l.value &&
+                        l.value->kind == bb::ValueKind::Number) {
+                        const auto n = number(l.value->text, l.offset);
+                        if (!n)
+                            return std::nullopt;
+                        e.value = *n;
+                        e.compare = l.op == "=="  ? ScriptCompare::Equal
+                                    : l.op == "<" ? ScriptCompare::Less
+                                                  : ScriptCompare::Greater;
+                        std::optional<std::uint32_t> goods, player;
+                        if (wares) {
+                            const auto object = std::find_if(
+                                p.city_objects.begin(), p.city_objects.end(),
+                                [&](const auto& o) { return upper(o.name) == upper(l.name); });
+                            if (object == p.city_objects.end()) {
+                                fail(l.offset, "unknown city object: " + l.name);
+                                return std::nullopt;
+                            }
+                            e.query = ScriptQuery::WareCount;
+                            e.index = static_cast<std::uint32_t>(object - p.city_objects.begin());
+                            goods = good(*l.arg, l.offset);
+                        } else {
+                            player = mapping(l.name, l.offset);
+                            if (!player)
+                                return std::nullopt;
+                            e.mapping = *player;
+                        }
+                        if (inhabitants) {
+                            const auto group = level(*l.arg, l.offset);
+                            if (!group)
+                                return std::nullopt;
+                            e.query = ScriptQuery::Inhabitants;
+                            e.index = *group;
+                        } else if (bought) {
+                            const auto cut = l.arg->find('@');
+                            if (cut == std::string::npos) {
+                                fail(l.offset, "BOUGHT requires player@good");
+                                return std::nullopt;
+                            }
+                            const auto seller = mapping(*l.arg, l.offset);
+                            goods = good(std::string_view(*l.arg).substr(cut + 1), l.offset);
+                            if (!seller)
+                                return std::nullopt;
+                            e.query = ScriptQuery::Bought;
+                            e.other = *seller;
+                        }
+                        if (!inhabitants) {
+                            if (!goods)
+                                return std::nullopt;
+                            e.goods = *goods;
+                        }
+                        p.expressions.push_back(e);
+                        return static_cast<std::uint32_t>(p.expressions.size() - 1);
+                    }
+                    if (upper(l.subject) != "AREA" || !l.arg || l.value ||
+                        (query != "TOUCHED_BY_SHIP_FROM" && query != "TOUCHED_BY_SOLDIER_FROM" &&
+                         query != "TOUCHED_BY_SOLDIERS_FROM")) {
                         fail(l.offset, "unsupported query: " + bb::describe(l));
                         return std::nullopt;
                     }
@@ -298,6 +772,8 @@ struct Compiler {
                     p.expressions.push_back(e);
                     return static_cast<std::uint32_t>(p.expressions.size() - 1);
                 }
+                const auto subj = upper(l.subject);
+                const auto query = upper(l.query);
                 // Extended mode: validate all shipped AREA / OBJECT / PLAYER queries.
                 static constexpr std::array<std::string_view, 11> kAreaQueries{
                     "TOUCHED_BY_SHIP_FROM",  "TOUCHED_BY_SOLDIER_FROM",
@@ -459,15 +935,20 @@ Evaluation eval(const ScriptProgram& p, const ScriptState& s, std::uint32_t n, S
         const bool ok = host.city_killed(object.island, object.city, result);
         return {result, false, ok};
     }
-    std::int32_t value = 0;
+    std::int64_t value = 0;
     if (e.query == ScriptQuery::ExtendedQuery) {
-        if (!host.ext_query(p, p.ext_queries[e.index], w, value))
+        std::int32_t answer = 0;
+        if (!host.ext_query(p, p.ext_queries[e.index], w, answer))
+            return {false, false, false};
+        value = answer;
+    } else if (e.query >= ScriptQuery::Inhabitants) {
+        if (!host.mission_query(p, e, w, value))
             return {false, false, false};
     } else {
-        value = e.query == ScriptQuery::Signal ? s.signals[e.index]
-                : e.query == ScriptQuery::Playtime
-                    ? std::bit_cast<std::int32_t>(s.last_arg) / 500
-                    : static_cast<std::int32_t>(host.timer_seconds(e.index));
+        value = e.query == ScriptQuery::Signal     ? s.signals[e.index]
+                : e.query == ScriptQuery::Playtime ? std::bit_cast<std::int32_t>(s.last_arg) / 500
+                                                   : static_cast<std::int32_t>(
+                                                         host.timer_seconds(e.index));
     }
     bool b = false;
     switch (e.compare) {
@@ -539,31 +1020,34 @@ compile_script(std::string source, const ScriptEnvironment& env, ScriptLimits li
         if (!c.node(object.offset))
             break;
         const auto kind = upper(object.kind);
-        if (kind == "OBJECT_STADT" && object.numbers.size() == 1) {
-            auto value = c.number(object.numbers.front(), object.offset);
-            if (!value)
+        if ((kind == "OBJECT_FIGUR" && object.numbers.size() == 1) ||
+            (kind == "OBJECT_ANLAGE" && object.numbers.size() == 3)) {
+            std::int32_t n[3]{};
+            bool ok = true;
+            for (std::size_t i = 0; ok && i < object.numbers.size(); ++i) {
+                const auto value = c.number(object.numbers[i], object.offset);
+                ok = value && (*value >= 0 || c.fail(object.offset, "negative object number"));
+                n[i] = value.value_or(0);
+            }
+            if (!ok)
                 break;
-            // AnnoScene 0x100236b6: low-word store; 0x100118a7/0x100118bc: byte pair.
-            const auto packed = static_cast<std::uint32_t>(*value) & 0xffffu;
-            c.p.city_objects.push_back(
-                {object.name, IslandId{packed & 0xffu}, CityNo{packed >> 8}});
-        } else if (env.extended && kind == "OBJECT_FIGUR" && object.numbers.size() == 1) {
-            auto value = c.number(object.numbers.front(), object.offset);
-            if (!value)
-                break;
-            c.p.figure_objects.push_back({object.name, static_cast<std::uint32_t>(*value)});
-        } else if (env.extended && kind == "OBJECT_ANLAGE" && object.numbers.size() == 3) {
-            auto vx = c.number(object.numbers[0], object.offset);
-            auto vy = c.number(object.numbers[1], object.offset);
-            auto vt = c.number(object.numbers[2], object.offset);
-            if (!vx || !vy || !vt)
-                break;
-            c.p.building_objects.push_back(
-                {object.name, *vx, *vy, TypeId{static_cast<std::uint32_t>(*vt)}});
-        } else {
+            if (kind == "OBJECT_FIGUR")
+                c.p.unit_objects.push_back({object.name, static_cast<std::uint32_t>(n[0])});
+            else
+                c.p.building_objects.push_back(
+                    {object.name, n[0], n[1], TypeId{static_cast<std::uint32_t>(n[2])}});
+            continue;
+        }
+        if (upper(object.kind) != "OBJECT_STADT" || object.numbers.size() != 1) {
             c.fail(object.offset, "unsupported object definition: " + object.kind);
             break;
         }
+        auto value = c.number(object.numbers.front(), object.offset);
+        if (!value)
+            break;
+        // AnnoScene 0x100236b6: low-word store; 0x100118a7/0x100118bc: byte pair.
+        const auto packed = static_cast<std::uint32_t>(*value) & 0xffffu;
+        c.p.city_objects.push_back({object.name, IslandId{packed & 0xffu}, CityNo{packed >> 8}});
     }
     for (const auto& area : a.areas) {
         if (!c.node(area.offset) || area.corners.size() != 4) {
@@ -731,6 +1215,9 @@ bool visit_script(const ScriptProgram& p, ScriptState& state, std::uint32_t arg,
                     fault = work.exhausted ? ScriptFault::Budget : ScriptFault::Host;
                     return false;
                 }
+            } else if (i.action >= ScriptAction::QuestShow) {
+                if (!host.mission_action(p, i))
+                    return false;
             } else if (!host.timer(i.action, i.index, i.value))
                 return false;
         }
@@ -743,7 +1230,7 @@ bool visit_script(const ScriptProgram& p, ScriptState& state, std::uint32_t arg,
         staged.signals[0] = 0;
         staged.context = ScriptContext::Ready;
     }
-    for (std::uint32_t k = 0; ok && k < count; ++k) {
+    for (std::uint32_t k = 0; ok && k < count && !host.ends_visit(); ++k) {
         const auto& i = p.branches[staged.cursor];
         offset = i.offset;
         if (!work.consume()) {

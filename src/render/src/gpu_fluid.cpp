@@ -10,6 +10,7 @@
 #include <string>
 #include <thread>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 #include <anno/render/gpu_fluid.hpp>
@@ -662,10 +663,21 @@ std::vector<Piece> compute_pieces(const fluid::FluidConfig& cfg, const fluid::Sw
         }
     };
     {
-        std::vector<std::jthread> pool;
+        // Joins when it goes out of scope, as std::jthread would (the Android NDK's libc++ has none).
+        struct Joined {
+            std::thread thread;
+            explicit Joined(std::thread t) : thread(std::move(t)) {}
+            Joined(Joined&&) = default;
+            ~Joined() {
+                if (thread.joinable()) {
+                    thread.join();
+                }
+            }
+        };
+        std::vector<Joined> pool;
         pool.reserve(n - 1);
         for (std::size_t band = 1; band < n; ++band) {
-            pool.emplace_back(work, band);
+            pool.emplace_back(std::thread(work, band));
         }
         work(0);
     }

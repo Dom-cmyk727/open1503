@@ -53,6 +53,25 @@ inline audio::AudioSettings mixer_settings(const ui::AudioSettings& s, bool forc
     return {s.master, s.music, s.sfx, s.speech, s.muted || force_mute, s.speech_category_mask};
 }
 
+/// What other apps leave to the game (Android's audio focus). GameActivity sends these numbers.
+enum class AudioFocus : int {
+    Silent = 0,  ///< a call or an assistant: nothing at all
+    Quiet = 1,   ///< a short message is spoken over the game
+    NoMusic = 2, ///< another app plays its music: the game's own would only disturb
+    Full = 3,
+};
+
+inline audio::AudioSettings with_focus(audio::AudioSettings s, AudioFocus focus) {
+    s.muted = s.muted || focus == AudioFocus::Silent;
+    if (focus == AudioFocus::Quiet) {
+        s.master *= 0.25F;
+    }
+    if (focus == AudioFocus::NoMusic) {
+        s.music = 0.0F;
+    }
+    return s;
+}
+
 struct SettlementListener {
     static constexpr double reach = 20.0;
     double x, y;

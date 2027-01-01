@@ -411,7 +411,7 @@ TEST_CASE("integration joint: repeated public worker end releases once and prese
         actors_intact(w);
     }
 }
-TEST_CASE("integration original components: strict actor refusal and explicit component projection "
+TEST_CASE("integration original components: imported units and explicit component projection "
           "stay separate") {
     auto o = tutorial_town::load_original();
     if (!o) {
@@ -421,9 +421,8 @@ TEST_CASE("integration original components: strict actor refusal and explicit co
     const auto file = o->dir / "Scenes/0200Single/Single_24.sze";
     const auto normal =
         anno::sim_load::load_scenario_file(file, o->dir, o->templates, *o->types, o->cfg, {});
-    REQUIRE_FALSE(normal);
-    CHECK(normal.error().find("unsupported") != std::string::npos);
-    CHECK(normal.error().find("players[") != std::string::npos);
+    REQUIRE_MESSAGE(normal, (normal ? "" : normal.error()));
+    CHECK_FALSE(normal.value().loaded.spec.figures.empty());
     // This second fixture explicitly declares projection before parsing; the normal result
     // above is never reused as a fallback. Preserve the complete source in this imported spec.
     const auto projected = anno::sim_load::load_scenario_file(
